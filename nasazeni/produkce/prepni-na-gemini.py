@@ -14,7 +14,8 @@ import sys
 from typing import Any
 
 COMPANY = "13f88077-751a-43e1-9b84-3f49b02242a3"
-DEFAULT_MODEL = "gemini-4-neon"
+DEFAULT_CEO_MODEL = "gemini-4-neon"
+DEFAULT_MODEL = "gemini-4-hydrogen"
 
 
 def pc_api(path: str, method: str = "GET", body: Any = None) -> Any:
@@ -52,7 +53,9 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true", help="Read-only check for GEMINI_API_KEY company secret")
     ap.add_argument("--apply", action="store_true", help="Switch all 20 agents to gemini_local")
-    ap.add_argument("--model", default=DEFAULT_MODEL, help=f"Gemini model id (default: {DEFAULT_MODEL})")
+    ap.add_argument("--ceo-model", default=DEFAULT_CEO_MODEL, help=f"CEO (11001) Gemini model id (default: {DEFAULT_CEO_MODEL})")
+    ap.add_argument("--model", default=DEFAULT_MODEL, help=f"Other agents Gemini model id (default: {DEFAULT_MODEL})")
+    ap.add_argument("--skip-probe", action="store_true", help="Skip live hello probe (e.g. when credits are depleted)")
     args = ap.parse_args()
 
     sec = find_gemini_secret()
@@ -95,8 +98,9 @@ def main() -> int:
             for k, v in old_ac.items()
             if k not in ("modelReasoningEffort", "search")
         }
+        target_model = args.ceo_model if str(pid) == "11001" else args.model
         new_ac["command"] = "/usr/local/bin/gemini"
-        new_ac["model"] = args.model
+        new_ac["model"] = target_model
         new_ac["engine"] = "cli"
         env_map = dict(new_ac.get("env") or {})
         env_map["GEMINI_API_KEY"] = {
@@ -124,11 +128,14 @@ def main() -> int:
                 "id": aid,
                 "name": agent.get("name"),
                 "adapterType": "gemini_local",
-                "model": args.model,
+                "model": target_model,
             }
         )
-        print(f"SWITCHED {pid} ({agent.get('name')}) -> gemini_local ({args.model})", flush=True)
+        print(f"SWITCHED {pid} ({agent.get('name')}) -> gemini_local ({target_model})", flush=True)
 
+    print(f"TOTAL SWITCHED: {len(switched)}/20")
+    if args.skip_probe:
+        return 0
     te = pc_api(
         f"/companies/{COMPANY}/adapters/gemini_local/test-environment",
         "POST",
@@ -147,7 +154,6 @@ def main() -> int:
             }
         },
     )
-    print(f"TOTAL SWITCHED: {len(switched)}/20")
     print("TEST-ENVIRONMENT STATUS:", te.get("status"))
     for chk in te.get("checks") or []:
         print(f"  [{chk.get('level')}] {chk.get('code')}: {chk.get('message')}")
