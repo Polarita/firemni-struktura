@@ -14,7 +14,7 @@ import sys
 from typing import Any
 
 COMPANY = "13f88077-751a-43e1-9b84-3f49b02242a3"
-DEFAULT_MODEL = "gemini-3.1-pro-preview"
+DEFAULT_MODEL = "gemini-4-hydrogen"
 
 
 def pc_api(path: str, method: str = "GET", body: Any = None) -> Any:
