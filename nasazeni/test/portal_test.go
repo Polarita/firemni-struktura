@@ -99,3 +99,28 @@ func TestBookSurvivesLogin(t *testing.T) {
 		t.Fatal("Login did not return to original book")
 	}
 }
+
+func TestPersonalPortalUsesAssignedSubject(t *testing.T) {
+	p := &portal{jednatelSub: "assigned-subject"}
+	for _, tc := range []struct {
+		subject, method, path string
+		status                int
+	}{
+		{"", "GET", "/", 403},
+		{"other-subject", "GET", "/", 403},
+		{"assigned-subject", "GET", "/", 200},
+		{"assigned-subject", "POST", "/prihlasit", 404},
+	} {
+		req := httptest.NewRequest(tc.method, "https://reditelstvi.polarita.cz"+tc.path, nil)
+		req.Header.Set("X-Forwarded-User", tc.subject)
+		req.Header.Set("X-Forwarded-Preferred-Username", "jednatel@example.test")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		if rec.Code != tc.status {
+			t.Fatalf("%s %s (%q): %d", tc.method, tc.path, tc.subject, rec.Code)
+		}
+		if tc.status == 200 && (!strings.Contains(rec.Body.String(), "jednatel@example.test") || !strings.Contains(rec.Body.String(), "STAT-1001") || strings.Contains(rec.Body.String(), "spravce@polarita.test")) {
+			t.Fatal("Přehled neodpovídá osobnímu účtu")
+		}
+	}
+}

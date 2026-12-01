@@ -1,0 +1,10 @@
+#!/sbin/openrc-run
+description="Osobní vstup jednatele do ředitelství"
+command="/usr/local/bin/polarita-portal-jednatel"
+command_args="--jednatel"
+command_user="nobody:nogroup"
+command_background=true
+pidfile="/run/polarita-portal-jednatel.pid"
+start_pre() {
+    checkpath --directory --owner nobody:nogroup --mode 0700 /run/polarita-jednatel
+}

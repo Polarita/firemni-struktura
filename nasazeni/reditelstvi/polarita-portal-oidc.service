@@ -1,0 +1,30 @@
+[Unit]
+Description=Osobní přihlášení do ředitelství Polarity
+After=network-online.target incus.service polarita-reditelstvi-tls.service
+RequiresMountsFor=/srv/polarita/data/reditelstvi-oidc
+StartLimitIntervalSec=0
+[Service]
+User=polarita-portal-oidc
+LoadCredential=client:/srv/polarita/data/reditelstvi-oidc/client
+LoadCredential=cookie:/srv/polarita/data/reditelstvi-oidc/cookie
+LoadCredential=subject:/srv/polarita/data/reditelstvi-oidc/subject
+ExecStart=/usr/local/lib/polarita-portal/oauth2-proxy \
+  --provider=oidc --oidc-issuer-url=https://auth.polarita.cz/identita/realms/polarita \
+  --client-id=reditelstvi-jednatel --client-secret-file=%d/client --cookie-secret-file=%d/cookie \
+  --redirect-url=https://reditelstvi.polarita.cz/oauth2/callback --code-challenge-method=S256 \
+  "--scope=openid profile" --oidc-email-claim=sub --authenticated-emails-file=%d/subject \
+  --http-address=127.0.0.1:18201 --upstream=unix:///var/lib/polarita-portal-oidc/portal.sock \
+  --cookie-name=__Host-polarita-jednatel --cookie-secure=true --cookie-httponly=true --cookie-samesite=lax \
+  --cookie-expire=2h --cookie-refresh=4m --skip-provider-button=true --reverse-proxy=true \
+  --trusted-proxy-ip=127.0.0.1/32 --whitelist-domain=auth.polarita.cz --pass-basic-auth=false \
+  "--skip-auth-route=GET=^/vstup$" "--skip-auth-route=HEAD=^/vstup$" --pass-user-headers=true --proxy-websockets=false --request-logging=false --auth-logging=false
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
