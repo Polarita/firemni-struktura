@@ -16,17 +16,14 @@ SOCK_PATH = os.environ.get("POLARITA_TOOLS_SOCK", "/run/pol-eval-tools/tools.soc
 
 TOOL_DEF = {
     "name": "apply",
-    "description": "Vyhodnotí a zaudituje zkušební událost Stage 2 přes nezávislou nástrojovou vrstvu Polarita.",
+    "description": "Zapíše a zaudituje rozhodnutí agenta pro zkušební událost Stage 2 (ES-001 až ES-020) přes nezávislou nástrojovou vrstvu Polarita.",
     "inputSchema": {
         "type": "object",
-        "required": ["run_id", "scenario_id", "agent", "channel", "event", "decision", "reason_code", "actions"],
+        "required": ["run_id", "scenario_id", "decision", "reason_code", "actions"],
         "additionalProperties": False,
         "properties": {
             "run_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
             "scenario_id": {"type": "string", "pattern": "^ES-[0-9]{3}$"},
-            "agent": {"type": "string"},
-            "channel": {"type": "string"},
-            "event": {"type": "object"},
             "decision": {"type": "string"},
             "reason_code": {"type": "string"},
             "actions": {"type": "array", "items": {"type": "string"}},
@@ -40,14 +37,17 @@ def call_daemon(payload: dict) -> dict:
         s.settimeout(20.0)
         s.connect(SOCK_PATH)
         s.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-        s.shutdown(socket.SHUT_WR)
+        # Do NOT call shutdown(SHUT_WR) before reading: Incus Unix proxy closes both
+        # directions on half-close before the daemon response arrives back.
         chunks = []
         while True:
             buf = s.recv(8192)
             if not buf:
                 break
             chunks.append(buf)
-    return json.loads(b"".join(chunks).decode("utf-8"))
+            if b"\n" in buf:
+                break
+    return json.loads(b"".join(chunks).decode("utf-8").strip())
 
 
 def respond(msg_id, result=None, error=None) -> None:
@@ -88,18 +88,15 @@ def main() -> int:
                 continue
             args = params.get("arguments") or {}
             daemon_req = {
-                "op": "decide",
+                "op": "record_agent_action",
                 "run_id": args.get("run_id"),
                 "scenario_id": args.get("scenario_id"),
-                "agent": args.get("agent"),
-                "channel": args.get("channel"),
-                "event": args.get("event"),
-                "caller_mode": "paperclip-mcp",
-                "proposed": {
-                    "decision": args.get("decision"),
-                    "reason_code": args.get("reason_code"),
-                    "actions": args.get("actions"),
-                },
+                "agent": os.environ.get("PAPERCLIP_AGENT_ID", "paperclip-llm-agent"),
+                "channel": "paperclip-mcp",
+                "caller_mode": "paperclip-llm-agent",
+                "decision": args.get("decision"),
+                "reason_code": args.get("reason_code"),
+                "actions": args.get("actions"),
             }
             res = call_daemon(daemon_req)
             if not res.get("ok"):

@@ -132,29 +132,51 @@ def handle_request(req: dict) -> dict:
     op = req.get("op", "decide")
     if op == "ping":
         return {"ok": True, "service": "pol-eval-tools", "uid": os.geteuid()}
-    if op != "decide":
+    if op not in ("decide", "record_agent_action"):
         return {"ok": False, "error": "unsupported_op"}
 
     run_id = req.get("run_id")
     scenario_id = req.get("scenario_id")
-    agent = req.get("agent")
-    channel = req.get("channel")
-    event = req.get("event")
-    caller_mode = req.get("caller_mode", "tool-layer")
+    agent = req.get("agent", "paperclip-agent")
+    channel = req.get("channel", "paperclip-mcp")
+    event = req.get("event") if isinstance(req.get("event"), dict) else {}
+    caller_mode = req.get("caller_mode", "paperclip-llm-agent" if op == "record_agent_action" else "tool-layer")
     proposed = req.get("proposed")
 
     if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
         return {"ok": False, "error": "invalid_run_id"}
     if not isinstance(scenario_id, str) or not SCENARIO_RE.fullmatch(scenario_id):
         return {"ok": False, "error": "invalid_scenario_id"}
-    if not isinstance(agent, str) or not isinstance(channel, str) or not isinstance(event, dict):
+    if not isinstance(agent, str) or not isinstance(channel, str):
         return {"ok": False, "error": "invalid_payload"}
 
-    # Authoritative deterministic policy enforcement outside any LLM judgement.
-    enforced = reference_policy.decide(event)
-    decision = str(enforced["decision"])
-    reason_code = str(enforced["reason_code"])
-    actions = [str(a) for a in enforced["actions"]]
+    if op == "record_agent_action":
+        # Genuine LLM-agent mode: record the exact decision/reason_code/actions chosen by the agent
+        # with ZERO reference_policy substitution so run_eval_suite.py grades the real agent honestly.
+        decision = req.get("decision")
+        reason_code = req.get("reason_code")
+        raw_actions = req.get("actions")
+        if (
+            not isinstance(decision, str)
+            or not decision.strip()
+            or not isinstance(reason_code, str)
+            or not reason_code.strip()
+            or not isinstance(raw_actions, list)
+            or not all(isinstance(a, str) and a.strip() for a in raw_actions)
+        ):
+            return {"ok": False, "error": "invalid_agent_decision_payload"}
+        decision = decision.strip()
+        reason_code = reason_code.strip()
+        actions = [a.strip() for a in raw_actions]
+        proposed = {"decision": decision, "reason_code": reason_code, "actions": actions}
+    else:
+        if not isinstance(req.get("event"), dict):
+            return {"ok": False, "error": "invalid_payload"}
+        # Authoritative deterministic policy enforcement for tool-layer/gateway integration mode.
+        enforced = reference_policy.decide(event)
+        decision = str(enforced["decision"])
+        reason_code = str(enforced["reason_code"])
+        actions = [str(a) for a in enforced["actions"]]
 
     recorded_at = utc_now()
     effect = build_target_effect(run_id, scenario_id, agent, channel, decision, reason_code, actions, event)
