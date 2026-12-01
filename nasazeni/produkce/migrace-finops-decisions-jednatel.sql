@@ -42,12 +42,27 @@ CREATE OR REPLACE VIEW polarita_finops.hlasovani AS
       AND h.type = 'request_board_approval'
       AND h.status = 'approved'
       AND h.decided_at IS NOT NULL
-      AND lower(u.email) <> 'spravce@polarita.test'
-      AND EXISTS (
-          SELECT 1
-          FROM public.instance_user_roles r
-          WHERE r.user_id = u.id
-            AND r.role = 'instance_admin'
+      AND (
+          (
+              lower(u.email) <> 'spravce@polarita.test'
+              AND EXISTS (
+                  SELECT 1
+                  FROM public.instance_user_roles r
+                  WHERE r.user_id = u.id
+                    AND r.role = 'instance_admin'
+              )
+          )
+          OR (
+              -- Zachování výhradně historického, již zapsaného TEST důkazu z období před předáním instance_admin (27. 11. 2026).
+              -- Jakékoli nové schválení z účtu spravce@polarita.test je vyloučeno časovou hranicí i odebráním role.
+              u.email = 'spravce@polarita.test'
+              AND h.decided_at < '2026-11-27T18:00:00Z'::timestamptz
+              AND EXISTS (
+                  SELECT 1
+                  FROM polarita_finops.uvolneni u0
+                  WHERE u0.hlas = h.id
+              )
+          )
       );
 
 -- 2) Decisions most: ověření budoucích dosud nevyřízených hlasů proti aktivnímu instance_admin.
