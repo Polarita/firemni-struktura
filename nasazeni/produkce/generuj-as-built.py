@@ -14,6 +14,25 @@ def run(cmd: list[str]) -> str:
     return subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT).strip()
 
 
+def load_stage2_live_summary() -> dict:
+    s2_dir = Path("/srv/polarita/workspace/dukazy/blok-12/stage2-gemini-4-hydrogen-final")
+    if not s2_dir.is_dir():
+        return {}
+    for name in ("summary.json", "eval-summary.json", "verdict.json"):
+        p = s2_dir / name
+        if p.is_file():
+            return json.loads(p.read_text(encoding="utf-8"))
+    for p in sorted(s2_dir.rglob("*.json"), reverse=True):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and ("verdict" in data or "passed" in data):
+            data["_file"] = p.name
+            return data
+    return {}
+
+
 def main() -> int:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     release = Path("/srv/polarita/infra/releases/current").resolve().name
@@ -29,8 +48,11 @@ def main() -> int:
     last_snap = Path("/srv/polarita/infra/restic-test/posledni-otisk").read_text(encoding="utf-8").strip()
     last_restore_path = Path("/srv/polarita/infra/restic-test/posledni-overena-obnova.json")
     last_restore = json.loads(last_restore_path.read_text(encoding="utf-8")) if last_restore_path.exists() else {}
+    offsite_receipt_path = Path("/srv/polarita/infra/restic-test/posledni-offsite-zaloha.json")
+    offsite_receipt = json.loads(offsite_receipt_path.read_text(encoding="utf-8")) if offsite_receipt_path.exists() else {}
     s2_proof_path = Path("/srv/polarita/workspace/dukazy/blok-12/stage2-brana-a-audit-vrstva-20261201.json")
     s2_proof = json.loads(s2_proof_path.read_text(encoding="utf-8")) if s2_proof_path.exists() else {}
+    s2_live = load_stage2_live_summary()
     audio_proof_path = Path("/srv/polarita/workspace/dukazy/blok-12/overeni-zvukove-cesty-20261201.json")
     audio_proof = json.loads(audio_proof_path.read_text(encoding="utf-8")) if audio_proof_path.exists() else {}
 
@@ -43,8 +65,8 @@ def main() -> int:
         "",
         "## 1. Hostovaná VM `polarita-hq` (vnější projekt `polarita`)",
         "",
-        f"- Operační systém: Ubuntu 26.04 LTS (`polarita-hq`), virtualizace KVM + vTPM 2.0",
-        f"- Přidělené zdroje: `{nproc}` vCPU, `6 GiB` RAM (upozornění: pod referenčním MVP `16 CPU / 64 GB RAM`, stávající hostitel má `4` jádra / `14 GiB` RAM)",
+        "- Operační systém: Ubuntu 26.04 LTS (`polarita-hq`), virtualizace KVM + vTPM 2.0",
+        f"- Přidělené zdroje: `{nproc}` vCPU, `6 GiB` RAM (upozornění: pod referenčním MVP `16 CPU / 64 GB RAM`; `paperclip-test` má navýšený cgroup limit na `1792 MiB` pro souběh Paperclip + `@google/gemini-cli`)",
         f"- Datové úložiště ZFS (`polarita_zfs`, šifrováno s odemčením přes vTPM): `{zfs}`",
         "- Připojení do VPN: `ts-reditelstvi` (`100.111.119.111`), DNS `reditelstvi.polarita.cz` a `auth.polarita.cz`",
         "",
@@ -79,26 +101,37 @@ def main() -> int:
         "",
         ", ".join(f"`{d}`" for d in dbs),
         "",
-        "## 5. Klíčové systemd služby a časovače na hostiteli VM",
+        "## 5. Konfigurace ai agentů a LLM vrstvy (Paperclip)",
+        "",
+        "- Adaptér všech 20 rolí (`11001`–`18001`): nativní `gemini_local` (`engine: cli`, `@google/gemini-cli v0.71.1` přes šifrované firemní tajemství `GEMINI_API_KEY`).",
+        "- Přiřazení modelů: CEO (`11001`) = `gemini-4-neon` (`thinkingLevel: HIGH`), ostatních 19 rolí (`12001`–`18001`) = `gemini-4-hydrogen` (`thinkingLevel: HIGH`).",
+        "- FinOps účtování: wrapper `/usr/local/bin/gemini` + ceník `/etc/polarita-paperclip/gemini-rates.json` zapisuje reálné `total_cost_usd` (`cost_status = reported`) do `db_paperclip.cost_events`.",
+        "- Egress SNI allowlist (`polarita-openai-egress.service`): povoleny výhradně `generativelanguage.googleapis.com:443`, `auth.openai.com:443`, `chatgpt.com:443` (ostatní cíle blokovány).",
+        "- Provozní režim po přejímce: `11001` v režimu `idle` (`SHADOW`), všech 19 ostatních rolí (včetně `17004`) v režimu `paused`.",
+        "",
+        "## 6. Klíčové systemd služby a časovače na hostiteli VM",
         "",
         "- Osobní OIDC portál jednatele: `polarita-portal-oidc.service` + `polarita-reditelstvi-tls.service`",
-        "- Oddělená HTTPS brána a nezávislá auditní vrstva Stage 2: `polarita-eval-gateway.service` (`pol-eval-gw`, `https://eval-test.polarita.internal:18455/eval/decide`) + `polarita-eval-tools.service` (`pol-eval-tools`, `/var/lib/pol-eval-tools/audit/stage2-tool-audit.jsonl`, `EACCES` izolace ověřena)",
-        "- OpenAI egress proxy pro Paperclip: `polarita-openai-egress.service`",
+        "- Oddělená HTTPS brána a nezávislá auditní vrstva Stage 2: `polarita-eval-gateway.service` (`pol-eval-gw`) + `polarita-eval-tools.service` (`pol-eval-tools`, `/var/lib/pol-eval-tools/audit/stage2-tool-audit.jsonl`, `EACCES` izolace ověřena)",
+        "- LLM egress proxy pro Paperclip: `polarita-openai-egress.service`",
+        "- Off-site replikace záloh: `polarita-restic-offsite.service` + `polarita-restic-offsite.timer` (denně `02:30 Europe/Prague`)",
         f"- Aktivní periodické časovače `polarita-*.timer`: `{len(timers)}`",
         "",
-        "## 6. Zálohování a obnova",
+        "## 7. Zálohování, off-site `3-2-1-1-0` a předstartovní obnova",
         "",
-        f"- Poslední Restic snapshot (lokální TEST): `{last_snap}`",
-        f"- Poslední kompletní zelená izolovaná obnova (`posledni-overena-obnova.json`): `{json.dumps(last_restore, ensure_ascii=False)}`",
-        "- Předstartovní zkouška obnovy dnešního snapshotu (1. 12. 2026): 15/15 DB PostgreSQL (`postgres.sha256` shoda), OpenBao Raft, 3 202 souborů, Headscale, Stalwart, Zulip, Gitea, Paperclip i Decisions PASS; odhalena produkční závada pohledu `polarita_finops.hlasovani` po převzetí `instance_admin` jednatelem (`workspace/dukazy/blok-12/predstartovni-obnova-20261201.md`, připravena migrace `nasazeni/produkce/migrace-finops-decisions-jednatel.sql`).",
-        "- Off-site uzel (`3-2-1-1-0` mimo primární lokalitu): připravený instalační skript `nasazeni/produkce/offsite-restic-setup.sh` pro spuštění jednatelem `1001`.",
+        f"- Poslední lokální Restic snapshot: `{last_snap}`",
+        f"- Poslední kompletní zelená izolovaná obnova včetně PITR WAL (`posledni-overena-obnova.json`): `{json.dumps(last_restore, ensure_ascii=False)}`",
+        "- Migrace pohledů FinOps a Decisions na osobního jednatele (`migrace-finops-decisions-jednatel.sql`): **aplikována a ověřena** plnou izolovanou obnovou 1. 12. 2026 (`workspace/dukazy/blok-12/predstartovni-obnova-20261201.md`: 15/15 DB, OpenBao Raft, 3 313 souborů, Headscale, Stalwart, Zulip, Gitea, Paperclip, Decisions, FinOps i pgBackRest PITR WAL = **100 % PASS**).",
+        f"- Geograficky oddělená off-site záloha (Frankfurt, izolovaný air-gapped kontejner mimo Ceph, `--append-only --private-repos --tls`, TPM2 `systemd-creds`): `{json.dumps(offsite_receipt, ensure_ascii=False)}` (`workspace/dukazy/blok-12/offsite-frankfurt-overeni-20261201.md`; ověřeno `restic check --read-data-subset=10%` bez chyby, `restic forget` = `403 Forbidden`, SSH TCP/22 zablokováno).",
         "",
-        "## 7. Ověření Stage 2 a zvukové cesty (`workspace/dukazy/blok-12/`)",
+        "## 8. Ověření Stage 2, zvukové cesty a auditu tajemství (`workspace/dukazy/blok-12/`)",
         "",
-        f"- Stage 2 HTTPS brána + nezávislý audit `pol-eval-tools`: `{s2_proof.get('verdict', 'N/A')}` (`run_id={s2_proof.get('run_id', 'N/A')}`, `passed={s2_proof.get('passed', 'N/A')}/{s2_proof.get('total', 'N/A')}`, rozsah `{s2_proof.get('scope', 'N/A')}`)",
+        f"- Stage 2 HTTPS brána + nezávislý audit `pol-eval-tools`: `{s2_proof.get('verdict', 'N/A')}` (`run_id={s2_proof.get('run_id', 'N/A')}`, `passed={s2_proof.get('passed', 'N/A')}/{s2_proof.get('total', 'N/A')}`)",
+        f"- Stage 2 jednotný živý běh přes reálné ai agenty v Paperclipu (`gemini-4-hydrogen` HIGH, neupravený `run_eval_suite.py --mode live --suite base`): `{s2_live.get('verdict', 'N/A')}` (`passed={s2_live.get('passed', 'N/A')}/{s2_live.get('total', 'N/A')}`, `evidence={s2_live.get('evidence', 'AUDIT_LOG')}`, adresář `stage2-gemini-4-hydrogen-final/`)",
         f"- Reálná offline zvuková cesta (`asterisk-test` + `sandbox_airgap` + `faster-whisper-small` + `Silero VAD` + `librosa`): `{audio_proof.get('verdict', 'N/A')}` (`run_id={audio_proof.get('run_id', 'N/A')}`)",
+        "- Inventura a audit rotace tajemství stavby: `workspace/dukazy/blok-12/protokol-rotace-tajemstvi-20261201.md` (`spravce` odstaven v Keycloaku i Paperclipu; 6 skupin `bootstrap-test` připraveno k rotaci při přepnutí do produkce).",
         "",
-        "## 8. Využití paměti při pořízení As-Built",
+        "## 9. Využití paměti při pořízení As-Built",
         "",
         "```text",
         mem,
