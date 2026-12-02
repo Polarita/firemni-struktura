@@ -1,0 +1,115 @@
+# Centrální IAM (Keycloak SSO), Nástupní balíček zaměstnance a provozní vylepšení — Polarita s.r.o.
+
+Tento provozní návod dokumentuje schválenou a nasazenou architekturu jednotného přihlašování (**Keycloak 26**, `realm polarita`), opakovatelného životního cyklu zaměstnanců (**Joiner / Mover / Leaver**), dohledových alertů (**Telegram**) a kapacitního ladění databáze na uzlu `polarita-hq` (stav k **2. prosinci 2026**).
+
+Neobsahuje žádné osobní údaje (`0` PII) ani žádné hodnoty hesel či tokenů (`0` tajemství).
+
+---
+
+## 1. Architektura centrálního přihlašování (`Keycloak`, `realm polarita`)
+
+Architektura dodržuje standardy **NIST SP 800-162** (*ABAC*), **NIST SP 800-207** (*Zero Trust*), **NIST SP 800-63B** (*AAL3 FIDO2/WebAuthn*) a **RFC 7644** (deaktivace účtů místo mazání):
+
+1. **Skupiny (`Groups`) = pracoviště / kancelář (*„Kdo jsi“*):**
+   - `/kancelare/11-vedeni` — Útvar 11 (Vedení & Governance, dědí `statutar`, `kmenovy`, `realm-admin` a správcovské role všech aplikací vč. `Paperclip`, `Decisions`, `Traccar`, `Chatwoot`)
+   - `/kancelare/12-marketing` — Oddělení 12 (`Zulip`, `Vault` čtení, `Vikunja`, `Umami`)
+   - `/kancelare/13-eshop-obchod` — Oddělení 13 (`Zulip`, `Vikunja`, `Chatwoot`)
+   - `/kancelare/14-elektro-revize` — Oddělení 14 (`Zulip`, `Vault` čtení, `Paperless`, `Vikunja`, `Moodle`, `Traccar`)
+   - `/kancelare/15-pravo-normy` — Oddělení 15 (`Zulip`, `Vault` zápis, `Paperless`)
+   - `/kancelare/16-finance-kancelar` — Oddělení 16 (`Zulip`, `Paperless`, `Vikunja`, `Chatwoot`)
+   - `/kancelare/17-it-secops` — Oddělení 17 (`Zulip`, `Vault` zápis, `Gitea` admin)
+   - `/kancelare/18-lide-teren` — Oddělení 18 (`Zulip`, `Vikunja`, `Moodle`, `Traccar`)
+   - `/partneri/sub-externi` — Externí partneři `Certified Partner SUB` (jen `Moodle` + externí portál, nulový přístup do interní firmy)
+2. **Klientské role (`Client Roles`) = oprávnění v aplikacích (*„Co smíš dělat“*):**
+   - Přiřazují se výhradně **skupinám kanceláří**, nikdy jednotlivcům (eliminuje kumulaci práv při přesunu mezi kancelářemi).
+   - Každý klient má vypnutý zastaralý přepínač `fullScopeAllowed` a používá jen minimální potřebné scope.
+3. **ABAC atributy uživatele (Client Scope `polarita-org`):**
+   - `employee_id` (`1001`–`9999`) — osobní číslo a zároveň vnitřní telefonní klapka `SIP`
+   - `branch_id` (`CZ-101`, později `CZ-103`, `SK-201`…) — pobočka bez nutnosti duplikovat skupiny
+   - `employment_type` (`STAT` | `EMP` | `BRI` | `SUB`)
+
+### Opakovatelné nasazení / oprava IAM konfigurace
+Zdrojový skript: `nasazeni/produkce/nastav-iam-keycloak.py` (nasazen na `polarita-hq:/srv/polarita/infra/produkce/nastav-iam-keycloak.py`).
+Používá vyhrazeného servisního klienta `polarita-iam-sprava` (omezeného výhradně na `realm polarita`, ověřený `HTTP 403` vůči `master`, tajemství šifrováno přes `systemd-creds` v `/etc/polarita/iam-proxy/polarita-iam-sprava.cred`):
+
+```bash
+python3 /srv/polarita/infra/produkce/nastav-iam-keycloak.py \
+  --jednatel-email <email-jednatele@polarita.cz>
+```
+
+---
+
+## 2. Napojení aplikací na Keycloak SSO a RBAC brány
+
+| Aplikace | Port (Tailscale) | Způsob napojení | Omezení přístupu |
+| :--- | :---: | :--- | :--- |
+| **Ředitelství jednatele** | `reditelstvi.polarita.cz` / `:443` | `oauth2-proxy` + Keycloak (`reditelstvi-jednatel`) | Jednatel `STAT-1001` (YubiKey) |
+| **Zulip** | `:8444` | Nativní OIDC (`zulip`) | Kmenoví zaměstnanci (`email_verified=true`) |
+| **Paperclip (`ai` & FinOps)** | `:8445` | `Caddy forward_auth` → `polarita-paperclip-oidc.service` (`10.239.31.1:18445`) | Výhradně role `oauth2-proxy-paperclip:paperclip-board` (`/kancelare/11-vedeni`) |
+| **Vault (`SilverBullet`)** | `:8446` | `oauth2-proxy-silverbullet` | Kanceláře `11, 12, 14, 15, 16, 17` |
+| **Vikunja** | `:8447` | Nativní OIDC (`vikunja`, JIT) | Kmenoví zaměstnanci |
+| **Paperless-ngx** | `:8448` | Nativní OIDC (`paperless`) | Kanceláře `11, 14, 15, 16` |
+| **Umami** | `:8449` | Klient `umami` připraven | Kanceláře `11, 12` |
+| **E-shop (`MedusaJS`)** | `:8450` | Odloženo po Dni 1 | Kanceláře `11, 13` |
+| **Akademie (`Moodle`)** | `:8451` | Nativní OAuth2 (`moodle`) | Všichni vč. `sub-externi` |
+| **Chatwoot CE** | `:8453` | `polarita-chatwoot-oidc.service` (`10.239.31.1:18453`, `cookie-refresh=5m`, výjimka `/webhooks`, `ENABLE_ACCOUNT_SIGNUP=false`) | Výhradně role `oauth2-proxy-chatwoot:chatwoot-agent` (`/kancelare/11, 13, 16`) |
+| **Traccar (GPS)** | `:8454` | Nativní OpenID Connect (`traccar`, `openid.force=true`, `registration.readonly=true`, mapper `traccar-roles-as-groups`) | `openid.allowGroup=traccar-user`, `openid.adminGroup=traccar-admin` (`/kancelare/11, 14, 18`) |
+| **Firemní Git (`Gitea`)** | `/git/` | Nativní OIDC (`gitea`) | Kanceláře `11, 17` |
+| **Vaultwarden** | `/hesla/` | Záměrná *zero-knowledge* výjimka (`SIGNUPS_ALLOWED=false`, `INVITATIONS_ALLOWED=false`) | Jen pozvaní správci |
+
+- **Úvodní rozcestník (`nasazeni/test/portal.go`):** doplněny přímé odkazy na **Chatwoot CE** (`/usr/local/share/polarita-chatwoot-url`) a **Traccar** (`/usr/local/share/polarita-traccar-url`).
+
+---
+
+## 3. Standardní „Nástupní balíček zaměstnance“ (`Joiner / Mover / Leaver`)
+
+Zdrojový skript: `nasazeni/produkce/novy-zamestnanec.py` (nasazen na `polarita-hq:/srv/polarita/infra/produkce/novy-zamestnanec.py`).
+
+### Nástup nového zaměstnance (`nastup`)
+Jedním příkazem vytvoří:
+1. kanonický firemní e-mail `jmeno.prijmeni@polarita.cz` (bez diakritiky) a vnitřní telefonní klapku `SIP` shodnou s 4místným osobním číslem (`1001`–`9999`),
+2. 1 centrální účet v Keycloaku s povinnou registrací hardwarového klíče (`webauthn-register`), zařazením do skupiny pracoviště a ABAC atributy (`employee_id`, `branch_id`, `employment_type`),
+3. u kmenových pracovníků (`EMP`/`BRI`/`STAT`) účet v Zulipu (`Ředitelství Polarity`) + automatické členství v kanálu jejich kanceláře a `#general`,
+4. podklad pro založení e-mailové schránky (`Stalwart Mail`) a klapky (`Asterisk PJSIP`).
+
+```bash
+# Zkušební náhled bez změn:
+python3 /srv/polarita/infra/produkce/novy-zamestnanec.py nastup \
+  --cislo 1002 --jmeno Jan --prijmeni Novák \
+  --kancelar 14-elektro-revize --pobocka CZ-101 --typ EMP --dry-run
+
+# Ostré založení:
+python3 /srv/polarita/infra/produkce/novy-zamestnanec.py nastup \
+  --cislo 1002 --jmeno Jan --prijmeni Novák \
+  --kancelar 14-elektro-revize --pobocka CZ-101 --typ EMP
+```
+
+### Přesun mezi kancelářemi (`presun`)
+Odebere starou skupinu `/kancelare/...`, přidá novou a ukončí aktivní relace, aby stará oprávnění okamžitě zanikla:
+```bash
+python3 /srv/polarita/infra/produkce/novy-zamestnanec.py presun \
+  --email jan.novak@polarita.cz --kancelar 16-finance-kancelar
+```
+
+### Odchod zaměstnance (`odchod`)
+Podle **RFC 7644** a **NIST SP 800-63B AAL3** nikdy nemaže záznam (zachovává auditní stopu), ale v jednom kroku:
+- deaktivuje účet v Keycloaku (`enabled=false`),
+- ukončí všechny aktivní relace (`logout`),
+- odebere spárované WebAuthn/FIDO2 klíče a hesla,
+- deaktivuje účet v Zulipu.
+```bash
+python3 /srv/polarita/infra/produkce/novy-zamestnanec.py odchod \
+  --email jan.novak@polarita.cz
+```
+
+---
+
+## 4. Provozní vylepšení nasazená a ověřená 2. 12. 2026
+
+1. **Živé dohledové alerty `Checkmk` → Telegram:**
+   - Zdrojový skript: `nasazeni/produkce/telegram_odesli.py` (nasazen v `/usr/local/lib/polarita-dohled/telegram_odesli.py`).
+   - Jednotky: `polarita-telegram-alert.socket` (`/srv/polarita/data/checkmk/test/.telegram-alert.sock`) + `polarita-telegram-alert@.service` (`DynamicUser=yes`, `LoadCredentialEncrypted=telegram-alert:/etc/polarita/telegram-alert/telegram-alert.cred`, `SO_PEERCRED` kontrola UID `polarita` v `checkmk-test` a `root`, 3× automatický retry).
+   - Hostitelský příkaz pro manuální testy a `OnFailure` hooky: `/usr/local/bin/polarita-telegram-posli <sluzba> <CRITICAL|OK|INFO> <PROBLEM|RECOVERY|TEST> [detail]`.
+2. **Kapacita databázových spojení po nasazení kompletního stacku:**
+   - `postgres-test` (`/etc/polarita-postgres/postgresql.conf`): navýšeno `max_connections` ze `48` na **`96`**.
+   - `traccar-test` (`/srv/polarita/infra/traccar-test/conf/start.sh`): omezen HikariCP pool `database.maxPoolSize = 5` (místo výchozích 20 nečinných spojení).

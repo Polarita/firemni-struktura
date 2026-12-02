@@ -29,6 +29,15 @@ Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáz
   - Plná izolovaná předstartovní obnova `obnov.py` v `sandbox_airgap` (0 síťových karet) i `pgBackRest` PITR WAL obnova skončily **100 % PASS** napříč všemi `3 313` soubory, `15/15` databázemi PostgreSQL (`postgres.sha256` shoda), OpenBao Raft, Headscale, Stalwart, Zulip, Gitea, Paperclip, Decisions i FinOps (`workspace/dukazy/blok-12/predstartovni-obnova-20261201.md`, `posledni-overena-obnova.json`).
   - *Poznámka pro ostré přepnutí ve Fázi 3:* přepnout v `polarita_finops.uvolni()` příznak `'rezim','TEST'` → `'PROD'` současně se zahájením ostrého provozu.
 
+### 1.5 Centrální IAM (`Keycloak`), Nástupní balíček zaměstnance a živé alerty `Telegram`
+- [x] **HOTOVO (2. 12. 2026, 100 % ověřeno):**
+  - **Centrální IAM (`nasazeni/produkce/nastav-iam-keycloak.py`):** založeno `9` skupin pracovišť (`/kancelare/11-vedeni` až `18-lide-teren` + `/partneri/sub-externi`), per-app klientské role přiřazené výhradně skupinám (`0` přímých rolí na lidech), ABAC atributy (`employee_id`, `branch_id`, `employment_type`), vypnuto zastaralé `fullScopeAllowed` u Zulipu, nastaveno `email_verified=true` a účet jednatele v Zulipu.
+  - **Nativní OIDC + RBAC brány:** `Traccar` (`:8454`) napojen nativně na Keycloak OIDC (`openid.force=true`, `openid.allowGroup=traccar-user`, `openid.adminGroup=traccar-admin`, `registration.readonly=true`, `database.maxPoolSize=5`); `Chatwoot CE` (`:8453`) a `Paperclip` (`:8445`) chráněny `oauth2-proxy` s Keycloak RBAC (`--allowed-role`, `cookie-refresh=5m`, výjimka `/webhooks` pro Chatwoot). Oba odkazy doplněny na úvodní rozcestník Ředitelství (`nasazeni/test/portal.go`).
+  - **Nástupní, přesunový a odchodový balíček (`nasazeni/produkce/novy-zamestnanec.py`):** opakovatelný CLI pro `nastup` / `presun` / `odchod` (e-mail `jmeno.prijmeni@polarita.cz`, SIP klapka `1001–9999`, Keycloak + YubiKey AAL3, Zulip kanál kanceláře, bezpečná deaktivace bez mazání).
+  - **Živé Telegram alerty (`nasazeni/produkce/telegram_odesli.py`):** `polarita-telegram-alert.socket` + `systemd-creds` + 3× retry, reálně ověřeno z `Checkmk` i z hostitele (`/usr/local/bin/polarita-telegram-posli`).
+  - **Kapacita DB:** `postgres-test` navýšeno `max_connections` ze `48` na `96`.
+  - Kompletní provozní návod: `nasazeni/produkce/IAM-A-NASTUPNI-BALICEK.md` (zrcadleno i ve firemní paměti `Vault`).
+
 ---
 
 ## Fáze 2 — Podklady jednatele `1001`, právní báze a rotace tajemství
