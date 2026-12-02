@@ -473,7 +473,7 @@ class BranaEngine:
         with opener.open(f"{base}/session?token={urllib.parse.quote(tok, safe='')}", timeout=15) as r:
             r.read()
         if action == "list_devices":
-            with opener.open(urllib.request.Request(f"{base}/devices", headers={"Accept": "application/json"}), timeout=15) as r:
+            with opener.open(urllib.request.Request(f"{base}/devices?all=true", headers={"Accept": "application/json"}), timeout=15) as r:
                 data = json.loads(r.read().decode("utf-8"))
             return [
                 {
