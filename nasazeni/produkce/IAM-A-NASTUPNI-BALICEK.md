@@ -52,7 +52,7 @@ python3 /srv/polarita/infra/produkce/nastav-iam-keycloak.py \
 | **Umami** | `:8449` | Klient `umami` připraven | Kanceláře `11, 12` |
 | **E-shop (`MedusaJS`)** | `:8450` | Odloženo po Dni 1 | Kanceláře `11, 13` |
 | **Akademie (`Moodle`)** | `:8451` | Nativní OAuth2 (`moodle`) | Všichni vč. `sub-externi` |
-| **Chatwoot CE** | `:8453` | `polarita-chatwoot-oidc.service` (`10.239.31.1:18453`, `cookie-refresh=5m`, výjimka `/webhooks`, `ENABLE_ACCOUNT_SIGNUP=false`) | Výhradně role `oauth2-proxy-chatwoot:chatwoot-agent` (`/kancelare/11, 13, 16`) |
+| **Chatwoot CE** | `:8453` | `Caddy forward_auth` (`polarita-chatwoot-oidc.service`, `cookie-refresh=5m`, výjimka `/webhooks`, `ENABLE_ACCOUNT_SIGNUP=false`) + bezheslový SSO most `polarita-chatwoot-sso.service` (`nasazeni/produkce/chatwoot-sso-bridge.py`, Platform API `generate_sso_link`) | Výhradně role `oauth2-proxy-chatwoot:chatwoot-agent` (`/kancelare/11, 13, 16`); 1-klik automatické založení účtu a přihlášení bez hesla (`11-vedeni` → `administrator`, `13/16` → `agent`) |
 | **Traccar (GPS)** | `:8454` | Nativní OpenID Connect (`traccar`, `openid.force=true`, `registration.readonly=true`, mapper `traccar-roles-as-groups`) | `openid.allowGroup=traccar-user`, `openid.adminGroup=traccar-admin` (`/kancelare/11, 14, 18`) |
 | **Firemní Git (`Gitea`)** | `/git/` | Nativní OIDC (`gitea`) | Kanceláře `11, 17` |
 | **Vaultwarden** | `/hesla/` | Záměrná *zero-knowledge* výjimka (`SIGNUPS_ALLOWED=false`, `INVITATIONS_ALLOWED=false`) | Jen pozvaní správci |
