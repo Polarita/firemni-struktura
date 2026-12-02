@@ -44,7 +44,8 @@ else
     schema=pol_mdl_$(openssl rand -hex 8)
     "${pg[@]}" -c "CREATE SCHEMA $schema AUTHORIZATION db_akademie"
     "${inside[@]}" install -dm0700 -o www-data -g www-data "/var/lib/polarita-akademie/$schema" "/var/lib/polarita-akademie/$schema/lang"
-    "${inside[@]}" ln -s "$tree/jazyk/cs" "/var/lib/polarita-akademie/$schema/lang/cs"
+    "${inside[@]}" cp -a "$tree/jazyk/cs" "/var/lib/polarita-akademie/$schema/lang/cs"
+    "${inside[@]}" chown -R www-data:www-data "/var/lib/polarita-akademie/$schema/lang/cs"
     incus exec -T "$vm" --user 33 --group 33 -- env POLARITA_AKADEMIE_SCHEMA="$schema" \
         php8.4 -d max_input_vars=5000 -d zend.exception_ignore_args=1 "$conf/instaluj.php" "$tree" \
         </srv/polarita/data/bootstrap-test/test-login/heslo

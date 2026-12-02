@@ -25,7 +25,7 @@ ln -sfn /etc/nginx/sites-available/polarita-akademie sites-enabled/polarita-akad
 cat >/etc/php/8.4/fpm/pool.d/zz-akademie.conf <<'POOL'
 [www]
 pm = ondemand
-pm.max_children = 2
+pm.max_children = 4
 pm.process_idle_timeout = 120s
 pm.max_requests = 100
 php_admin_value[max_input_vars] = 5000
