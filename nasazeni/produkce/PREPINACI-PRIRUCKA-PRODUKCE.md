@@ -1,10 +1,10 @@
 # Přepínací příručka do ostrého provozu — Polarita s.r.o. (Verze 3.31)
 
-Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáze 2 a Fáze 3** pro jednatele `STAT-1001` (Václav Šercl) na základě stavu VM `polarita-hq` k **1. prosince 2026 (večerní technická přejímka dokončena)**.
+Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáze 2 a Fáze 3** pro jednatele `STAT-1001` (Václav Šercl) na základě stavu VM `polarita-hq` ke **2. prosinci 2026 (Fáze 1 dokončena na 100 %, rozhodnutí jednatele k Fázi 2 zaznamenána)**.
 
 ---
 
-## Fáze 1 — Technická přejímka (dokončeno, zbývá jen rozhodnutí o kapacitě VM)
+## Fáze 1 — Technická přejímka (dokončeno 100 %)
 
 ### 1.1 Jediný společný živý běh `Eval Suite Stage 2` přes reálné `ai` agenty v Paperclipu
 - [x] **HOTOVO (`20/20 VERIFIED_PASS`, `100.0 %`, `evidence=AUDIT_LOG`, 1. 12. 2026):**
@@ -14,8 +14,8 @@ Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáz
   - Ověřena reálná offline zvuková cesta (`asterisk-test` + `sandbox_airgap` + `faster-whisper-small` + `Silero VAD` + `librosa`, `workspace/dukazy/blok-12/overeni-zvukove-cesty-20261201.json`).
   - Po dokončení vráceno všech `19` ne-CEO rolí (`12001`–`18001` včetně `17004`) do stavu `paused`, `11001` zůstává `idle` (`SHADOW`).
 
-### 1.2 Kapacita VM `polarita-hq` a nenasazené kontejnery (`Chatwoot CE`, `Traccar`)
-- [ ] **Rozhodnutí jednatele `1001`:** `polarita-hq` má aktuálně `3 vCPU / 6 GiB RAM` (`paperclip-test` má navýšený cgroup limit na `1792 MiB`), zatímco hostitel má `4` fyzická jádra / `14 GiB` RAM (běží na něm také oddělená domácí VM). Databáze `chatwoot` a `traccar` jsou připraveny v PostgreSQL, ale kontejnery `Chatwoot CE` (`N-18`) a `Traccar` **nejsou nasazeny**, aby nepřekročily `6 GiB` limit VM. Před jejich nasazením buď navýšit RAM/CPU serveru (referenční MVP: `16 CPU / 64 GB RAM`), nebo potvrdit jejich odložení po Dni 1.
+### 1.2 Kapacita VM `polarita-hq` a kontejnery (`Chatwoot CE`, `Traccar`)
+- [x] **HOTOVO (2. 12. 2026):** Na `polarita-hq` nasazen a ověřen jak **`Chatwoot CE v4.20.2-ce`** (`824 MiB` + `chatwoot-fronta-test` `6,4 MiB`), tak **`Traccar 6.18.0`** (`232 MiB`) — obojí `HTTP 200`, na VM zůstává `1,2 GiB` volné RAM, `0` OOM. Pro Den 1 běží kompletní stack, aby jednatel mohl pracovat se všemi moduly; při růstu provozu později navýšit RAM/CPU serveru dle referenčního MVP (`16 CPU / 64 GB RAM`).
 
 ### 1.3 Off-site zálohy `3-2-1-1-0` mimo primární lokalitu (Blok 6 / Go-Live bod 4)
 - [x] **HOTOVO (geograficky oddělený uzel Frankfurt, 1. 12. 2026):**
@@ -34,26 +34,26 @@ Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáz
 ## Fáze 2 — Podklady jednatele `1001`, právní báze a rotace tajemství
 
 ### 2.1 Hardwarové klíče, kvalifikované podpisy a `Break-Glass`
-- [ ] **2. YubiKey jednatele (`č. 2`):** Zaregistrovat do Keycloaku pro `vaclav.sercl@polarita.cz` (aktuálně má 1 WebAuthn klíč), vyzkoušet přihlášení a zapečetit do obálky `Break-Glass` (nikdy nikomu nepředávat).
-- [ ] **Osobní `QES` na `QSCD`:** Provést zkušební podpis v `JSignPdf` na stanici s čtečkou a čipem `QSCD` (dosavadní test 27. 11. byl jen certifikátem z úložiště Windows) a uložit protokol do `blok-12/`.
-- [ ] **Organizační pečeť + `TSA`:** Získat kvalifikovaný certifikát organizační pečeti a přístup k `TSA`, nahrát do `OpenBao` (`pyHanko`), ověřit zkušební razítko.
-- [ ] **Zástupci `Break-Glass`:** Podepsat smlouvu/pověření (`SUB-1007` s vlastním Osvědčením + Oprávněním TIČR, náhradní 3. člen komise, bankovní zmocněnec / prokurista), založit jim vlastní účty v Keycloaku s rolí `break-glass-approver` + vlastními HW klíči a ověřit, že mohou potvrdit jen svěřené třídy mutací.
+- [x] **2. YubiKey jednatele (`č. 2`, HOTOVO 2. 12. 2026):** Ověřeno v DB Keycloaku pro `vaclav.sercl@polarita.cz` — registrovány 2 hardwarové WebAuthn klíče (`a5599f04` záložní z 27. 11. + `6438d4bd` hlavní YubiKey 5C NFC z 2. 12. 2026); záložní klíč uložit v zapečetěné obálce `Break-Glass`.
+- [ ] **Osobní `QES` na `QSCD`:** Zapsáno na společnou objednávku u PostSignum (`TokenME EVO` + `QES`; na stanici je zatím jen softwarový certifikát PostSignum). Po doručení provést ostrý zkušební podpis v `JSignPdf` s čipem `QSCD` a uložit protokol do `blok-12/`.
+- [ ] **Organizační pečeť + `TSA`:** Zapsáno na společnou objednávku u PostSignum (softwarový certifikát `.p12`/`.pfx` + `TSA`), nahrát do `OpenBao` (`pyHanko`) a ověřit zkušební razítko.
+- [x] **Zástupci `Break-Glass` (rozhodnutí jednatele 2. 12. 2026):** Pro Den 1 bez externích zástupců `Break-Glass`; při případné nepřítomnosti jednatele zůstávají všechny závazné úkony bezpečně ve stavu `PAUSED` do návratu `1001` (záloha = 2. YubiKey v trezoru).
 
 ### 2.2 Právní a normová báze Dne 1 (Go-Live bod 10 & Registr 06)
-- [ ] Jednatel `1001` určí závazný seznam činností zahajovaných prvním dnem provozu.
-- [ ] Zřídit předplatné **ČSN Online**; `15002` + `15001` ověří licenční podmínky pro `Vault` a LLM (`N-15`).
-- [ ] Naplnit `Vault/03-Normy-a-Metodiky/` a `Vault/04-Pravo-a-Smlouvy/` skutečnými úředními předpisy a normami (se zdrojem, datem účinnosti a datem kontroly), porovnat výchozí lhůty a limity v konfiguraci a založit pravidelné kontroly do Centrálního Lhůtníku.
-- [ ] Získat písemné vyjádření advokáta k **Právnímu minimu Dne 1** a směrnicím; podepsat smlouvu o výkonu funkce jednatele; zapsat platnost Pojistné matice, Osvědčení a Oprávnění TIČR do Lhůtníku.
+- [x] **Rozsah činností Dne 1 (rozhodnutí jednatele 2. 12. 2026):** **Revize**; osobní `Osvědčení RT` jednatel má.
+- [x] **Předplatné ČSN Online:** Jednatel má aktivní přístup (`csnonline.agentura-cas.cz`); před ostrým přepnutím `15002` + `15001` ověří licenční podmínky pro `Vault` a LLM (`N-15`).
+- [ ] Naplnit `Vault/03-Normy-a-Metodiky/` a `Vault/04-Pravo-a-Smlouvy/` skutečnými úředními předpisy a normami pro rozsah Revizí (se zdrojem, datem účinnosti a datem kontroly), porovnat výchozí lhůty a limity v konfiguraci a založit pravidelné kontroly do Centrálního Lhůtníku.
+- [ ] Získat písemné vyjádření advokáta k **Právnímu minimu Dne 1** / VOP a směrnicím; podepsat smlouvu o výkonu funkce jednatele; zapsat data expirace (Osvědčení RT, firemní Oprávnění TIČR, kalibrace měřidel, Pojistná matice) do Lhůtníku.
 
 ### 2.3 Živé externí účty, API a rozpočtové limity
-- [ ] **ISDS `w9bbdva`:** Zřídit pověřenou osobu pro čtení (`06:50`) i zmocněnce pro odesílání (uložit jen v `OpenBao`), otestovat na `czebox.cz` (vč. `PAUSED` režimu).
-- [ ] **Banky a `ORG-UOL`:** Vydat výhradně `Read-Only` tokeny ČS, Fio a UOL (ověřit odmítnutí zápisu) + písemná součinnost `ORG-UOL`.
-- [ ] **Druhá rodina LLM + FinOps karta:** Doplnit API druhé rodiny jazykových modelů (pro nezávislou oponenturu Worker/Judge) a kartu s tvrdým limitem `Spend Cap 470 USD / měsíc` u vydavatele + písemný rozpočet stavby mimo `470 USD`.
-- [ ] **Infrastruktura a komunikace:** Statická veřejná IPv4 s `PTR / rDNS`, úzký API token `Cloudflare` pro DNS zóny, `SIP Trunk` (`SIPS/SRTP`) + `DID`, `Telegram` bot + externí SMTP relay pro nezávislé alerty, `Mapy.cz`, `Ecomail`, `CMP`, `Balíkobot`, platební brána e-shopu, `WhatsApp Business API` + SMS brána, GPS/OBD jednotky, reklamní účty se samostatnou kartou (`PAUSED`).
+- [ ] **ISDS `w9bbdva` (rozhodnutí: plná automatika čtení `06:50`):** Jednatel založí na `mojedatovaschranka.cz` pověřenou osobu výhradně pro čtení (bez práva odesílat), uložit do `OpenBao` a před ostrým přepnutím otestovat na `czebox.cz` (vč. `PAUSED` režimu).
+- [ ] **Banky a `ORG-UOL` (potvrzeno: Česká spořitelna + Fio banka):** Vygenerovat výhradně `Read-Only` API tokeny ČS, Fio a UOL (ověřit odmítnutí zápisu) + písemná součinnost účetní (`ORG-UOL`).
+- [ ] **Druhá rodina LLM + FinOps strop:** Jako druhou rodinu (*Judge*) zvolil jednatel **Anthropic Claude přes Google (Vertex / Model Garden)** — doplnit Vertex/Claude adaptér do Paperclipu před přepnutím; **nepřekročitelný měsíční limit už je nastaven přímo v Google API** (vedle 3 softwarových prahů v `polarita_finops`), náklady stavby vést účetně mimo provozní strop `470 USD`.
+- [ ] **Infrastruktura a komunikace (Den 1 — Revize):** Vnitřní síť přes Tailscale, veřejná IPv4 přidělena od **O2** (před ostrým přepnutím pošty ověřit statičnost, `PTR / rDNS` a port `25/tcp`, příp. externí SMTP relay); DNS `polarita.cz` / `polarita.eu` u **Forpsi** (před přepnutím přechod na Cloudflare úzký API token nebo přímé záznamy u Forpsi); **Telegram** jednatel má (napojit alert bota); doplnit `SIP Trunk` (`SIPS/SRTP` + `DID`), externí SMTP relay a `Mapy.cz` API. *(E-shop platební brána, `Balíkobot`, `Ecomail`, `CMP`, `WhatsApp Business API` + SMS brána, GPS/OBD jednotky a reklamní účty odloženy **až po Dni 1**.)*
 
 ### 2.4 Kompletní rotace a revokace tajemství stavby (Blok 12, krok 2)
 - Aktuální inventura je v `/srv/polarita/workspace/dukazy/blok-12/protokol-rotace-tajemstvi-20261201.md` (`spravce` odstaven v Keycloaku i Paperclipu; připraveno `6` skupin `bootstrap-test`).
-- [ ] Před ostrým přepnutím zrotovat všech `6` aktivních skupin v `/srv/polarita/data/bootstrap-test/` (`openbao-test`, `restic-test`, `gitea-sprava`, `keycloak-test`, `agent-vault`, smazat `test-login/heslo` po ověření odmítnutí ve Vaultwardenu/Zulipu/Gitee), ověřit odmítnutí starých tokenů a doplnit data do protokolu rotace.
+- [ ] **Rozhodnutí jednatele (2. 12. 2026):** Provést finální rotaci všech `6` aktivních skupin v `/srv/polarita/data/bootstrap-test/` (`openbao-test`, `restic-test`, `gitea-sprava`, `keycloak-test`, `agent-vault`, smazat `test-login/heslo` po ověření odmítnutí ve Vaultwardenu/Zulipu/Gitee) v jeden čistý krok **těsně před ostrým přepnutím `SHADOW` → `LIVE`** (spolu s odstraněním účtu stavitele `polarita-relay`), ověřit odmítnutí starých tokenů a doplnit data do protokolu rotace.
 
 ---
 
