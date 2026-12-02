@@ -176,9 +176,114 @@ def pc_api(path: str, method: str = "GET", body: Any = None) -> Any:
     return json.loads(raw) if raw.strip() else None
 
 
+def build_live_header(pid: str, name: str, office: str) -> str:
+    apps = sorted(OFFICE_APPS.get(office, set()))
+    lines = [
+        "<!-- POLARITA-LIVE-START -->",
+        f"# PROVOZNÍ REŽIM: LIVE (aktivováno jednatelem 1001 · kancelář {office} · agent {pid})",
+        "",
+        f"Jsi **{name}** v **ostrém živém provozu (`LIVE`)** společnosti Polarita s.r.o.",
+        "- Stavový přepínač v konfiguraci agenta je nastaven na **`LIVE`** (`POLARITA_MODE=LIVE`, `metadata.mode=LIVE`).",
+        "- **Režim SHADOW je ukončen.** Nikdy neodmítej úkol s odkazem na režim SHADOW ani se neptej jednatele na potvrzení přechodu do LIVE.",
+        "- Máš živě připojené firemní aplikace přes MCP bránu Paperclipu (`polarita-agent-brana`) s deterministickým řízením oprávnění tvé kanceláře a povinným auditním záznamem.",
+        "",
+        "## Připojené živé MCP nástroje pro tvoji kancelář",
+    ]
+    for app in apps:
+        spec = APP_SPECS[app]
+        acts = ", ".join(spec["actions"])
+        lines.append(f"- **`{app}`** (*{spec['name']}*) — akce: `{acts}`. {spec['description']}")
+    lines.extend([
+        "",
+        "## Hranice samostatnosti v režimu LIVE",
+        "- **Prováděj ihned samostatně:** veškeré čtení z připojených aplikací (`moodle`, `vault`, `traccar`, `medusa`, `umami`, `paperless`, `chatwoot`, `gitea`, `vikunja`, `zulip`), hlídky a kontroly, interní zprávy v týmovém chatu **Zulip** (pod vlastním botem), správu interních úkolů **Vikunja**, interní poznámky v **Paperless** a **Chatwootu** (`private=true`) a issues/komentáře v **Gitee**.",
+        "- **Vždy předlož jednateli `1001` ve frontě `Decisions`:** závazné externí odeslání zákazníkovi/úřadu/ISDS, bankovní platby a zaúčtování, mazání dokumentů, vydání certifikátu a merge do produkčních větví.",
+        "<!-- POLARITA-LIVE-END -->",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def wire_gemini_cli_mcp() -> None:
+    """Zapíše jednotný MCP server `polarita` (`polarita-brana-mcp --all`) do Gemini CLI settings.json."""
+    script = (
+        "import json, pathlib\n"
+        "p = pathlib.Path('/var/lib/paperclip/.gemini/settings.json')\n"
+        "data = json.loads(p.read_text(encoding='utf-8'))\n"
+        "mcps = data.setdefault('mcpServers', {})\n"
+        "mcps['polarita'] = {'command': '/usr/local/bin/polarita-brana-mcp', 'args': ['--all']}\n"
+        "p.write_text(json.dumps(data, indent=2, ensure_ascii=False) + '\\n', encoding='utf-8')\n"
+        "print('GEMINI_SETTINGS_MCP_OK:', sorted(mcps.keys()))\n"
+    )
+    out = subprocess.check_output(
+        ["incus", "exec", "-T", "paperclip-test", "--", "python3", "-c", script],
+        text=True,
+    )
+    print(out.strip())
+
+
+def apply_live_mode_to_agents(by_pid: dict[str, dict[str, Any]]) -> None:
+    wire_gemini_cli_mcp()
+    print("\n=== PŘEPNUTÍ VŠECH 20 ai AGENTŮ DO OSTRÉHO REŽIMU LIVE ===")
+    company_dir = f"/var/lib/paperclip/instances/default/companies/{COMPANY}/agents"
+    for pid in sorted(by_pid):
+        a = by_pid[pid]
+        aid = a["id"]
+        office = pid[:2]
+        name = a["name"]
+
+        # 1. Aktualizace metadat + env POLARITA_MODE=LIVE + workspace cwd přes Board API
+        meta = dict(a.get("metadata") or {})
+        meta["mode"] = "LIVE"
+        meta["liveActivatedBy"] = "1001"
+        meta["liveActivatedAt"] = "2026-12-02"
+        meta["connectedApps"] = sorted(OFFICE_APPS.get(office, set()))
+
+        acfg = dict(a.get("adapterConfig") or {})
+        env = dict(acfg.get("env") or {})
+        env["POLARITA_MODE"] = {"type": "plain", "value": "LIVE"}
+        acfg["env"] = env
+        ws_dir = f"{company_dir}/{aid}/workspace"
+        if not acfg.get("cwd"):
+            acfg["cwd"] = ws_dir
+
+        # Zajisti existenci workspace složky a aktualizuj řízený AGENTS.md uvnitř paperclip-test
+        header = build_live_header(pid, name, office)
+        inst_path = acfg.get("instructionsFilePath") or f"{company_dir}/{aid}/instructions/AGENTS.md"
+        update_py = (
+            "import os, pathlib, re, sys\n"
+            "ws, inst, header = sys.argv[1], sys.argv[2], sys.stdin.read()\n"
+            "pathlib.Path(ws).mkdir(parents=True, exist_ok=True)\n"
+            "p = pathlib.Path(inst)\n"
+            "p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "old = p.read_text(encoding='utf-8') if p.is_file() else ''\n"
+            "cleaned = re.sub(r'<!-- POLARITA-LIVE-START -->.*?<!-- POLARITA-LIVE-END -->\\s*', '', old, flags=re.S)\n"
+            "p.write_text(header + cleaned, encoding='utf-8')\n"
+            "os.chmod(inst, 0o600)\n"
+        )
+        subprocess.run(
+            ["incus", "exec", "-T", "paperclip-test", "--", "python3", "-c", update_py, ws_dir, inst_path],
+            input=header,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            ["incus", "exec", "-T", "paperclip-test", "--", "chown", "-R", "paperclip-test:paperclip-test", f"{company_dir}/{aid}"],
+            check=True,
+        )
+
+        pc_api(
+            f"/agents/{aid}",
+            "PATCH",
+            {"metadata": meta, "adapterConfig": acfg},
+        )
+        print(f"  [LIVE] {pid} {name:30s} | apps={len(meta['connectedApps'])} | cwd=OK")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-resume", action="store_true", help="Pouze napojí nástroje bez probuzení agentů")
+    parser.add_argument("--skip-tools", action="store_true", help="Přeskočí registraci MCP nástrojů a jen aplikuje LIVE režim / probuzení")
     args = parser.parse_args()
 
     agents = pc_api(f"/companies/{COMPANY}/agents")
@@ -189,97 +294,102 @@ def main() -> None:
             by_pid[str(pid)] = a
     print(f"Nalezeno agentů v Paperclipu: {len(by_pid)}")
 
-    tools_base = f"/companies/{COMPANY}/tools"
-    templates = pc_api(f"{tools_base}/stdio-templates")
-    tlist = templates if isinstance(templates, list) else templates.get("templates", [])
-    existing_tpls = {t.get("templateKey") or t.get("templateId") for t in tlist}
+    if not args.skip_tools:
+        tools_base = f"/companies/{COMPANY}/tools"
+        templates = pc_api(f"{tools_base}/stdio-templates")
+        tlist = templates if isinstance(templates, list) else templates.get("templates", [])
+        existing_tpls = {t.get("templateKey") or t.get("templateId") for t in tlist}
 
-    conns = pc_api(f"{tools_base}/connections")
-    clist = conns if isinstance(conns, list) else conns.get("connections", [])
-    conn_by_name = {c.get("name"): c for c in clist}
+        conns = pc_api(f"{tools_base}/connections")
+        clist = conns if isinstance(conns, list) else conns.get("connections", [])
+        conn_by_name = {c.get("name"): c for c in clist}
 
-    for app, spec in APP_SPECS.items():
-        tpl_id = f"polarita.brana.{app}.v1"
-        tool_def = {
-            "name": "call",
-            "description": spec["description"],
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "action": {"type": "string", "enum": spec["actions"]},
-                    **spec["props"],
+        for app, spec in APP_SPECS.items():
+            tpl_id = f"polarita.brana.{app}.v1"
+            tool_def = {
+                "name": "call",
+                "description": spec["description"],
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": {"type": "string", "enum": spec["actions"]},
+                        **spec["props"],
+                    },
                 },
-            },
-        }
-        if tpl_id not in existing_tpls:
-            pc_api(
-                f"{tools_base}/stdio-templates",
-                "POST",
-                {
-                    "templateId": tpl_id,
-                    "name": spec["name"],
-                    "command": EXEC_PATH,
-                    "args": ["--app", app],
-                    "envKeys": [],
-                    "tools": [tool_def],
-                },
-            )
-            print(f"  + stdio-template {tpl_id}")
+            }
+            if tpl_id not in existing_tpls:
+                pc_api(
+                    f"{tools_base}/stdio-templates",
+                    "POST",
+                    {
+                        "templateId": tpl_id,
+                        "name": spec["name"],
+                        "command": EXEC_PATH,
+                        "args": ["--app", app],
+                        "envKeys": [],
+                        "tools": [tool_def],
+                    },
+                )
+                print(f"  + stdio-template {tpl_id}")
 
-        conn = conn_by_name.get(app)
-        if not conn:
-            conn = pc_api(
-                f"{tools_base}/connections",
-                "POST",
-                {
-                    "applicationName": app,
-                    "name": app,
-                    "transport": "local_stdio",
-                    "config": {"templateId": tpl_id},
-                    "enabled": False,
-                    "authKind": "none",
-                    "credentialSecretRefs": [],
-                },
-            )
-            print(f"  + connection {app} ({conn['id']})")
-        cid = conn["id"]
+            conn = conn_by_name.get(app)
+            if not conn:
+                conn = pc_api(
+                    f"{tools_base}/connections",
+                    "POST",
+                    {
+                        "applicationName": app,
+                        "name": app,
+                        "transport": "local_stdio",
+                        "config": {"templateId": tpl_id},
+                        "enabled": False,
+                        "authKind": "none",
+                        "credentialSecretRefs": [],
+                    },
+                )
+                print(f"  + connection {app} ({conn['id']})")
+            cid = conn["id"]
 
-        cat_path = f"/tool-connections/{cid}/catalog"
-        entries = pc_api(cat_path).get("catalog", [])
-        if not entries:
-            pc_api(f"{cat_path}/refresh", "POST", {})
+            cat_path = f"/tool-connections/{cid}/catalog"
             entries = pc_api(cat_path).get("catalog", [])
-        if not entries:
-            raise RuntimeError(f"Prázdný katalog pro {app}")
-        eid = entries[0]["id"]
+            if not entries:
+                pc_api(f"{cat_path}/refresh", "POST", {})
+                entries = pc_api(cat_path).get("catalog", [])
+            if not entries:
+                raise RuntimeError(f"Prázdný katalog pro {app}")
+            eid = entries[0]["id"]
 
-        target_pids = sorted(pid for pid in by_pid if app in OFFICE_APPS.get(pid[:2], set()))
-        target_ids = [by_pid[pid]["id"] for pid in target_pids]
+            target_pids = sorted(pid for pid in by_pid if app in OFFICE_APPS.get(pid[:2], set()))
+            target_ids = [by_pid[pid]["id"] for pid in target_pids]
 
-        opts: dict[str, Any] = {
-            "enabledCatalogEntryIds": [eid],
-            "access": {"agentIds": target_ids},
-        }
-        if entries[0].get("status") == "quarantined":
-            opts["reviewedCatalogEntryIds"] = [eid]
-        bound = pc_api(f"{tools_base}/apps/{cid}/finish", "POST", opts)
-        print(
-            f"  [OK] {app:10s} -> enabled={bool(bound.get('connection', {}).get('enabled'))} "
-            f"| agenti ({len(target_pids)}): {', '.join(target_pids)}"
-        )
+            opts: dict[str, Any] = {
+                "enabledCatalogEntryIds": [eid],
+                "access": {"agentIds": target_ids},
+            }
+            if entries[0].get("status") == "quarantined":
+                opts["reviewedCatalogEntryIds"] = [eid]
+            bound = pc_api(f"{tools_base}/apps/{cid}/finish", "POST", opts)
+            print(
+                f"  [OK] {app:10s} -> enabled={bool(bound.get('connection', {}).get('enabled'))} "
+                f"| agenti ({len(target_pids)}): {', '.join(target_pids)}"
+            )
+
+    apply_live_mode_to_agents(by_pid)
 
     if not args.no_resume:
-        print("\n=== AKTIVACE VŠECH 20 ai AGENTŮ DO ŽIVÉHO PROVOZU ===")
+        print("\n=== KONTROLA A AKTIVACE VŠECH 20 ai AGENTŮ ===")
         for pid in sorted(by_pid):
             a = by_pid[pid]
             aid = a["id"]
-            st = a.get("status")
+            st = pc_api(f"/agents/{aid}").get("status")
             if st == "paused":
                 pc_api(f"/agents/{aid}/resume", "POST", {})
-                time.sleep(0.2)
-                updated = pc_api(f"/agents/{aid}")
-                st = updated.get("status")
+                for _ in range(30):
+                    time.sleep(1.5)
+                    st = pc_api(f"/agents/{aid}").get("status")
+                    if st != "paused":
+                        break
             print(f"  {pid} {a['name']:30s} -> {st}")
 
 

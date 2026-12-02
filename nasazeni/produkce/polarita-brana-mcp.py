@@ -227,11 +227,11 @@ def respond(msg_id, result=None, error=None) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--app", required=True, choices=sorted(APP_TOOLS.keys()))
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--app", choices=sorted(APP_TOOLS.keys()))
+    group.add_argument("--all", action="store_true", help="Vystaví všechny povolené aplikace kanceláře pod jejich názvy (moodle, zulip, ...)")
     parser.add_argument("--agent-id", default=None)
     args = parser.parse_args()
-    app = args.app
-    tools = APP_TOOLS[app]
 
     for line in sys.stdin:
         line = line.strip()
@@ -244,20 +244,36 @@ def main() -> None:
         msg_id = msg.get("id")
         method = msg.get("method")
         if method == "initialize":
+            server_name = "polarita-brana" if args.all else f"polarita-{args.app}"
             respond(
                 msg_id,
                 {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": f"polarita-{app}", "version": "1.0.0"},
+                    "serverInfo": {"name": server_name, "version": "1.1.0"},
                 },
             )
         elif method == "notifications/initialized":
             continue
         elif method == "tools/list":
+            if args.all:
+                aid = detect_agent_id(args.agent_id)
+                allowed_apps = sorted(APP_TOOLS.keys())
+                if aid:
+                    try:
+                        meta = call_brana({"app": "_meta", "action": "allowed_apps", "args": {}, "agent_id": aid})
+                        if meta.get("ok") and isinstance(meta.get("apps"), list):
+                            allowed_apps = [a for a in meta["apps"] if a in APP_TOOLS]
+                    except Exception:
+                        pass
+                tools = [{**APP_TOOLS[a][0], "name": a} for a in allowed_apps]
+            else:
+                tools = APP_TOOLS[args.app]
             respond(msg_id, {"tools": tools})
         elif method == "tools/call":
             params = msg.get("params") or {}
+            tool_name = str(params.get("name") or "").strip().lower()
+            app = tool_name if args.all else args.app
             tool_args = dict(params.get("arguments") or {})
             action = tool_args.pop("action", "")
             req = {
