@@ -46,7 +46,7 @@ python3 /srv/polarita/infra/produkce/nastav-iam-keycloak.py \
 | **Ředitelství jednatele** | `reditelstvi.polarita.cz` / `:443` | `oauth2-proxy` + Keycloak (`reditelstvi-jednatel`) | Jednatel `STAT-1001` (YubiKey) |
 | **Zulip** | `:8444` | Nativní OIDC (`zulip`) | Kmenoví zaměstnanci (`email_verified=true`) |
 | **Paperclip (`ai` & FinOps)** | `:8445` | `Caddy forward_auth` → `polarita-paperclip-oidc.service` (`10.239.31.1:18445`) | Výhradně role `oauth2-proxy-paperclip:paperclip-board` (`/kancelare/11-vedeni`) |
-| **Vault (`SilverBullet`)** | `:8446` | `oauth2-proxy-silverbullet` | Kanceláře `11, 12, 14, 15, 16, 17` |
+| **Vault (`SilverBullet`)** | `:8446` | `polarita-silverbullet-oidc.service` (`keycloak-oidc`, `--session-cookie-minimal`, role `vault-read` / `vault-write` bez statického seznamu e-mailů) | Kanceláře `11, 12, 14, 15, 16, 17` |
 | **Vikunja** | `:8447` | Nativní OIDC (`vikunja`, JIT) | Kmenoví zaměstnanci |
 | **Paperless-ngx** | `:8448` | Nativní OIDC (`paperless`) | Kanceláře `11, 14, 15, 16` |
 | **Umami** | `:8449` | `Caddy forward_auth` (`polarita-umami-oidc.service`, `10.239.31.1:18456`, `--session-cookie-minimal`) + bezheslový SSO most `polarita-umami-sso.service` (`nasazeni/produkce/umami-sso-bridge.py`, port `18459`, nativní `/sso?token=...`) | Výhradně role `umami:umami-viewer` (`/kancelare/11, 12`); automatické založení účtu a přihlášení bez hesla (`11-vedeni` → `admin`, `12` → `view-only`) |
