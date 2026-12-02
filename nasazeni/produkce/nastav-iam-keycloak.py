@@ -437,7 +437,7 @@ def ensure_client_roles_and_mappers(kc: KcClient, ts_host: str, scopes: dict[str
                 "org.traccar.manager:/api/session/openid/callback",
             ],
             "webOrigins": [f"https://{ts_host}:8454", "https://traccar.int.polarita.cz"],
-            "attributes": {"pkce.code.challenge.method": "S256"},
+            "attributes": {"pkce.code.challenge.method": ""},
         },
         "oauth2-proxy-chatwoot": {
             "enabled": True,
