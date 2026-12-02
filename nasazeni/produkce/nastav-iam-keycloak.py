@@ -54,6 +54,7 @@ CLIENT_ROLES: dict[str, list[str]] = {
     "traccar": ["traccar-admin", "traccar-user"],
     "oauth2-proxy-chatwoot": ["chatwoot-admin", "chatwoot-agent"],
     "oauth2-proxy-paperclip": ["paperclip-board"],
+    "oauth2-proxy-medusa": ["medusa-admin"],
     "umami": ["umami-viewer"],
     "zulip": ["zulip-owner", "zulip-member"],
     "vikunja": ["vikunja-user"],
@@ -73,6 +74,7 @@ GROUP_GRANTS: dict[str, tuple[list[str], dict[str, list[str]]]] = {
             "traccar": ["traccar-admin", "traccar-user"],
             "oauth2-proxy-chatwoot": ["chatwoot-admin", "chatwoot-agent"],
             "oauth2-proxy-paperclip": ["paperclip-board"],
+            "oauth2-proxy-medusa": ["medusa-admin"],
             "umami": ["umami-viewer"],
             "zulip": ["zulip-owner", "zulip-member"],
             "vikunja": ["vikunja-user"],
@@ -98,6 +100,7 @@ GROUP_GRANTS: dict[str, tuple[list[str], dict[str, list[str]]]] = {
             "zulip": ["zulip-member"],
             "vikunja": ["vikunja-user"],
             "oauth2-proxy-chatwoot": ["chatwoot-agent"],
+            "oauth2-proxy-medusa": ["medusa-admin"],
         },
     ),
     "/kancelare/14-elektro-revize": (
@@ -459,6 +462,16 @@ def ensure_client_roles_and_mappers(kc: KcClient, ts_host: str, scopes: dict[str
             "webOrigins": [f"https://{ts_host}:8445", "https://paperclip.int.polarita.cz"],
             "attributes": {"pkce.code.challenge.method": "S256"},
         },
+        "oauth2-proxy-medusa": {
+            "enabled": True,
+            "fullScopeAllowed": False,
+            "redirectUris": [
+                f"https://{ts_host}:8450/oauth2/callback",
+                "https://eshop.int.polarita.cz/oauth2/callback",
+            ],
+            "webOrigins": [f"https://{ts_host}:8450", "https://eshop.int.polarita.cz"],
+            "attributes": {"pkce.code.challenge.method": "S256"},
+        },
         "umami": {
             "enabled": True,
             "fullScopeAllowed": False,
@@ -538,7 +551,7 @@ def ensure_client_roles_and_mappers(kc: KcClient, ts_host: str, scopes: dict[str
             print("Traccar: přidán protocol mapper traccar-roles-as-groups")
 
     # Pro oauth2-proxy klienty (provider=keycloak-oidc) přidat audience + client-role mapper do resource_access
-    for px_cid in ("oauth2-proxy-chatwoot", "oauth2-proxy-paperclip", "umami"):
+    for px_cid in ("oauth2-proxy-chatwoot", "oauth2-proxy-paperclip", "oauth2-proxy-medusa", "umami"):
         if px_cid in clients:
             puuid = clients[px_cid]["id"]
             pmappers = {m["name"] for m in kc.req("GET", f"{ADMIN_REALM}/clients/{puuid}/protocol-mappers/models")}
@@ -621,6 +634,7 @@ def export_encrypted_client_secrets(kc: KcClient, clients: dict[str, dict]) -> N
         "traccar": (Path("/etc/polarita/traccar-test/oidc-traccar.cred"), "oidc-traccar"),
         "oauth2-proxy-chatwoot": (Path("/etc/polarita/iam-proxy/chatwoot-client.cred"), "chatwoot-client"),
         "oauth2-proxy-paperclip": (Path("/etc/polarita/iam-proxy/paperclip-client.cred"), "paperclip-client"),
+        "oauth2-proxy-medusa": (Path("/etc/polarita/iam-proxy/medusa-client.cred"), "medusa-client"),
         "umami": (Path("/etc/polarita/iam-proxy/umami-client.cred"), "umami-client"),
     }
     for cid, (dest, cred_name) in targets.items():

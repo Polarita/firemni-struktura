@@ -49,15 +49,15 @@ python3 /srv/polarita/infra/produkce/nastav-iam-keycloak.py \
 | **Vault (`SilverBullet`)** | `:8446` | `oauth2-proxy-silverbullet` | Kanceláře `11, 12, 14, 15, 16, 17` |
 | **Vikunja** | `:8447` | Nativní OIDC (`vikunja`, JIT) | Kmenoví zaměstnanci |
 | **Paperless-ngx** | `:8448` | Nativní OIDC (`paperless`) | Kanceláře `11, 14, 15, 16` |
-| **Umami** | `:8449` | Klient `umami` připraven | Kanceláře `11, 12` |
-| **E-shop (`MedusaJS`)** | `:8450` | Odloženo po Dni 1 | Kanceláře `11, 13` |
+| **Umami** | `:8449` | `Caddy forward_auth` → `polarita-umami-oidc.service` (`10.239.31.1:18456`, `cookie-refresh=5m`) | Výhradně role `umami:umami-viewer` (`/kancelare/11, 12`) |
+| **E-shop (`MedusaJS`)** | `:8450` | `Caddy forward_auth` → `polarita-medusa-oidc.service` (`10.239.31.1:18457`, `/obchod/*` a `/store/*` veřejné pro zákazníky) | Výhradně role `oauth2-proxy-medusa:medusa-admin` (`/kancelare/11, 13`) |
 | **Akademie (`Moodle`)** | `:8451` | Nativní OAuth2 (`moodle`) | Všichni vč. `sub-externi` |
 | **Chatwoot CE** | `:8453` | `Caddy forward_auth` (`polarita-chatwoot-oidc.service`, `cookie-refresh=5m`, výjimka `/webhooks`, `ENABLE_ACCOUNT_SIGNUP=false`) + bezheslový SSO most `polarita-chatwoot-sso.service` (`nasazeni/produkce/chatwoot-sso-bridge.py`, Platform API `generate_sso_link`) | Výhradně role `oauth2-proxy-chatwoot:chatwoot-agent` (`/kancelare/11, 13, 16`); 1-klik automatické založení účtu a přihlášení bez hesla (`11-vedeni` → `administrator`, `13/16` → `agent`) |
 | **Traccar (GPS)** | `:8454` | Nativní OpenID Connect (`traccar`, `openid.force=true`, `registration.readonly=true`, mapper `traccar-roles-as-groups`) | `openid.allowGroup=traccar-user`, `openid.adminGroup=traccar-admin` (`/kancelare/11, 14, 18`) |
 | **Firemní Git (`Gitea`)** | `/git/` | Nativní OIDC (`gitea`) | Kanceláře `11, 17` |
 | **Vaultwarden** | `/hesla/` | Záměrná *zero-knowledge* výjimka (`SIGNUPS_ALLOWED=false`, `INVITATIONS_ALLOWED=false`) | Jen pozvaní správci |
 
-- **Úvodní rozcestník (`nasazeni/test/portal.go`):** doplněny přímé odkazy na **Chatwoot CE** (`/usr/local/share/polarita-chatwoot-url`) a **Traccar** (`/usr/local/share/polarita-traccar-url`).
+- **Úvodní rozcestník (`nasazeni/test/portal.go`):** doplněny přímé odkazy na **Chatwoot CE** (`/usr/local/share/polarita-chatwoot-url`), **Traccar** (`/usr/local/share/polarita-traccar-url`), **Správu uživatelů a kanceláří (Keycloak Admin)** (`/identita/admin/polarita/console/` — výhradně pro `realm polarita`, `master` zůstává na `404`) a odkaz **Decisions** přesměrován na celou frontu schvalování (`/POL/approvals`).
 
 ---
 
