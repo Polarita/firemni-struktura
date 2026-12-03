@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Tenký wrapper pro @google/gemini-cli v Paperclipu.
 
-Při --output-format stream-json / json doplňuje do JSONL záznamů s využitím tokenů
-pole total_cost_usd podle ceníku v /etc/polarita-paperclip/gemini-rates.json,
-aby FinOps účetnictví Paperclipu počítalo skutečnou útratu v USD místo unpriced ($0.00).
+1. Při --output-format stream-json / json doplňuje do JSONL záznamů s využitím tokenů
+   pole total_cost_usd podle ceníku v /etc/polarita-paperclip/gemini-rates.json,
+   aby FinOps účetnictví Paperclipu počítalo skutečnou útratu v USD místo unpriced ($0.00).
+2. Nastavuje GEMINI_CLI_NO_RELAUNCH=true (brání dvojitému spuštění Node.js s 896 MB heapem),
+   snižuje CPU prioritu (nice +10) a serializuje souběžné běhy přes flock zámek, aby hromadná
+   delegace úkolů mezi ai odděleními nikdy nezahltila RAM/swap hostitele polarita-hq.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -17,6 +21,7 @@ import sys
 NODE_BIN = "/opt/node/bin/node"
 GEMINI_BIN = "/opt/gemini-cli/node_modules/.bin/gemini"
 RATES_PATH = Path("/etc/polarita-paperclip/gemini-rates.json")
+LOCK_PATH = Path("/tmp/polarita-gemini-run.lock")
 
 DEFAULT_RATES = {
     "gemini-4-hydrogen": {"input_per_1m": 1.50, "cached_per_1m": 0.075, "output_per_1m": 7.50},
@@ -113,7 +118,8 @@ def accumulate_usage(acc: dict[str, float], usage_raw) -> bool:
 
 def main() -> int:
     os.environ["PATH"] = "/opt/node/bin:/usr/local/bin:/usr/bin:/bin"
-    os.environ["NODE_OPTIONS"] = "--max-old-space-size=320"
+    os.environ["NODE_OPTIONS"] = "--max-old-space-size=384"
+    os.environ["GEMINI_CLI_NO_RELAUNCH"] = "true"
 
     args = sys.argv[1:]
     json_mode, model = parse_args_meta(args)
@@ -122,65 +128,80 @@ def main() -> int:
     if not json_mode:
         os.execv(NODE_BIN, cmd)
 
-    rates = load_rates(model)
-    acc = {"input": 0.0, "cached": 0.0, "output": 0.0}
-
-    proc = subprocess.Popen(
-        cmd,
-        stdin=sys.stdin,
-        stdout=subprocess.PIPE,
-        stderr=sys.stderr,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-    )
-
-    def _forward(signum, _frame):
-        try:
-            proc.send_signal(signum)
-        except ProcessLookupError:
-            pass
-
-    signal.signal(signal.SIGTERM, _forward)
-    signal.signal(signal.SIGINT, _forward)
-
-    assert proc.stdout is not None
     try:
-        for raw_line in proc.stdout:
-            s = raw_line.strip()
-            if s.startswith("{") and s.endswith("}"):
-                try:
-                    ev = json.loads(s)
-                except Exception:
-                    ev = None
-                if isinstance(ev, dict):
-                    ev_model = ev.get("model")
-                    if isinstance(ev_model, str) and ev_model.strip():
-                        rates = load_rates(ev_model)
-                    usage_raw = ev.get("usage") or ev.get("usageMetadata") or ev.get("stats")
-                    changed = accumulate_usage(acc, usage_raw)
-                    has_cost = any(
-                        isinstance(ev.get(k), (int, float)) and not isinstance(ev.get(k), bool)
-                        for k in ("total_cost_usd", "cost_usd", "cost")
-                    )
-                    if not has_cost and (changed or ev.get("type") == "result"):
-                        usd = (
-                            acc["input"] * rates["input_per_1m"]
-                            + acc["cached"] * rates["cached_per_1m"]
-                            + acc["output"] * rates["output_per_1m"]
-                        ) / 1_000_000.0
-                        if (acc["input"] + acc["cached"] + acc["output"]) > 0 and usd < 0.000001:
-                            usd = 0.000001
-                        ev["total_cost_usd"] = round(usd, 6)
-                        sys.stdout.write(json.dumps(ev, ensure_ascii=False) + "\n")
-                        sys.stdout.flush()
-                        continue
-            sys.stdout.write(raw_line)
-            sys.stdout.flush()
+        os.nice(10)
+    except OSError:
+        pass
+
+    # Serializace běhů ai agentů (1 běh v RAM najednou) chrání interaktivní portály před swap thrashingem.
+    lock_fd = os.open(str(LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+        rates = load_rates(model)
+        acc = {"input": 0.0, "cached": 0.0, "output": 0.0}
+
+        proc = subprocess.Popen(
+            cmd,
+            stdin=sys.stdin,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+
+        def _forward(signum, _frame):
+            try:
+                proc.send_signal(signum)
+            except ProcessLookupError:
+                pass
+
+        signal.signal(signal.SIGTERM, _forward)
+        signal.signal(signal.SIGINT, _forward)
+
+        assert proc.stdout is not None
+        try:
+            for raw_line in proc.stdout:
+                s = raw_line.strip()
+                if s.startswith("{") and s.endswith("}"):
+                    try:
+                        ev = json.loads(s)
+                    except Exception:
+                        ev = None
+                    if isinstance(ev, dict):
+                        ev_model = ev.get("model")
+                        if isinstance(ev_model, str) and ev_model.strip():
+                            rates = load_rates(ev_model)
+                        usage_raw = ev.get("usage") or ev.get("usageMetadata") or ev.get("stats")
+                        changed = accumulate_usage(acc, usage_raw)
+                        has_cost = any(
+                            isinstance(ev.get(k), (int, float)) and not isinstance(ev.get(k), bool)
+                            for k in ("total_cost_usd", "cost_usd", "cost")
+                        )
+                        if not has_cost and (changed or ev.get("type") == "result"):
+                            usd = (
+                                acc["input"] * rates["input_per_1m"]
+                                + acc["cached"] * rates["cached_per_1m"]
+                                + acc["output"] * rates["output_per_1m"]
+                            ) / 1_000_000.0
+                            if (acc["input"] + acc["cached"] + acc["output"]) > 0 and usd < 0.000001:
+                                usd = 0.000001
+                            ev["total_cost_usd"] = round(usd, 6)
+                            sys.stdout.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                            sys.stdout.flush()
+                            continue
+                sys.stdout.write(raw_line)
+                sys.stdout.flush()
+        finally:
+            proc.wait()
+        return proc.returncode
     finally:
-        proc.wait()
-    return proc.returncode
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 if __name__ == "__main__":

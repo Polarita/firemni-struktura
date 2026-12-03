@@ -90,8 +90,6 @@ EXEC_APP_GROUPS: list[tuple[str, list[str]]] = [
 ]
 
 PAPERCLIP_COMPANY = "13f88077-751a-43e1-9b84-3f49b02242a3"
-METRICS_LOCK = threading.Lock()
-METRICS_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
 
 
 def user_slug(profile: dict[str, Any]) -> str:
@@ -108,13 +106,26 @@ def user_slug(profile: dict[str, Any]) -> str:
     return name_part
 
 
-def get_executive_metrics() -> dict[str, Any]:
-    """Načte 4 živé ukazatele pro Kokpit jednatele (kešováno 15 s pro okamžité vykreslení)."""
-    now = time.time()
-    with METRICS_LOCK:
-        if METRICS_CACHE["data"] is not None and (now - METRICS_CACHE["ts"]) < 15.0:
-            return dict(METRICS_CACHE["data"])
+METRICS_LOCK = threading.Lock()
+METRICS_CACHE: dict[str, Any] = {
+    "ts": 0.0,
+    "data": {
+        "decisions_pending": None,
+        "ai_total": 20,
+        "ai_live": 20,
+        "ai_running": 0,
+        "routines_active": 7,
+        "vm9999_msgs": 0,
+        "sip_avail": 0,
+        "chk_ok": 0,
+        "chk_warn": 0,
+        "chk_down": 0,
+        "chk_total": 0,
+    },
+}
 
+
+def _refresh_executive_metrics_once() -> None:
     data: dict[str, Any] = {
         "decisions_pending": None,
         "ai_total": 20,
@@ -139,7 +150,7 @@ def get_executive_metrics() -> dict[str, Any]:
         )
         out = subprocess.check_output(
             ["incus", "exec", "-T", "postgres-test", "--", "su", "-", "postgres", "-c", f"psql -At -F '|' -d db_paperclip -c \"{sql}\""],
-            text=True, timeout=6,
+            text=True, timeout=8,
         ).strip()
         parts = out.split("|")
         if len(parts) == 5:
@@ -154,8 +165,10 @@ def get_executive_metrics() -> dict[str, Any]:
     try:
         ast_out = subprocess.check_output(
             ["incus", "exec", "-T", ASTERISK_CT, "--", "sh", "-c",
-             "echo $(ls -1 /var/spool/asterisk/voicemail/polarita/9999/INBOX/msg*.wav 2>/dev/null | wc -l)|$(asterisk -rx 'pjsip show contacts' 2>/dev/null | grep -c ' Avail ' || true)"],
-            text=True, timeout=6,
+             "m=$(ls -1 /var/spool/asterisk/voicemail/polarita/9999/INBOX/msg*.wav 2>/dev/null | wc -l); "
+             "c=$(asterisk -rx 'pjsip show contacts' 2>/dev/null | grep -c ' Avail ' || true); "
+             "printf '%s|%s\\n' \"$m\" \"$c\""],
+            text=True, timeout=8,
         ).strip()
         p = ast_out.split("|")
         if len(p) == 2:
@@ -167,7 +180,7 @@ def get_executive_metrics() -> dict[str, Any]:
     try:
         chk_raw = subprocess.check_output(
             ["incus", "exec", "-T", "reditelstvi-test", "--", "cat", "/usr/local/share/polarita-dohled.json"],
-            text=True, timeout=5,
+            text=True, timeout=6,
         )
         samples = json.loads(chk_raw)
         if isinstance(samples, dict):
@@ -184,9 +197,23 @@ def get_executive_metrics() -> dict[str, Any]:
         pass
 
     with METRICS_LOCK:
-        METRICS_CACHE["ts"] = now
+        METRICS_CACHE["ts"] = time.time()
         METRICS_CACHE["data"] = data
-    return dict(data)
+
+
+def _metrics_bg_loop() -> None:
+    while True:
+        try:
+            _refresh_executive_metrics_once()
+        except Exception:
+            pass
+        time.sleep(30)
+
+
+def get_executive_metrics() -> dict[str, Any]:
+    """Vrátí okamžitě poslední živé ukazatele z paměťové cache (obnovované na pozadí každých 30 s)."""
+    with METRICS_LOCK:
+        return dict(METRICS_CACHE["data"])
 
 
 def create_paperclip_directive(assignee_pid: str, title: str, description: str, priority: str, created_by: str) -> dict[str, str]:
@@ -250,8 +277,7 @@ def create_paperclip_directive(assignee_pid: str, title: str, description: str, 
     created = json.loads(raw)
     ident = created.get("identifier") or created.get("id") or "POL"
     audit_log({"event": "executive_directive_created", "by": created_by, "assignee": assignee_pid, "issue": ident, "priority": priority})
-    with METRICS_LOCK:
-        METRICS_CACHE["ts"] = 0.0
+    threading.Thread(target=_refresh_executive_metrics_once, daemon=True).start()
     return {
         "identifier": str(ident),
         "url": f"https://{pc_host}/POL/issues/{ident}",
@@ -1828,6 +1854,7 @@ class ProfilHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     init_db()
+    threading.Thread(target=_metrics_bg_loop, daemon=True).start()
     srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), ProfilHandler)
     print(f"[polarita-muj-profil] Naslouchám na http://{LISTEN_HOST}:{LISTEN_PORT}", flush=True)
     srv.serve_forever()
