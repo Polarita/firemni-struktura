@@ -909,6 +909,7 @@ def visible_apps_for(profile: dict[str, Any]) -> list[str]:
 def render_profile_page(
     profile: dict[str, Any],
     *,
+    prefix: str = "/muj-profil",
     flash: str = "",
     qr_url: str = "",
     qr_svg_html: str = "",
@@ -919,6 +920,10 @@ def render_profile_page(
     esc = html.escape
     emp_id = profile["employee_id"] or "—"
     slug = user_slug(profile)
+    p = prefix.rstrip("/")
+    phone_web_url = f"{p}/telefon/seznam" if p else "/telefon"
+    phone_pdf_url = f"{p}/telefon/seznam.pdf" if p else "/telefon.pdf"
+    signout_url = f"{p}/oauth2/sign_out?rd=/odhlaseno"
     consent_ts = get_consent(emp_id) if emp_id != "—" else None
     app_keys = visible_apps_for(profile)
     app_tiles = "".join(
@@ -948,7 +953,7 @@ def render_profile_page(
         <div class="alert alert-warn">
           Před prvním vygenerováním jednorázového QR kódu pro firemní telefon potvrďte seznámení s tím, že vnější a recepční hovory na lince <code>1000</code> jsou nahrávány a přepisovány dle provozního řádu Polarita s.r.o. (vnitřní hovory a kanál zaměstnance nikdy nepodléhají emoční analýze).
         </div>
-        <form method="post" action="/muj-profil/souhlas-hovory">
+        <form method="post" action="{p}/souhlas-hovory">
           <button class="btn" type="submit">Potvrzuji seznámení a chci nastavit telefon (klapka {esc(emp_id)})</button>
         </form>
         """
@@ -974,11 +979,11 @@ def render_profile_page(
         {qr_block}
         {vm_block}
         <div class="row">
-          <form method="post" action="/muj-profil/telefon/qr"><button class="btn" type="submit">Vygenerovat jednorázový QR kód pro Linphone</button></form>
-          <form method="post" action="/muj-profil/telefon/pin"><button class="btn btn-sec" type="submit">Zobrazit PIN schránky</button></form>
-          <a class="btn btn-sec" href="/muj-profil/telefon/seznam">Telefonní seznam (web)</a>
-          <a class="btn btn-sec" href="/muj-profil/telefon/seznam.pdf" target="_blank" rel="noopener">Telefonní seznam (PDF)</a>
-          <form method="post" action="/muj-profil/telefon/rotovat" onsubmit="return confirm('Opravdu otočit SIP heslo? Starý telefon přestane volat, dokud nenaskenujete nový QR kód.');">
+          <form method="post" action="{p}/telefon/qr"><button class="btn" type="submit">Vygenerovat jednorázový QR kód pro Linphone</button></form>
+          <form method="post" action="{p}/telefon/pin"><button class="btn btn-sec" type="submit">Zobrazit PIN schránky</button></form>
+          <a class="btn btn-sec" href="{phone_web_url}">Telefonní seznam (web)</a>
+          <a class="btn btn-sec" href="{phone_pdf_url}" target="_blank" rel="noopener">Telefonní seznam (PDF)</a>
+          <form method="post" action="{p}/telefon/rotovat" onsubmit="return confirm('Opravdu otočit SIP heslo? Starý telefon přestane volat, dokud nenaskenujete nový QR kód.');">
             <button class="btn btn-danger" type="submit">Ztracený telefon — otočit SIP heslo</button>
           </form>
         </div>
@@ -1017,7 +1022,7 @@ def render_profile_page(
             <hr class="sep">
             <h3 style="margin:0 0 8px;font-size:15px">Bezpečný odchod / deaktivace přístupu (Leaver)</h3>
             <p>Okamžitě deaktivuje účet v Keycloaku (se zachováním auditu), odhlásí relace, odebere YubiKey/Passkey, deaktivuje Zulip, smaže SIP klapku z Asterisku a zneplatní všechny pozvánky i QR tokeny.</p>
-            <form method="post" action="/muj-profil/vedeni/odchod" class="row" onsubmit="return confirm('Opravdu okamžitě deaktivovat vybranou osobu a zneplatnit všechny její přístupy?');">
+            <form method="post" action="{p}/vedeni/odchod" class="row" onsubmit="return confirm('Opravdu okamžitě deaktivovat vybranou osobu a zneplatnit všechny její přístupy?');">
               <select name="email" style="max-width:440px">{leaver_opts}</select>
               <button class="btn btn-danger" type="submit">Deaktivovat účet a odebrat přístupy</button>
             </form>
@@ -1026,7 +1031,7 @@ def render_profile_page(
         <div class="card">
           <h2>5. Přijmout nového zaměstnance nebo partnera (jen vedení)</h2>
           <p>Jedním kliknutím založí centrální účet v Keycloaku (s povinným Passkey/YubiKey), účet v Zulipu (u zaměstnanců), aktivní telefonní klapku v Asterisku a rovnou vygeneruje 48h nástupní pozvánku do E-mailu i SMS.</p>
-          <form method="post" action="/muj-profil/vedeni/prijmout">
+          <form method="post" action="{p}/vedeni/prijmout">
             <div class="fgrid">
               <div><label for="jmeno">Jméno</label><input id="jmeno" name="jmeno" type="text" required placeholder="Jan"></div>
               <div><label for="prijmeni">Příjmení</label><input id="prijmeni" name="prijmeni" type="text" required placeholder="Novák"></div>
@@ -1047,7 +1052,7 @@ def render_profile_page(
 
           <hr class="sep">
           <h3 style="margin:0 0 8px;font-size:15px">Znovu vystavit 48h pozvánku existující osobě</h3>
-          <form method="post" action="/muj-profil/pozvanka/vytvorit" class="row">
+          <form method="post" action="{p}/pozvanka/vytvorit" class="row">
             <select name="email" style="max-width:440px">{opts}</select>
             <button class="btn btn-sec" type="submit">Vystavit pozvánku (E-mail + SMS)</button>
           </form>
@@ -1091,8 +1096,8 @@ def render_profile_page(
               <div style="font-size:12.5px;color:#cbd5e1;margin-top:4px">Osobní adresa: <code style="background:rgba(255,255,255,.15);color:#fff">/{esc(slug)}</code> · klapka <code style="background:rgba(255,255,255,.15);color:#fff">{esc(emp_id)}</code> · {esc(profile['email'])}</div>
             </div>
             <div class="row" style="margin:0">
-              <a class="btn" style="background:#2563eb" href="/muj-profil/telefon/seznam">Telefonní seznam</a>
-              <a class="btn" style="background:rgba(255,255,255,.15)" href="/muj-profil/telefon/seznam.pdf" target="_blank" rel="noopener">Seznam PDF</a>
+              <a class="btn" style="background:#2563eb" href="{phone_web_url}">Telefonní seznam</a>
+              <a class="btn" style="background:rgba(255,255,255,.15)" href="{phone_pdf_url}" target="_blank" rel="noopener">Seznam PDF</a>
             </div>
           </div>
         </div>
@@ -1108,12 +1113,12 @@ def render_profile_page(
             <strong style="font-size:24px;margin:2px 0;color:#1d4ed8">{m['ai_live']}/{m['ai_total']} LIVE</strong>
             <span>Právě pracuje: {m['ai_running']} · aktivní hlídky: {m['routines_active']}</span>
           </a>
-          <a class="app-tile" href="/muj-profil/telefon/seznam" style="{vm_style}">
+          <a class="app-tile" href="{phone_web_url}" style="{vm_style}">
             <span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#475569">Telefon &amp; záznamník 9999</span>
             <strong style="font-size:24px;margin:2px 0">{m['vm9999_msgs']} zpráv</strong>
             <span>Připojených telefonů: {m['sip_avail']} · poslech na 9002</span>
           </a>
-          <a class="app-tile" href="/dohled" style="{chk_style}">
+          <a class="app-tile" href="{esc(PORTAL_ORIGIN)}/dohled" target="_blank" rel="noopener" style="{chk_style}">
             <span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#475569">Stav služeb (Checkmk)</span>
             <strong style="font-size:24px;margin:2px 0">{m['chk_ok']}/{m['chk_total']} OK</strong>
             <span>Upozornění: {m['chk_warn']} · výpadky: {m['chk_down']}</span>
@@ -1123,7 +1128,7 @@ def render_profile_page(
         <div class="card" style="border-color:#93c5fd">
           <h2>Zadat pokyn firmě (okamžité spuštění v Paperclipu)</h2>
           <p>Napište požadavek normálně česky. <strong>ai Marek Kovář (3101)</strong> jej automaticky rozpadne a deleguje příslušným kancelářím (<code>3201–3801</code>), případně můžete vybrat přímo konkrétního specialistu.</p>
-          <form method="post" action="/muj-profil/vedeni/ukol">
+          <form method="post" action="{p}/vedeni/ukol">
             <div class="fgrid">
               <div style="grid-column:span 2"><label for="dir_assignee">Komu zadat</label><select id="dir_assignee" name="assignee">{ai_opts}</select></div>
               <div><label for="dir_prio">Priorita</label>
@@ -1143,14 +1148,19 @@ def render_profile_page(
 
         grouped_sections = []
         for g_title, keys in EXEC_APP_GROUPS:
-            g_tiles = "".join(
-                f'<a class="app-tile" href="{esc(APPS_CATALOG[k]["url"])}"{" target=\"_blank\" rel=\"noopener\"" if APPS_CATALOG[k]["url"].startswith("http") or k == "telefon_pdf" else ""}>'
-                f'<strong>{esc(APPS_CATALOG[k]["title"])}</strong><span>{esc(APPS_CATALOG[k]["desc"])}</span></a>'
-                for k in keys if k in APPS_CATALOG
-            )
+            g_tiles = []
+            for k in keys:
+                if k not in APPS_CATALOG:
+                    continue
+                href = phone_web_url if k == "telefon_web" else (phone_pdf_url if k == "telefon_pdf" else APPS_CATALOG[k]["url"])
+                blank = ' target="_blank" rel="noopener"' if href.startswith("http") or k == "telefon_pdf" else ""
+                g_tiles.append(
+                    f'<a class="app-tile" href="{esc(href)}"{blank}>'
+                    f'<strong>{esc(APPS_CATALOG[k]["title"])}</strong><span>{esc(APPS_CATALOG[k]["desc"])}</span></a>'
+                )
             grouped_sections.append(
                 f'<h3 style="margin:14px 0 8px;font-size:14px;color:#1e3a8a">{esc(g_title)}</h3>'
-                f'<div class="apps">{g_tiles}</div>'
+                f'<div class="apps">{"".join(g_tiles)}</div>'
             )
         apps_card_html = f"""
         <div class="card">
@@ -1190,8 +1200,8 @@ def render_profile_page(
         <p style="margin:2px 0 0;font-size:13px">Jednotný personalizovaný firemní portál (Keycloak SSO · 4místná číselná soustava)</p>
       </div>
       <div class="row" style="margin:0">
-        {('<a class="btn btn-sec" href="/prehled">Klasický rozcestník</a>' if profile["is_executive"] else '<a class="btn btn-sec" href="/muj-profil/telefon/seznam">Telefonní seznam</a>')}
-        <a class="btn btn-sec" href="/muj-profil/oauth2/sign_out?rd=/odhlaseno">Odhlásit se</a>
+        {f'<a class="btn btn-sec" href="{esc(PORTAL_ORIGIN)}/prehled">Ředitelství</a>' if profile["is_executive"] else f'<a class="btn btn-sec" href="{phone_web_url}">Telefonní seznam</a>'}
+        <a class="btn btn-sec" href="{signout_url}">Odhlásit se</a>
       </div>
     </div>
 
@@ -1506,15 +1516,32 @@ class ProfilHandler(BaseHTTPRequestHandler):
             raise PermissionError("Chybí ověřená identita z Keycloak SSO.")
         return fetch_kc_profile(ident)
 
+    def host_context(self) -> tuple[str, str]:
+        """Vrátí (origin, prefix) dle X-Forwarded-Host: firma.polarita.cz má čistý kořen '', reditelstvi má '/muj-profil'."""
+        xfh = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").split(",")[0].strip().lower().split(":")[0]
+        if xfh == "firma.polarita.cz":
+            return ("https://firma.polarita.cz", "")
+        return (PORTAL_ORIGIN.rstrip("/"), "/muj-profil")
+
+    def normalize_route(self, raw_path: str) -> str:
+        """Sjednotí cesty s prefixem `/muj-profil/...` i bez něj (`/telefon`, `/vaclav-sercl-1001`)."""
+        p = raw_path.rstrip("/") or "/"
+        if p == "/muj-profil":
+            return "/"
+        if p.startswith("/muj-profil/"):
+            return p[len("/muj-profil"):]
+        return p
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/") or "/"
+        origin, prefix = self.host_context()
+        path = self.normalize_route(parsed.path)
 
-        if path == "/muj-profil/health":
+        if path == "/health":
             self.send_json({"ok": True, "service": "polarita-muj-profil"})
             return
 
-        if path in ("/muj-profil/telefon/seznam", "/telefon"):
+        if path in ("/telefon/seznam", "/telefon"):
             try:
                 profile = self.current_profile()
                 self.send_html(render_phone_directory_page(profile), status=200)
@@ -1524,7 +1551,7 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 self.send_html(f"<h1>Chyba načtení telefonního seznamu</h1><p>{html.escape(str(exc))}</p>", status=500)
             return
 
-        if path in ("/muj-profil/telefon/seznam.pdf", "/telefon.pdf"):
+        if path in ("/telefon/seznam.pdf", "/telefon.pdf"):
             try:
                 self.current_profile()
             except PermissionError as exc:
@@ -1544,18 +1571,18 @@ class ProfilHandler(BaseHTTPRequestHandler):
             self.wfile.write(raw)
             return
 
-        # 1. Jednorázové vydání Linphone XML (bez OIDC cookie, jen 256bit token + Tailscale VPN, burn-after-read)
-        m_prov = re.fullmatch(r"/muj-profil/telefon/provision/([A-Za-z0-9_-]{32,})\.xml", path)
+        # 1. Jednorázové vydání Linphone XML (bez OIDC cookie, jen token + Tailscale VPN, burn-after-read)
+        m_prov = re.fullmatch(r"/telefon/provision/([A-Za-z0-9_-]{32,})\.xml", path)
         if m_prov:
             xml = consume_sip_qr_token(m_prov.group(1))
             if not xml:
-                self.send_html("<h1>Neplatný nebo již použitý jednorázový odkaz</h1><p>Vygenerujte si nový QR kód na stránce <a href='/muj-profil'>/muj-profil</a>.</p>", status=410)
+                self.send_html(f"<h1>Neplatný nebo již použitý jednorázový odkaz</h1><p>Vygenerujte si nový QR kód na stránce <a href='{prefix or '/'}'>osobního profilu</a>.</p>", status=410)
                 return
             self.send_xml(xml, status=200)
             return
 
         # 2. Uvítací stránka nástupní pozvánky (bez OIDC cookie, jen 48h token + Tailscale VPN)
-        m_inv = re.fullmatch(r"/muj-profil/pozvanka/([A-Za-z0-9_-]{32,})", path)
+        m_inv = re.fullmatch(r"/pozvanka/([A-Za-z0-9_-]{32,})", path)
         if m_inv:
             tok = m_inv.group(1)
             now = int(time.time())
@@ -1586,11 +1613,11 @@ class ProfilHandler(BaseHTTPRequestHandler):
             return
 
         # 3. Chráněný jednotný rozcestník -> přesměrování na osobní URL /<jmeno-prijmeni>-<cislo>
-        if path in ("/", "/muj-profil"):
+        if path == "/":
             try:
                 profile = self.current_profile()
                 slug = user_slug(profile)
-                target = f"/muj-profil/{slug}" if path == "/muj-profil" else f"/{slug}"
+                target = f"{prefix}/{slug}" if prefix else f"/{slug}"
                 self.send_response(302)
                 self.send_header("Location", target)
                 self.send_header("Cache-Control", "no-store, private")
@@ -1602,20 +1629,21 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 self.send_html(f"<h1>Chyba načtení profilu</h1><p>{html.escape(str(exc))}</p>", status=500)
             return
 
-        # 4. Osobní personalizovaná stránka /muj-profil/<jmeno-prijmeni>-<cislo> (i /<jmeno-prijmeni>-<cislo> pro firma.polarita.cz)
-        m_slug = re.fullmatch(r"(?:/muj-profil)?/([a-z0-9]+(?:-[a-z0-9]+)*-[1-9][0-9]{3})", path)
+        # 4. Osobní personalizovaná stránka /<jmeno-prijmeni>-<cislo> (i /muj-profil/<jmeno-prijmeni>-<cislo>)
+        m_slug = re.fullmatch(r"/([a-z0-9]+(?:-[a-z0-9]+)*-[1-9][0-9]{3})", path)
         if m_slug:
             try:
                 profile = self.current_profile()
                 own_slug = user_slug(profile)
                 if m_slug.group(1) != own_slug:
+                    own_url = f"{prefix}/{own_slug}" if prefix else f"/{own_slug}"
                     self.send_html(
                         f"<h1>Přístup odepřen</h1><p>Nemáte oprávnění zobrazit profil jiné osoby. "
-                        f"<a href='/muj-profil/{html.escape(own_slug)}'>Přejít na můj vlastní profil (/{html.escape(own_slug)})</a>.</p>",
+                        f"<a href='{html.escape(own_url)}'>Přejít na můj vlastní profil (/{html.escape(own_slug)})</a>.</p>",
                         status=403,
                     )
                     return
-                self.send_html(render_profile_page(profile), status=200)
+                self.send_html(render_profile_page(profile, prefix=prefix), status=200)
             except PermissionError as exc:
                 self.send_html(f"<h1>Přístup odepřen</h1><p>{html.escape(str(exc))}</p>", status=403)
             except Exception as exc:
@@ -1625,12 +1653,13 @@ class ProfilHandler(BaseHTTPRequestHandler):
         self.send_html("<h1>404 Nenalezeno</h1>", status=404)
 
     def do_POST(self) -> None:
-        origin = (self.headers.get("Origin") or "").strip().rstrip("/")
-        if origin and origin not in (PORTAL_ORIGIN.rstrip("/"), "https://firma.polarita.cz"):
+        origin_hdr = (self.headers.get("Origin") or "").strip().rstrip("/")
+        if origin_hdr and origin_hdr not in (PORTAL_ORIGIN.rstrip("/"), "https://firma.polarita.cz"):
             self.send_html("<h1>Neplatný původ požadavku (CSRF)</h1>", status=403)
             return
         parsed = urlparse(self.path)
-        path = parsed.path.rstrip("/") or "/"
+        origin, prefix = self.host_context()
+        path = self.normalize_route(parsed.path)
         clen = int(self.headers.get("Content-Length") or "0")
         raw_body = self.rfile.read(min(clen, 16384)).decode("utf-8", errors="replace")
         form = {k: v[0] for k, v in parse_qs(raw_body).items()}
@@ -1645,28 +1674,28 @@ class ProfilHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            if path == "/muj-profil/souhlas-hovory":
+            if path == "/souhlas-hovory":
                 save_consent(profile["employee_id"], profile["email"])
-                self.send_html(render_profile_page(profile, flash="Seznámení s nahráváním firemních hovorů bylo zapsáno. Nyní si můžete vygenerovat jednorázový QR kód pro Linphone."))
+                self.send_html(render_profile_page(profile, prefix=prefix, flash="Seznámení s nahráváním firemních hovorů bylo zapsáno. Nyní si můžete vygenerovat jednorázový QR kód pro Linphone."))
                 return
 
-            if path == "/muj-profil/telefon/qr":
+            if path == "/telefon/qr":
                 if not get_consent(profile["employee_id"]):
-                    self.send_html(render_profile_page(profile, flash="Nejprve potvrďte seznámení s nahráváním firemních hovorů."), status=400)
+                    self.send_html(render_profile_page(profile, prefix=prefix, flash="Nejprve potvrďte seznámení s nahráváním firemních hovorů."), status=400)
                     return
                 tok, _ = create_sip_qr_token(profile)
-                url = f"{PORTAL_ORIGIN}/muj-profil/telefon/provision/{tok}.xml"
+                url = f"{origin}{prefix}/telefon/provision/{tok}.xml"
                 svg = qr_svg(url)
-                self.send_html(render_profile_page(profile, qr_url=url, qr_svg_html=svg))
+                self.send_html(render_profile_page(profile, prefix=prefix, qr_url=url, qr_svg_html=svg))
                 return
 
-            if path == "/muj-profil/telefon/pin":
+            if path == "/telefon/pin":
                 ext_info = ensure_sip_extension(profile["employee_id"], profile["full_name"], rotate=False)
                 pin = load_sip_store().get("vm_1000_pin", ext_info["vm_pin"]) if profile["employee_id"] == "1001" else ext_info["vm_pin"]
-                self.send_html(render_profile_page(profile, show_vm_pin=pin))
+                self.send_html(render_profile_page(profile, prefix=prefix, show_vm_pin=pin))
                 return
 
-            if path == "/muj-profil/telefon/rotovat":
+            if path == "/telefon/rotovat":
                 ensure_sip_extension(profile["employee_id"], profile["full_name"], rotate=True)
                 now = int(time.time())
                 with DB_LOCK:
@@ -1677,10 +1706,10 @@ class ProfilHandler(BaseHTTPRequestHandler):
                     finally:
                         con.close()
                 audit_log({"event": "sip_password_rotated", "employee_id": profile["employee_id"], "email": profile["email"]})
-                self.send_html(render_profile_page(profile, flash="SIP heslo vaší klapky bylo okamžitě otočeno v Asterisku a staré QR odkazy byly zneplatněny. Pro nové zařízení vygenerujte čerstvý QR kód."))
+                self.send_html(render_profile_page(profile, prefix=prefix, flash="SIP heslo vaší klapky bylo okamžitě otočeno v Asterisku a staré QR odkazy byly zneplatněny. Pro nové zařízení vygenerujte čerstvý QR kód."))
                 return
 
-            if path == "/muj-profil/vedeni/ukol":
+            if path == "/vedeni/ukol":
                 if not profile["is_executive"]:
                     self.send_html("<h1>Přístup odepřen</h1><p>Zadávat pokyny přes Kokpit jednatele může pouze vedení společnosti.</p>", status=403)
                     return
@@ -1691,10 +1720,10 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 if not title or not description:
                     raise ValueError("Zadejte název i popis pokynu.")
                 info = create_paperclip_directive(assignee, title, description, priority, created_by=profile["email"])
-                self.send_html(render_profile_page(profile, directive_info=info))
+                self.send_html(render_profile_page(profile, prefix=prefix, directive_info=info))
                 return
 
-            if path == "/muj-profil/vedeni/prijmout":
+            if path == "/vedeni/prijmout":
                 if not profile["is_executive"]:
                     self.send_html("<h1>Přístup odepřen</h1><p>Přijímat zaměstnance a partnery může pouze vedení společnosti.</p>", status=403)
                     return
@@ -1740,21 +1769,22 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 if res.returncode != 0:
                     raise RuntimeError(f"Chyba založení účtu: {(res.stderr or res.stdout)[:400]}")
 
-                m_url = re.search(r"https://reditelstvi\.polarita\.cz/muj-profil/pozvanka/[A-Za-z0-9_-]+", res.stdout)
+                m_tok = re.search(r"/pozvanka/([A-Za-z0-9_-]+)", res.stdout)
                 m_email = re.search(r"Firemní email:\s*(\S+)", res.stdout)
                 created_email = m_email.group(1) if m_email else custom_email
                 target = fetch_kc_profile(created_email) if created_email else {"full_name": f"{jmeno} {prijmeni}", "employee_id": cislo, "employment_type": typ, "email": created_email}
-                inv_url = m_url.group(0) if m_url else f"{PORTAL_ORIGIN}/muj-profil"
+                inv_url = f"{origin}{prefix}/pozvanka/{m_tok.group(1)}" if m_tok else f"{origin}{prefix or '/'}"
                 info = build_invite_texts(target, inv_url)
                 audit_log({"event": "executive_onboarded_user", "by": profile["email"], "employee_id": cislo, "email": target["email"], "type": typ, "office": kancelar})
                 self.send_html(render_profile_page(
                     profile,
+                    prefix=prefix,
                     flash=f"Účet {typ}-{cislo} ({jmeno} {prijmeni}) byl úspěšně založen v Keycloaku, Zulipu i Asterisku. Níže je připravená pozvánka.",
                     invite_info=info,
                 ))
                 return
 
-            if path == "/muj-profil/vedeni/odchod":
+            if path == "/vedeni/odchod":
                 if not profile["is_executive"]:
                     self.send_html("<h1>Přístup odepřen</h1><p>Deaktivovat účty může pouze vedení společnosti.</p>", status=403)
                     return
@@ -1773,11 +1803,12 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 audit_log({"event": "executive_offboarded_user", "by": profile["email"], "employee_id": target["employee_id"], "email": target_email})
                 self.send_html(render_profile_page(
                     profile,
+                    prefix=prefix,
                     flash=f"Účet {target['full_name']} ({target_email}, klapka {target['employee_id']}) byl bezpečně deaktivován v Keycloaku, Zulipu i Asterisku a všechny aktivní relace i tokeny byly zneplatněny.",
                 ))
                 return
 
-            if path == "/muj-profil/pozvanka/vytvorit":
+            if path == "/pozvanka/vytvorit":
                 if not profile["is_executive"]:
                     self.send_html("<h1>Přístup odepřen</h1><p>Vystavovat pozvánky může pouze vedení společnosti.</p>", status=403)
                     return
@@ -1785,9 +1816,9 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 target = fetch_kc_profile(target_email)
                 ensure_sip_extension(target["employee_id"], target["full_name"], rotate=False)
                 tok, _ = create_onboarding_invite(target, created_by=profile["email"])
-                inv_url = f"{PORTAL_ORIGIN}/muj-profil/pozvanka/{tok}"
+                inv_url = f"{origin}{prefix}/pozvanka/{tok}"
                 info = build_invite_texts(target, inv_url)
-                self.send_html(render_profile_page(profile, invite_info=info))
+                self.send_html(render_profile_page(profile, prefix=prefix, invite_info=info))
                 return
 
             self.send_html("<h1>404 Nenalezeno</h1>", status=404)

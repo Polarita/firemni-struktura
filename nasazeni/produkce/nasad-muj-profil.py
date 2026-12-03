@@ -83,11 +83,17 @@ def ensure_keycloak_client() -> str:
         "standardFlowEnabled": True,
         "directAccessGrantsEnabled": False,
         "serviceAccountsEnabled": False,
-        "redirectUris": ["https://reditelstvi.polarita.cz/muj-profil/oauth2/callback"],
-        "webOrigins": ["https://reditelstvi.polarita.cz"],
+        "redirectUris": [
+            "https://reditelstvi.polarita.cz/muj-profil/oauth2/callback",
+            "https://firma.polarita.cz/oauth2/callback",
+        ],
+        "webOrigins": [
+            "https://reditelstvi.polarita.cz",
+            "https://firma.polarita.cz",
+        ],
         "attributes": {
             "pkce.code.challenge.method": "S256",
-            "post.logout.redirect.uris": "https://reditelstvi.polarita.cz/odhlaseno",
+            "post.logout.redirect.uris": "https://reditelstvi.polarita.cz/odhlaseno##https://firma.polarita.cz/odhlaseno",
         },
     }
     if not found:
@@ -209,13 +215,52 @@ RestartSec=3
 WantedBy=multi-user.target
 """
 
+    firma_oidc_unit = """[Unit]
+Description=Keycloak OIDC brána hlavního firemního portálu (https://firma.polarita.cz)
+After=network-online.target polarita-reditelstvi-tls.service polarita-muj-profil.service
+Wants=polarita-muj-profil.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredentialEncrypted=oidc-client:/etc/polarita/muj-profil/oidc-client.cred
+LoadCredentialEncrypted=oidc-cookie:/etc/polarita/muj-profil/oidc-cookie.cred
+ExecStart=/usr/local/lib/polarita-portal/oauth2-proxy \\
+  --provider=oidc --oidc-issuer-url=https://auth.polarita.cz/identita/realms/polarita \\
+  --client-id=polarita-muj-profil --client-secret-file=%d/oidc-client --cookie-secret-file=%d/oidc-cookie \\
+  --redirect-url=https://firma.polarita.cz/oauth2/callback \\
+  --proxy-prefix=/oauth2 --code-challenge-method=S256 \\
+  "--scope=openid profile email" --email-domain=* \\
+  --http-address=127.0.0.1:18204 --upstream=http://127.0.0.1:18203 \\
+  --cookie-name=__Host-polarita-firma --cookie-secure=true --cookie-httponly=true --cookie-samesite=lax \\
+  --session-cookie-minimal=true --cookie-refresh=0 --cookie-expire=8h \\
+  --skip-provider-button=true --reverse-proxy=true --trusted-proxy-ip=127.0.0.1/32 \\
+  --whitelist-domain=auth.polarita.cz --whitelist-domain=firma.polarita.cz --whitelist-domain=reditelstvi.polarita.cz \\
+  --pass-basic-auth=false --pass-user-headers=true --set-xauthrequest=true \\
+  "--skip-auth-route=GET=^/pozvanka/[A-Za-z0-9_-]+$" \\
+  "--skip-auth-route=GET=^/telefon/provision/[A-Za-z0-9_-]+[.]xml$" \\
+  "--skip-auth-route=GET=^/health$" \\
+  --proxy-websockets=false --request-logging=false --auth-logging=false
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+"""
+
     Path("/etc/systemd/system/polarita-muj-profil.service").write_text(backend_unit, encoding="utf-8")
     Path("/etc/systemd/system/polarita-profil-oidc.service").write_text(oidc_unit, encoding="utf-8")
+    Path("/etc/systemd/system/polarita-firma-oidc.service").write_text(firma_oidc_unit, encoding="utf-8")
     run(["systemctl", "daemon-reload"])
-    run(["systemctl", "enable", "--now", "polarita-muj-profil.service", "polarita-profil-oidc.service"])
-    run(["systemctl", "restart", "polarita-muj-profil.service", "polarita-profil-oidc.service"])
+    run(["systemctl", "enable", "--now", "polarita-muj-profil.service", "polarita-profil-oidc.service", "polarita-firma-oidc.service"])
+    run(["systemctl", "restart", "polarita-muj-profil.service", "polarita-profil-oidc.service", "polarita-firma-oidc.service"])
     time.sleep(1.5)
-    for unit in ("polarita-muj-profil.service", "polarita-profil-oidc.service"):
+    for unit in ("polarita-muj-profil.service", "polarita-profil-oidc.service", "polarita-firma-oidc.service"):
         st = run(["systemctl", "is-active", unit]).strip()
         if st != "active":
             raise RuntimeError(f"Jednotka {unit} není aktivní: {st}")
@@ -223,8 +268,62 @@ WantedBy=multi-user.target
 
 
 def wire_haproxy() -> None:
-    print("=== 3. ZAPOJENÍ /muj-profil DO /etc/polarita/reditelstvi-tls.cfg (HAProxy) ===")
+    print("=== 3. ZAPOJENÍ /muj-profil + https://firma.polarita.cz DO HAProxy ===")
+    # 3a. Přidat TLS certifikát firma.polarita.cz do polarita-reditelstvi-tls.service (pokud je vydán)
+    firma_cert = Path("/srv/polarita/data/acme-reditelstvi/config/live/firma.polarita.cz/fullchain.pem")
+    firma_key = Path("/srv/polarita/data/acme-reditelstvi/config/live/firma.polarita.cz/privkey.pem")
+    has_firma_tls = firma_cert.is_file() and firma_key.is_file()
+    tls_unit_path = Path("/etc/systemd/system/polarita-reditelstvi-tls.service")
+    if has_firma_tls and tls_unit_path.is_file():
+        unit_txt = tls_unit_path.read_text(encoding="utf-8")
+        if "LoadCredential=firma.pem:" not in unit_txt:
+            anchor_cred = "LoadCredential=auth.pem.key:/srv/polarita/data/acme-reditelstvi/config/live/auth.polarita.cz/privkey.pem"
+            if anchor_cred in unit_txt:
+                unit_txt = unit_txt.replace(
+                    anchor_cred,
+                    anchor_cred
+                    + f"\nLoadCredential=firma.pem:{firma_cert}"
+                    + f"\nLoadCredential=firma.pem.key:{firma_key}",
+                    1,
+                )
+                tls_unit_path.write_text(unit_txt, encoding="utf-8")
+                run(["systemctl", "daemon-reload"])
+
     cfg = HAPROXY_CFG.read_text(encoding="utf-8")
+    if has_firma_tls:
+        if 'crt "${CREDENTIALS_DIRECTORY}/firma.pem"' not in cfg:
+            cfg = cfg.replace(
+                'crt "${CREDENTIALS_DIRECTORY}/auth.pem"',
+                'crt "${CREDENTIALS_DIRECTORY}/auth.pem" crt "${CREDENTIALS_DIRECTORY}/firma.pem"',
+                1,
+            )
+        if "acl firma_sni" not in cfg:
+            cfg = cfg.replace(
+                "    acl auth_host hdr(host) -i auth.polarita.cz auth.polarita.cz:443\n",
+                "    acl auth_host hdr(host) -i auth.polarita.cz auth.polarita.cz:443\n"
+                "    acl firma_sni ssl_fc_sni -i firma.polarita.cz\n"
+                "    acl firma_host hdr(host) -i firma.polarita.cz firma.polarita.cz:443\n",
+                1,
+            )
+        cfg = cfg.replace(
+            "http-request deny deny_status 403 unless portal_sni portal_host or auth_sni auth_host\n",
+            "http-request deny deny_status 403 unless portal_sni portal_host or auth_sni auth_host or firma_sni firma_host\n",
+        )
+        if "use_backend firma_portal if firma_sni" not in cfg:
+            firma_rules = (
+                "    http-request return status 200 content-type \"text/html; charset=utf-8\" file /etc/polarita/portal-odhlaseno.html hdr Cache-Control no-store if firma_sni odhlaseno METH_GET\n"
+                "    http-request del-header X-Forwarded- -m beg if firma_sni\n"
+                "    http-request del-header X-Auth-Request- -m beg if firma_sni\n"
+                "    http-request del-header Authorization if firma_sni\n"
+                "    http-request set-header X-Forwarded-Proto https if firma_sni\n"
+                "    http-request set-header X-Forwarded-Host firma.polarita.cz if firma_sni\n"
+                "    use_backend firma_portal if firma_sni\n"
+            )
+            cfg = cfg.replace("    use_backend muj_profil_portal if portal_sni muj_profil\n",
+                              firma_rules + "    use_backend muj_profil_portal if portal_sni muj_profil\n", 1)
+        if "\nbackend firma_portal" not in cfg:
+            cfg = cfg.rstrip() + "\n\nbackend firma_portal\n    server firma 127.0.0.1:18204\n"
+
     if "use_backend muj_profil_portal" not in cfg:
         anchor = "    use_backend osobni_portal if portal_sni !samostatna_sluzba"
         if anchor not in cfg:
@@ -254,12 +353,12 @@ def wire_haproxy() -> None:
     env["CREDENTIALS_DIRECTORY"] = "/srv/polarita/data/acme-reditelstvi/config/live/reditelstvi.polarita.cz"
     # Ověření syntaxe probíhá i v ExecStartPre služby
     tmp.replace(HAPROXY_CFG)
-    run(["systemctl", "reload-or-restart", "polarita-reditelstvi-tls.service"])
+    run(["systemctl", "restart", "polarita-reditelstvi-tls.service"])
     time.sleep(1)
     st = run(["systemctl", "is-active", "polarita-reditelstvi-tls.service"]).strip()
     if st != "active":
         raise RuntimeError(f"polarita-reditelstvi-tls.service není aktivní: {st}")
-    print("[OK] HAProxy přenačteno, https://reditelstvi.polarita.cz/muj-profil aktivní")
+    print("[OK] HAProxy restartováno, https://firma.polarita.cz i https://reditelstvi.polarita.cz/muj-profil aktivní")
 
 
 def main() -> None:
