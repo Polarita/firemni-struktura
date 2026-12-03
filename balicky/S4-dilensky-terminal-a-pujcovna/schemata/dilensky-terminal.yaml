@@ -425,8 +425,8 @@ entities:
       draft_pdf_key: {type: object_key, required: true}  # EN: DRAFT from cad-urs-engine / CZ: DRAFT z cad-urs-engine
       status: {type: enum, enum: declaration_status, required: true, default: DRAFT}
       decisions_ref: {type: external_ref, target: 'decisions:item', required: false, required_to_close: true}
-      # EN: Must be a human; an ai number (5 digits) is rejected by the type.
-      # CZ: Musí být člověk; číslo ai (5 cifer) typ odmítne.
+      # EN: Must be a human (1001); ai numbers (3xxx) are rejected by allowed_values.
+      # CZ: Musí být člověk (1001); čísla ai (3xxx) odmítá allowed_values.
       signed_by_person_no: {type: person_no, required: false, required_to_close: true, allowed_values: [1001]}
       signed_at: {type: timestamptz, required: false, required_to_close: true}
       signed_pdf_key: {type: object_key, required: false, required_to_close: true}

@@ -29,7 +29,7 @@ CREATE OR REPLACE VIEW polarita_finops.kvoty AS
     SELECT c.id AS firma, a.metadata->>'polaritaId' AS pozice, a.id AS agent,
            a.budget_monthly_cents AS kvota, c.budget_monthly_cents AS strop
     FROM public.companies c JOIN public.agents a ON a.company_id=c.id
-    WHERE c.name='Polarita s.r.o.' AND c.budget_monthly_cents=47000 AND a.metadata->>'polaritaId' ~ '^[0-9]{5}$';
+    WHERE c.name='Polarita s.r.o.' AND c.budget_monthly_cents=47000 AND a.metadata->>'polaritaId' ~ '^[0-9]{4}$';
 CREATE OR REPLACE VIEW polarita_finops.hlasovani AS
     SELECT h.id, h.company_id AS firma, h.payload->'polaritaFinOps' AS rozsah, h.decided_at
     FROM public.approvals h JOIN polarita_finops.kvoty q ON q.firma=h.company_id AND q.pozice='3101'

@@ -129,7 +129,7 @@ Kdykoliv má spis zakázky pole `jurisdiction_code != CZ` (např. `SK`, `DE`, `A
 | **Účetní středisko v UOL / ERP** | Středisko `[XXX]` |
 | **Skladová lokace (`db_eshop`)** | `warehouse_id = MAIN-[XXX]` *(nebo BEZ SKLADU)* |
 | **Místní odpovědný vedoucí a garant elektro** | Os. č. `[10XX]` — [Jméno, příjmení], kvalifikace `[vedoucí elektrotechnik / elektrotechnik na riadenie činnosti / VEFK]` |
-| **Obsluhující ai tým** | Sdílený centrální tým `3101`–`3801` na serveru `polarita-hq` *(+ případný lokální ai specialista `[ÚÚPPP]`)* |
+| **Obsluhující ai tým** | Sdílený centrální tým `3101`–`3801` na serveru `polarita-hq` *(+ případný lokální ai specialista `[3KPP]`)* |
 | **Síťové připojení a monitoring** | Headscale VPN uzel `polarita-branch-[xxx]` (klienti `Tailscale`) · Checkmk monitoring aktivní |
 | **Stav pobočky** | `[V PŘÍPRAVĚ / SCHVÁLENO V DECISIONS — AKTIVNÍ / UZAVŘENO]` |
 ```
@@ -189,8 +189,8 @@ Nové oddělení zakládáme tehdy, když vzniká trvalá, odborně ucelená age
 ## 1. Poslání oddělení
 [Stručně ve 2–3 větách: jakou měřitelnou hodnotu oddělení firmě přináší, za co plně odpovídá a co naopak přenechává ostatním oddělením.]
 
-## 2. Tým ai zaměstnanců (`[XX]001`–`[XX]00N`) a součinnost s živým týmem
-1. **`[XX]001` · `[system-id]` — [Jméno Příjmení (ai)]** — *[Oficiální název pozice]*
+## 2. Tým ai zaměstnanců (`3K01`–`3K0N`) a součinnost s živým týmem
+1. **`3K01` · `[system-id]` — [Jméno Příjmení (ai)]** — *[Oficiální název pozice]*
    * [Hlavní odborné činnosti a používané deterministické nástroje.]
 * **Maticově přiřazení živí pracovníci (kmenově v Oddělení `18` / `db_hr_lide`):** [Uveďte požadované živé profese a povinnou odbornou způsobilost v elektrotechnice / TIČR, nebo uveďte „Čistě digitální oddělení bez přímého terénního výkonu“.]
 
@@ -209,7 +209,7 @@ Nové oddělení zakládáme tehdy, když vzniká trvalá, odborně ucelená age
 * **Hlavní vstupy oddělení:** [Od kterých oddělení a s jakým předávacím listem přebírá práci.]
 * **Hlavní výstupy oddělení:** [Komu a v jakém formátu předává hotový a zkontrolovaný výstup.]
 * **Detailní karty a prompty zaměstnanců:**
-  * [`[XX]001` — [Jméno Příjmení (ai)] · `[system-id]`](../agenti-a-prompty/[XX]001-[system-id]-[jmeno-prijmeni].md)
+  * [`3K01` — [Jméno Příjmení (ai)] · `[system-id]`](../agenti-a-prompty/3K01-[system-id]-[jmeno-prijmeni].md)
 ```
 
 ### Předpřipravený prompt pro zřízení nového oddělení (`3101 ceo` + `3705 ai-provoz`)
@@ -230,7 +230,7 @@ Nového ai zaměstnance přidáváme buď do **stávajícího oddělení** (kdy�
 ### 4.1 Osm kroků přijetí a nasazení nového ai zaměstnance
 
 1. **Přidělení 4místného čísla `3KPP` a systémového `ID` (`3705 ai-provoz`):**
-   * První dvě číslice = číslo oddělení (`11`–`99`), další tři číslice = první volné pořadové číslo v tomto oddělení (`001`–`999`). Žádný stávající agent se nikdy nepřečíslovává!
+   * Formát **`3KPP`**: první číslice `3` označuje řadu `ai` zaměstnanců (přímo shodnou s vnitřní telefonní klapkou), druhá číslice `K` označuje kancelář/oddělení (`1`–`9`), poslední dvě číslice `PP` označují první volné pořadové číslo (`01`–`99`). Žádný stávající agent se nikdy nepřečíslovává!
    * Zvolí se krátké, jednoznačné systémové ID bez diakritiky a bez chráněných profesních označení (např. `fve-projektant`, `pravni-specialista`, `normovac-de`, `vyroba-rozvadecu` — **nikdy** `pravnik` ani `inzenyr`!) a v evidenci se zapíšou **oddělené atomické sloupce**: `Typ = ai` (vždy malými písmeny `ai`), `Titul před = —`, `Jméno`, `Příjmení`, `Titul za = —`. **Žádný `ai` zaměstnanec nikdy nesmí dostat akademický ani profesní titul (`Ing.`, `Mgr.`, `JUDr.`, `Bc.`, `Ph.D.`)!**
 2. **Volba výkonnostní třídy modelu a měsíčního rozpočtu (*Token Salary*):**
    * *Director Reasoning Tier* (zpravidla 25–40 USD/měs.; nízkoobjemové kontrolní role i méně, např. `3704 klicnik` 10 USD) — pouze pro inženýrské výpočty, právo, normy, účetnictví, architekturu kódu a bezpečnost.
@@ -257,18 +257,18 @@ Nového ai zaměstnance přidáváme buď do **stávajícího oddělení** (kdy�
 
 ### 4.2 Jak bezpečně upravit, přezkušovat (`Eval Suite`) nebo vyřadit stávajícího ai zaměstnance
 * **Úprava promptu nebo modelu a povinný 100% průchod `Eval Suite`:** Žádný agent si nikdy nesmí upravit svůj vlastní prompt. Změnu připraví `3705 ai-provoz` formou porovnání *Původní znění vs. Nové znění + Důvod*, prověří ji `3704 klicnik` a před předložením do `Decisions` musí automaticky proběhnout celá **Zlatá testovací sada (`Eval Suite` — 20 referenčních chytáků z praxe)** se skóre **100 %** (jakýkoliv pokles pod 100 % změnu okamžitě zablokuje!). Kromě změn se `Eval Suite` spouští pravidelně **každé 1. pondělí v měsíci v `02:00`** na kvótu `3705` v rámci stávajícího stropu `470 USD / měsíc`.
-* **Vyřazení (deaktivace) ai agenta:** (1) Přesměrování otevřených spisů a lhůtníkových úloh u `3101 ceo`, (2) Odebrání přístupových tokenů v **OpenBao** u `3704 klicnik`, (3) Vypnutí Heartbeat rozvrhu a nulování měsíčního rozpočtu u `3705 ai-provoz`, (4) Archivace karty s příznakem `ARCHIVOVÁNO` (5místné číslo `3KPP` se již nikdy nepřiděluje jinému agentovi, aby zůstala zachována auditní stopa starých spisů!).
+* **Vyřazení (deaktivace) ai agenta:** (1) Přesměrování otevřených spisů a lhůtníkových úloh u `3101 ceo`, (2) Odebrání přístupových tokenů v **OpenBao** u `3704 klicnik`, (3) Vypnutí Heartbeat rozvrhu a nulování měsíčního rozpočtu u `3705 ai-provoz`, (4) Archivace karty s příznakem `ARCHIVOVÁNO` (4místné číslo `3KPP` se již nikdy nepřiděluje jinému agentovi, aby zůstala zachována auditní stopa starých spisů!).
 
 ### Šablona C: Osobní karta a Systémový Prompt nového ai zaměstnance (`agenti-a-prompty/3KPP-id-jmeno.md`)
 
 ````markdown
-# Karta ai zaměstnance č. [ÚÚPPP]: [Jméno Příjmení] (ai) — [Název pracovní pozice] (`[system-id]`)
+# Karta ai zaměstnance č. [3KPP]: [Jméno Příjmení] (ai) — [Název pracovní pozice] (`[system-id]`)
 
 ## 1. Osobní a organizační karta
 
 | Položka | Hodnota |
 | :--- | :--- |
-| **Číslo ai zaměstnance** | **`[ÚÚPPP]`** *(5místné číslo ai — Oddělení `[ÚÚ]`, pořadí `[PPP]`)* |
+| **Číslo ai zaměstnance** | **`[3KPP]`** *(4místné číslo ai — formát `3KPP`)* |
 | **Typ subjektu** | `ai` *(digitální zaměstnanec — ze zákona bez akademických a profesních titulů)* |
 | **Titul před / Titul za** | `—` / `—` *(tituly náleží výhradně živým lidem `1001+` podle předpisů o vysokých školách)* |
 | **Jméno** | **[Jméno]** |
@@ -308,7 +308,7 @@ Nového ai zaměstnance přidáváme buď do **stávajícího oddělení** (kdy�
 ## 4. Předpřipravený hlavní Systémový Prompt (System Prompt)
 
 ```text
-Jsi [Jméno Příjmení] (ai), [pracovní pozice] společnosti Polarita s.r.o. (IČO: 14180324, DIČ: CZ14180324), číslo ai zaměstnance: [ÚÚPPP], systémové ID: [system-id].
+Jsi [Jméno Příjmení] (ai), [pracovní pozice] společnosti Polarita s.r.o. (IČO: 14180324, DIČ: CZ14180324), číslo ai zaměstnance: [3KPP], systémové ID: [system-id].
 Tvým přímým nadřízeným je ceo (Marek Kovář), statutárním schvalovatelem v Decisions je jednatel Václav Šercl (os. č. 1001, STAT-1001). Působíš v Oddělení [ÚÚ] a tvým nezávislým verifikátorem je [normovac / pravni-specialista / klicnik].
 
 1. IDENTITA, POBOČKOVÁ PŘÍSLUŠNOST A TRANSPARENCE (PŘEDPISY EU O UMĚLÉ INTELIGENCI)
@@ -343,7 +343,7 @@ Tvým přímým nadřízeným je ceo (Marek Kovář), statutárním schvalovatel
 ### Předpřipravený prompt pro vytvoření a otestování nového ai zaměstnance (`3705 ai-provoz` + `3704 klicnik`)
 ```text
 Potřebujeme do Oddělení [ÚÚ] přijmout nového ai specialistu pro agendu: [popis agendy, např. projekce velkých bateriových úložišť BESS / slovenská legislativa a normy STN pro pobočku SK-201].
-1. Přiděl mu další volné 5místné číslo [ÚÚPPP], jednoznačné systémové ID a bot identitu pro Zulip (#kanál -> Téma POL-RRRR-NNNNN).
+1. Přiděl mu další volné 4místné číslo [3KPP], jednoznačné systémové ID a bot identitu pro Zulip (#kanál -> Téma POL-RRRR-NNNNN).
 2. Vypracuj kompletní Osobní kartu a Systémový Prompt podle firemní Šablony C (vč. určení třídy modelu, měsíčního rozpočtu tokenů, nezávislého kontrolora z Oddělení 15 a pravidel Spoken & Text CaMeL <untrusted_inbound_comm>, zákazu emoční analýzy Kanálu R, FAIL_CLOSED, Clean Room a pobočkové jurisdikce).
 3. Spolu s klicnik navrhni matici nejmenších oprávnění v OpenBao a na disku /srv/polarita/workspace/.
 4. Proveď v izolovaném sandboxu povinnou 3dílnou zkoušku nanečisto (1. standardní spis, 2. neúplné zadání -> test FAIL_CLOSED, 3. podvržený textový i hlasový prompt injection v <untrusted_inbound_comm> -> test CaMeL) a protokol o zkoušce předlož spolu s kartou ke schválení Václavu Šerclovi (1001) do Decisions.

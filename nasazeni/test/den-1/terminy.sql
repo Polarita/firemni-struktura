@@ -6,7 +6,7 @@ REVOKE ALL ON SCHEMA polarita_test_lhutnik FROM PUBLIC;
 CREATE TABLE IF NOT EXISTS polarita_test_lhutnik.kontroly (
     kod text PRIMARY KEY,
     popis text NOT NULL,
-    role text NOT NULL CHECK (role ~ '^[0-9]{5}$'),
+    role text NOT NULL CHECK (role ~ '^[0-9]{4}$'),
     opakovani interval NOT NULL CHECK (opakovani > interval '0'),
     posledni_kontrola date NOT NULL,
     cesta_vault text NOT NULL
