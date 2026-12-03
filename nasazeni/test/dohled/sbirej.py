@@ -103,8 +103,11 @@ def zulip():
 
 
 def paperclip():
-    data = app_status(8445, "/api/health")
-    ok = data.get("status") == "ok" and data.get("deploymentMode") == "authenticated"
+    # Paperclip (:8445) je za Keycloak OIDC branou; zdravi overujeme primo na interni IP kontejneru.
+    req = Request("http://10.239.32.18:3100/api/health")
+    with build_opener(ProxyHandler({})).open(req, timeout=8) as resp:
+        data = json.load(resp)
+    ok = isinstance(data, dict) and data.get("status") == "ok" and data.get("deploymentMode") == "authenticated"
     return state(ok, "Orchestrátor přijímá přihlášené uživatele" if ok else "Orchestrátor nepotvrdil ověřovaný provoz")
 
 
