@@ -16,7 +16,7 @@ COMPANY = "13f88077-751a-43e1-9b84-3f49b02242a3"
 EXEC_PATH = "/usr/local/bin/polarita-brana-mcp"
 
 OFFICE_APPS: dict[str, set[str]] = {
-    "11": {"moodle", "zulip", "vikunja", "vault", "paperless", "traccar", "chatwoot", "medusa", "umami", "gitea"},
+    "11": {"moodle", "zulip", "vikunja", "vault", "paperless", "traccar", "chatwoot", "medusa", "umami", "gitea", "rutiny"},
     "12": {"zulip", "vikunja", "vault", "umami"},
     "13": {"zulip", "vikunja", "vault", "chatwoot", "medusa"},
     "14": {"zulip", "vikunja", "vault", "paperless", "traccar"},
@@ -25,6 +25,15 @@ OFFICE_APPS: dict[str, set[str]] = {
     "17": {"zulip", "vikunja", "vault", "gitea"},
     "18": {"zulip", "vikunja", "vault", "moodle", "traccar"},
 }
+
+AGENT_EXTRA_APPS: dict[str, set[str]] = {
+    "14004": {"moodle"},
+    "17005": {"rutiny"},
+}
+
+
+def allowed_apps_for(pid: str, office: str) -> set[str]:
+    return OFFICE_APPS.get(office, set()) | AGENT_EXTRA_APPS.get(pid, set())
 
 APP_SPECS: dict[str, dict[str, Any]] = {
     "moodle": {
@@ -126,7 +135,127 @@ APP_SPECS: dict[str, dict[str, Any]] = {
             "issue_number": {"type": "integer"},
         },
     },
+    "rutiny": {
+        "name": "Polarita Registr hlídek (Routines & FinOps)",
+        "description": "Centrální registr pravidelných hlídek (Paperclip Routines), kontrola slepých heartbeat timerů a tokenových rozpočtů všech 20 ai agentů (jen čtení, výhradně pro 17005 a 11001): list_routines, list_recent_runs(limit?), audit_overview.",
+        "actions": ["list_routines", "list_recent_runs", "audit_overview"],
+        "props": {
+            "limit": {"type": "integer"},
+        },
+    },
 }
+
+# 1. vlna ostrých plánovaných rutin (Paperclip Routines, pásmo Europe/Prague)
+# Jediný centrální správce evidence všech hlídek = 17005 Viktor Šimek (ai-provoz, Oddělení 17).
+WAVE1_ROUTINES: list[dict[str, Any]] = [
+    {
+        "title": "HLIDKA-18001-DENNI: Kontrola Akademie Polarita a vozidel",
+        "pid": "18001",
+        "priority": "medium",
+        "triggers": [
+            {"label": "Po-Pa 06:40 Europe/Prague", "cron": "40 6 * * 1-5"},
+        ],
+        "description": (
+            "Pravidelná ranní hlídka Oddělení 18 v režimu LIVE:\n"
+            "1. Zavolej MCP nástroj `moodle` (`action: list_courses`) a zkontroluj aktuální stav kurzů v Akademii Polarita.\n"
+            "2. Zavolej MCP nástroj `traccar` (`action: list_devices`) a ověř dostupnost GPS jednotek firemních vozidel.\n"
+            "3. Pošli stručné české provozní hlášení přes `zulip` (`stream: 18-hr-a-teren`, `topic: provoz`).\n"
+            "4. Výsledek zapiš do komentáře úkolu a úkol uzavři jako `done`."
+        ),
+    },
+    {
+        "title": "HLIDKA-17005-DENNI-REGISTR: Centrální evidence a audit všech hlídek a rozpočtů",
+        "pid": "17005",
+        "priority": "high",
+        "triggers": [
+            {"label": "Po-Pa 06:50 Europe/Prague", "cron": "50 6 * * 1-5"},
+        ],
+        "description": (
+            "Denní centrální kontrola registru všech pravidelných hlídek (Paperclip Routines) a tokenové ekonomiky všech 20 ai agentů:\n"
+            "1. Zavolej MCP nástroj `rutiny` (`action: audit_overview`).\n"
+            "2. Zkontroluj:\n"
+            "   - celkový počet aktivních rutin napříč odděleními 11–18 a výsledky posledních běhů,\n"
+            "   - pole `blind_heartbeats_enabled` (musí být 0 — žádné slepé heartbeat timery mimo registr),\n"
+            "   - pole `circuit_breaker_alerts` (při opakovaném selhání rutiny >= 2× označ alert a eskaluj na 11001),\n"
+            "   - čerpání měsíčních rozpočtů `agents_budget` (upozorni nad 75 % kvóty).\n"
+            "3. Kompletní denní záznam evidence odešli přes `zulip` do `17-it-secops` (`topic: provoz`).\n"
+            "4. Současně odešli 1řádkový souhrn pro ranní Denní přehled `16002` do `general` (`topic: provoz`, formát: `Registr hlídek (17005): X/X aktivních | selhání: Y | slepé heartbeat: Z | rozpočet OK`).\n"
+            "5. Uzavři úkol jako `done`."
+        ),
+    },
+    {
+        "title": "HLIDKA-16002-RANNI-PREHLED: Ranní Denní přehled pro jednatele (07:00)",
+        "pid": "16002",
+        "priority": "high",
+        "triggers": [
+            {"label": "Po-Pa 07:00 Europe/Prague", "cron": "0 7 * * 1-5"},
+        ],
+        "description": (
+            "Sestavení ranního Denního přehledu pro jednatele 1001 a ceo 11001:\n"
+            "1. Zavolej `zulip` (`action: get_messages`, `stream: general`, `limit: 5`) a převezmi dnešní 1řádkový stav registru hlídek od `17005`.\n"
+            "2. Zavolej `chatwoot` (`action: list_conversations`, `status: open`), `paperless` (`action: list_documents`, `limit: 10`) a `vikunja` (`action: list_tasks`).\n"
+            "3. Sestav stručný, přehledný ranní Denní přehled (otevřené požadavky zákazníků, nové dokumenty v archivu, klíčové úkoly a stav pravidelných hlídek od 17005) a pošli jej přes `zulip` do `16-finance-a-kancelar` (`topic: provoz`).\n"
+            "4. Uzavři úkol jako `done`."
+        ),
+    },
+    {
+        "title": "HLIDKA-14004-AKADEMIE: Kontrola ukončených kurzů a testů v Moodle",
+        "pid": "14004",
+        "priority": "medium",
+        "triggers": [
+            {"label": "Po-Pa 08:00 Europe/Prague", "cron": "0 8 * * 1-5"},
+        ],
+        "description": (
+            "Denní odborná kontrola Elektro Akademie Polarity (Oddělení 14 — školitel):\n"
+            "1. Zavolej MCP nástroj `moodle` (`action: list_courses` a `action: list_users`).\n"
+            "2. Zkontroluj přehled kurzů a aktivních účastníků a odešli stručné hlášení přes `zulip` do `14-elektro-a-zakazky` (`topic: provoz`).\n"
+            "3. Uzavři úkol jako `done`."
+        ),
+    },
+    {
+        "title": "HLIDKA-13001-ESHOP-PODPORA: Kontrola objednávek MedusaJS a dotazů Chatwoot",
+        "pid": "13001",
+        "priority": "medium",
+        "triggers": [
+            {"label": "Po-Pa 08:30 Europe/Prague", "cron": "30 8 * * 1-5"},
+            {"label": "Po-Pa 15:00 Europe/Prague", "cron": "0 15 * * 1-5"},
+        ],
+        "description": (
+            "Pravidelná provozní kontrola e-shopu a zákaznických dotazů (Oddělení 13):\n"
+            "1. Zavolej `medusa` (`action: list_orders`) a `chatwoot` (`action: list_conversations`, `status: open`).\n"
+            "2. Zkontroluj nové/otevřené objednávky a neodbavené konverzace (do Chatwootu zapisuj výhradně interní poznámky `add_private_note`, nikdy zprávy přímo zákazníkovi bez schválení v Decisions).\n"
+            "3. Odešli stručné provozní hlášení přes `zulip` do `13-eshop-a-nakup` (`topic: provoz`) a uzavři úkol jako `done`."
+        ),
+    },
+    {
+        "title": "HLIDKA-12001-TYDENNI-ANALYTIKA: Týdenní přehled návštěvnosti Umami",
+        "pid": "12001",
+        "priority": "low",
+        "triggers": [
+            {"label": "Pondeli 08:30 Europe/Prague", "cron": "30 8 * * 1"},
+        ],
+        "description": (
+            "Týdenní marketingový report návštěvnosti (Oddělení 12):\n"
+            "1. Zavolej `umami` (`action: list_websites`) a pro každý nalezený web zavolej `umami` (`action: get_stats`, `days: 7`).\n"
+            "2. Odešli stručný týdenní přehled přes `zulip` do `12-marketing` (`topic: provoz`) a uzavři úkol jako `done`."
+        ),
+    },
+    {
+        "title": "HLIDKA-17005-TYDENNI-AUDIT: Týdenní audit registru hlídek, FinOps a paměti Vault",
+        "pid": "17005",
+        "priority": "medium",
+        "triggers": [
+            {"label": "Patek 15:00 Europe/Prague", "cron": "0 15 * * 5"},
+        ],
+        "description": (
+            "Týdenní souhrnný audit AgentOps & FinOps (Oddělení 17 — jediný správce evidence hlídek):\n"
+            "1. Zavolej `rutiny` (`action: audit_overview`) a `rutiny` (`action: list_recent_runs`, `limit: 50`).\n"
+            "2. Zavolej `vault` (`action: list_files`, `folder: 00-Meta`) a ověř čistotu metadat ve Vaultu.\n"
+            "3. Sestav týdenní výkaz spolehlivosti všech pravidelných rutin, 0 slepých heartbeatů a týdenní čerpání rozpočtu tokenů (strop 470 USD/měsíc).\n"
+            "4. Výkaz pošli přes `zulip` do `17-it-secops` (`topic: provoz`) a krátký souhrn do `general` (`topic: provoz`). Uzavři úkol jako `done`."
+        ),
+    },
+]
 
 
 def pc_api(path: str, method: str = "GET", body: Any = None) -> Any:
@@ -177,7 +306,7 @@ def pc_api(path: str, method: str = "GET", body: Any = None) -> Any:
 
 
 def build_live_header(pid: str, name: str, office: str) -> str:
-    apps = sorted(OFFICE_APPS.get(office, set()))
+    apps = sorted(allowed_apps_for(pid, office))
     lines = [
         "<!-- POLARITA-LIVE-START -->",
         f"# PROVOZNÍ REŽIM: LIVE (aktivováno jednatelem 1001 · kancelář {office} · agent {pid})",
@@ -196,7 +325,7 @@ def build_live_header(pid: str, name: str, office: str) -> str:
     lines.extend([
         "",
         "## Hranice samostatnosti v režimu LIVE",
-        "- **Prováděj ihned samostatně:** veškeré čtení z připojených aplikací (`moodle`, `vault`, `traccar`, `medusa`, `umami`, `paperless`, `chatwoot`, `gitea`, `vikunja`, `zulip`), hlídky a kontroly, interní zprávy v týmovém chatu **Zulip** (pod vlastním botem), správu interních úkolů **Vikunja**, interní poznámky v **Paperless** a **Chatwootu** (`private=true`) a issues/komentáře v **Gitee**.",
+        "- **Prováděj ihned samostatně:** veškeré čtení z připojených aplikací (`moodle`, `vault`, `traccar`, `medusa`, `umami`, `paperless`, `chatwoot`, `gitea`, `vikunja`, `zulip`, `rutiny`), hlídky a kontroly, interní zprávy v týmovém chatu **Zulip** (pod vlastním botem), správu interních úkolů **Vikunja**, interní poznámky v **Paperless** a **Chatwootu** (`private=true`) a issues/komentáře v **Gitee**.",
         "- **Vždy předlož jednateli `1001` ve frontě `Decisions`:** závazné externí odeslání zákazníkovi/úřadu/ISDS, bankovní platby a zaúčtování, mazání dokumentů, vydání certifikátu a merge do produkčních větví.",
         "<!-- POLARITA-LIVE-END -->",
         "",
@@ -237,7 +366,7 @@ def apply_live_mode_to_agents(by_pid: dict[str, dict[str, Any]]) -> None:
         meta["mode"] = "LIVE"
         meta["liveActivatedBy"] = "1001"
         meta["liveActivatedAt"] = "2026-12-02"
-        meta["connectedApps"] = sorted(OFFICE_APPS.get(office, set()))
+        meta["connectedApps"] = sorted(allowed_apps_for(pid, office))
 
         acfg = dict(a.get("adapterConfig") or {})
         env = dict(acfg.get("env") or {})
@@ -280,10 +409,73 @@ def apply_live_mode_to_agents(by_pid: dict[str, dict[str, Any]]) -> None:
         print(f"  [LIVE] {pid} {name:30s} | apps={len(meta['connectedApps'])} | cwd=OK")
 
 
+def setup_wave1_routines(by_pid: dict[str, dict[str, Any]]) -> None:
+    print("\n=== REGISTRACE 1. VLNY PLÁNOVANÝCH RUTIN (Paperclip Routines · Europe/Prague) ===")
+    existing = pc_api(f"/companies/{COMPANY}/routines")
+    rlist = existing if isinstance(existing, list) else existing.get("routines", [])
+    by_title = {r.get("title"): r for r in rlist}
+
+    for spec in WAVE1_ROUTINES:
+        title = spec["title"]
+        pid = spec["pid"]
+        aid = by_pid[pid]["id"]
+        routine = by_title.get(title)
+        if not routine:
+            routine = pc_api(
+                f"/companies/{COMPANY}/routines",
+                "POST",
+                {
+                    "title": title,
+                    "description": spec["description"],
+                    "assigneeAgentId": aid,
+                    "priority": spec["priority"],
+                    "status": "active",
+                    "concurrencyPolicy": "coalesce_if_active",
+                    "catchUpPolicy": "skip_missed",
+                },
+            )
+            print(f"  + routine {title} (agent {pid})")
+        else:
+            pc_api(
+                f"/routines/{routine['id']}",
+                "PATCH",
+                {
+                    "description": spec["description"],
+                    "assigneeAgentId": aid,
+                    "priority": spec["priority"],
+                    "status": "active",
+                    "concurrencyPolicy": "coalesce_if_active",
+                    "catchUpPolicy": "skip_missed",
+                },
+            )
+            print(f"  = routine {title} (agent {pid}, aktualizováno)")
+
+        rid = routine["id"]
+        detail = pc_api(f"/routines/{rid}")
+        existing_triggers = {t.get("label") for t in (detail.get("triggers") or []) if not t.get("archived")}
+        for trig in spec["triggers"]:
+            if trig["label"] not in existing_triggers:
+                pc_api(
+                    f"/routines/{rid}/triggers",
+                    "POST",
+                    {
+                        "kind": "schedule",
+                        "label": trig["label"],
+                        "cronExpression": trig["cron"],
+                        "timezone": "Europe/Prague",
+                        "enabled": True,
+                    },
+                )
+                print(f"      + trigger [{trig['cron']} Europe/Prague] ({trig['label']})")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-resume", action="store_true", help="Pouze napojí nástroje bez probuzení agentů")
-    parser.add_argument("--skip-tools", action="store_true", help="Přeskočí registraci MCP nástrojů a jen aplikuje LIVE režim / probuzení")
+    parser.add_argument("--skip-tools", action="store_true", help="Přeskočí registraci MCP nástrojů")
+    parser.add_argument("--only-apps", nargs="*", help="Registruje jen vybrané aplikace do Tool Gateway (např. moodle rutiny)")
+    parser.add_argument("--routines", action="store_true", help="Registruje 1. vlnu plánovaných rutin v Paperclipu")
+    parser.add_argument("--skip-live-patch", action="store_true", help="Přeskočí aktualizaci AGENTS.md všech 20 agentů")
     args = parser.parse_args()
 
     agents = pc_api(f"/companies/{COMPANY}/agents")
@@ -304,7 +496,9 @@ def main() -> None:
         clist = conns if isinstance(conns, list) else conns.get("connections", [])
         conn_by_name = {c.get("name"): c for c in clist}
 
-        for app, spec in APP_SPECS.items():
+        apps_to_wire = [a for a in APP_SPECS if not args.only_apps or a in args.only_apps]
+        for app in apps_to_wire:
+            spec = APP_SPECS[app]
             tpl_id = f"polarita.brana.{app}.v1"
             tool_def = {
                 "name": "call",
@@ -360,7 +554,7 @@ def main() -> None:
                 raise RuntimeError(f"Prázdný katalog pro {app}")
             eid = entries[0]["id"]
 
-            target_pids = sorted(pid for pid in by_pid if app in OFFICE_APPS.get(pid[:2], set()))
+            target_pids = sorted(pid for pid in by_pid if app in allowed_apps_for(pid, pid[:2]))
             target_ids = [by_pid[pid]["id"] for pid in target_pids]
 
             opts: dict[str, Any] = {
@@ -375,7 +569,11 @@ def main() -> None:
                 f"| agenti ({len(target_pids)}): {', '.join(target_pids)}"
             )
 
-    apply_live_mode_to_agents(by_pid)
+    if not args.skip_live_patch:
+        apply_live_mode_to_agents(by_pid)
+
+    if args.routines or (not args.skip_tools and not args.only_apps):
+        setup_wave1_routines(by_pid)
 
     if not args.no_resume:
         print("\n=== KONTROLA A AKTIVACE VŠECH 20 ai AGENTŮ ===")

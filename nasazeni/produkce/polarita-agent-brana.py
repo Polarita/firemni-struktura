@@ -41,7 +41,7 @@ VAULT_ROOT = Path(os.environ.get("POLARITA_VAULT_ROOT", "/srv/polarita/vault")).
 
 # Matice oprávnění: kancelář -> povolené aplikace
 OFFICE_APPS: dict[str, set[str]] = {
-    "11": {"moodle", "zulip", "vikunja", "vault", "paperless", "traccar", "chatwoot", "medusa", "umami", "gitea"},
+    "11": {"moodle", "zulip", "vikunja", "vault", "paperless", "traccar", "chatwoot", "medusa", "umami", "gitea", "rutiny"},
     "12": {"zulip", "vikunja", "vault", "umami"},
     "13": {"zulip", "vikunja", "vault", "chatwoot", "medusa"},
     "14": {"zulip", "vikunja", "vault", "paperless", "traccar"},
@@ -50,6 +50,18 @@ OFFICE_APPS: dict[str, set[str]] = {
     "17": {"zulip", "vikunja", "vault", "gitea"},
     "18": {"zulip", "vikunja", "vault", "moodle", "traccar"},
 }
+
+# Jmenovitá rozšíření nad rámec kanceláře (princip nejmenších oprávnění):
+# - 14004 (skolitel Martin Pokorný): read-only Moodle Akademie
+# - 17005 (ai-provoz Viktor Šimek): jediný centrální správce evidence všech rutin a FinOps
+AGENT_EXTRA_APPS: dict[str, set[str]] = {
+    "14004": {"moodle"},
+    "17005": {"rutiny"},
+}
+
+
+def allowed_apps_for(pid: str, office: str) -> set[str]:
+    return OFFICE_APPS.get(office, set()) | AGENT_EXTRA_APPS.get(pid, set())
 
 # Mapování kanceláře -> hlavní kanál v Zulipu
 OFFICE_STREAM: dict[str, str] = {
@@ -288,7 +300,7 @@ class BranaEngine:
 
         try:
             pid, office = self.resolve_agent(raw_agent, app)
-            allowed = OFFICE_APPS.get(office, set())
+            allowed = allowed_apps_for(pid, office)
             if app == "_meta" and action == "allowed_apps":
                 return {"ok": True, "agent": pid, "office": office, "apps": sorted(allowed)}
             if app not in allowed:
@@ -757,6 +769,96 @@ class BranaEngine:
             body = str(args["body"]).strip()
             return http_json(f"{base}/repos/{repo}/issues/{num}/comments", method="POST", headers=hdrs, body={"body": f"[ai {pid}] {body[:4000]}"})
         raise ValueError(f"Gitea nepodporuje akci '{action}'.")
+
+    # --- 11. RUTINY (Centrální registr pravidelných hlídek a FinOps v db_paperclip) — jen čtení ---
+    def handle_rutiny(self, action: str, args: dict, pid: str, office: str):
+        host = self.creds.get("pg_ro_host")
+        pw = self.creds.get("pg_ro_password")
+        if not host or not pw:
+            raise RuntimeError("Chybí konfigurace read-only PG připojení brana_ro.")
+
+        def pg_json(sql: str):
+            raw = pg_query_scalar(
+                host=host,
+                port=int(self.creds.get("pg_ro_port", 5432)),
+                db=str(self.creds.get("pg_ro_db", "db_paperclip")),
+                user=str(self.creds.get("pg_ro_user", "brana_ro")),
+                password=str(pw),
+                sql=sql,
+                timeout=10.0,
+            )
+            return json.loads(raw) if raw else []
+
+        if action == "list_routines":
+            return pg_json(
+                "SELECT coalesce(json_agg(row_to_json(t)), '[]'::json)::text FROM ("
+                "  SELECT r.id, r.title, r.status, r.priority, r.concurrency_policy, r.catch_up_policy, "
+                "         a.metadata->>'polaritaId' AS agent_pid, a.name AS agent_name, "
+                "         rt.kind AS trigger_kind, rt.label AS trigger_label, rt.enabled AS trigger_enabled, "
+                "         rt.cron_expression, rt.timezone, rt.next_run_at, rt.last_fired_at, rt.last_result "
+                "  FROM routines r "
+                "  LEFT JOIN agents a ON a.id = r.assignee_agent_id "
+                "  LEFT JOIN routine_triggers rt ON rt.routine_id = r.id AND coalesce(rt.archived, false) = false "
+                "  ORDER BY a.metadata->>'polaritaId', r.title"
+                ") t;"
+            )
+
+        if action == "list_recent_runs":
+            limit = min(max(int(args.get("limit", 20)), 1), 50)
+            return pg_json(
+                "SELECT coalesce(json_agg(row_to_json(t)), '[]'::json)::text FROM ("
+                "  SELECT rr.id, r.title AS routine_title, a.metadata->>'polaritaId' AS agent_pid, "
+                "         rr.source, rr.status, rr.triggered_at, rr.completed_at, rr.failure_reason "
+                "  FROM routine_runs rr "
+                "  JOIN routines r ON r.id = rr.routine_id "
+                "  LEFT JOIN agents a ON a.id = r.assignee_agent_id "
+                f"  ORDER BY rr.triggered_at DESC LIMIT {limit}"
+                ") t;"
+            )
+
+        if action == "audit_overview":
+            routines = self.handle_rutiny("list_routines", {}, pid, office)
+            recent_runs = self.handle_rutiny("list_recent_runs", {"limit": 15}, pid, office)
+            blind_heartbeats = pg_json(
+                "SELECT coalesce(json_agg(row_to_json(t)), '[]'::json)::text FROM ("
+                "  SELECT metadata->>'polaritaId' AS pid, name, status, "
+                "         runtime_config->'heartbeat'->>'intervalSec' AS interval_sec "
+                "  FROM agents "
+                "  WHERE coalesce((runtime_config->'heartbeat'->>'enabled')::boolean, false) = true "
+                "  ORDER BY metadata->>'polaritaId'"
+                ") t;"
+            )
+            agents_budget = pg_json(
+                "SELECT coalesce(json_agg(row_to_json(t)), '[]'::json)::text FROM ("
+                "  SELECT metadata->>'polaritaId' AS pid, name, status, metadata->>'mode' AS mode, "
+                "         budget_monthly_cents, round(spent_monthly_cents::numeric, 2) AS spent_monthly_cents, "
+                "         CASE WHEN budget_monthly_cents > 0 THEN round((spent_monthly_cents / budget_monthly_cents * 100)::numeric, 1) ELSE 0 END AS pct_used "
+                "  FROM agents "
+                "  ORDER BY metadata->>'polaritaId'"
+                ") t;"
+            )
+            failing_routines = pg_json(
+                "SELECT coalesce(json_agg(row_to_json(t)), '[]'::json)::text FROM ("
+                "  SELECT r.title, a.metadata->>'polaritaId' AS agent_pid, count(*) AS recent_failures "
+                "  FROM routine_runs rr "
+                "  JOIN routines r ON r.id = rr.routine_id "
+                "  LEFT JOIN agents a ON a.id = r.assignee_agent_id "
+                "  WHERE rr.status IN ('failed', 'error') AND rr.triggered_at > now() - interval '7 days' "
+                "  GROUP BY r.id, r.title, a.metadata->>'polaritaId' "
+                "  HAVING count(*) >= 2"
+                ") t;"
+            )
+            return {
+                "routines_count": len(routines),
+                "active_routines_count": sum(1 for r in routines if r.get("status") == "active"),
+                "blind_heartbeats_enabled": blind_heartbeats,
+                "circuit_breaker_alerts": failing_routines,
+                "routines": routines,
+                "recent_runs": recent_runs,
+                "agents_budget": agents_budget,
+            }
+
+        raise ValueError(f"Rutiny nepodporují akci '{action}' (jen čtení).")
 
 
 class BranaRequestHandler(socketserver.StreamRequestHandler):

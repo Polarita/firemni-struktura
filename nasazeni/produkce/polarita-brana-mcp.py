@@ -182,6 +182,20 @@ APP_TOOLS: dict[str, list[dict]] = {
             },
         }
     ],
+    "rutiny": [
+        {
+            "name": "call",
+            "description": "Centrální registr pravidelných hlídek (Paperclip Routines) a FinOps všech 20 ai agentů (jen čtení, výhradně pro 17005 a 11001): list_routines, list_recent_runs(limit?), audit_overview.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {"type": "string", "enum": ["list_routines", "list_recent_runs", "audit_overview"]},
+                    "limit": {"type": "integer"},
+                },
+            },
+        }
+    ],
 }
 
 
