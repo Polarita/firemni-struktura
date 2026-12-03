@@ -29,9 +29,9 @@ def main(source):
         if account.pw_gid!=grp.getgrnam("pol-vault-cteni").gr_gid or account.pw_shell!="/usr/sbin/nologin":
             raise RuntimeError("Existující identita neodpovídá znalostní roli")
         writes = grp.getgrnam("pol-vault-zapis").gr_gid in os.getgrouplist(user,account.pw_gid)
-        if agent["id"] == "11001" and writes:
+        if agent["id"] == "3101" and writes:
             subprocess.run(["gpasswd","-d",user,"pol-vault-zapis"],check=True)
-        elif agent["id"]!="11001" and not writes:
+        elif agent["id"]!="3101" and not writes:
             subprocess.run(["usermod","-aG","pol-vault-zapis",user],check=True)
     cmd = "/usr/local/sbin/agent_vault"
     policy = ("%pol-vault-cteni ALL=(root) NOPASSWD: "+", ".join(cmd+" "+op for op in ("get-context","get-context *","search *"))

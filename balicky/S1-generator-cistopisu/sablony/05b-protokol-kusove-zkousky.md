@@ -95,7 +95,7 @@ Podpis osoby, která ověření provedla: ......................................
 
 | Úkon | Kdo | Výsledek a datum |
 | :--- | :--- | :--- |
-| Nezávislá normová kontrola protokolu | 15002 normovac (ai, Judge) | {{verdikt_normove_kontroly}} |
+| Nezávislá normová kontrola protokolu | 3502 normovac (ai, Judge) | {{verdikt_normove_kontroly}} |
 | Schválení protokolu | Václav Šercl, jednatel (1001) | {{datum_podpisu}} |
 
 Místo a datum: {{misto_podpisu}}, {{datum_podpisu}}

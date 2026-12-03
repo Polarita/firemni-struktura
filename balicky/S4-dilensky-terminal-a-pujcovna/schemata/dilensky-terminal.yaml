@@ -7,9 +7,9 @@
 # CZ: Dotykový dílenský kiosk pro kompletaci rozváděčů, kusové ověření a tisk
 #     štítku CE / podkladu PHE. Dílenský modul se nasazuje v bloku 16 uvnitř
 #     stávající VM polarita-hq na Ejpovicích.
-# EN: The exact DSL of metadata-schema-kernel is fixed by 17001 during
+# EN: The exact DSL of metadata-schema-kernel is fixed by 3701 during
 #     implementation; this file is a design input, not a tested migration.
-# CZ: Přesný formát (DSL) metadata-schema-kernel určí 17001 při implementaci;
+# CZ: Přesný formát (DSL) metadata-schema-kernel určí 3701 při implementaci;
 #     tento soubor je návrhový podklad, ne otestovaná migrace.
 # =============================================================================
 
@@ -21,9 +21,9 @@ schema:
   release: Polarita-3.31
   schema_version: 0.1.0-draft
   status: DRAFT                 # EN: proposal only / CZ: pouze návrh
-  owner_ai: 17001               # EN: 17001 programator / CZ: 17001 programator
-  operator_ai: 13001            # EN: warehouse MAIN-101 operations / CZ: provoz skladu MAIN-101
-  judges: [15002, 17004]        # EN: independent review / CZ: nezávislá kontrola
+  owner_ai: 3701               # EN: 3701 programator / CZ: 3701 programator
+  operator_ai: 3301            # EN: warehouse MAIN-101 operations / CZ: provoz skladu MAIN-101
+  judges: [3502, 3704]        # EN: independent review / CZ: nezávislá kontrola
   approver_person_no: 1001      # EN: human approval in Decisions / CZ: lidské schválení v Decisions
 
 # EN: Where the data lives. No new database engine, no new database.
@@ -90,9 +90,9 @@ enums:
   verdict: [VYHOVUJE, NEVYHOVUJE, NEPOUZIJE_SE]
   overall_verdict: [VYHOVUJE, NEVYHOVUJE]
   # EN: Routine verification points; scope and limits come from the standards
-  #     register kept by 15002 (current LV switchgear standard). Temperature rise is
+  #     register kept by 3502 (current LV switchgear standard). Temperature rise is
   #     NOT here: it is design verification by calculation (current method).
-  # CZ: Body kusového ověření; rozsah a meze dává registr norem vedený 15002
+  # CZ: Body kusového ověření; rozsah a meze dává registr norem vedený 3502
   #     (platná norma pro rozváděče nízkého napětí). Oteplení zde NENÍ: jde o ověření návrhu
   #     výpočtem (podle platné metodiky).
   verification_point:
@@ -121,11 +121,11 @@ enums:
 verification_point_rules:
   instrument_required_points: [SHOCK_PROTECTION_PE, DIELECTRIC_PROPERTIES]
   instrument_methods: [MEASUREMENT, ELECTRICAL_TEST]
-  # EN: NEPOUZIJE_SE is offered only where the standards register (15002) marks
+  # EN: NEPOUZIJE_SE is offered only where the standards register (3502) marks
   #     the point as not applicable for the product type.
-  # CZ: NEPOUZIJE_SE se nabízí jen tam, kde registr norem (15002) označí bod
+  # CZ: NEPOUZIJE_SE se nabízí jen tam, kde registr norem (3502) označí bod
   #     pro daný typ výrobku jako nepoužitelný.
-  not_applicable_source: registr-csn-15002
+  not_applicable_source: registr-csn-3502
 
 # EN: Every state machine lists its terminal states (no outgoing transition);
 #     every other state must have at least one way out.
@@ -311,13 +311,13 @@ entities:
       id: {type: uuid, primary_key: true}
       unit_id: {type: ref, ref: switchboard_unit.id, required: true}
       case_id: {type: case_id, required: true, indexed: true}
-      # EN: Version of the standards register (15002) used for criteria.
-      # CZ: Verze registru norem (15002), ze které se berou kritéria.
-      standards_register_ref: {type: external_ref, target: 'registr-csn-15002:version', required: true, required_to_close: true}
+      # EN: Version of the standards register (3502) used for criteria.
+      # CZ: Verze registru norem (3502), ze které se berou kritéria.
+      standards_register_ref: {type: external_ref, target: 'registr-csn-3502:version', required: true, required_to_close: true}
       design_verification_ref: {type: external_ref, target: 'cad-urs-engine:design_verification', required: true, required_to_close: true}
       # EN: Product part of the standard, taken from the register, never typed by hand.
       # CZ: Výrobková část normy, bere se z registru, nikdy se nepíše ručně.
-      product_standard_ref: {type: external_ref, target: 'registr-csn-15002:product_standard', required: false, required_to_close: true}
+      product_standard_ref: {type: external_ref, target: 'registr-csn-3502:product_standard', required: false, required_to_close: true}
       opened_at: {type: timestamptz, required: true}
       station_code: {type: station_code, required: false, required_to_close: true}
       verifier_person_no: {type: person_no, required: true, required_to_close: true}
@@ -379,7 +379,7 @@ entities:
       # CZ: Naměřená hodnota jako přesné desetinné číslo; mez dává registr.
       measured_value: {type: decimal, required: false, required_when: "method IN ('MEASUREMENT', 'ELECTRICAL_TEST') AND verdict IN ('VYHOVUJE', 'NEVYHOVUJE')"}
       measured_unit: {type: string, required: false, required_when: "method IN ('MEASUREMENT', 'ELECTRICAL_TEST') AND verdict IN ('VYHOVUJE', 'NEVYHOVUJE')"}
-      criterion_ref: {type: external_ref, target: 'registr-csn-15002:criterion', required: false, required_to_close: true}
+      criterion_ref: {type: external_ref, target: 'registr-csn-3502:criterion', required: false, required_to_close: true}
       # EN: Instrument from the Lhutnik calendar; mandatory for measurements.
       # CZ: Měřidlo z Lhůtníku; povinné u měření a elektrických zkoušek.
       instrument_ref: {type: external_ref, target: 'centralni-lhutnik-a-objekty:asset', required: false, required_when: "method IN ('MEASUREMENT', 'ELECTRICAL_TEST') AND verdict IN ('VYHOVUJE', 'NEVYHOVUJE')"}
@@ -441,7 +441,7 @@ entities:
       initial: DRAFT
       terminal: [REVOKED]
       transitions:
-        - {from: DRAFT, to: IN_DECISIONS, action: submit, guards: [verification_closed_pass, judge_15002_pass]}
+        - {from: DRAFT, to: IN_DECISIONS, action: submit, guards: [verification_closed_pass, judge_3502_pass]}
         - {from: IN_DECISIONS, to: SIGNED, action: sign, guards: [verification_closed_pass, mutation_confirm_1001, qes_signature_present]}
         - {from: IN_DECISIONS, to: REJECTED, action: reject, guards: [reason_recorded]}
         - {from: REJECTED, to: DRAFT, action: redraft, guards: []}
@@ -580,7 +580,7 @@ guards:
   unit_in_assembly: "EN: unit status is IN_ASSEMBLY / CZ: rozváděč je ve stavu IN_ASSEMBLY"
   all_points_have_verdict: "EN: all nine points have a verdict / CZ: všech devět bodů má výrok"
   instrument_points_measured: "EN: every point listed in verification_point_rules with a verdict other than NEPOUZIJE_SE uses MEASUREMENT or ELECTRICAL_TEST with a scanned instrument and a stored value / CZ: každý bod z verification_point_rules s jiným výrokem než NEPOUZIJE_SE používá MEASUREMENT nebo ELECTRICAL_TEST s naskenovaným měřidlem a zapsanou hodnotou"
-  not_applicable_allowed_by_register: "EN: every NEPOUZIJE_SE verdict is permitted for the product type by the standards register (15002) and has a written reason; all nine points can never be NEPOUZIJE_SE / CZ: každý výrok NEPOUZIJE_SE připouští pro daný typ výrobku registr norem (15002) a má písemné zdůvodnění; všech devět bodů nikdy nemůže být NEPOUZIJE_SE"
+  not_applicable_allowed_by_register: "EN: every NEPOUZIJE_SE verdict is permitted for the product type by the standards register (3502) and has a written reason; all nine points can never be NEPOUZIJE_SE / CZ: každý výrok NEPOUZIJE_SE připouští pro daný typ výrobku registr norem (3502) a má písemné zdůvodnění; všech devět bodů nikdy nemůže být NEPOUZIJE_SE"
   no_point_nevyhovuje: "EN: no point has NEVYHOVUJE / CZ: žádný bod nemá NEVYHOVUJE"
   some_point_nevyhovuje: "EN: at least one point has NEVYHOVUJE / CZ: aspoň jeden bod má NEVYHOVUJE"
   defects_recorded: "EN: every failed point has a defect note / CZ: každý nevyhovující bod má popis závady"
@@ -601,7 +601,7 @@ guards:
   wms_dispatch_block_restored: "EN: dispatch block in elektro-wms is active again / CZ: blokace expedice v elektro-wms je znovu aktivní"
   serial_number_assigned: "EN: serial number assigned by cz-sk-registry-kernel / CZ: výrobní číslo přiděleno modulem cz-sk-registry-kernel"
   passport_present: "EN: passport generated by cad-urs-engine and sealed, and it is not the revoked one (passport_ref differs from revoked_passport_ref) / CZ: pas vygenerován v cad-urs-engine a opatřen pečetí a není to pas odvolaný (passport_ref se liší od revoked_passport_ref)"
-  judge_15002_pass: "EN: independent review by 15002 passed / CZ: nezávislá kontrola 15002 prošla"
+  judge_3502_pass: "EN: independent review by 3502 passed / CZ: nezávislá kontrola 3502 prošla"
   declaration_signed_by_1001: "EN: the live (not REVOKED) declaration_of_conformity relies on the latest CLOSED_PASS verification and is SIGNED by person 1001 / CZ: živé (ne REVOKED) prohlášení o shodě se opírá o poslední ověření CLOSED_PASS a je SIGNED osobou 1001"
   qes_signature_present: "EN: personal qualified signature is in the PDF / CZ: v PDF je osobní kvalifikovaný podpis"
   ce_label_printed: "EN: the live (not VOIDED) label_print_job CE_NAMEPLATE is PRINTED / CZ: živá (ne VOIDED) tisková úloha CE_NAMEPLATE je PRINTED"

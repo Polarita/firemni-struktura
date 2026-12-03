@@ -46,7 +46,7 @@ def zaznam(blok, nazev, revize):
     stranka = ulozeno["cesta"]
     if stranka != f"08-Deniky-a-Predavky/log-instalace-{klic}.md":
         raise RuntimeError("Znalostní paměť vrátila neočekávanou cestu.")
-    cteni = json.loads(subprocess.check_output(["runuser", "-u", "pol-vault-11001", "--",
+    cteni = json.loads(subprocess.check_output(["runuser", "-u", "pol-vault-3101", "--",
                                                 CLI, "get-context", stranka], stdin=subprocess.DEVNULL))
     hlavicka = f"# Předávka {klic}\n\nRole instalace\n\n".encode()
     if cteni["cesta"] != stranka or cteni["text"].encode() != hlavicka + telo + b"\n":

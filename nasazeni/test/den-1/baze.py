@@ -5,9 +5,9 @@ import sys
 SOURCE = "https://eur-lex.europa.eu/legal-content/CS/ALL/?uri=CELEX%3A32016R0679"
 DAY = date(2026, 11, 24)
 FIELDS = {
-    "predpis": ("04-Pravo-a-Smlouvy/den-1-registr-zdroje.md", "15001"),
-    "metodika": ("03-Normy-a-Metodiky/den-1-metodika.md", "15002"),
-    "minimum": ("04-Pravo-a-Smlouvy/den-1-pravni-minimum.md", "15001"),
+    "predpis": ("04-Pravo-a-Smlouvy/den-1-registr-zdroje.md", "3501"),
+    "metodika": ("03-Normy-a-Metodiky/den-1-metodika.md", "3502"),
+    "minimum": ("04-Pravo-a-Smlouvy/den-1-pravni-minimum.md", "3501"),
 }
 
 

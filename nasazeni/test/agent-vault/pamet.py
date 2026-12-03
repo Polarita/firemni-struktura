@@ -79,7 +79,7 @@ def record(kind, key, body):
         raise ValueError("Zadej neprázdný záznam do 32 KiB a identifikátor z malých písmen, číslic a pomlček.")
     section, title = {"log":("08-Deniky-a-Predavky","Předávka"),"adr":("07-IT-a-Architektura","Rozhodnutí ADR")}[kind]
     role = os.environ["POLARITA_VAULT_ACTOR"]
-    if not re.fullmatch(r"instalace|1[1-8]\d{3}",role) or role == "11001":
+    if not re.fullmatch(r"instalace|1[1-8]\d{3}",role) or role == "3101":
         raise ValueError("Role nemá oprávnění pro zápis do Vaultu.")
     name = f"{section}/{kind}-{role}-{key}.md"
     content = f"# {title} {key}\n\nRole {role}\n\n{body.strip()}\n"

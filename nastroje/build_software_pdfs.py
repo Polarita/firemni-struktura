@@ -541,7 +541,7 @@ def build_poster_html() -> str:
           <div class="mcard-desc">Striktní pravidla mezi zónami v <code>nftables</code>, detekce útoků <code>CrowdSec</code> (+ bouncer) a správa přes <code>OpenSSH</code> klíče.</div>
         </div>
       </div>
-      <div class="col-foot">Garanti: 17003 &amp; 17004 · 0 veř. SIP portů</div>
+      <div class="col-foot">Garanti: 3703 &amp; 3704 · 0 veř. SIP portů</div>
     </section>
 
     <!-- COL 2: 04 -->
@@ -585,7 +585,7 @@ def build_poster_html() -> str:
           <div class="mcard-desc">Osobní <code>QES</code> (<code>1001</code> / <code>SUB-1007</code> v <code>JSignPdf</code> na stanici a čipu <code>QSCD</code> — klíč nikdy v OpenBao!) vs. serverová pečeť <code>pyHanko</code> pro Stavební deník.</div>
         </div>
       </div>
-      <div class="col-foot">Garanti: 17004, 15001 &amp; 1001 · Acyklický Blok 4</div>
+      <div class="col-foot">Garanti: 3704, 3501 &amp; 1001 · Acyklický Blok 4</div>
     </section>
 
     <!-- COL 3: 05-06 -->
@@ -629,7 +629,7 @@ def build_poster_html() -> str:
           <div class="mcard-desc">V <code>Bloku 6</code> out-of-band <code>Telegram</code> + ext. SMTP relay + watchdog; v <code>Bloku 7</code> webhook <code>Zulip #17-it-secops</code> a v <code>Bloku 11</code> <code>airgap-spool</code> / SIP / pošta.</div>
         </div>
       </div>
-      <div class="col-foot">Garanti: 17003 &amp; 17004 · 6+9 DB · Týdenní + Full DR</div>
+      <div class="col-foot">Garanti: 3703 &amp; 3704 · 6+9 DB · Týdenní + Full DR</div>
     </section>
 
     <!-- COL 4: 07-08 -->
@@ -673,7 +673,7 @@ def build_poster_html() -> str:
           <div class="mcard-desc"><strong>360° Karta + WebRTC + #t=MM:SS</strong>, matice zdrojů + <code>Mapy.cz</code>, <code>DTM ČR</code>, Deník a <code>wss://ocpp.polarita.cz</code> (<code>RO</code> / <code>Reset</code> / <code>Firmware</code> s <code>mutation_confirm</code>).</div>
         </div>
       </div>
-      <div class="col-foot">Garanti: 11001, 17001 &amp; 14005 · ISDS PAUSED · 3× OCPP</div>
+      <div class="col-foot">Garanti: 3101, 3701 &amp; 3405 · ISDS PAUSED · 3× OCPP</div>
     </section>
 
     <!-- COL 5: 09 -->
@@ -717,7 +717,7 @@ def build_poster_html() -> str:
           <div class="mcard-desc"><code>Moodle LTS</code> nad ověřenou větví <code>PHP-FPM</code>; živé <code>Clean Room</code> pohledy nad <code>db_gdpr_zkousky</code> v B9 (bez <code>bytea</code>); zkoušky před 3čl. komisí s <code>QES 1001</code>.</div>
         </div>
       </div>
-      <div class="col-foot">Garanti: 17002, 13001 &amp; 14004 · Matice Moodle/PHP</div>
+      <div class="col-foot">Garanti: 3702, 3301 &amp; 3404 · Matice Moodle/PHP</div>
     </section>
 
     <!-- COL 6: 10 -->
@@ -750,7 +750,7 @@ def build_poster_html() -> str:
             <span class="mtag odd17">Odd. 17</span>
           </div>
           <div class="mcard-role">Normová báze (Vault) + platná norma rozváděčů NN</div>
-          <div class="mcard-desc">Zámek výkopů <code>DTM ČR</code> (uspořádání sítí), normové výpočty nad normovou bází <code>03-Normy-a-Metodiky/</code> (<code>15002</code>) a Výrobní pasy dle <strong>platné normy rozváděčů NN + výpočet oteplení</strong>.</div>
+          <div class="mcard-desc">Zámek výkopů <code>DTM ČR</code> (uspořádání sítí), normové výpočty nad normovou bází <code>03-Normy-a-Metodiky/</code> (<code>3502</code>) a Výrobní pasy dle <strong>platné normy rozváděčů NN + výpočet oteplení</strong>.</div>
         </div>
         <div class="mcard custom">
           <div class="mcard-top">
@@ -761,7 +761,7 @@ def build_poster_html() -> str:
           <div class="mcard-desc">9 vrstev přípomocí <code>.xc4</code>, vícepráce <code>#t=MM:SS</code>; <code>FAIL_CLOSED</code> na neúplné vstupy, ale při překročení limitů norem generuje <strong>negativní revizi <code>NESCHOPNO</code></strong> (RT pod vl. TIČR)!</div>
         </div>
       </div>
-      <div class="col-foot">Garanti: 14001–14003 &amp; 15002 · Pasy NN · Neg. revize</div>
+      <div class="col-foot">Garanti: 3401–3403 &amp; 3502 · Pasy NN · Neg. revize</div>
     </section>
 
     <!-- COL 7: 11 -->
@@ -805,7 +805,7 @@ def build_poster_html() -> str:
           <div class="mcard-desc"><code>Asterisk</code> (stereo), <code>WhisperX</code> (<code>airgap-spool</code>), <code>Silero VAD + librosa</code> (jen <code>Kanál L</code>!), <code>Stalwart</code> (<code>Garage</code> bloby + <code>PTR/rDNS</code>), <code>Chatwoot</code> (veřejně jen widget a webhooky kanálů, vše ostatní za VPN + <code>oauth2-proxy</code>) a router.</div>
         </div>
       </div>
-      <div class="col-foot">Garanti: 16001, 18001, 16002 &amp; 17001 · Silero + librosa</div>
+      <div class="col-foot">Garanti: 3601, 3801, 3602 &amp; 3701 · Silero + librosa</div>
     </section>
 
   </main>
@@ -1310,9 +1310,9 @@ def build_book_html() -> str:
     </div>
 
     <div class="cov-meta">
-      <div><strong>Subjekt:</strong> Polarita s.r.o. · IČO: <code>{COMPANY['ico']}</code> · DIČ: <code>{COMPANY['dic']}</code> · Sp. zn. C 361683 (MS v Praze) · ISDS: <code>{COMPANY['isds']}</code> (Podatelna <code>16002</code>)</div>
+      <div><strong>Subjekt:</strong> Polarita s.r.o. · IČO: <code>{COMPANY['ico']}</code> · DIČ: <code>{COMPANY['dic']}</code> · Sp. zn. C 361683 (MS v Praze) · ISDS: <code>{COMPANY['isds']}</code> (Podatelna <code>3602</code>)</div>
       <div><strong>Sídlo a výchozí pobočka:</strong> Pobočka <code>101</code> (<code>{COMPANY['branch']}</code> Praha — Centrála), Na Folimance 2155/15, 120 00 Praha 2</div>
-      <div><strong>Statutární a odborný garant:</strong> Václav Šercl (os. č. <code>1001</code> · <code>STAT-1001</code> · TIČR E2A) · <strong>Garanti platformy:</strong> Oddělení <code>17</code> (<code>17001</code>–<code>17005</code>)</div>
+      <div><strong>Statutární a odborný garant:</strong> Václav Šercl (os. č. <code>1001</code> · <code>STAT-1001</code> · TIČR E2A) · <strong>Garanti platformy:</strong> Oddělení <code>17</code> (<code>3701</code>–<code>3705</code>)</div>
       <div><strong>Soulad se strukturou:</strong> Verze {VER} · Návrhová kniha + realizační prompty pro Bloky 0–12 (<code>Go-Live Gate 12/12</code>) i Část III (Bloky 13–19 / S1–S7) · Plakát: <code>05-SOFTWAROVA-MAPA-A3-2026.pdf</code></div>
     </div>
   </div>
@@ -1381,7 +1381,7 @@ def build_book_html() -> str:
 
   <!-- PAGE 3: 10 CUSTOM MODULES OF DEPARTMENT 17 + 4 GUARDRAILS -->
   <div class="overview-page">
-    <h2 style="margin-top: 1.0mm;">Přehled 10 vlastních softwarových modulů vývojového oddělení 17 (17001 &amp; 17002 · wt-worker / wt-judge)</h2>
+    <h2 style="margin-top: 1.0mm;">Přehled 10 vlastních softwarových modulů vývojového oddělení 17 (3701 &amp; 3702 · wt-worker / wt-judge)</h2>
     <table style="font-size: 8.0pt; line-height: 1.28; margin-bottom: 2.0mm;">
       <thead>
         <tr>
@@ -1432,7 +1432,7 @@ def build_book_html() -> str:
           <td><code>cad-urs-engine</code></td>
           <td>10</td>
           <td><code>Python Decimal + Typst</code></td>
-          <td>Zámek <code>DTM ČR</code> (uspořádání sítí), normová báze ve Vaultu (<code>15002</code>), <strong>Výrobní pasy dle platné normy rozváděčů NN + výpočet oteplení</strong>, 9vrstvé rozpočty <code>.xc4</code> a <strong>kladné i negativní revize (<code>NESCHOPNO</code>)</strong>.</td>
+          <td>Zámek <code>DTM ČR</code> (uspořádání sítí), normová báze ve Vaultu (<code>3502</code>), <strong>Výrobní pasy dle platné normy rozváděčů NN + výpočet oteplení</strong>, 9vrstvé rozpočty <code>.xc4</code> a <strong>kladné i negativní revize (<code>NESCHOPNO</code>)</strong>.</td>
         </tr>
         <tr>
           <td><code>cz-sk-registry-kernel</code></td>

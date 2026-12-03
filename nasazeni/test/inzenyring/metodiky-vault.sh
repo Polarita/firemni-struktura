@@ -13,7 +13,7 @@ runuser -u polarita-pamet -- python3 -Es "$tmp/metodiky_vault.py" --zapis >"$tmp
 python3 - "$tmp/registr.json" <<'PYTHON'
 import json,subprocess,sys
 for path, stranka in json.load(open(sys.argv[1]))["stranky"].items():
-    raw = subprocess.check_output(["runuser","-u","pol-vault-15002","--","/usr/local/bin/agent_vault","get-context",path])
+    raw = subprocess.check_output(["runuser","-u","pol-vault-3502","--","/usr/local/bin/agent_vault","get-context",path])
     data = json.loads(raw)
     if data["cesta"] != path or data["text"] != stranka["text"]:
         raise ValueError("Čtecí rozhraní normovače nepotvrdilo znění stránky.")

@@ -75,7 +75,7 @@ Přehled zpráv dodaných do datové schránky v průběhu režimu:
 
 Datové zprávy odeslané po dobu režimu: {{odeslane_datove_zpravy}}
 
-Odeslat datovou zprávu smí v režimu Break-Glass výhradně jmenovaný bankovní zmocněnec nebo prokurista, a to vlastním přístupem pověřené osoby s oprávněním odesílat, po kladném posouzení podání právní specialistkou (15001) a po potvrzení vlastním hardwarovým klíčem v Decisions. Zástupný revizní technik datové zprávy neodesílá. Mimo režim Break-Glass odesílá jen jednatel.
+Odeslat datovou zprávu smí v režimu Break-Glass výhradně jmenovaný bankovní zmocněnec nebo prokurista, a to vlastním přístupem pověřené osoby s oprávněním odesílat, po kladném posouzení podání právní specialistkou (3501) a po potvrzení vlastním hardwarovým klíčem v Decisions. Zástupný revizní technik datové zprávy neodesílá. Mimo režim Break-Glass odesílá jen jednatel.
 
 ## Část D — Seznam provedených úkonů
 

@@ -1,6 +1,6 @@
 # Společné jádro pravidel systémových promptů všech 20 ai zaměstnanců · Verze 3.31
 
-Tento soubor je **jediným zdrojem společných pravidel**, která musí obsahovat systémový prompt každého `ai` zaměstnance (`11001`–`18001`). Pravidla se do karet neopisují ručně: skript [`nastroje/sync_prompt_core.py`](../nastroje/sync_prompt_core.py) je vkládá jako poslední číslovaný oddíl systémového promptu (kap. 4 každé karty) a kontrola [`nastroje/check_consistency.py`](../nastroje/check_consistency.py) hlídá, že znění ve všech 20 kartách přesně odpovídá tomuto zdroji.
+Tento soubor je **jediným zdrojem společných pravidel**, která musí obsahovat systémový prompt každého `ai` zaměstnance (`3101`–`3801`). Pravidla se do karet neopisují ručně: skript [`nastroje/sync_prompt_core.py`](../nastroje/sync_prompt_core.py) je vkládá jako poslední číslovaný oddíl systémového promptu (kap. 4 každé karty) a kontrola [`nastroje/check_consistency.py`](../nastroje/check_consistency.py) hlídá, že znění ve všech 20 kartách přesně odpovídá tomuto zdroji.
 
 ## Jak s jádrem pracovat
 
@@ -32,5 +32,5 @@ Tento soubor je **jediným zdrojem společných pravidel**, která musí obsahov
 
 ## Co do jádra nepatří
 
-- Odborná pravidla jedné pozice (např. zámek `DTM ČR` u `14005`, Podatelna ISDS u `16002`) — ta zůstávají v kartě.
+- Odborná pravidla jedné pozice (např. zámek `DTM ČR` u `3405`, Podatelna ISDS u `3602`) — ta zůstávají v kartě.
 - Konkrétní ceny, lhůty a prahy — ty vede `nastroje/kanon.json`, ceník balíčku `S3` a po nasazení právní a normová báze podle [`06-REGISTR-OVERENI-PRAVA-A-NOREM.md`](../06-REGISTR-OVERENI-PRAVA-A-NOREM.md).

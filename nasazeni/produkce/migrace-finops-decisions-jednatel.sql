@@ -34,7 +34,7 @@ CREATE OR REPLACE VIEW polarita_finops.hlasovani AS
     FROM public.approvals h
     JOIN polarita_finops.kvoty q
       ON q.firma = h.company_id
-     AND q.pozice = '11001'
+     AND q.pozice = '3101'
     JOIN public."user" u
       ON u.id = h.decided_by_user_id
     WHERE ((h.requested_by_user_id IS NULL AND h.requested_by_agent_id = q.agent)

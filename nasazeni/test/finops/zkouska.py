@@ -53,7 +53,7 @@ def main():
         check((ROOT/"zkouska_p1.sql").read_text())
         task = uuid4()
         def reserve():
-            return check(f"SET ROLE pol_finops_call; SELECT polarita_finops.rezervuj('{uuid4()}','11001','{task}','provoz',2975)")
+            return check(f"SET ROLE pol_finops_call; SELECT polarita_finops.rezervuj('{uuid4()}','3101','{task}','provoz',2975)")
         with ThreadPoolExecutor(max_workers=2) as pool:
             jobs = [pool.submit(reserve) for _ in range(2)]
             if sorted(job.result() for job in jobs)!=["AGENT_QUOTA_EXHAUSTED","BUDGET_OK"]:

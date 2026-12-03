@@ -32,7 +32,7 @@ CREATE OR REPLACE VIEW polarita_finops.kvoty AS
     WHERE c.name='Polarita s.r.o.' AND c.budget_monthly_cents=47000 AND a.metadata->>'polaritaId' ~ '^[0-9]{5}$';
 CREATE OR REPLACE VIEW polarita_finops.hlasovani AS
     SELECT h.id, h.company_id AS firma, h.payload->'polaritaFinOps' AS rozsah, h.decided_at
-    FROM public.approvals h JOIN polarita_finops.kvoty q ON q.firma=h.company_id AND q.pozice='11001'
+    FROM public.approvals h JOIN polarita_finops.kvoty q ON q.firma=h.company_id AND q.pozice='3101'
     JOIN public."user" u ON u.id=h.decided_by_user_id
     WHERE ((h.requested_by_user_id IS NULL AND h.requested_by_agent_id=q.agent)
         OR (h.requested_by_user_id=u.id AND h.requested_by_agent_id IS NULL))
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS polarita_finops.navrhy (
     ukol uuid NOT NULL, centy integer NOT NULL CHECK (centy BETWEEN 1 AND 7050)
 );
 CREATE TABLE IF NOT EXISTS polarita_finops.uvolneni (
-    hlas uuid PRIMARY KEY, navrh uuid NOT NULL UNIQUE REFERENCES polarita_finops.navrhy(id), mesic date NOT NULL, pozice text NOT NULL CHECK (pozice<>'17005'),
+    hlas uuid PRIMARY KEY, navrh uuid NOT NULL UNIQUE REFERENCES polarita_finops.navrhy(id), mesic date NOT NULL, pozice text NOT NULL CHECK (pozice<>'3705'),
     ukol uuid NOT NULL, centy integer NOT NULL CHECK (centy BETWEEN 1 AND 7050)
 );
 CREATE TABLE IF NOT EXISTS polarita_finops.volani (
@@ -75,7 +75,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
 DECLARE n polarita_finops.navrhy; obdobi date := polarita_finops.mesic();
 BEGIN
     IF klic IS NULL OR kdo IS NULL OR ukol_id IS NULL OR castka IS NULL OR castka NOT BETWEEN 1 AND 7050
-        OR kdo='17005' OR NOT EXISTS (SELECT FROM polarita_finops.kvoty WHERE pozice=kdo)
+        OR kdo='3705' OR NOT EXISTS (SELECT FROM polarita_finops.kvoty WHERE pozice=kdo)
     THEN RAISE EXCEPTION 'Neplatný návrh P1'; END IF;
     INSERT INTO polarita_finops.navrhy VALUES(klic,obdobi,kdo,ukol_id,castka) ON CONFLICT DO NOTHING;
     SELECT * INTO STRICT n FROM polarita_finops.navrhy WHERE id=klic;
@@ -87,15 +87,15 @@ RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_tem
 DECLARE obdobi date := polarita_finops.mesic(); vzor jsonb;
 BEGIN
     IF schvaleni IS NULL OR prijemce IS NULL OR ukol_id IS NULL OR castka IS NULL OR
-        castka NOT BETWEEN 1 AND 7050 OR prijemce='17005' THEN RAISE EXCEPTION 'Neplatné uvolnění P1'; END IF;
+        castka NOT BETWEEN 1 AND 7050 OR prijemce='3705' THEN RAISE EXCEPTION 'Neplatné uvolnění P1'; END IF;
     IF NOT EXISTS (SELECT FROM polarita_finops.navrhy n WHERE n.id=navrh_id AND
         (n.mesic,n.prijemce,n.ukol,n.centy)=(obdobi,uvolni.prijemce,ukol_id,castka))
-    THEN RAISE EXCEPTION 'Chybí návrh 11001'; END IF;
+    THEN RAISE EXCEPTION 'Chybí návrh 3101'; END IF;
     vzor := jsonb_build_object('navrh',navrh_id,'rezim','TEST','mesic',to_char(obdobi,'YYYY-MM'),'pozice',prijemce,'ukol',ukol_id,'centy',castka);
     IF NOT EXISTS (SELECT FROM polarita_finops.hlasovani h JOIN polarita_finops.kvoty q ON q.firma=h.firma
         WHERE h.id=schvaleni AND h.rozsah=vzor AND q.pozice=prijemce
           AND date_trunc('month',h.decided_at AT TIME ZONE 'UTC')::date=obdobi)
-    THEN RAISE EXCEPTION 'P1 chybí jmenovité rozhodnutí správce na návrh 11001'; END IF;
+    THEN RAISE EXCEPTION 'P1 chybí jmenovité rozhodnutí správce na návrh 3101'; END IF;
     INSERT INTO polarita_finops.uvolneni VALUES (schvaleni,navrh_id,obdobi,prijemce,ukol_id,castka) ON CONFLICT (hlas) DO NOTHING;
 END $$;
 CREATE OR REPLACE FUNCTION polarita_finops.rezervuj(klic uuid, kdo text, ukol_id uuid, typ text, odhad integer, schvaleni uuid DEFAULT NULL)
@@ -104,7 +104,7 @@ DECLARE obdobi date := polarita_finops.mesic(); q record; stara polarita_finops.
     celkem numeric; provoz numeric; rezerva numeric; cerpano numeric; povoleno integer; h uuid;
 BEGIN
     IF klic IS NULL OR kdo IS NULL OR ukol_id IS NULL OR typ IS NULL OR typ NOT IN ('provoz','P1','eval')
-        OR odhad IS NULL OR odhad NOT BETWEEN 1 AND 47000 OR (typ='eval' AND kdo<>'17005')
+        OR odhad IS NULL OR odhad NOT BETWEEN 1 AND 47000 OR (typ='eval' AND kdo<>'3705')
         OR (typ<>'P1' AND schvaleni IS NOT NULL) THEN RAISE EXCEPTION 'Neúplný nebo neplatný požadavek'; END IF;
     IF current_setting('transaction_isolation')<>'read committed' THEN RAISE EXCEPTION 'FinOps vyžaduje READ COMMITTED'; END IF;
     PERFORM pg_advisory_xact_lock(hashtextextended('polarita.finops.vydaj',0));

@@ -67,7 +67,7 @@ Produktový rozsah vychází ze čtyř bodů zadání `S7`. Buňka `NÁVRH` znam
 
 ## 5. Co musí `1001` rozhodnout před zveřejněním
 
-- [ ] Ceny všech tří tarifů, fakturační období, měna pro ČR a SR a režim DPH (podklad: výpočet nákladů od `11001 ceo` a `16001 ucetni`).
+- [ ] Ceny všech tří tarifů, fakturační období, měna pro ČR a SR a režim DPH (podklad: výpočet nákladů od `3101 ceo` a `3601 ucetni`).
 - [ ] Číselné limity z kapitoly 4 a chování při dosažení limitu objektů a úložiště (limit tokenů je vždy tvrdý strop — to se nemění).
 - [ ] Rozřazení funkcí do tarifů z kapitoly 3.
 - [ ] Způsob dokoupení rozpočtu tokenů a to, zda nevyčerpaný rozpočet přechází do dalšího měsíce.

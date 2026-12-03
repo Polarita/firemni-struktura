@@ -20,7 +20,7 @@ import subprocess
 import sys
 
 COMPANY = "13f88077-751a-43e1-9b84-3f49b02242a3"
-BASE_ROLES = ("12001", "13001", "14001", "14003", "14005", "15002", "16001", "16002", "18001")
+BASE_ROLES = ("3201", "3301", "3401", "3403", "3405", "3502", "3601", "3602", "3801")
 MCP_BIN = "/usr/local/bin/polarita-s2-mcp"
 LOGIN_DIR = "/run/polarita-stage2-prejimka-login"
 

@@ -1,6 +1,6 @@
 # Licenční a obchodní podmínky služby Polarita Elektro Cloud — osnova · Blok 19 (S7) · Verze 3.31
 
-**Stav dokumentu: `DRAFT` — koncept k revizi `15001 pravni-specialista` a advokátem.** Nejde o platný právní dokument ani o právní radu; připravila jej `ai` jako podklad. Podmínky smějí být použity vůči zákazníkovi až po revizi advokátem a schválení `1001`. Doplňuje řídicí dokument [`README.md`](README.md) (kapitola 2, pravidla 6 a 7). Všechny částky, lhůty a procenta, které zadání balíčku `S7` nestanoví, jsou vedeny jako `NÁVRH — ke schválení 1001`.
+**Stav dokumentu: `DRAFT` — koncept k revizi `3501 pravni-specialista` a advokátem.** Nejde o platný právní dokument ani o právní radu; připravila jej `ai` jako podklad. Podmínky smějí být použity vůči zákazníkovi až po revizi advokátem a schválení `1001`. Doplňuje řídicí dokument [`README.md`](README.md) (kapitola 2, pravidla 6 a 7). Všechny částky, lhůty a procenta, které zadání balíčku `S7` nestanoví, jsou vedeny jako `NÁVRH — ke schválení 1001`.
 
 ---
 
@@ -93,7 +93,7 @@
 
 ---
 
-## 3. Otevřené body pro `15001` a advokáta
+## 3. Otevřené body pro `3501` a advokáta
 
 - [ ] **Zákazníci ze Slovenské republiky:** zadání mluví o „Oprávnění TIČR“; pro SR je nutné doplnit odpovídající oprávnění a odbornou způsobilost podle slovenských předpisů a ověřit rozhodné právo a soud (čl. 6.1 a čl. 15).
 - [ ] **Limit náhrady újmy (čl. 8.3)** a jeho udržitelnost vůči podnikatelům; vazba na pojištění Poskytovatele.

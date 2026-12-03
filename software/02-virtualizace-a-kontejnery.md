@@ -10,9 +10,9 @@ Instalátor TEST ukládá ověřený balík poskytovatele Incus do `/srv/polarit
 
 | Komponenta | Vybraný software | Kanál / Zdroj | Role a použití v Polarita s.r.o. (Verze 3.31) | Odpovědný `ai` / garant |
 | :--- | :--- | :--- | :--- | :--- |
-| **Jednotný správce virtuálních strojů a kontejnerů** | **Incus** | `latest` *(oficiální podepsaný stabilní repozitář Zabbly)* | Spouští pod jedním nástrojem plné virtuální stroje (`KVM`), lehké systémové kontejnery (`LXC`) i hotové aplikační obrazy (`OCI` přímo z Docker Hubu / GHCR) — zcela bez nutnosti instalovat Docker na hostitele. | `17003` `spravce-site` *(kontrola `17004` `klicnik`)* |
-| **Hardwarová virtualizace plných VM** | **QEMU / KVM** *(s UEFI OVMF)* | `latest` *(ovládáno přímo přes `Incus`)* | Hardwarově oddělené virtuální stroje pro bez-síťový sandbox (`sandbox_airgap` — výkresy, přílohy `.zfo`, hlasové zprávy a přílohy z `Chatwoot CE / Stalwart Mail` i 48h převzetí šanonů `N7`), čtvrtletní *Full DR Drill* obnovy záloh a případnou izolovanou Windows VM pro oborový elektro software. | `17003` `spravce-site` |
-| **Deklarativní správa infrastruktury (IaC)** | **OpenTofu** + provider **`lxc/incus`** | `latest` *(oficiální podepsaný balíček a uzamčený provider)* | Veškeré sítě, profily, úložiště, kontejnery (vč. `Asterisk`, `WhisperX`, `Zulip`, `Stalwart Mail`, `Chatwoot CE`) i virtuální stroje vytváří a spravuje `ai` agent deklarativně v souborech `.tf` (auditovatelný plán před každou změnou, kontrola odchylek `drift`). | `17003` `spravce-site` *(revize `17004` `klicnik`)* |
+| **Jednotný správce virtuálních strojů a kontejnerů** | **Incus** | `latest` *(oficiální podepsaný stabilní repozitář Zabbly)* | Spouští pod jedním nástrojem plné virtuální stroje (`KVM`), lehké systémové kontejnery (`LXC`) i hotové aplikační obrazy (`OCI` přímo z Docker Hubu / GHCR) — zcela bez nutnosti instalovat Docker na hostitele. | `3703` `spravce-site` *(kontrola `3704` `klicnik`)* |
+| **Hardwarová virtualizace plných VM** | **QEMU / KVM** *(s UEFI OVMF)* | `latest` *(ovládáno přímo přes `Incus`)* | Hardwarově oddělené virtuální stroje pro bez-síťový sandbox (`sandbox_airgap` — výkresy, přílohy `.zfo`, hlasové zprávy a přílohy z `Chatwoot CE / Stalwart Mail` i 48h převzetí šanonů `N7`), čtvrtletní *Full DR Drill* obnovy záloh a případnou izolovanou Windows VM pro oborový elektro software. | `3703` `spravce-site` |
+| **Deklarativní správa infrastruktury (IaC)** | **OpenTofu** + provider **`lxc/incus`** | `latest` *(oficiální podepsaný balíček a uzamčený provider)* | Veškeré sítě, profily, úložiště, kontejnery (vč. `Asterisk`, `WhisperX`, `Zulip`, `Stalwart Mail`, `Chatwoot CE`) i virtuální stroje vytváří a spravuje `ai` agent deklarativně v souborech `.tf` (auditovatelný plán před každou změnou, kontrola odchylek `drift`). | `3703` `spravce-site` *(revize `3704` `klicnik`)* |
 
 ---
 
@@ -124,11 +124,11 @@ Co v tabulce není, je zakázáno (`nftables` `default drop`). Konkrétní čís
 
 > V režimu TEST proveď průzkum, ulož plán a automaticky nasaď a ověř změny. Použij testovací data a místní protějšky externích služeb. Skutečné osobní klíče, certifikáty a živé účty zapoj až po uživatelském testu a převzetí správcem.
 
-### Prompt 1 — Průzkum, plán, instalace a bezpečná inicializace `Incus (latest)` a `OpenTofu (latest)` (`pro 17003 spravce-site`)
+### Prompt 1 — Průzkum, plán, instalace a bezpečná inicializace `Incus (latest)` a `OpenTofu (latest)` (`pro 3703 spravce-site`)
 
 ```text
 V režimu TEST proveď instalaci samostatně. Kroky vyžadující osobní identitu nebo ostrý účet eviduj pro aktivaci po uživatelském testu a převzetí.
-Jsi správce serveru (17003 spravce-site). Uvnitř VM polarita-hq s Ubuntu Server (latest LTS) připrav instalaci jednotné virtualizační vrstvy Incus (latest) a OpenTofu (latest) — bez instalace Dockeru na hostitele. Po inventuře proveď kroky 2–5 a ověř stav:
+Jsi správce serveru (3703 spravce-site). Uvnitř VM polarita-hq s Ubuntu Server (latest LTS) připrav instalaci jednotné virtualizační vrstvy Incus (latest) a OpenTofu (latest) — bez instalace Dockeru na hostitele. Po inventuře proveď kroky 2–5 a ověř stav:
 
 1. Preflight (Read-Only): Uvnitř VM ověř hostname polarita-hq, výsledek kvm z příkazu systemd-detect-virt, dostupnou RAM, vmx/svm a /dev/kvm. Ověř nftables, lokální socket vnitřního Incusu a stav případné předchozí inicializace. Před instalací je chybějící socket očekávaný. Ověř také, že zde neběží dockerd.
 2. Instalace z ověřených zdrojů:
@@ -138,12 +138,12 @@ Jsi správce serveru (17003 spravce-site). Uvnitř VM polarita-hq s Ubuntu Serve
 3. Bezpečná neinteraktivní inicializace (incus admin init --preseed):
    - Pro vnitřní Incus připrav ovladač zfs nad prázdným datasetem data/incus z Bloku 1. V preseed zadej název datasetu podle zfs list uvnitř VM. Do něj patří výhradně svazky vnitřního Incusu. Vnější pool zrcadlo při tomto kroku spravuje nadále cluster.
    - Ponech řídicí API výhradně na lokálním Unix socketu (žádný síťový listener na TCP portu!).
-   - Nastav oprávnění pro servisního správce s přísnou kontrolou u 17004 klicnik (běžný účet nemá přímý přístup k /dev/kvm mimo autorizovaný Incus socket).
+   - Nastav oprávnění pro servisního správce s přísnou kontrolou u 3704 klicnik (běžný účet nemá přímý přístup k /dev/kvm mimo autorizovaný Incus socket).
 4. Registruj v Incusu oficiální zdroje obrazů včetně vzdáleného registru pro nativní OCI kontejnery (--protocol oci pro docker.io a ghcr.io), abychom mohli spouštět i hotové aplikační obrazy bez Dockeru.
-5. Ulož preseed konfiguraci do /srv/polarita/infra/incus/ a předlož výsledek kontroly agentovi 17004 klicnik.
+5. Ulož preseed konfiguraci do /srv/polarita/infra/incus/ a předlož výsledek kontroly agentovi 3704 klicnik.
 ```
 
-### Prompt 2 — Deklarativní vytvoření 4 bezpečnostních síťových zón v `OpenTofu` (`pro 17003 spravce-site` + `17004 klicnik`)
+### Prompt 2 — Deklarativní vytvoření 4 bezpečnostních síťových zón v `OpenTofu` (`pro 3703 spravce-site` + `3704 klicnik`)
 
 ```text
 V režimu TEST proveď průzkum, ulož plán a automaticky nasaď a ověř změny. Použij testovací data a místní protějšky externích služeb. Skutečné osobní klíče, certifikáty a živé účty zapoj až po uživatelském testu a převzetí správcem.
@@ -159,7 +159,7 @@ Pomocí OpenTofu (latest) a provideru lxc/incus připrav ve složce /srv/polarit
 8. Spusť tofu fmt, tofu validate a tofu plan. Ověř cíle a aplikuj uložený plán. Potvrď izolaci zón a nulový následný drift.
 ```
 
-### Prompt 3 — Přejímací zkouška všech 3 režimů (`LXC`, `OCI`, `KVM VM`) a čistý úklid (`pro 17003 spravce-site`)
+### Prompt 3 — Přejímací zkouška všech 3 režimů (`LXC`, `OCI`, `KVM VM`) a čistý úklid (`pro 3703 spravce-site`)
 
 ```text
 V režimu TEST proveď průzkum, ulož plán a automaticky nasaď a ověř změny. Použij testovací data a místní protějšky externích služeb. Skutečné osobní klíče, certifikáty a živé účty zapoj až po uživatelském testu a převzetí správcem.

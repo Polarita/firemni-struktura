@@ -1,4 +1,4 @@
-# Scénář noční hlasové ai recepční (`voice-agent`, režim `16002 tajemnik`) · Blok 17 · Verze 3.31
+# Scénář noční hlasové ai recepční (`voice-agent`, režim `3602 tajemnik`) · Blok 17 · Verze 3.31
 
 Tento dokument je závazná předloha hovoru pro hlasovou recepční. Doplňuje řídicí dokument [README.md](README.md) (pravidla 11–23). Jde o návrh: služba `voice-agent` není naprogramována ani nasazena, znění hlášek a všechny číselné parametry schvaluje `1001`. Recepční smí říkat jen věty z tohoto scénáře a jejich věcně shodné obměny; nic dalšího jménem firmy neslibuje.
 
@@ -26,13 +26,13 @@ Hláška začíná vždy jako první; bez odehrání povinného identifikátoru 
 | Situace | Co recepční udělá | Zápis |
 | :--- | :--- | :--- |
 | Nesouhlas, žádný znak `P1` | Zastaví záznam (`MixMonitor`) i přepis, řekne větu ODMÍTNUTÍ NAHRÁVÁNÍ a hovor ukončí. Dosavadní zvuk i přepis tohoto hovoru se smažou ihned, nečeká se na 90denní výmaz. | Tiket jen s `call_id`, časem, `caller_number` a `recording_consent = refused`; žádný popis, žádný přepis. |
-| Nesouhlas a zazněl znak `P1` | Hovor i eskalace pokračují, recepční řekne větu NAHRÁVÁNÍ PŘI HAVÁRII. Záznam se uchová jen pro vyřízení havárie. | `recording_consent = refused_p1_override`; právní základ zpracování potvrdí `15001` (`NÁVRH — ke schválení 1001`). |
+| Nesouhlas a zazněl znak `P1` | Hovor i eskalace pokračují, recepční řekne větu NAHRÁVÁNÍ PŘI HAVÁRII. Záznam se uchová jen pro vyřízení havárie. | `recording_consent = refused_p1_override`; právní základ zpracování potvrdí `3501` (`NÁVRH — ke schválení 1001`). |
 
 **Věta ODMÍTNUTÍ NAHRÁVÁNÍ (doslovně):** „Rozumím, nahrávání jsem zastavila a dosavadní záznam smažu. Bez záznamu váš požadavek přijmout neumím. Napište nám prosím e-mailem na adresu uvedenou na polarita.cz, nebo zavolejte v pracovní době od sedmi do sedmnácti hodin. Pokud hoří nebo je někdo v ohrožení, volejte 112 nebo 150. Na shledanou.“
 
 **Věta NAHRÁVÁNÍ PŘI HAVÁRII (doslovně):** „Rozumím, že s nahráváním nesouhlasíte. Protože jde o havárii, záznam potřebuji, abych mohla přivolat technika; použijeme jej jen k tomu.“
 
-Poznámky ke znění: text plní povinnost oznámit, že jde o `ai`, podle předpisů EU o umělé inteligenci a informační povinnost o nahrávání a právu na námitku / nesouhlas (GDPR včetně odkazu na zásady soukromí, předpisy o elektronických komunikacích); přesné znění odkazu potvrdí `15001`. Znění je `NÁVRH — ke schválení 1001` po právní kontrole `15001`.
+Poznámky ke znění: text plní povinnost oznámit, že jde o `ai`, podle předpisů EU o umělé inteligenci a informační povinnost o nahrávání a právu na námitku / nesouhlas (GDPR včetně odkazu na zásady soukromí, předpisy o elektronických komunikacích); přesné znění odkazu potvrdí `3501`. Znění je `NÁVRH — ke schválení 1001` po právní kontrole `3501`.
 
 ---
 
@@ -108,7 +108,7 @@ Pravidla:
 3. **Při pochybnosti platí `P1`** — raději zbytečně vzbuzený technik než přehlédnutý požár.
 4. Akustická urgence sama `P1` nezakládá ani neruší; je doplňkovým signálem. Emoce volajícího se nevyhodnocují a neukládají.
 5. Samotný výpadek proudu bez znaků nebezpečí není `P1`; recepční vždy položí otázku 6.
-6. Seznam kmenů se nepřejímá bez **testovací sady**: ke každému znaku `P1` sada obsahuje skloněné a časované tvary a běžné hovorové obměny („hořelo“, „chytlo to“, „z rozváděče se kouří“, „kopla ho elektřina“, „dostal ránu“) a k nim sadu záporných a sporných vět. Každá kladná i sporná věta musí `P1` spustit, čistě záporná nesmí. Sadu sestaví `16002` s `17001`, schvaluje ji `1001` jako revizní technik a při každé změně seznamu kmenů se spouští celá.
+6. Seznam kmenů se nepřejímá bez **testovací sady**: ke každému znaku `P1` sada obsahuje skloněné a časované tvary a běžné hovorové obměny („hořelo“, „chytlo to“, „z rozváděče se kouří“, „kopla ho elektřina“, „dostal ránu“) a k nim sadu záporných a sporných vět. Každá kladná i sporná věta musí `P1` spustit, čistě záporná nesmí. Sadu sestaví `3602` s `3701`, schvaluje ji `1001` jako revizní technik a při každé změně seznamu kmenů se spouští celá.
 7. Rozšíření seznamu znaků `P1` nad rámec zadání (např. probíjení na kovové části, zatopený rozváděč) je `NÁVRH — ke schválení 1001`. Buzení u smluvních zákazníků s garantovanou pohotovostí (tarify balíčku `S3`) není součástí tohoto bloku.
 
 **Tísňová věta (doslovně):** „Pokud hoří nebo je někdo zraněn, zavěste prosím a volejte ihned linku 112 nebo hasiče 150. My mezitím budíme našeho pohotovostního technika.“
@@ -187,7 +187,7 @@ Tiket vzniká na 360° Kartě spisu (schéma v `db_erp_lhutnik` přes `metadata-
 | Pole | Typ | Popis |
 | :--- | :--- | :--- |
 | `ticket_id` | text | Jednoznačné číslo tiketu |
-| `case_id` | text / prázdné | Spis `POL-RRRR-NNNNN`; u nového zákazníka jej přidělí `14005 zakazky` |
+| `case_id` | text / prázdné | Spis `POL-RRRR-NNNNN`; u nového zákazníka jej přidělí `3405 zakazky` |
 | `branch_id` | číslo | Pobočka (`101`) |
 | `call_id` | text | Identifikátor hovoru v `Asterisk` |
 | `call_started_at`, `call_ended_at` | čas | Začátek a konec hovoru |
@@ -216,5 +216,5 @@ Tiket vzniká na 360° Kartě spisu (schéma v `db_erp_lhutnik` přes `metadata-
 | `mode` | výčet | `llm` / `deterministic_fallback` |
 | `status` | výčet | `NEW` / `ESCALATING` / `ACKNOWLEDGED` / `QUEUED_0700` / `CLOSED` |
 | `due_at` | čas | U běžného požadavku `07:00` nejbližšího pracovního dne |
-| `assignee` | text | Řešitel (`14005 zakazky`; u `P1` pohotovostní RT) |
-| `cost_usd` | číslo | Náklady hovoru započtené do podlimitu `16002` |
+| `assignee` | text | Řešitel (`3405 zakazky`; u `P1` pohotovostní RT) |
+| `cost_usd` | číslo | Náklady hovoru započtené do podlimitu `3602` |

@@ -23,7 +23,7 @@ def main():
     month = status["mesic"]
     namespace = UUID("a1ae63c9-5c87-4e98-bafd-bba1de4b7eb8")
     scope = dict(navrh=str(uuid5(namespace,"návrh/"+month)),ukol=str(uuid5(namespace,"úkol/"+month)),
-                 pozice="16002",centy=1,mesic=month,rezim="TEST")
+                 pozice="3602",centy=1,mesic=month,rezim="TEST")
     db("propose","SELECT polarita_finops.navrh(:'navrh',:'pozice',:'ukol',:centy)",**scope)
     subprocess.run(["incus","file","push","--mode","0644",root/"hlas.py",
                     "paperclip-test/etc/polarita-paperclip/finops-hlas.py"],check=True)
@@ -38,7 +38,7 @@ def main():
         tmp.flush()
         os.fsync(tmp.fileno())
     os.replace(tmp.name,file)
-    print("Rozhodnutí",approval,"potvrdil správce v Paperclipu. Návrh zapsala identita 11001 a jediný cent pro vzorovou úlohu pozice 16002 uvolnila oddělená identita 17005. Výdaj nevznikl.")
+    print("Rozhodnutí",approval,"potvrdil správce v Paperclipu. Návrh zapsala identita 3101 a jediný cent pro vzorovou úlohu pozice 3602 uvolnila oddělená identita 3705. Výdaj nevznikl.")
 
 if __name__=="__main__":
     main()

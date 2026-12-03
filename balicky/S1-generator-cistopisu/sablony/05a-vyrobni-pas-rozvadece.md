@@ -158,8 +158,8 @@ Platnost a edice citovaných norem byly ověřeny v řízené normové dokumenta
 
 | Úkon | Kdo | Výsledek a datum |
 | :--- | :--- | :--- |
-| Sestavení konceptu pasu | 14001 projektant (ai, koncept) | {{datum_sestaveni_konceptu}} |
-| Nezávislá normová kontrola | 15002 normovac (ai, Judge) | {{verdikt_normove_kontroly}} |
+| Sestavení konceptu pasu | 3401 projektant (ai, koncept) | {{datum_sestaveni_konceptu}} |
+| Nezávislá normová kontrola | 3502 normovac (ai, Judge) | {{verdikt_normove_kontroly}} |
 | Schválení a vydání pasu | Václav Šercl, jednatel (1001) | {{datum_podpisu}} |
 
 Místo a datum: {{misto_podpisu}}, {{datum_podpisu}}

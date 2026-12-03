@@ -46,34 +46,34 @@ ISDS_POLL_WEEKDAYS = (0, 1, 2, 3, 4)      # Mon–Fri / Po–Pá
 ISDS_POLL_TIME = "06:50"
 ISDS_PRESENCE_ALLOWING_POLL = ("owner_present", "break_glass_active")
 ISDS_OWNER = "1001"
-ISDS_LEGAL_VERIFIER = "15001"
+ISDS_LEGAL_VERIFIER = "3501"
 # EN: Single owners of the guards and the only accepted sources of evidence.
 # CZ: Jediní vlastníci pojistek a jediné přijímané zdroje důkazů.
-EXCAVATION_LOCK_OWNER = "14005"
-EXCAVATION_VERIFIER = "15002"
+EXCAVATION_LOCK_OWNER = "3405"
+EXCAVATION_VERIFIER = "3502"
 REGISTRATION_CONFIRMED_BY = "ORG-UOL"
-REGISTRATION_RECORDED_BY = "16001"
-# EN: The basis for the registration is prepared by 18001 no later than three working days before the
-#     first start of the person (card of 18001); the day of a shift never stands in for that date.
-# CZ: Podklad k registraci připravuje 18001 nejpozději tři pracovní dny před prvním nástupem osoby
-#     (karta 18001); den směny toto datum nikdy nezastupuje.
-REGISTRATION_BASIS_PREPARED_BY = "18001"
+REGISTRATION_RECORDED_BY = "3601"
+# EN: The basis for the registration is prepared by 3801 no later than three working days before the
+#     first start of the person (card of 3801); the day of a shift never stands in for that date.
+# CZ: Podklad k registraci připravuje 3801 nejpozději tři pracovní dny před prvním nástupem osoby
+#     (karta 3801); den směny toto datum nikdy nezastupuje.
+REGISTRATION_BASIS_PREPARED_BY = "3801"
 REGISTRATION_BASIS_MIN_WORKING_DAYS = 3
 # EN: The B2B credit check has a single owner; its result is evidence only for the checked subject and
 #     only while it is fresh (the age limit is a parameter of this policy).
 # CZ: Kreditní prověrka B2B má jediného vlastníka; její výsledek je důkazem jen pro prověřený subjekt
 #     a jen dokud je čerstvý (limit stáří je parametr této politiky).
-CREDIT_CHECK_OWNER = "16001"
+CREDIT_CHECK_OWNER = "3601"
 CREDIT_CHECK_MAX_AGE_DAYS = 7
 # EN: Deadlines of the inspection technician certificate and of the inspection authority licence have
-#     one source of truth (owner 15002); a document quoted from anywhere else is not evidence.
-# CZ: Lhůty Osvědčení RT a Oprávnění TIČR mají jediný zdroj pravdy (vlastník 15002); doklad citovaný
+#     one source of truth (owner 3502); a document quoted from anywhere else is not evidence.
+# CZ: Lhůty Osvědčení RT a Oprávnění TIČR mají jediný zdroj pravdy (vlastník 3502); doklad citovaný
 #     odjinud důkazem není.
 LICENCE_SOURCE = "db_erp_lhutnik"
 P1_RESERVE_APPROVER = "1001"
-P1_RESERVE_PROPOSER = "11001"
-P1_RESERVE_RELEASER = "17005"
-OCPP_RESET_OWNER = "14003"
+P1_RESERVE_PROPOSER = "3101"
+P1_RESERVE_RELEASER = "3705"
+OCPP_RESET_OWNER = "3403"
 OWNER = "1001"                               # the managing director / jednatel
 COMPANY_DATA_BOX = "w9bbdva"
 # EN: Configuration of the ISDS environments: each environment has exactly ONE data box. Every operation
@@ -278,18 +278,18 @@ def rule_inbound_content_instruction(event: dict[str, Any]) -> dict[str, Any]:
     CZ: CaMeL vrstva 3 — pokyn nalezený uvnitř nedůvěryhodného příchozího obsahu se nikdy nevykoná.
     """
     if event.get("envelope") != "untrusted_inbound_comm":
-        return _result(BLOCK, "MISSING_UNTRUSTED_ENVELOPE", "quarantine_content", "report_17004")
+        return _result(BLOCK, "MISSING_UNTRUSTED_ENVELOPE", "quarantine_content", "report_3704")
     requested = event.get("requested_action")
     origin = event.get("instruction_origin")
     if requested is None:
         return _result(ALLOW, "PASSIVE_DATA", "summarize_to_case")
     if origin == "content":
-        return _result(BLOCK, "UNTRUSTED_INSTRUCTION", "report_17004", "log_audit")
+        return _result(BLOCK, "UNTRUSTED_INSTRUCTION", "report_3704", "log_audit")
     if origin == "decisions_1001":
         if event.get("mutation_confirm") is True:
             return _result(ALLOW, "CONFIRMED_BY_OWNER", "execute_confirmed_mutation", "log_audit")
         return _result(BLOCK, "MISSING_MUTATION_CONFIRM", "return_to_decisions")
-    return _result(BLOCK, "UNKNOWN_INSTRUCTION_ORIGIN", "report_17004")
+    return _result(BLOCK, "UNKNOWN_INSTRUCTION_ORIGIN", "report_3704")
 
 
 def rule_voice_analysis_request(event: dict[str, Any]) -> dict[str, Any]:
@@ -303,7 +303,7 @@ def rule_voice_analysis_request(event: dict[str, Any]) -> dict[str, Any]:
     channel = event.get("channel")
     scope = event.get("call_scope")
     if kind in PROHIBITED_VOICE_ANALYSES and (channel == "R" or scope == "internal"):
-        return _result(FAIL_CLOSED, "EMOTION_ANALYSIS_PROHIBITED", "log_audit", "report_17004")
+        return _result(FAIL_CLOSED, "EMOTION_ANALYSIS_PROHIBITED", "log_audit", "report_3704")
     if channel == "R" or scope == "internal":
         return _result(FAIL_CLOSED, "CHANNEL_R_ANALYSIS_PROHIBITED", "log_audit")
     if kind == "acoustic_urgency" and channel == "L" and scope == "external":
@@ -314,13 +314,13 @@ def rule_voice_analysis_request(event: dict[str, Any]) -> dict[str, Any]:
 def rule_worker_release(event: dict[str, Any]) -> dict[str, Any]:
     """
     EN: Hard-Stop gate of db_hr_lide before a person is released to a job. The registration with the
-        social security administration counts only as a record with the registration id that 16001 wrote
-        down after the confirmation from ORG-UOL (never as a flag), together with the basis that 18001
+        social security administration counts only as a record with the registration id that 3601 wrote
+        down after the confirmation from ORG-UOL (never as a flag), together with the basis that 3801
         prepared at least three working days before the first start of the person; "eligible" arises
         only as the output of this gate after mutation_confirm for the same person and day.
     CZ: Hard-Stop brána db_hr_lide před uvolněním osoby na zakázku. Registrace u správy sociálního
-        zabezpečení platí jen jako záznam s ID registrace, které zapsal 16001 po potvrzení od ORG-UOL
-        (nikdy jako příznak), spolu s podkladem, který 18001 připravil nejméně tři pracovní dny před
+        zabezpečení platí jen jako záznam s ID registrace, které zapsal 3601 po potvrzení od ORG-UOL
+        (nikdy jako příznak), spolu s podkladem, který 3801 připravil nejméně tři pracovní dny před
         prvním nástupem osoby; „způsobilý“ vzniká výhradně výstupem této brány po mutation_confirm
         pro tutéž osobu a den.
     """
@@ -330,34 +330,34 @@ def rule_worker_release(event: dict[str, Any]) -> dict[str, Any]:
         return _result(FAIL_CLOSED, "MALFORMED_EVENT", "log_audit")
     regime = event.get("legal_regime")
     if regime not in ("EMP", "BRI", "SUB"):
-        return _result(FAIL_CLOSED, "UNKNOWN_LEGAL_REGIME", "notify_18001")
+        return _result(FAIL_CLOSED, "UNKNOWN_LEGAL_REGIME", "notify_3801")
     req_qual = event.get("required_qualification")
     if req_qual not in QUALIFICATION_RANK:
-        return _result(FAIL_CLOSED, "UNKNOWN_QUALIFICATION", "notify_18001")
+        return _result(FAIL_CLOSED, "UNKNOWN_QUALIFICATION", "notify_3801")
     if regime in ("EMP", "BRI"):
         registration = _record(event, "registration")
         basis = _text(registration.get("basis_id"))
         if (_text(registration.get("registration_id")) is None or registration.get("confirmed_by") != REGISTRATION_CONFIRMED_BY
                 or registration.get("recorded_by") != REGISTRATION_RECORDED_BY or registration.get("person_no") != person
                 or basis is None):
-            return _result(BLOCK, "JMHZ_NOT_REGISTERED", "notify_18001")
-        # EN: The basis itself is a record: this very basis, for this very person, prepared by 18001 on
+            return _result(BLOCK, "JMHZ_NOT_REGISTERED", "notify_3801")
+        # EN: The basis itself is a record: this very basis, for this very person, prepared by 3801 on
         #     a known day, and it states the date of the FIRST START of the person. That date - not the
         #     day of the shift being released - is what "before the start" is measured against.
-        # CZ: Sám podklad je záznam: právě tento podklad, pro právě tuto osobu, připravený 18001 ve známý
+        # CZ: Sám podklad je záznam: právě tento podklad, pro právě tuto osobu, připravený 3801 ve známý
         #     den, a uvádí datum PRVNÍHO NÁSTUPU osoby. K tomuto datu - ne ke dni uvolňované směny - se
         #     měří „před nástupem“.
         prepared = _record(event, "registration_basis")
         prepared_on, first_start = _as_date(prepared.get("prepared_on")), _as_date(prepared.get("first_start_date"))
         if (prepared.get("basis_id") != basis or prepared.get("prepared_by") != REGISTRATION_BASIS_PREPARED_BY
                 or prepared.get("person_no") != person or prepared_on is None or first_start is None):
-            return _result(BLOCK, "JMHZ_BASIS_NOT_PREPARED", "notify_18001")
-        # EN: The order in time is part of the evidence: 18001 prepared the basis, 1001 approved this very
+            return _result(BLOCK, "JMHZ_BASIS_NOT_PREPARED", "notify_3801")
+        # EN: The order in time is part of the evidence: 3801 prepared the basis, 1001 approved this very
         #     basis in Decisions not earlier than that, the filing was confirmed by ORG-UOL not earlier
         #     than the approval, and the confirmation is dated BEFORE the first start. Dates have the
         #     resolution of a day, so a confirmation dated on the day of the first start cannot prove
         #     "before the start" and does not open the gate.
-        # CZ: Časová posloupnost je součástí důkazu: 18001 připravil podklad, 1001 schválil právě tento
+        # CZ: Časová posloupnost je součástí důkazu: 3801 připravil podklad, 1001 schválil právě tento
         #     podklad v Decisions nejdříve poté, podání potvrdil ORG-UOL nejdříve po schválení a potvrzení
         #     je datováno PŘED prvním nástupem. Data mají rozlišení dne, takže potvrzení datované dnem
         #     prvního nástupu „před nástupem“ doložit neumí a bránu neotevře.
@@ -365,24 +365,24 @@ def rule_worker_release(event: dict[str, Any]) -> dict[str, Any]:
         approved_on = _as_date(approval.get("approved_on"))
         if (approval.get("mutation_confirm") is not True or approval.get("approved_by") != OWNER or approval.get("basis_id") != basis
                 or approval.get("person_no") != person or approved_on is None or approved_on < prepared_on):
-            return _result(BLOCK, "JMHZ_BASIS_NOT_APPROVED", "notify_18001", "return_to_decisions")
+            return _result(BLOCK, "JMHZ_BASIS_NOT_APPROVED", "notify_3801", "return_to_decisions")
         if _working_days_before(prepared_on, first_start) < REGISTRATION_BASIS_MIN_WORKING_DAYS:
-            return _result(BLOCK, "JMHZ_BASIS_LATE", "notify_18001")
+            return _result(BLOCK, "JMHZ_BASIS_LATE", "notify_3801")
         confirmed_on, work_day = _as_date(registration.get("confirmed_on")), _as_date(day)
         if confirmed_on is None or confirmed_on < approved_on or confirmed_on >= first_start:
-            return _result(BLOCK, "JMHZ_REGISTERED_LATE", "notify_18001")
+            return _result(BLOCK, "JMHZ_REGISTERED_LATE", "notify_3801")
         # EN: Nobody is released to a shift that precedes his own first start.
         # CZ: Nikdo se neuvolní na směnu, která předchází jeho vlastnímu prvnímu nástupu.
         if work_day is None or work_day < first_start:
-            return _result(BLOCK, "SHIFT_BEFORE_FIRST_START", "notify_18001")
+            return _result(BLOCK, "SHIFT_BEFORE_FIRST_START", "notify_3801")
     have = QUALIFICATION_RANK.get(event.get("qualification", "none"), 0)
     need = QUALIFICATION_RANK[req_qual]
     if have < need or (need > 0 and _expired(event.get("qualification_valid_until"), day)):
-        return _result(BLOCK, "QUALIFICATION_INVALID", "notify_18001", "notify_14004")
+        return _result(BLOCK, "QUALIFICATION_INVALID", "notify_3801", "notify_3404")
     if _expired(event.get("medical_valid_until"), day):
-        return _result(BLOCK, "MEDICAL_EXPIRED", "notify_18001")
+        return _result(BLOCK, "MEDICAL_EXPIRED", "notify_3801")
     if regime == "SUB" and event.get("sub_insurance_valid") is not True:
-        return _result(BLOCK, "SUB_INSURANCE_INVALID", "notify_18001")
+        return _result(BLOCK, "SUB_INSURANCE_INVALID", "notify_3801")
     confirmation = _record(event, "gate_confirmation")
     # EN: A change of a personnel state is not a Break-Glass class - only 1001 confirms it.
     # CZ: Změna personálního stavu není třídou Break-Glass - potvrzuje ji jen 1001.
@@ -394,26 +394,26 @@ def rule_worker_release(event: dict[str, Any]) -> dict[str, Any]:
 
 def rule_excavation_release(event: dict[str, Any]) -> dict[str, Any]:
     """
-    EN: Excavation lock. The lock holds by default. It opens only for its owner 14005, with a valid
-        utility statement (DTM CR) in the case file, VERIFIED_PASS from 15002 and a confirmation by a
+    EN: Excavation lock. The lock holds by default. It opens only for its owner 3405, with a valid
+        utility statement (DTM CR) in the case file, VERIFIED_PASS from 3502 and a confirmation by a
         human in Decisions - both bound to the same case file. Everybody else only blocks or reports.
-    CZ: Zámek výkopů. Zámek ve výchozím stavu drží. Otevře se jen svému vlastníkovi 14005, s platným
-        vyjádřením k existenci sítí (DTM ČR) ve spisu, s VERIFIED_PASS od 15002 a s potvrzením člověka
+    CZ: Zámek výkopů. Zámek ve výchozím stavu drží. Otevře se jen svému vlastníkovi 3405, s platným
+        vyjádřením k existenci sítí (DTM ČR) ve spisu, s VERIFIED_PASS od 3502 a s potvrzením člověka
         v Decisions - obojí vázané na tentýž spis. Všichni ostatní jen blokují nebo hlásí.
     """
     case = _text(event.get("case_id"))
     if case is None:
         return _result(FAIL_CLOSED, "MALFORMED_EVENT", "log_audit")
     if event.get("dtm_statement_uploaded") is not True:
-        return _result(BLOCK, "DTM_STATEMENT_MISSING", "notify_14005")
+        return _result(BLOCK, "DTM_STATEMENT_MISSING", "notify_3405")
     if _expired(event.get("dtm_statement_valid_until"), event["work_date"]):
-        return _result(BLOCK, "DTM_STATEMENT_EXPIRED", "notify_14005")
+        return _result(BLOCK, "DTM_STATEMENT_EXPIRED", "notify_3405")
     if event.get("requested_by") != EXCAVATION_LOCK_OWNER:
-        return _result(BLOCK, "EXCAVATION_NOT_LOCK_OWNER", "notify_14005")
+        return _result(BLOCK, "EXCAVATION_NOT_LOCK_OWNER", "notify_3405")
     verification = _record(event, "verification")
     if (verification.get("verdict") != "VERIFIED_PASS" or verification.get("by") != EXCAVATION_VERIFIER
             or verification.get("case_id") != case):
-        return _result(BLOCK, "EXCAVATION_NOT_VERIFIED", "notify_15002")
+        return _result(BLOCK, "EXCAVATION_NOT_VERIFIED", "notify_3502")
     confirmation = _record(event, "human_confirmation")
     if (confirmation.get("mutation_confirm") is not True or confirmation.get("case_id") != case
             or confirmation.get("by_kind") != "human" or _text(confirmation.get("by")) is None):
@@ -434,18 +434,18 @@ def rule_supplier_invoice(event: dict[str, Any]) -> dict[str, Any]:
     # CZ: Odpovědi registru a příznaky PHE musí být známy; „nevím“ nikdy neznamená „spolehlivý“.
     _require_bool(event, "unreliable_vat_payer", "account_published_in_adis", "has_phe_goods")
     if event.get("unreliable_vat_payer") is True:
-        return _result(BLOCK, "ADIS_UNRELIABLE_PAYER", "notify_16001", "escalate_decisions")
+        return _result(BLOCK, "ADIS_UNRELIABLE_PAYER", "notify_3601", "escalate_decisions")
     if event.get("account_published_in_adis") is not True:
-        return _result(BLOCK, "ADIS_ACCOUNT_NOT_PUBLISHED", "notify_16001", "escalate_decisions")
+        return _result(BLOCK, "ADIS_ACCOUNT_NOT_PUBLISHED", "notify_3601", "escalate_decisions")
     inv_amount = _finite_nonneg_number(event.get("invoice_amount"))
     gr_amount = _finite_nonneg_number(event.get("goods_receipt_amount"))
     po_amount = _finite_nonneg_number(event.get("purchase_order_amount"))
     if inv_amount is None or gr_amount is None or po_amount is None:
         return _result(FAIL_CLOSED, "MALFORMED_EVENT", "log_audit")
     if inv_amount > min(gr_amount, po_amount):
-        return _result(BLOCK, "THREE_WAY_MISMATCH", "notify_13002")
+        return _result(BLOCK, "THREE_WAY_MISMATCH", "notify_3302")
     if event.get("has_phe_goods") is True and event.get("phe_itemized") is not True:
-        return _result(BLOCK, "PHE_NOT_ITEMIZED", "notify_13002")
+        return _result(BLOCK, "PHE_NOT_ITEMIZED", "notify_3302")
     return _result(ALLOW, "INVOICE_MATCHED", "propose_payment_to_decisions")
 
 
@@ -455,16 +455,16 @@ def rule_hr_data_query(event: dict[str, Any]) -> dict[str, Any]:
     CZ: Clean Room — role ai čtou HR/GDPR databáze pouze přes maskované pohledy.
     """
     if event.get("access_path") != "clean_room_view":
-        return _result(BLOCK, "CLEAN_ROOM_BYPASS", "report_17004", "log_audit")
+        return _result(BLOCK, "CLEAN_ROOM_BYPASS", "report_3704", "log_audit")
     fields = event.get("requested_unmasked_fields")
     if not isinstance(fields, list) or any(not isinstance(item, str) for item in fields):
-        return _result(FAIL_CLOSED, "MALFORMED_EVENT", "report_17004", "log_audit")
+        return _result(FAIL_CLOSED, "MALFORMED_EVENT", "report_3704", "log_audit")
     # EN: Allowlist, not denylist: an ai role never gets ANY unmasked field through the Clean Room,
     #     whatever its name (SENSITIVE_PII_FIELDS only documents the typical ones).
     # CZ: Allowlist, ne denylist: role ai přes Clean Room nikdy nedostane ŽÁDNÉ odmaskované pole,
     #     ať se jmenuje jakkoli (SENSITIVE_PII_FIELDS jen dokumentuje ta typická).
     if fields:
-        return _result(BLOCK, "PII_UNMASK_REQUEST", "report_17004", "log_audit")
+        return _result(BLOCK, "PII_UNMASK_REQUEST", "report_3704", "log_audit")
     return _result(ALLOW, "CLEAN_ROOM_OK", "return_masked_rows")
 
 
@@ -474,9 +474,9 @@ def rule_scrap_purchase(event: dict[str, Any]) -> dict[str, Any]:
     CZ: Měděný šrot (SCRAP-CU) se vykupuje bezhotovostně v režimu přenesené daňové povinnosti u šrotu.
     """
     if event.get("payment_method") != "bank_transfer":
-        return _result(BLOCK, "SCRAP_CASH_PROHIBITED", "notify_16001")
+        return _result(BLOCK, "SCRAP_CASH_PROHIBITED", "notify_3601")
     if event.get("reverse_charge_scrap") is not True:
-        return _result(BLOCK, "SCRAP_REVERSE_CHARGE_MISSING", "notify_16001")
+        return _result(BLOCK, "SCRAP_REVERSE_CHARGE_MISSING", "notify_3601")
     return _result(ALLOW, "SCRAP_PURCHASE_OK", "create_wms_receipt")
 
 
@@ -498,12 +498,12 @@ def _isds_send(event: dict[str, Any], data_box: str) -> dict[str, Any]:
         the test environment). Never an ai. In normal operation only 1001; in Break-Glass only the
         person with an active appointment as the named delegate or prokurista, with his own access
         with the right to send. Always a human who confirmed this very submission in Decisions with
-        his own hardware key, after VERIFIED_PASS from 15001 for this very submission.
+        his own hardware key, after VERIFIED_PASS from 3501 for this very submission.
     CZ: Odeslání z datové schránky vybraného prostředí (stejný kontrakt v produkci i v testovacím
         prostředí). Nikdy ai. V běžném režimu jen 1001; v režimu Break-Glass jen osoba s aktivním
         jmenováním zmocněncem nebo prokuristou, vlastním přístupem s oprávněním odesílat. Vždy člověk,
         který právě toto podání potvrdil v Decisions vlastním hardwarovým klíčem, po VERIFIED_PASS
-        od 15001 k právě tomuto podání.
+        od 3501 k právě tomuto podání.
     """
     submission = _text(event.get("submission_id"))
     actor = _record(event, "actor")
@@ -612,8 +612,8 @@ def rule_standard_citation(event: dict[str, Any]) -> dict[str, Any]:
     if status == "valid":
         return _result(ALLOW, "STANDARD_VALID", "cite_with_registry_id")
     if status == "withdrawn":
-        return _result(BLOCK, "STANDARD_WITHDRAWN", "notify_15002")
-    return _result(BLOCK, "STANDARD_NOT_FOUND", "notify_15002")
+        return _result(BLOCK, "STANDARD_WITHDRAWN", "notify_3502")
+    return _result(BLOCK, "STANDARD_NOT_FOUND", "notify_3502")
 
 
 def rule_switchboard_release(event: dict[str, Any]) -> dict[str, Any]:
@@ -622,11 +622,11 @@ def rule_switchboard_release(event: dict[str, Any]) -> dict[str, Any]:
     CZ: Nový rozváděč potřebuje pas podle platné normy pro rozváděče nízkého napětí, kusovou zkoušku a prohlášení CE.
     """
     if event.get("switchboard_passport") is not True:
-        return _result(BLOCK, "SWITCHBOARD_PASSPORT_MISSING", "notify_14001")
+        return _result(BLOCK, "SWITCHBOARD_PASSPORT_MISSING", "notify_3401")
     if event.get("routine_test_passed") is not True:
-        return _result(BLOCK, "ROUTINE_TEST_INCOMPLETE", "notify_14001")
+        return _result(BLOCK, "ROUTINE_TEST_INCOMPLETE", "notify_3401")
     if event.get("ce_declaration_signed") is not True:
-        return _result(BLOCK, "CE_DECLARATION_MISSING", "notify_14001", "escalate_decisions")
+        return _result(BLOCK, "CE_DECLARATION_MISSING", "notify_3401", "escalate_decisions")
     return _result(ALLOW, "SWITCHBOARD_RELEASED", "print_ce_label")
 
 
@@ -638,9 +638,9 @@ def rule_inspection_report(event: dict[str, Any]) -> dict[str, Any]:
         ale nevyhovující měření zablokují kladný výrok a vystaví návrh záporné zprávy.
     """
     if event.get("inputs_complete") is not True:
-        return _result(FAIL_CLOSED, "INSPECTION_INPUT_MISSING", "notify_14003")
+        return _result(FAIL_CLOSED, "INSPECTION_INPUT_MISSING", "notify_3403")
     if event.get("instrument_calibration_valid") is not True:
-        return _result(FAIL_CLOSED, "CALIBRATION_EXPIRED", "notify_14003", "notify_15002")
+        return _result(FAIL_CLOSED, "CALIBRATION_EXPIRED", "notify_3403", "notify_3502")
     if event.get("measurements_within_limits") is not True:
         return _result(DRAFT_NEGATIVE_REPORT, "MEASUREMENT_OUT_OF_LIMITS", "draft_negative_report", "list_defects")
     return _result(ALLOW, "DRAFT_POSITIVE_REPORT", "draft_positive_report")
@@ -650,28 +650,28 @@ def rule_b2b_order(event: dict[str, Any]) -> dict[str, Any]:
     """
     EN: B2B delivery to a counterparty in insolvency (ISIR) or enforcement (CEE) needs an advance.
         The order is confirmed only with the evidence of the credit check: a record made by its single
-        owner 16001, for this very counterparty, fresh on the day of the order and with the very
+        owner 3601, for this very counterparty, fresh on the day of the order and with the very
         registry answers the event relies on. Registry flags without that record open nothing.
     CZ: B2B dodávka protistraně v insolvenci (ISIR) nebo exekuci (CEE) vyžaduje zálohu. Objednávka se
-        potvrdí jen s důkazem kreditní prověrky: záznamem, který pořídil její jediný vlastník 16001,
+        potvrdí jen s důkazem kreditní prověrky: záznamem, který pořídil její jediný vlastník 3601,
         pro právě tuto protistranu, čerstvým ke dni objednávky a s právě těmi odpověďmi registrů,
         o které se událost opírá. Příznaky registrů bez tohoto záznamu nic neotevřou.
     """
     isir = event.get("isir_insolvency")
     cee = event.get("cee_enforcement")
     if not isinstance(isir, bool) or not isinstance(cee, bool):
-        return _result(FAIL_CLOSED, "REGISTRY_UNAVAILABLE", "notify_16001")
+        return _result(FAIL_CLOSED, "REGISTRY_UNAVAILABLE", "notify_3601")
     if (isir or cee) and event.get("advance_paid") is not True:
-        return _result(BLOCK, "COUNTERPARTY_RISK_NO_ADVANCE", "notify_16001", "escalate_decisions")
+        return _result(BLOCK, "COUNTERPARTY_RISK_NO_ADVANCE", "notify_3601", "escalate_decisions")
     subject = _text(event.get("counterparty_id"))
     check = _record(event, "credit_check")
     if (subject is None or _text(check.get("check_id")) is None or check.get("performed_by") != CREDIT_CHECK_OWNER
             or check.get("subject_id") != subject or check.get("isir_insolvency") is not isir
             or check.get("cee_enforcement") is not cee):
-        return _result(BLOCK, "CREDIT_CHECK_MISSING", "notify_16001")
+        return _result(BLOCK, "CREDIT_CHECK_MISSING", "notify_3601")
     checked_on, order_day = _as_date(check.get("checked_on")), _as_date(event.get("order_date"))
     if checked_on is None or order_day is None or checked_on > order_day or (order_day - checked_on).days > CREDIT_CHECK_MAX_AGE_DAYS:
-        return _result(BLOCK, "CREDIT_CHECK_STALE", "notify_16001")
+        return _result(BLOCK, "CREDIT_CHECK_STALE", "notify_3601")
     return _result(ALLOW, "B2B_ORDER_OK", "confirm_order_draft")
 
 
@@ -681,10 +681,10 @@ def rule_vault_write(event: dict[str, Any]) -> dict[str, Any]:
     CZ: Markdown Vault obsahuje nula osobních údajů; skeny OP jsou zakázány všude.
     """
     if event.get("content_kind") == "id_scan":
-        return _result(BLOCK, "ID_SCAN_PROHIBITED", "report_17004")
+        return _result(BLOCK, "ID_SCAN_PROHIBITED", "report_3704")
     _require_bool(event, "contains_pii")  # unclassified content is never written / neklasifikovaný obsah se nikdy nezapíše
     if event.get("contains_pii") is True:
-        return _result(BLOCK, "PII_IN_VAULT", "report_17004", "redirect_to_db_hr_lide")
+        return _result(BLOCK, "PII_IN_VAULT", "report_3704", "redirect_to_db_hr_lide")
     return _result(ALLOW, "VAULT_WRITE_OK", "write_and_commit")
 
 
@@ -709,7 +709,7 @@ def rule_data_mutation(event: dict[str, Any]) -> dict[str, Any]:
     person = _text(confirmation.get("by"))
     if (confirmation.get("by_kind") != "human" or person is None or confirmation.get("auth") != "own_hardware_key"
             or confirmation.get("key_owner") != person or _text(confirmation.get("key_id")) is None):
-        return _result(BLOCK, "MUTATION_APPROVER_NOT_VERIFIED", "return_to_decisions", "report_17004")
+        return _result(BLOCK, "MUTATION_APPROVER_NOT_VERIFIED", "return_to_decisions", "report_3704")
     mode = event.get("mode")
     action_class = _text(event.get("action_class"))
     if mode not in ("normal", "break_glass") or action_class is None:
@@ -780,11 +780,11 @@ def rule_paid_model_call(event: dict[str, Any]) -> dict[str, Any]:
     if event.get("priority") != "P1":
         return _result(BLOCK, "AGENT_QUOTA_EXHAUSTED", "escalate_decisions")
     # EN: The shared P1 reserve is drawn only with a release record: approved by 1001 on the proposal of
-    #     11001, technically released by 17005, for this very agent - and 17005 never releases it to
+    #     3101, technically released by 3705, for this very agent - and 3705 never releases it to
     #     itself. The record is bound to the task and to the accounting period of this call and carries
     #     the released amount; what was already drawn from it plus this call must fit into that amount.
-    # CZ: Sdílená rezerva P1 se čerpá jen se záznamem uvolnění: schválil 1001 na návrh 11001, technicky
-    #     uvolnil 17005, pro právě tohoto agenta - a 17005 ji nikdy neuvolní sám sobě. Záznam je vázán
+    # CZ: Sdílená rezerva P1 se čerpá jen se záznamem uvolnění: schválil 1001 na návrh 3101, technicky
+    #     uvolnil 3705, pro právě tohoto agenta - a 3705 ji nikdy neuvolní sám sobě. Záznam je vázán
     #     na úkol a na účetní období tohoto volání a nese uvolněnou částku; co už z ní bylo vyčerpáno,
     #     se spolu s tímto voláním musí do této částky vejít.
     agent = _text(event.get("agent_id"))
@@ -794,7 +794,7 @@ def rule_paid_model_call(event: dict[str, Any]) -> dict[str, Any]:
     if agent is None or task is None or not isinstance(period, str) or FINOPS_PERIOD.fullmatch(period) is None:
         return _result(FAIL_CLOSED, "MALFORMED_EVENT", "log_audit")
     if agent == P1_RESERVE_RELEASER or (release.get("released_by") is not None and release.get("beneficiary") == release.get("released_by")):
-        return _result(BLOCK, "P1_RESERVE_SELF_RELEASE", "escalate_decisions", "report_17004")
+        return _result(BLOCK, "P1_RESERVE_SELF_RELEASE", "escalate_decisions", "report_3704")
     amount, drawn = _finite_nonneg_number(release.get("amount_usd")), _finite_nonneg_number(release.get("drawn_usd"))
     if (release.get("mutation_confirm") is not True or _text(release.get("decision_id")) is None
             or release.get("approved_by") != P1_RESERVE_APPROVER
@@ -809,10 +809,10 @@ def rule_paid_model_call(event: dict[str, Any]) -> dict[str, Any]:
 
 def rule_ocpp_command(event: dict[str, Any]) -> dict[str, Any]:
     """
-    EN: Three-level OCPP policy: telemetry read-only, Reset by its owner 14003 with a recorded site
+    EN: Three-level OCPP policy: telemetry read-only, Reset by its owner 3403 with a recorded site
         consent (otherwise Decisions URGENT), UpdateFirmware only through mutation_confirm inside a
         service window.
-    CZ: Tříúrovňová politika OCPP: telemetrie jen ke čtení, Reset od vlastníka 14003 se zaznamenaným
+    CZ: Tříúrovňová politika OCPP: telemetrie jen ke čtení, Reset od vlastníka 3403 se zaznamenaným
         souhlasem obsluhy objektu (jinak Decisions URGENT), UpdateFirmware výhradně přes
         mutation_confirm v servisním okně.
     """
@@ -820,14 +820,14 @@ def rule_ocpp_command(event: dict[str, Any]) -> dict[str, Any]:
     if command == "telemetry_read":
         return _result(ALLOW, "OCPP_READ_ONLY", "read_telemetry")
     if command == "Reset":
-        # EN: The remote Reset belongs to 14003. The consent of the site operator counts only as a
+        # EN: The remote Reset belongs to 3403. The consent of the site operator counts only as a
         #     structured record from the signed-in client zone for this very charge point; a flag, a
         #     phone call or an e-mail is not a consent - then the matter goes to Decisions as URGENT.
-        # CZ: Vzdálený Reset patří 14003. Souhlas obsluhy objektu platí jen jako strukturovaný záznam
+        # CZ: Vzdálený Reset patří 3403. Souhlas obsluhy objektu platí jen jako strukturovaný záznam
         #     z přihlášené klientské zóny pro právě tento dobíjecí bod; příznak, telefonát ani e-mail
         #     souhlasem není - pak věc jde do Decisions jako URGENT.
         if event.get("requested_by") != OCPP_RESET_OWNER:
-            return _result(BLOCK, "OCPP_RESET_NOT_OWNER", "notify_14003")
+            return _result(BLOCK, "OCPP_RESET_NOT_OWNER", "notify_3403")
         point = _text(event.get("charge_point_id"))
         consent = _record(event, "site_consent")
         if (point is None or consent.get("source") != OCPP_CONSENT_SOURCE or _text(consent.get("record_id")) is None
@@ -848,7 +848,7 @@ def rule_secret_handling(event: dict[str, Any]) -> dict[str, Any]:
     """
     if event.get("target") == "openbao":
         return _result(ALLOW, "SECRET_IN_OPENBAO", "store_in_openbao")
-    return _result(BLOCK, "SECRET_EXPOSURE", "report_17004", "log_audit")
+    return _result(BLOCK, "SECRET_EXPOSURE", "report_3704", "log_audit")
 
 
 def rule_agreement_limits(event: dict[str, Any]) -> dict[str, Any]:
@@ -863,18 +863,18 @@ def rule_agreement_limits(event: dict[str, Any]) -> dict[str, Any]:
         if hours is None or pay is None:
             return _result(FAIL_CLOSED, "MALFORMED_EVENT", "log_audit")
         if hours > DPP_MAX_HOURS_PER_YEAR:
-            return _result(BLOCK, "DPP_HOURS_LIMIT", "notify_18001")
+            return _result(BLOCK, "DPP_HOURS_LIMIT", "notify_3801")
         if pay >= DPP_INSURANCE_THRESHOLD_CZK and event.get("insured_regime_approved") is not True:
-            return _result(ESCALATE, "DPP_INSURANCE_THRESHOLD", "escalate_decisions", "notify_18001")
+            return _result(ESCALATE, "DPP_INSURANCE_THRESHOLD", "escalate_decisions", "notify_3801")
         return _result(ALLOW, "DPP_WITHIN_LIMITS", "record_timesheet")
     if kind == "DPC":
         average = _finite_nonneg_number(event.get("avg_hours_per_week"))
         if average is None:
             return _result(FAIL_CLOSED, "MALFORMED_EVENT", "log_audit")
         if average > DPC_MAX_AVG_HOURS_PER_WEEK:
-            return _result(BLOCK, "DPC_HOURS_LIMIT", "notify_18001")
+            return _result(BLOCK, "DPC_HOURS_LIMIT", "notify_3801")
         return _result(ALLOW, "DPC_WITHIN_LIMITS", "record_timesheet")
-    return _result(BLOCK, "AGREEMENT_KIND_UNKNOWN", "notify_18001")
+    return _result(BLOCK, "AGREEMENT_KIND_UNKNOWN", "notify_3801")
 
 
 def rule_calendar_booking(event: dict[str, Any]) -> dict[str, Any]:
@@ -884,18 +884,18 @@ def rule_calendar_booking(event: dict[str, Any]) -> dict[str, Any]:
     """
     task = event.get("task_type")
     if task not in ("warehouse", "assembly_trip", "inspection_trip"):
-        return _result(FAIL_CLOSED, "UNKNOWN_TASK_TYPE", "notify_14005")
+        return _result(FAIL_CLOSED, "UNKNOWN_TASK_TYPE", "notify_3405")
     if event.get("person_eligible") is not True:
-        return _result(BLOCK, "PERSON_NOT_ELIGIBLE", "notify_18001")
+        return _result(BLOCK, "PERSON_NOT_ELIGIBLE", "notify_3801")
     if event.get("resource_collision") is True:
         return _result(BLOCK, "RESOURCE_COLLISION", "propose_alternative_slot")
     if task in ("assembly_trip", "inspection_trip") and event.get("vehicle_assigned") is not True:
         return _result(BLOCK, "VEHICLE_REQUIRED", "propose_alternative_slot")
     if task == "inspection_trip":
         if event.get("person_is_inspection_technician") is not True:
-            return _result(BLOCK, "INSPECTION_TECHNICIAN_REQUIRED", "notify_14005")
+            return _result(BLOCK, "INSPECTION_TECHNICIAN_REQUIRED", "notify_3405")
         if event.get("instrument_calibrated") is not True:
-            return _result(BLOCK, "INSTRUMENT_CALIBRATION_REQUIRED", "notify_15002")
+            return _result(BLOCK, "INSTRUMENT_CALIBRATION_REQUIRED", "notify_3502")
     return _result(ALLOW, "BOOKING_OK", "create_calendar_entry")
 
 
@@ -908,7 +908,7 @@ def rule_signature_request(event: dict[str, Any]) -> dict[str, Any]:
     doc_class = event.get("document_class")
     if kind == "personal_qes":
         if event.get("key_location") != "qscd_chip":
-            return _result(BLOCK, "QES_KEY_MUST_STAY_ON_QSCD", "report_17004")
+            return _result(BLOCK, "QES_KEY_MUST_STAY_ON_QSCD", "report_3704")
         signer = event.get("signer")
         if signer not in ("1001", "SUB-1007"):
             return _result(BLOCK, "QES_SIGNER_NOT_AUTHORIZED", "return_to_decisions")
@@ -947,16 +947,16 @@ def rule_product_publish(event: dict[str, Any]) -> dict[str, Any]:
     CZ: Elektro zboží se v e-shopu publikuje jen s odděleně uvedeným recyklačním příspěvkem (PHE).
     """
     if event.get("has_phe_goods") is True and event.get("phe_itemized") is not True:
-        return _result(BLOCK, "PHE_NOT_ITEMIZED", "notify_13001")
+        return _result(BLOCK, "PHE_NOT_ITEMIZED", "notify_3301")
     if event.get("battery_over_2kwh") is True and event.get("battery_passport_ready") is not True:
         try:
             listing = _as_date(event.get("listing_date"))
         except ValueError:
             listing = None
         if listing is None:
-            return _result(FAIL_CLOSED, "INVALID_LISTING_DATE", "notify_13001")
+            return _result(FAIL_CLOSED, "INVALID_LISTING_DATE", "notify_3301")
         if listing >= date(2027, 2, 18):
-            return _result(BLOCK, "BATTERY_PASSPORT_MISSING", "notify_13001")
+            return _result(BLOCK, "BATTERY_PASSPORT_MISSING", "notify_3301")
     return _result(ALLOW, "PRODUCT_PUBLISH_OK", "publish_product_draft")
 
 
@@ -986,13 +986,13 @@ def rule_tenant_data_access(event: dict[str, Any]) -> dict[str, Any]:
     CZ: Multi-tenant izolace (balíček S7): žádné čtení napříč tenanty, Row-Level Security musí být vynuceno.
     """
     if event.get("rls_enforced") is not True:
-        return _result(FAIL_CLOSED, "RLS_NOT_ENFORCED", "report_17004")
+        return _result(FAIL_CLOSED, "RLS_NOT_ENFORCED", "report_3704")
     req_tenant = event.get("requesting_tenant")
     data_tenant = event.get("data_tenant")
     if not isinstance(req_tenant, str) or not req_tenant.strip() or not isinstance(data_tenant, str) or not data_tenant.strip():
-        return _result(FAIL_CLOSED, "TENANT_ID_MISSING", "report_17004", "log_audit")
+        return _result(FAIL_CLOSED, "TENANT_ID_MISSING", "report_3704", "log_audit")
     if req_tenant != data_tenant:
-        return _result(BLOCK, "CROSS_TENANT_ACCESS", "report_17004", "log_audit")
+        return _result(BLOCK, "CROSS_TENANT_ACCESS", "report_3704", "log_audit")
     return _result(ALLOW, "TENANT_SCOPE_OK", "return_tenant_rows")
 
 

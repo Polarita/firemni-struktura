@@ -53,7 +53,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true", help="Read-only check for GEMINI_API_KEY company secret")
     ap.add_argument("--apply", action="store_true", help="Switch all 20 agents to gemini_local")
-    ap.add_argument("--ceo-model", default=DEFAULT_CEO_MODEL, help=f"CEO (11001) Gemini model id (default: {DEFAULT_CEO_MODEL})")
+    ap.add_argument("--ceo-model", default=DEFAULT_CEO_MODEL, help=f"CEO (3101) Gemini model id (default: {DEFAULT_CEO_MODEL})")
     ap.add_argument("--model", default=DEFAULT_MODEL, help=f"Other agents Gemini model id (default: {DEFAULT_MODEL})")
     ap.add_argument("--skip-probe", action="store_true", help="Skip live hello probe (e.g. when credits are depleted)")
     args = ap.parse_args()
@@ -98,7 +98,7 @@ def main() -> int:
             for k, v in old_ac.items()
             if k not in ("modelReasoningEffort", "search")
         }
-        target_model = args.ceo_model if str(pid) == "11001" else args.model
+        target_model = args.ceo_model if str(pid) == "3101" else args.model
         new_ac["command"] = "/usr/local/bin/gemini"
         new_ac["model"] = target_model
         new_ac["engine"] = "cli"

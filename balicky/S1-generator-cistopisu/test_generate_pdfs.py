@@ -394,7 +394,7 @@ class PdfTests(unittest.TestCase):
             text = "".join(page.extract_text() or "" for page in PdfReader(str(pdf)).pages)
             self.assertNotIn("VZOR s fiktivními daty", text)
             self.assertNotIn("koncept ai", text)
-            self.assertNotIn("15001", text)
+            self.assertNotIn("3501", text)
             self.assertNotIn("1001", text)
             self.assertIn("SPD*1.0*", text)
             self.assertNotIn("&#42;", text)

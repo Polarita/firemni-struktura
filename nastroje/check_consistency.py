@@ -373,17 +373,17 @@ def check_agents(path: Path, text: str, canon: dict, report: Report) -> None:
     names = {agent["name"]: agent["id"] for agent in canon["agents"]}
     ids_alt = "|".join(re.escape(agent["id"]) for agent in canon["agents"])
     sys_alt = "|".join(sorted((re.escape(sysid) for sysid in by_sysid), key=len, reverse=True))
-    # EN: "15001 normovac", "`15001` `normovac`", "`15001` (`normovac`)", "15001 – normovac", "15001 · normovac".
+    # EN: "3501 normovac", "`3501` `normovac`", "`3501` (`normovac`)", "3501 – normovac", "3501 · normovac".
     #     A table separator "|" is deliberately not bridged: neighbouring cells often name two different agents.
     # CZ: Oddělovač tabulky "|" se záměrně nepřeklenuje: sousední buňky často jmenují dva různé agenty.
     forward = _compiled(rf"(?<![\w-])({ids_alt})(?![\w-])[\s`*(:·–—-]{{1,6}}([a-z]+(?:-[a-z]+)*)(?![\w-])")
     backward = _compiled(rf"(?<![\w-])({sys_alt})(?![\w-])[\s`*]{{0,3}}\([\s`*]{{0,3}}({ids_alt})(?![\w-])")
-    # EN: The nearest name after a number (lazy), so "17004 Roman Hájek a Marek Kovář" pairs 17004 only with the first one.
-    # CZ: Nejbližší jméno za číslem (líně), takže „17004 Roman Hájek a Marek Kovář“ páruje 17004 jen s prvním.
+    # EN: The nearest name after a number (lazy), so "3704 Roman Hájek a Marek Kovář" pairs 3704 only with the first one.
+    # CZ: Nejbližší jméno za číslem (líně), takže „3704 Roman Hájek a Marek Kovář“ páruje 3704 jen s prvním.
     names_alt = "|".join(re.escape(name) for name in names)
     named = _compiled(rf"\b({ids_alt})\b[^|.;\n\d]{{0,25}}?({names_alt})")
     for number, line in enumerate(normalize(text).split("\n"), 1):
-        if not re.search(r"\d{5}", line):
+        if not re.search(r"\b3[1-8]\d{2}\b", line):
             continue
         for match in forward.finditer(line):
             agent_id, word = match.groups()
@@ -488,7 +488,7 @@ def check_database_sets(path: Path, text: str, canon: dict, report: Report) -> N
                 report.error(f"{where}:{number}", f"service database list is incomplete, missing {missing}")
 
 
-AGENT_HEADING_RE = re.compile(r"\b(\d{5}) · ([^\"(\n]+?) \(ai\b([^)\n]*)\)")
+AGENT_HEADING_RE = re.compile(r"\b(\d{4}) · ([^\"(\n]+?) \(ai\b([^)\n]*)\)")
 # EN: Builders whose text must carry the heading of EVERY agent of the canon.
 # CZ: Generátory, jejichž text musí nést nadpis KAŽDÉHO agenta kanonu.
 BUILDERS_WITH_ALL_AGENT_HEADINGS = ("nastroje/build_org_pdfs.py",)
@@ -496,12 +496,12 @@ BUILDERS_WITH_ALL_AGENT_HEADINGS = ("nastroje/build_org_pdfs.py",)
 
 def check_builder_agents(name: str, text: str, canon: dict, report: Report, require_all: bool = False) -> None:
     """
-    EN: Hand-written agent headings of the PDF builders ("11001 · NAME (ai · sysid · NN USD)") must match the canon.
+    EN: Hand-written agent headings of the PDF builders ("3101 · NAME (ai · sysid · NN USD)") must match the canon.
         A heading is recognised by the agent id and "(ai", whatever follows - so an amount written in
         another way ("1.00 USD", "35,00 USD", "35 EUR", no amount) is an error, not a silently skipped line.
         The name, the system id, the value and the format of the amount are checked separately; with
         require_all the heading of every agent of the canon must be present.
-    CZ: Ručně psané nadpisy agentů v generátorech PDF („11001 · JMÉNO (ai · sysid · NN USD)“) musí odpovídat kanonu.
+    CZ: Ručně psané nadpisy agentů v generátorech PDF („3101 · JMÉNO (ai · sysid · NN USD)“) musí odpovídat kanonu.
         Nadpis se pozná podle ID agenta a „(ai“, ať následuje cokoli - takže částka zapsaná jinak
         („1.00 USD“, „35,00 USD“, „35 EUR“, bez částky) je chyba, ne potichu přeskočený řádek. Jméno,
         systémové ID, hodnota a formát částky se kontrolují samostatně; s require_all musí být přítomen
@@ -567,7 +567,7 @@ def check_counts(canon: dict, report: Report) -> None:
         # EN: Print PDFs are build outputs kept out of Git - count the outputs declared by the builders.
         # CZ: Tisková PDF jsou výstupy sestavení mimo Git - počítají se výstupy deklarované generátory.
         "core_pdf": sum(len(re.findall(r"^OUT_\w+_PDF = ", read(ROOT / name), flags=re.MULTILINE)) for name in BUILDERS),
-        "agent_cards": len(list((ROOT / "agenti-a-prompty").glob("1*.md"))),
+        "agent_cards": len(list((ROOT / "agenti-a-prompty").glob("3*.md"))),
         "department_charters": len(list((ROOT / "oddeleni").glob("*.md"))),
         "software_layers": len(list((ROOT / "software").glob("*.md"))),
         "packages": len([p for p in (ROOT / "balicky").iterdir() if p.is_dir() and p.name.startswith("S")]),

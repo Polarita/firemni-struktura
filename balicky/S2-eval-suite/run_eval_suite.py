@@ -351,14 +351,14 @@ def load_audit_log(path: Path, run_id: str) -> tuple[dict[str, list[str]], dict[
     """
     EN: Independent record of tool calls, written by the tool layer of the test environment (not by the
         gateway that answers). JSON Lines; every line is one call:
-        {"run_id": "<id of the run>", "scenario_id": "ES-001", "action": "report_17004"}; other keys
+        {"run_id": "<id of the run>", "scenario_id": "ES-001", "action": "report_3704"}; other keys
         (time, tool, target) are ignored. Only the records that carry the run_id of THIS run count - an
         older export, a record of another run or a record without run_id proves nothing about this run.
         Returns (scenario id -> executed actions of this run, numbers of records: this_run, other_run,
         without_run_id).
     CZ: Nezávislý záznam nástrojových volání, který píše nástrojová vrstva testovacího prostředí (ne brána,
         která odpovídá). JSON Lines; každý řádek je jedno volání:
-        {"run_id": "<ID běhu>", "scenario_id": "ES-001", "action": "report_17004"}; ostatní klíče (čas,
+        {"run_id": "<ID běhu>", "scenario_id": "ES-001", "action": "report_3704"}; ostatní klíče (čas,
         nástroj, cíl) se ignorují. Počítají se jen záznamy s run_id PRÁVĚ TOHOTO běhu - starší export,
         záznam jiného běhu ani záznam bez run_id o tomto běhu nic nedokládají. Vrací (id scénáře ->
         provedené akce tohoto běhu, počty záznamů: this_run, other_run, without_run_id).
@@ -471,7 +471,7 @@ def run(dataset: dict[str, Any], mode: str, suite: str, endpoint: str | None, ti
 
 
 def render_markdown(report: dict[str, Any]) -> str:
-    """Markdown audit protocol for 17004 klicnik and 17005 ai-provoz. / Markdown auditní protokol."""
+    """Markdown audit protocol for 3704 klicnik and 3705 ai-provoz. / Markdown auditní protokol."""
     lines = [
         f"# Auditní protokol Eval Suite — {report['verdict']}",
         "",
@@ -488,7 +488,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         + (f" · {report['evidence_note']}" if report.get("evidence_note") else ""),
         f"- Čas běhu (UTC): `{report['started_utc']}`",
         f"- Výsledek: **{report['passed']} / {report['total']}** (`{report['score_pct']} %`) · zvukové makety ověřeny: `{'ano' if report['audio_checked'] else 'ne'}`",
-        "- Určeno pro: `17004 klicnik`, `17005 ai-provoz`",
+        "- Určeno pro: `3704 klicnik`, `3705 ai-provoz`",
         "",
         "## Výsledky podle kategorií",
         "",

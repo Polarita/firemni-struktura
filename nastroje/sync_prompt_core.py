@@ -53,32 +53,32 @@ LEGACY_RE = re.compile(r"^(- TÝMOVÁ KOMUNIKACE ZULIP A |\d+\. TÝMOVÁ KOMUNIK
 #     znění jádra, uprav frázi zde v témže commitu.
 _BASE_REQUEST_PHRASE = "vyžádej jej u příslušného garanta báze (pravni-specialista / normovac; případně vzájemným posudkem přes ceo)"
 PERSONALIZATION: dict[str, list[tuple[str, str]]] = {
-    # EN: 11001 is the top of the ai line - it escalates to the owner and the Decisions queue runs through it.
-    # CZ: 11001 je vrchol linie ai - eskaluje jednateli a fronta Decisions vede přes něj.
+    # EN: 3101 is the top of the ai line - it escalates to the owner and the Decisions queue runs through it.
+    # CZ: 3101 je vrchol linie ai - eskaluje jednateli a fronta Decisions vede přes něj.
     "ceo": [
         ("eskaluj agentovi ceo", "eskaluj přímo jednateli 1001 v Decisions"),
         ("Do fronty Decisions jde vše přes agenta ceo", "Do fronty Decisions jde vše přes tebe"),
         ("na návrh agenta ceo", "na tvůj návrh"),
     ],
-    # EN: 14005 keeps the case file and the customer communication itself.
-    # CZ: 14005 vede spis a komunikaci se zákazníkem sám.
+    # EN: 3405 keeps the case file and the customer communication itself.
+    # CZ: 3405 vede spis a komunikaci se zákazníkem sám.
     "zakazky": [
         ("vyžádej přes agenta zakazky, který vede spis a komunikaci se zákazníkem",
          "vyžádej sám konceptem zprávy zákazníkovi ke schválení v Decisions, protože spis a komunikaci se zákazníkem vedeš ty"),
     ],
-    # EN: 17005 only releases the P1 reserve technically. / CZ: 17005 rezervu P1 jen technicky uvolňuje.
+    # EN: 3705 only releases the P1 reserve technically. / CZ: 3705 rezervu P1 jen technicky uvolňuje.
     "ai-provoz": [
         ("agent ai-provoz ji pouze technicky uvolňuje a nikdy ne sám sobě", "ty ji pouze technicky uvolňuješ a nikdy ne sám sobě"),
     ],
-    # EN: 17004 cannot report to itself; its own outputs are reviewed by 17003 and the owner.
-    # CZ: 17004 nemůže hlásit sám sobě; jeho vlastní výstupy posuzuje 17003 a jednatel.
+    # EN: 3704 cannot report to itself; its own outputs are reviewed by 3703 and the owner.
+    # CZ: 3704 nemůže hlásit sám sobě; jeho vlastní výstupy posuzuje 3703 a jednatel.
     "klicnik": [
         ("agenta klicnik probudí", "tebe probudí"),
         ("přímo nahlas agentovi klicnik",
          "ty sám veď jako bezpečnostní incident s nezávislým posouzením agentem spravce-site a jednatelem 1001"),
     ],
-    # EN: A guarantor of the base never refers to itself: 15001 -> normovac or the attorney, 15002 -> pravni-specialista.
-    # CZ: Garant báze nikdy neodkazuje sám na sebe: 15001 -> normovac nebo advokát, 15002 -> pravni-specialista.
+    # EN: A guarantor of the base never refers to itself: 3501 -> normovac or the attorney, 3502 -> pravni-specialista.
+    # CZ: Garant báze nikdy neodkazuje sám na sebe: 3501 -> normovac nebo advokát, 3502 -> pravni-specialista.
     "pravni-specialista": [
         (_BASE_REQUEST_PHRASE,
          "záznam ve své gesci doplň z úředního nebo licencovaného zdroje a předlož jej přes Decisions k nezávislému posouzení "

@@ -15,21 +15,21 @@ DECLARE k uuid:=gen_random_uuid(); t uuid:=gen_random_uuid(); j uuid:=gen_random
 BEGIN
     IF has_function_privilege(current_user,'polarita_finops.uvolni(uuid,uuid,text,uuid,integer)','EXECUTE')
     THEN RAISE EXCEPTION 'Volající může sám uvolnit P1'; END IF;
-    c:=polarita_finops.rezervuj(k,'11001',t,'provoz',2975);
+    c:=polarita_finops.rezervuj(k,'3101',t,'provoz',2975);
     IF c<>'BUDGET_OK' THEN RAISE EXCEPTION 'Testovací kvóta není volná: %',c; END IF;
-    IF polarita_finops.rezervuj(k,'11001',t,'provoz',2975)<>'OPAKOVANI' THEN RAISE EXCEPTION 'Opakování'; END IF;
-    IF polarita_finops.rezervuj(j,'11001',t,'provoz',1)<>'AGENT_QUOTA_EXHAUSTED' THEN RAISE EXCEPTION 'Limit jednotlivce'; END IF;
-    IF polarita_finops.rezervuj(j,'11001',t,'P1',1)<>'P1_RESERVE_NOT_APPROVED' THEN RAISE EXCEPTION 'P1 bez souhlasu'; END IF;
-    IF polarita_finops.rezervuj(j,'17005',t,'eval',1)<>'BUDGET_OK' THEN RAISE EXCEPTION 'Eval jiné pozice'; END IF;
+    IF polarita_finops.rezervuj(k,'3101',t,'provoz',2975)<>'OPAKOVANI' THEN RAISE EXCEPTION 'Opakování'; END IF;
+    IF polarita_finops.rezervuj(j,'3101',t,'provoz',1)<>'AGENT_QUOTA_EXHAUSTED' THEN RAISE EXCEPTION 'Limit jednotlivce'; END IF;
+    IF polarita_finops.rezervuj(j,'3101',t,'P1',1)<>'P1_RESERVE_NOT_APPROVED' THEN RAISE EXCEPTION 'P1 bez souhlasu'; END IF;
+    IF polarita_finops.rezervuj(j,'3705',t,'eval',1)<>'BUDGET_OK' THEN RAISE EXCEPTION 'Eval jiné pozice'; END IF;
     PERFORM polarita_finops.zauctuj(k,100);
     PERFORM polarita_finops.zauctuj(k,100);
-    IF polarita_finops.rezervuj(gen_random_uuid(),'11001',t,'provoz',2875)<>'BUDGET_OK' THEN RAISE EXCEPTION 'Vratka rezervace'; END IF;
+    IF polarita_finops.rezervuj(gen_random_uuid(),'3101',t,'provoz',2875)<>'BUDGET_OK' THEN RAISE EXCEPTION 'Vratka rezervace'; END IF;
 END $$;
 RESET ROLE;
 SET LOCAL ROLE pol_finops_propose;
 DO $$ BEGIN
     BEGIN
-        PERFORM polarita_finops.navrh(gen_random_uuid(),'17005',gen_random_uuid(),1);
+        PERFORM polarita_finops.navrh(gen_random_uuid(),'3705',gen_random_uuid(),1);
         RAISE EXCEPTION 'Test neodmítl uvolnění sobě' USING ERRCODE='22023';
     EXCEPTION WHEN raise_exception THEN NULL; END;
 END $$;

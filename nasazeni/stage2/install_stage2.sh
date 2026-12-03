@@ -60,7 +60,7 @@ EOF
     install -m0640 -o root -g pol-eval-gw "$tmp/srv.key" "$ETC/eval-test-server.key"
 fi
 
-# 6. Provision Bearer token in OpenBao (test/data/agent-17005, owner 17005-ai-provoz) + TPM-sealed systemd credential
+# 6. Provision Bearer token in OpenBao (test/data/agent-3705, owner 3705-ai-provoz) + TPM-sealed systemd credential
 python3 - <<'PY'
 import json, os, secrets, ssl, subprocess, sys
 from pathlib import Path
@@ -95,13 +95,13 @@ tok = p.request("POST", "auth/approle/login", mgr)["auth"]["client_token"]
 try:
     p.request(
         "POST",
-        "test/data/agent-17005",
-        {"data": {"hodnota": "test-agent-17005", "eval_stage2_token": eval_token}},
+        "test/data/agent-3705",
+        {"data": {"hodnota": "test-agent-3705", "eval_stage2_token": eval_token}},
         token=tok,
     )
 finally:
     p.request("POST", "auth/token/revoke-self", {}, token=tok)
-print("OpenBao test/data/agent-17005 + TPM credential ready.")
+print("OpenBao test/data/agent-3705 + TPM credential ready.")
 PY
 
 # 7. Install systemd units

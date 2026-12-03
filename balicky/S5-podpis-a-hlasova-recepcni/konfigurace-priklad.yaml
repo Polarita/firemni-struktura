@@ -60,7 +60,7 @@ esign_bridge:
     verify_signature: true            # EN: reject unsigned webhooks / CZ: odmítni nepodepsané webhooky
     max_clock_skew_s: 300             # NÁVRH — ke schválení 1001
     replay_protection: true
-    on_failure: "SECURITY_QUARANTINE" # EN: report to 17004 / CZ: hlášení 17004
+    on_failure: "SECURITY_QUARANTINE" # EN: report to 3704 / CZ: hlášení 3704
     # EN: A webhook is only a signal; state and PDF are pulled via the authenticated API.
     # CZ: Webhook je jen signál; stav a PDF se stahují autentizovaným dotazem na API.
     pull_state_after_webhook: true
@@ -73,8 +73,8 @@ esign_bridge:
     qualified_timestamp: true
     allow_ai_signature: false
     allow_server_seal_instead: false  # EN: pyHanko seal never replaces it / CZ: pečeť pyHanko jej nikdy nenahrazuje
-  # EN: Signature level matrix per document type - approved by 15001 + 1001.
-  # CZ: Matice úrovní podpisu podle typu listiny - schvaluje 15001 + 1001.
+  # EN: Signature level matrix per document type - approved by 3501 + 1001.
+  # CZ: Matice úrovní podpisu podle typu listiny - schvaluje 3501 + 1001.
   # EN: Signature levels: simple | advanced | qualified. SMS PIN is never "qualified".
   # CZ: Úrovně podpisu: prostý | zaručený | kvalifikovaný. SMS PIN není nikdy "kvalifikovaný".
   signature_matrix:                   # NÁVRH — ke schválení 1001
@@ -155,12 +155,12 @@ esign_bridge:
     billing_module: "finance-uol-marze-engine"
 
 # -----------------------------------------------------------------------------
-# EN: voice-agent - night voice receptionist (an operating mode of 16002 tajemnik).
-# CZ: voice-agent - noční hlasová recepční (provozní režim 16002 tajemnik).
+# EN: voice-agent - night voice receptionist (an operating mode of 3602 tajemnik).
+# CZ: voice-agent - noční hlasová recepční (provozní režim 3602 tajemnik).
 # -----------------------------------------------------------------------------
 voice_agent:
   enabled: false                      # EN: off until approved / CZ: vypnuto do schválení
-  runs_as: "16002"                    # EN: no new agent / CZ: žádný nový agent
+  runs_as: "3602"                    # EN: no new agent / CZ: žádný nový agent
   zone: "app_internal"
   stack:
     call_control: "Asterisk ARI"
@@ -197,10 +197,10 @@ voice_agent:
     recording_refusal_instruction: true
     # EN: Caller refuses recording: stop recording and transcription, purge what exists,
     #     say the approved sentence, end the call. With a P1 signal the call and the
-    #     escalation continue (legal basis to be confirmed by 15001).
+    #     escalation continue (legal basis to be confirmed by 3501).
     # CZ: Volající odmítne nahrávání: zastavit záznam i přepis, smazat dosavadní, říci
     #     schválenou větu, ukončit hovor. Při znaku P1 hovor i eskalace pokračují
-    #     (právní základ potvrdí 15001).
+    #     (právní základ potvrdí 3501).
     on_recording_refusal:
       stop_recording: true
       stop_transcription: true
@@ -279,7 +279,7 @@ voice_agent:
       contents: ["inflected_and_colloquial_positive_forms_per_signal", "negated_sentences", "ambiguous_sentences"]
       pass_rule: "every positive and ambiguous sentence => P1; purely negated => not P1"
       rerun_on_stem_list_change: true
-      prepared_by: ["16002", "17001"]
+      prepared_by: ["3602", "3701"]
       approved_by: "1001"
     p1_keywords_extension: []         # NÁVRH — ke schválení 1001 (EN: e.g. flooding / CZ: např. zatopení)
     acoustic_urgency:
@@ -339,7 +339,7 @@ voice_agent:
     due_time: "07:00"
     due_day: "next_business_day"      # EN: skips weekends and CZ public holidays / CZ: přeskakuje víkendy a státní svátky
     on_caller_hangup: "store_ticket_mark_unverified"
-    assignee: "14005"
+    assignee: "3405"
   forbidden_commitments: ["price", "binding_date", "contract", "diagnosis"]
   human_callback:
     always_available: true
@@ -377,8 +377,8 @@ voice_agent:
     on_llm_rate_limit: "deterministic_fallback"
     sip_flood_guard_per_number_per_hour: 30  # NÁVRH — ke schválení 1001
   budget:
-    # EN: Metered sub-limit inside the 16002 quota; the 470 USD cap does not change.
-    # CZ: Měřený podlimit uvnitř kvóty 16002; strop 470 USD se nemění.
+    # EN: Metered sub-limit inside the 3602 quota; the 470 USD cap does not change.
+    # CZ: Měřený podlimit uvnitř kvóty 3602; strop 470 USD se nemění.
     agent_quota_usd: 15
     monthly_sublimit_usd: 4.00        # NÁVRH — ke schválení 1001
     per_call_cap_usd: 0.25            # NÁVRH — ke schválení 1001

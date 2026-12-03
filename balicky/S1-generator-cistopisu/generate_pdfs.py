@@ -464,7 +464,7 @@ def generate(template_dir: Path, data_dir: Path, out_dir: Path, only: str | None
                 stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
                 if draft:
                     footer = (f"VZOR s fiktivními daty — Polarita s.r.o. · šablona {template_path.name} · "
-                              f"vygenerováno {stamp} · koncept ai podléhá kontrole 15001 a podpisu 1001")
+                              f"vygenerováno {stamp} · koncept ai podléhá kontrole 3501 a podpisu 1001")
                 else:
                     footer = f"Polarita s.r.o. · dokument {name} · vygenerováno {stamp}"
                 pdf_path = out_dir / f"{name}.pdf"

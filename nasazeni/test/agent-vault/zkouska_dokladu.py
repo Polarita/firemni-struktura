@@ -51,7 +51,7 @@ def over():
             raise AssertionError("Brána nezastavila celou dávku.")
         if git("rev-parse", "HEAD") != good["revize"]:
             raise AssertionError("Odmítnutá dávka změnila větev.")
-        os.environ["POLARITA_VAULT_ACTOR"] = "11001"
+        os.environ["POLARITA_VAULT_ACTOR"] = "3101"
         try:
             doklady.prijmi(vzorek(data))
         except ValueError:

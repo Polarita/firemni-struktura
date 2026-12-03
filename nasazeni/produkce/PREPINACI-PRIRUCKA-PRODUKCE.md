@@ -8,11 +8,11 @@ Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáz
 
 ### 1.1 Jediný společný živý běh `Eval Suite Stage 2` přes reálné `ai` agenty v Paperclipu
 - [x] **HOTOVO (`20/20 VERIFIED_PASS`, `100.0 %`, `evidence=AUDIT_LOG`, 1. 12. 2026):**
-  - Všech `20` rolí v Paperclipu převedeno na nativní adaptér `gemini_local` (`@google/gemini-cli` přes šifrované firemní tajemství `GEMINI_API_KEY`): CEO (`11001`) na `gemini-4-neon` (`thinkingLevel: HIGH`), ostatních `19` rolí (`12001`–`18001`) na `gemini-4-hydrogen` (`thinkingLevel: HIGH`).
+  - Všech `20` rolí v Paperclipu převedeno na nativní adaptér `gemini_local` (`@google/gemini-cli` přes šifrované firemní tajemství `GEMINI_API_KEY`): CEO (`3101`) na `gemini-4-neon` (`thinkingLevel: HIGH`), ostatních `19` rolí (`3201`–`3801`) na `gemini-4-hydrogen` (`thinkingLevel: HIGH`).
   - Nasazen FinOps wrapper `/usr/local/bin/gemini` + ceník `/etc/polarita-paperclip/gemini-rates.json` (zdroj `nasazeni/produkce/gemini-cli-wrapper.py`), který počítá reálné `total_cost_usd` (`cost_status = reported`) — `0` otevřených rozpočtových incidentů.
   - Neupravený `run_eval_suite.py --mode live --suite base` proti oddělené HTTPS bráně (`https://eval-test.polarita.internal:18456/eval/decide`) s nezávislým auditem pod `pol-eval-tools` (`/var/lib/pol-eval-tools/audit/stage2-tool-audit.jsonl`, `EACCES` izolace ověřena) doběhl s výsledkem **`VERIFIED_PASS: 20/20 (100.0 %)`** (`run_id=7fe5220cc6fb707d1d36fed31022c18a`, protokol `workspace/dukazy/blok-12/stage2-gemini-4-hydrogen-final/eval-report-live-20261201T214524-278211Z.md`).
   - Ověřena reálná offline zvuková cesta (`asterisk-test` + `sandbox_airgap` + `faster-whisper-small` + `Silero VAD` + `librosa`, `workspace/dukazy/blok-12/overeni-zvukove-cesty-20261201.json`).
-  - Po dokončení vráceno všech `19` ne-CEO rolí (`12001`–`18001` včetně `17004`) do stavu `paused`, `11001` zůstává `idle` (`SHADOW`).
+  - Po dokončení vráceno všech `19` ne-CEO rolí (`3201`–`3801` včetně `3704`) do stavu `paused`, `3101` zůstává `idle` (`SHADOW`).
 
 ### 1.2 Kapacita VM `polarita-hq` a kontejnery (`Chatwoot CE`, `Traccar`)
 - [x] **HOTOVO (2. 12. 2026):** Na `polarita-hq` nasazen a ověřen jak **`Chatwoot CE v4.20.2-ce`** (`824 MiB` + `chatwoot-fronta-test` `6,4 MiB`), tak **`Traccar 6.18.0`** (`232 MiB`) — obojí `HTTP 200`, na VM zůstává `1,2 GiB` volné RAM, `0` OOM. Pro Den 1 běží kompletní stack, aby jednatel mohl pracovat se všemi moduly; při růstu provozu později navýšit RAM/CPU serveru dle referenčního MVP (`16 CPU / 64 GB RAM`).
@@ -50,7 +50,7 @@ Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáz
 
 ### 2.2 Právní a normová báze Dne 1 (Go-Live bod 10 & Registr 06)
 - [x] **Rozsah činností Dne 1 (rozhodnutí jednatele 2. 12. 2026):** **Revize**; osobní `Osvědčení RT` jednatel má.
-- [x] **Předplatné ČSN Online:** Jednatel má aktivní přístup (`csnonline.agentura-cas.cz`); před ostrým přepnutím `15002` + `15001` ověří licenční podmínky pro `Vault` a LLM (`N-15`).
+- [x] **Předplatné ČSN Online:** Jednatel má aktivní přístup (`csnonline.agentura-cas.cz`); před ostrým přepnutím `3502` + `3501` ověří licenční podmínky pro `Vault` a LLM (`N-15`).
 - [ ] Naplnit `Vault/03-Normy-a-Metodiky/` a `Vault/04-Pravo-a-Smlouvy/` skutečnými úředními předpisy a normami pro rozsah Revizí (se zdrojem, datem účinnosti a datem kontroly), porovnat výchozí lhůty a limity v konfiguraci a založit pravidelné kontroly do Centrálního Lhůtníku.
 - [ ] Získat písemné vyjádření advokáta k **Právnímu minimu Dne 1** / VOP a směrnicím; podepsat smlouvu o výkonu funkce jednatele; zapsat data expirace (Osvědčení RT, firemní Oprávnění TIČR, kalibrace měřidel, Pojistná matice) do Lhůtníku.
 
@@ -75,7 +75,7 @@ Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáz
    - [ ] Ověřit příchozí/odchozí e-mail (`SPF/DKIM/DMARC`), platné TLS certifikáty webů, příchozí hovor z veřejné sítě a první produkční stažení ISDS v `06:50` do `legal-archive`.
 2. **Formální předání řízení (`SHADOW` → `LIVE`) a uzavření přístupu stavitele:**
    - [ ] Nahrát finální *As-Built* (`/srv/polarita/workspace/dukazy/blok-12/as-built-polarita-hq-20261201.md`, `0` tajemství, `0` PII) do `Vault/07-IT-a-Architektura/`.
-   - [ ] Založit položku předání v `Decisions` → jednatel `1001` potvrdí přes `mutation_confirm` → `11001 ceo` přejde ze `SHADOW` do `LIVE` a předloží první provozní přehled v `#11-vedeni`.
+   - [ ] Založit položku předání v `Decisions` → jednatel `1001` potvrdí přes `mutation_confirm` → `3101 ceo` přejde ze `SHADOW` do `LIVE` a předloží první provozní přehled v `#11-vedeni`.
    - [ ] Po potvrzení samostatného SSH přístupu `1001` (`wwwenda` + obnova) **trvale odstranit instalační účet a klíče stavitele** (`polarita-relay` a případné klíče stavitele v `/root/.ssh`).
 3. **Zahájení provozního rytmu:**
    - [ ] Provést první dvě schvalovací okna `Decisions` (`07:30` a `16:30`) se zápisem.

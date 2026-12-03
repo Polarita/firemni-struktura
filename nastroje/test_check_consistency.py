@@ -107,7 +107,7 @@ FORBIDDEN_EXAMPLES = (
 )
 
 LEGITIMATE_TEXT = (
-    "Na hostiteli není nainstalován Docker (0× Docker); ai agent `17003` `spravce-site` používá Incus.",
+    "Na hostiteli není nainstalován Docker (0× Docker); ai agent `3703` `spravce-site` používá Incus.",
     "Soubor 02-METODIKA-ROZSIROVANI-FIRMY-POBOCKY-ODDELENI-AI-LIDE.md; licence `MIT / ISC`; kód `AI_DISCLOSURE_MISSING`; GS1 AI 21.",
     "předplatné ČSN Online", "normy ČSN z normové báze", "čl. 5 této smlouvy", "GDPR", "RFC 3161",
     "platná norma pro rozváděče nízkého napětí", "pracovněprávní předpisy", "300 hodin u dohod",
@@ -212,14 +212,14 @@ class RuleTests(unittest.TestCase):
     # --- agents / agenti ---
 
     def test_wrong_agent_pairing_is_caught(self) -> None:
-        for planted in ("kontroluje `15001` `normovac`", "kontroluje 15001 normovac", "`15001` (`normovac`)", "15001 – normovac",
-                        "15001 · normovac", "**15001** **normovac**", "15001: normovac", f"15001{NBSP}normovac",
-                        "`normovac` (`15001`)", "normovac (15001)", "agent pravni-specialista (`15002`)",
-                        "17003 · Roman Hájek", "17003 Roman Hájek", "`17003` — Roman Hájek"):
+        for planted in ("kontroluje `3501` `normovac`", "kontroluje 3501 normovac", "`3501` (`normovac`)", "3501 – normovac",
+                        "3501 · normovac", "**3501** **normovac**", "3501: normovac", f"3501{NBSP}normovac",
+                        "`normovac` (`3501`)", "normovac (3501)", "agent pravni-specialista (`3502`)",
+                        "3703 · Roman Hájek", "3703 Roman Hájek", "`3703` — Roman Hájek"):
             self.assertTrue(self.errors(cc.check_agents, planted), planted)
-        for clean in ("kontroluje `15002` `normovac` a 17004 · Roman Hájek", "`normovac` (`15002`)", "| `15001` | `15002` normovac |",
-                      "15001 a 15002 normovac", "spis 15001-normy", "agent 15001 schvaluje", "částka 15001 Kč",
-                      "17004 Roman Hájek a Marek Kovář", "17004 · Roman Hájek, 11001 · Marek Kovář"):
+        for clean in ("kontroluje `3502` `normovac` a 3704 · Roman Hájek", "`normovac` (`3502`)", "| `3501` | `3502` normovac |",
+                      "3501 a 3502 normovac", "spis 3501-normy", "agent 3501 schvaluje", "částka 3501 Kč",
+                      "3704 Roman Hájek a Marek Kovář", "3704 · Roman Hájek, 3101 · Marek Kovář"):
             self.assertEqual(self.errors(cc.check_agents, clean), [], clean)
 
     def test_builder_agent_headings_must_match_the_canon(self) -> None:
@@ -234,7 +234,7 @@ class RuleTests(unittest.TestCase):
         self.assertTrue(problems(good.replace(f'{agent["budget_usd"]} USD', f'{agent["budget_usd"] + 5} USD')))
         self.assertTrue(problems(good.replace(f'· {agent["sysid"]} ·', "· klicnik ·")))
         self.assertTrue(problems(good.replace(agent["name"].upper(), "JAN NOVÁK")))
-        self.assertTrue(problems(good.replace(agent["id"], "19999")))
+        self.assertTrue(problems(good.replace(agent["id"], "3999")))
         # EN: An amount written in another way is an error, not a skipped line. / CZ: Jinak zapsaná částka je chyba, ne přeskočený řádek.
         budget = f'{agent["budget_usd"]} USD'
         for other in ("1.00 USD", f'{agent["budget_usd"]}.00 USD', f'{agent["budget_usd"]},00 USD', f'{agent["budget_usd"]} EUR',
@@ -271,7 +271,7 @@ class RuleTests(unittest.TestCase):
             path = cc.ROOT / name
             self.assertTrue(self.errors(cc.check_names, "SELECT * FROM db_sklad.t", path=path), name)
             self.assertTrue(self.errors(cc.check_names, "post to #14-zakazky", path=path), name)
-            self.assertTrue(self.errors(cc.check_agents, "owner: 15001 normovac", path=path), name)
+            self.assertTrue(self.errors(cc.check_agents, "owner: 3501 normovac", path=path), name)
             self.assertTrue(self.errors(cc.check_versions, "# Polarita, Verze 0.9", path=path), name)
         # EN: Outside Markdown a zone-like identifier counts only on a line that speaks about a zone or network.
         # CZ: Mimo Markdown se identifikátor podobný zóně počítá jen na řádku, který mluví o zóně nebo síti.
@@ -297,7 +297,7 @@ class RuleTests(unittest.TestCase):
                       f"celofiremní strop `{total} USD`", "strop agenta je `35 USD`", "objednávka č. 12345678", "schránka `czebox`",
                       "limit 500 USD na nákup", "ISDS režim `PAUSED`",
                       f"strop {total} USD (85 + 15 %), podíl role 10 USD", f"<td>strop {total} USD</td><td>10 USD</td>",
-                      "strop agentů 17005 a 17004 je 35 USD", f"strop je {total} USD"):
+                      "strop agentů 3705 a 3704 je 35 USD", f"strop je {total} USD"):
             self.assertEqual(self.errors(cc.check_company, clean), [], clean)
         # EN: Sample contracts of package S1 name fictitious counterparties. / CZ: Vzorové smlouvy S1 jmenují fiktivní protistrany.
         sample = cc.ROOT / "balicky/S1-generator-cistopisu/data/01-smlouva-o-dilo.json"
@@ -403,7 +403,7 @@ class RuleTests(unittest.TestCase):
 
     def test_identity_line_splits_the_share_into_quota_and_reserve(self) -> None:
         total = self.canon["budget_total_usd"]
-        line = sync_prompt_core.identity_line({"id": "11001", "sysid": "ceo", "budget_usd": 35}, total)
+        line = sync_prompt_core.identity_line({"id": "3101", "sysid": "ceo", "budget_usd": 35}, total)
         self.assertIn("podíl v rozpočtu je 35 USD, z toho provozní kvóta 85 % = 29,75 USD", line)
         self.assertIn("15 % jde do sdílené rezervy P1", line)
         self.assertIn(f"celofiremního stropu {total} USD", line)
@@ -570,11 +570,11 @@ class RuleTests(unittest.TestCase):
 
     def test_check_file_runs_every_per_file_rule(self) -> None:
         total = self.canon["budget_total_usd"]
-        text = ("# Podstrčeno · Verze 0.9\n\nmontér § 6\n\nkontroluje `15001` `normovac`\n\ntabulka `db_sklad`\n\nIČO: 12345678\n\n"
+        text = ("# Podstrčeno · Verze 0.9\n\nmontér § 6\n\nkontroluje `3501` `normovac`\n\ntabulka `db_sklad`\n\nIČO: 12345678\n\n"
                 f"strop {total + 10} USD\n\n`1` servisních databází\n\n[odkaz](./neexistuje.md)\n")
         report = cc.Report()
         cc.check_file(self.path, text, self.canon, True, report)
-        for expected in ("version 0.9 differs", "forbidden term", "agent 15001 paired", "unknown database db_sklad", "company id 12345678",
+        for expected in ("version 0.9 differs", "forbidden term", "agent 3501 paired", "unknown database db_sklad", "company id 12345678",
                          "budget cap", "servisních databases", "broken relative link"):
             self.assertTrue(any(expected in e for e in report.errors), expected)
         # EN: Markdown structure is checked only in Markdown; the canon rules everywhere.
@@ -661,12 +661,12 @@ class FullRunTests(unittest.TestCase):
         folder.mkdir()
         (folder / "vady.md").write_text(
             f"# Podstrčené vady · Verze{NBSP}0.9\n\n"
-            f"montér §{NBSP}6 a `15001` (`normovac`), tabulka `db_sklad2`, kanál #14-zakazky, zóna app_interal.\n\n"
+            f"montér §{NBSP}6 a `3501` (`normovac`), tabulka `db_sklad2`, kanál #14-zakazky, zóna app_interal.\n\n"
             f"IČO: 12345678, DIČ: CZ12345678, datová schránka `abc1234`, celofiremní strop `{total + 10} USD`.\n\n"
             "Celkem `1` servisních databází.\n\n"
             '[a](./neexistuje.md "titulek") [b](../../readme.md) [c](../../README.md#tato-kotva-neexistuje) [d](../../neexistuje.pdf)\n\n'
             "a | b\n--- | ---\n1 | 2 | 3\n\n~~~\nneuzavřený blok\n", encoding="utf-8")
-        (folder / "skript.py").write_text("# Polarita-0.9\nDSN = 'db_sklad3'\nOWNER = '17003 · Roman Hájek'\n", encoding="utf-8")
+        (folder / "skript.py").write_text("# Polarita-0.9\nDSN = 'db_sklad3'\nOWNER = '3703 · Roman Hájek'\n", encoding="utf-8")
         (folder / "schema.sql").write_text("-- podle zák. č. 250/2021 Sb.\n", encoding="utf-8")
         (folder / "konfigurace.yaml").write_text("zone: data_vaults\n", encoding="utf-8")
         (folder / "LICENSE").write_text("spusť docker run nginx\n", encoding="utf-8")
@@ -700,7 +700,7 @@ class FullRunTests(unittest.TestCase):
         expected = (
             f"{where}vady.md:1: version 0.9 differs",
             f"{where}vady.md:3: forbidden term",
-            f"{where}vady.md:3: agent 15001 paired with system id normovac",
+            f"{where}vady.md:3: agent 3501 paired with system id normovac",
             f"{where}vady.md:3: unknown database db_sklad2",
             f"{where}vady.md:3: unknown Zulip channel #14-zakazky",
             f"{where}vady.md:3: unknown network zone app_interal",
@@ -717,7 +717,7 @@ class FullRunTests(unittest.TestCase):
             f"{where}vady.md: unclosed code fence",
             f"{where}skript.py:1: version 0.9 differs",
             f"{where}skript.py:2: unknown database db_sklad3",
-            f"{where}skript.py:3: name Roman Hájek paired with agent 17003",
+            f"{where}skript.py:3: name Roman Hájek paired with agent 3703",
             f"{where}schema.sql:1: forbidden term",
             f"{where}konfigurace.yaml:1: unknown network zone data_vaults",
             f"{where}LICENSE:1: forbidden term",

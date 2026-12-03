@@ -52,11 +52,11 @@ OFFICE_APPS: dict[str, set[str]] = {
 }
 
 # Jmenovitá rozšíření nad rámec kanceláře (princip nejmenších oprávnění):
-# - 14004 (skolitel Martin Pokorný): read-only Moodle Akademie
-# - 17005 (ai-provoz Viktor Šimek): jediný centrální správce evidence všech rutin a FinOps
+# - 3404 (skolitel Martin Pokorný): read-only Moodle Akademie
+# - 3705 (ai-provoz Viktor Šimek): jediný centrální správce evidence všech rutin a FinOps
 AGENT_EXTRA_APPS: dict[str, set[str]] = {
-    "14004": {"moodle"},
-    "17005": {"rutiny"},
+    "3404": {"moodle"},
+    "3705": {"rutiny"},
 }
 
 
@@ -277,6 +277,13 @@ class BranaEngine:
             sql=sql,
         )
 
+    @staticmethod
+    def office_of(pid: str) -> str:
+        """Odvození kódu kanceláře (11–18) z jednotného 4místného čísla ai zaměstnance (3101–3899)."""
+        if re.fullmatch(r"3[1-8]\d{2}", pid):
+            return f"1{pid[1]}"
+        raise PermissionError(f"Neplatný formát 4místného čísla ai zaměstnance: {pid}")
+
     def resolve_agent(self, agent_id: str | None, app: str) -> tuple[str, str]:
         if not agent_id:
             agent_id = self.lookup_active_paperclip_agent(app)
@@ -285,11 +292,11 @@ class BranaEngine:
                 f"Nepodařilo se ověřit identitu volajícího agenta pro '{app}' (FAIL_CLOSED)."
             )
         aid = agent_id.strip()
-        if re.fullmatch(r"1[1-8]\d{3}", aid):
-            return (aid, aid[:2])
+        if re.fullmatch(r"3[1-8]\d{2}", aid):
+            return (aid, self.office_of(aid))
         if aid in self.agents_by_uuid:
             pid = self.agents_by_uuid[aid]
-            return (pid, pid[:2])
+            return (pid, self.office_of(pid))
         raise PermissionError(f"Neznámá identita agenta: {aid}")
 
     def dispatch(self, req: dict) -> dict:
@@ -410,7 +417,7 @@ class BranaEngine:
 
     # --- 2. ZULIP (Týmový chat) — pod vlastní identitou bota kanceláře ---
     def handle_zulip(self, action: str, args: dict, pid: str, office: str):
-        bot = self.zulip_bots.get(pid) or self.zulip_bots.get("11001")
+        bot = self.zulip_bots.get(pid) or self.zulip_bots.get("3101")
         if not bot:
             raise RuntimeError(f"Chybí Zulip bot pro agenta {pid}.")
         auth = base64.b64encode(f"{bot['email']}:{bot['api_key']}".encode("utf-8")).decode("ascii")

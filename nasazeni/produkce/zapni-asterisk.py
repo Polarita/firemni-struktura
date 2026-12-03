@@ -3,9 +3,9 @@
 interního provozu za Tailscale VPN (0 veřejných SIP/RTP portů z internetu).
 
 Klapky a linky:
-  - 1000  : Obecná hlavní linka / recepce (zvoní 20 s na 1001 -> hlasová schránka 16002, stereo MixMonitor)
+  - 1000  : Obecná hlavní linka / recepce (zvoní 20 s na 1001 -> hlasová schránka 3602, stereo MixMonitor)
   - 1001  : Václav Šercl (jednatel, STAT-1001, až 5 souběžných zařízení Linphone)
-  - 16002 : Přímý hlasový záznamník / diktát pro recepci 16002 Anna Sedláčková
+  - 3602 : Přímý hlasový záznamník / diktát pro recepci 3602 Anna Sedláčková
   - 9000  : Echo test obousměrného zvuku (RTP)
   - 9001  : Poslech hlasové schránky recepce (1000)
 
@@ -152,6 +152,7 @@ load => bridge_builtin_features.so
 
 ; Dialplan, aplikace a funkce
 load => pbx_config.so
+load => app_confbridge.so
 load => app_dial.so
 load => app_echo.so
 load => app_mixmonitor.so
@@ -236,7 +237,7 @@ qualify_frequency=60
 auth=1001-auth
 aors=1001
 callerid="Vaclav Sercl" <1001>
-mailboxes=1001@polarita,1000@polarita
+mailboxes=1001@polarita,9999@polarita
 
 [1001-auth]
 type=auth
@@ -246,21 +247,67 @@ password={creds['sip_1001_password']}
 
 [1001](polarita-aor)
 
-; --- 1099: Interní diagnostická klapka (jen pro automatický dohled z hostitele) ---
-[1099](polarita-ep)
-auth=1099-auth
-aors=1099
-callerid="Polarita Dohled" <1099>
+; --- 9099: Interní diagnostická klapka (jen pro automatický dohled z hostitele) ---
+[9099](polarita-ep)
+auth=9099-auth
+aors=9099
+callerid="Polarita Dohled" <9099>
 
-[1099-auth]
+[9099-auth]
 type=auth
 auth_type=userpass
-username=1099
+username=9099
 password={creds['sip_1099_password']}
 
-[1099](polarita-aor)
+[9099](polarita-aor)
 """
 
+    confbridge_conf = """[general]
+
+[default_user]
+type=user
+quiet=yes
+music_on_hold_when_empty=no
+
+[default_bridge]
+type=bridge
+max_members=25
+jitterbuffer=yes
+"""
+
+    vm_pin = creds['vm_1000_pin']
+    ai_boxes = "\n".join([
+        f"3101 => {vm_pin},Marek Kovar CEO 3101",
+        f"3201 => {vm_pin},Tomas Dvorak Marketing 3201",
+        f"3202 => {vm_pin},Klara Novotna Obsah 3202",
+        f"3301 => {vm_pin},Jakub Cerny Eshop 3301",
+        f"3302 => {vm_pin},Petra Vesela Nakupci 3302",
+        f"3401 => {vm_pin},Pavel Horak Projektant 3401",
+        f"3402 => {vm_pin},Radek Benes Rozpoctar 3402",
+        f"3403 => {vm_pin},Lukas Kral Revizak 3403",
+        f"3404 => {vm_pin},Martin Pokorny Skolitel 3404",
+        f"3405 => {vm_pin},Lucie Krejcova Zakazky 3405",
+        f"3501 => {vm_pin},Tereza Jelinkova Pravo 3501",
+        f"3502 => {vm_pin},Zdenek Fiala Normovac 3502",
+        f"3601 => {vm_pin},Eva Kucerova Ucetni 3601",
+        f"3602 => {vm_pin},Anna Sedlackova Tajemnik 3602",
+        f"3701 => {vm_pin},Ondrej Nemec Programator 3701",
+        f"3702 => {vm_pin},Filip Urban Webmaster 3702",
+        f"3703 => {vm_pin},Michal Vlcek Spravce site 3703",
+        f"3704 => {vm_pin},Roman Hajek Klicnik 3704",
+        f"3705 => {vm_pin},Viktor Simek ai provoz 3705",
+        f"3801 => {vm_pin},Sarka Benesova Personalista 3801",
+    ])
+    office_boxes = "\n".join([
+        f"9011 => {vm_pin},Zaznamnik Kancelar 11 Vedeni",
+        f"9012 => {vm_pin},Zaznamnik Kancelar 12 Marketing",
+        f"9013 => {vm_pin},Zaznamnik Kancelar 13 Eshop",
+        f"9014 => {vm_pin},Zaznamnik Kancelar 14 Elektro",
+        f"9015 => {vm_pin},Zaznamnik Kancelar 15 Pravo",
+        f"9016 => {vm_pin},Zaznamnik Kancelar 16 Finance",
+        f"9017 => {vm_pin},Zaznamnik Kancelar 17 IT SecOps",
+        f"9018 => {vm_pin},Zaznamnik Kancelar 18 Lide Teren",
+    ])
     voicemail_conf = f"""[general]
 format=wav
 maxmsg=200
@@ -272,8 +319,13 @@ envelope=no
 delete=no
 
 [polarita]
-1000 => {creds['vm_1000_pin']},Recepce Polarita 16002
+; Společný celofiremní záznamník (9999) + osobní schránka jednatele (1001)
+9999 => {vm_pin},Spolecny zaznamnik Polarita 9999
 1001 => {creds['vm_1001_pin']},Vaclav Sercl 1001
+; Záznamníky kanceláří 11-18 (9011-9018)
+{office_boxes}
+; Osobní diktát / záznamníky 20 ai zaměstnanců (3101-3801)
+{ai_boxes}
 """
 
     extensions_conf = """[general]
@@ -282,31 +334,73 @@ writeprotect=yes
 clearglobalvars=no
 
 [polarita-interni]
-; --- 1000: Obecná hlavní linka / Recepce Polarita s.r.o. ---
-; Zvoní 20 s na klapce 1001 (jednatel); při nepřijetí spadne do hlasové schránky recepce 16002.
+; =============================================================================
+; SJEDNOCENÝ 4MÍSTNÝ ČÍSLOVACÍ A TELEFONNÍ PLÁN POLARITA s.r.o. (1000-9999)
+; =============================================================================
+
+; --- 1000: Hlavní firemní recepce (veřejná DDI koncovka ...00) ---
 exten => 1000,1,NoOp(Hlavni firemni linka 1000 od ${CALLERID(all)})
  same => n,Set(RECFILE=/var/spool/asterisk/monitor/polarita-1000-${STRFTIME(${EPOCH},,%Y%m%d-%H%M%S)}-${UNIQUEID})
  same => n,MixMonitor(${RECFILE}.wav,b r(${RECFILE}-in.wav) t(${RECFILE}-out.wav))
  same => n,Dial(PJSIP/1001,20,t)
- same => n,NoOp(Linka 1001 nedostupna (${DIALSTATUS}) -> recepce 16002 / hlasova schranka 1000)
+ same => n,NoOp(Linka 1001 nedostupna (${DIALSTATUS}) -> celofiremni zaznamnik 9999)
  same => n,Answer()
  same => n,Wait(0.5)
- same => n,VoiceMail(1000@polarita,u)
+ same => n,VoiceMail(9999@polarita,u)
  same => n,Hangup()
 
-; --- 1001: Přímá klapka Václav Šercl (STAT-1001) ---
-exten => 1001,1,NoOp(Prima klapka 1001 od ${CALLERID(all)})
- same => n,Dial(PJSIP/1001,25,t)
- same => n,VoiceMail(1001@polarita,u)
+; --- 1001-1099: Kmenoví živí zaměstnanci a vedení (STAT/EMP, CZ-101) ---
+exten => _10[0-9][0-9],1,NoOp(Klapka zamestnance ${EXTEN} od ${CALLERID(all)})
+ same => n,Dial(PJSIP/${EXTEN},25,t)
+ same => n,VoiceMail(${EXTEN}@polarita,u)
  same => n,Hangup()
 
-; --- 16002: Přímý hlasový záznamník / diktát pro recepci 16002 Anna Sedláčková ---
-exten => 16002,1,NoOp(Prima recepce a diktat 16002 od ${CALLERID(all)})
+; --- 5001-5999: Brigádníci (BRI 50xx-54xx) a externí partneři (SUB 55xx-59xx) ---
+exten => _5[0-9][0-9][0-9],1,NoOp(Klapka partnera/brigadnika ${EXTEN} od ${CALLERID(all)})
+ same => n,Dial(PJSIP/${EXTEN},25,t)
+ same => n,VoiceMail(${EXTEN}@polarita,u)
+ same => n,Hangup()
+
+; --- 3000: Obecná linka na ai oddělení (přesměrování na tajemnici 3602) ---
+exten => 3000,1,NoOp(Obecna linka ai oddeleni 3000 -> 3602)
+ same => n,Goto(polarita-interni,3602,1)
+
+; --- 3101-3899: Přímé linky 20 ai zaměstnanců (osobní diktát / budoucí živý hlas) ---
+exten => _3[1-8][0-9][0-9],1,NoOp(Prima linka ai zamestnance ${EXTEN} od ${CALLERID(all)})
  same => n,Answer()
- same => n,Set(RECFILE=/var/spool/asterisk/monitor/polarita-16002-${STRFTIME(${EPOCH},,%Y%m%d-%H%M%S)}-${UNIQUEID})
+ same => n,Set(RECFILE=/var/spool/asterisk/monitor/polarita-ai-${EXTEN}-${STRFTIME(${EPOCH},,%Y%m%d-%H%M%S)}-${UNIQUEID})
  same => n,MixMonitor(${RECFILE}.wav,b r(${RECFILE}-in.wav) t(${RECFILE}-out.wav))
  same => n,Wait(0.5)
- same => n,VoiceMail(1000@polarita,s)
+ same => n,VoiceMail(${EXTEN}@polarita,s)
+ same => n,Hangup()
+
+; --- 7011-7018: Skupinové linky kanceláří 11-18 (při nepřijetí záznamník 9011-9018) ---
+exten => 7011,1,NoOp(Skupinova linka kancelare 11 Vedeni)
+ same => n,Dial(PJSIP/1001,20,t)
+ same => n,Answer()
+ same => n,Wait(0.5)
+ same => n,VoiceMail(9011@polarita,u)
+ same => n,Hangup()
+
+exten => _701[2-8],1,NoOp(Skupinova linka kancelare ${EXTEN:2} -> zaznamnik 90${EXTEN:2})
+ same => n,Answer()
+ same => n,Wait(0.5)
+ same => n,VoiceMail(90${EXTEN:2}@polarita,u)
+ same => n,Hangup()
+
+; --- 8000 a 8011-8018: Konferenční místnosti / porady (ConfBridge) ---
+exten => 8000,1,NoOp(Celofiremni porada 8000 od ${CALLERID(all)})
+ same => n,Answer()
+ same => n,Wait(0.3)
+ same => n,Playback(beep)
+ same => n,ConfBridge(8000)
+ same => n,Hangup()
+
+exten => _801[1-8],1,NoOp(Porada kancelare ${EXTEN:2} (${EXTEN}) od ${CALLERID(all)})
+ same => n,Answer()
+ same => n,Wait(0.3)
+ same => n,Playback(beep)
+ same => n,ConfBridge(${EXTEN})
  same => n,Hangup()
 
 ; --- 9000: Echo test obousměrného zvuku (ověření Linphone / RTP) ---
@@ -317,11 +411,36 @@ exten => 9000,1,NoOp(Echo test 9000 od ${CALLERID(all)})
  same => n,Echo()
  same => n,Hangup()
 
-; --- 9001: Poslech hlasové schránky recepce (1000) ---
-exten => 9001,1,NoOp(Poslech schranky 1000 od ${CALLERID(all)})
+; --- 9001: Poslech vlastní hlasové schránky (podle linky volajícího) ---
+exten => 9001,1,NoOp(Poslech vlastni schranky ${CALLERID(num)})
  same => n,Answer()
  same => n,Wait(0.5)
- same => n,VoiceMailMain(1000@polarita)
+ same => n,VoiceMailMain(${CALLERID(num)}@polarita)
+ same => n,Hangup()
+
+; --- 9002: Poslech společného celofiremního záznamníku (9999) ---
+exten => 9002,1,NoOp(Poslech celofiremniho zaznamniku 9999 od ${CALLERID(all)})
+ same => n,Answer()
+ same => n,Wait(0.5)
+ same => n,VoiceMailMain(9999@polarita)
+ same => n,Hangup()
+
+; --- 9011-9018: Přímé záznamníky kanceláří 11-18 ---
+exten => _901[1-8],1,NoOp(Zaznamnik kancelare ${EXTEN:2} (${EXTEN}) od ${CALLERID(all)})
+ same => n,Answer()
+ same => n,Set(RECFILE=/var/spool/asterisk/monitor/polarita-kancelar-${EXTEN}-${STRFTIME(${EPOCH},,%Y%m%d-%H%M%S)}-${UNIQUEID})
+ same => n,MixMonitor(${RECFILE}.wav,b r(${RECFILE}-in.wav) t(${RECFILE}-out.wav))
+ same => n,Wait(0.5)
+ same => n,VoiceMail(${EXTEN}@polarita,s)
+ same => n,Hangup()
+
+; --- 9999: Společný záznamník / diktát pro celou firmu ---
+exten => 9999,1,NoOp(Spolecny firemni zaznamnik 9999 od ${CALLERID(all)})
+ same => n,Answer()
+ same => n,Set(RECFILE=/var/spool/asterisk/monitor/polarita-9999-${STRFTIME(${EPOCH},,%Y%m%d-%H%M%S)}-${UNIQUEID})
+ same => n,MixMonitor(${RECFILE}.wav,b r(${RECFILE}-in.wav) t(${RECFILE}-out.wav))
+ same => n,Wait(0.5)
+ same => n,VoiceMail(9999@polarita,s)
  same => n,Hangup()
 """
 
@@ -329,6 +448,7 @@ exten => 9001,1,NoOp(Poslech schranky 1000 od ${CALLERID(all)})
         "/etc/asterisk/modules.conf": modules_conf,
         "/etc/asterisk/rtp.conf": rtp_conf,
         "/etc/asterisk/pjsip.conf": pjsip_conf,
+        "/etc/asterisk/confbridge.conf": confbridge_conf,
         "/etc/asterisk/voicemail.conf": voicemail_conf,
         "/etc/asterisk/extensions.conf": extensions_conf,
     }
@@ -343,7 +463,7 @@ ExecStart=
 ExecStart=/usr/sbin/asterisk -f -U asterisk -G asterisk
 """
     ct_exec(
-        "mkdir -p /etc/systemd/system/asterisk.service.d /var/spool/asterisk/monitor /var/spool/asterisk/voicemail/polarita/1000 /var/spool/asterisk/voicemail/polarita/1001 && "
+        "mkdir -p /etc/systemd/system/asterisk.service.d /var/spool/asterisk/monitor /var/spool/asterisk/voicemail/polarita/9999 /var/spool/asterisk/voicemail/polarita/1001 && "
         "cat > /etc/systemd/system/asterisk.service.d/polarita.conf && "
         "chown -R asterisk:asterisk /var/spool/asterisk/monitor /var/spool/asterisk/voicemail && "
         "chmod 750 /var/spool/asterisk/monitor && "
@@ -360,7 +480,7 @@ ExecStart=/usr/sbin/asterisk -f -U asterisk -G asterisk
     eps = ct_exec("asterisk -rx 'pjsip show endpoints'")
     print("[OK] asterisk.service = active")
     for line in eps.splitlines():
-        if any(k in line for k in ("Endpoint:", "1001", "1099", "Unavailable", "Not in use")):
+        if any(k in line for k in ("Endpoint:", "1001", "9099", "Unavailable", "Not in use")):
             print("  ", line)
 
 
@@ -425,10 +545,10 @@ table ip polarita_asterisk_vpn_nat {{
 def verify_live_pbx() -> None:
     print("=== 4. ŽIVÉ OVĚŘENÍ ÚSTŘEDNY (PJSIP + DIALPLAN + SIP OPTIONS TEST) ===")
     dp = ct_exec("asterisk -rx 'dialplan show polarita-interni'")
-    for ext in ("'1000'", "'1001'", "'16002'", "'9000'", "'9001'"):
+    for ext in ("'1000'", "'3000'", "'7011'", "'8000'", "'9000'", "'9001'", "'9002'", "'9999'"):
         if ext not in dp:
             raise RuntimeError(f"V dialplanu chybí linka {ext}")
-    print("[OK] Dialplan obsahuje všechny ostré linky: 1000, 1001, 16002, 9000, 9001")
+    print("[OK] Dialplan obsahuje kompletní 4místný plán: 1000, 10xx, 3000, 3101-3801, 5xxx, 7011-7018, 8000/8011-8018, 9000-9002, 9011-9018, 9999")
 
     # Živý SIP OPTIONS dotaz přímo na 10.239.32.28:5060 (UDP) z hostitele
     import socket

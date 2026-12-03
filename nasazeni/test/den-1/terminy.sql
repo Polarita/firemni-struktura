@@ -14,11 +14,11 @@ CREATE TABLE IF NOT EXISTS polarita_test_lhutnik.kontroly (
 REVOKE ALL ON polarita_test_lhutnik.kontroly FROM PUBLIC;
 CREATE TEMP TABLE ocekavane (LIKE polarita_test_lhutnik.kontroly INCLUDING ALL) ON COMMIT DROP;
 INSERT INTO ocekavane VALUES
-    ('TEST-D1-PREDPIS', 'Bibliografický záznam předpisu', '15001', '1 week', '2026-11-24', '04-Pravo-a-Smlouvy/den-1-registr-zdroje.md'),
-    ('TEST-D1-NORMY', 'Metodiky a nové edice norem', '15002', '1 month', '2026-11-24', '03-Normy-a-Metodiky/den-1-metodika.md'),
-    ('TEST-D1-SMLOUVY', 'Smlouvy, směrnice a informační doložky', '15001', '1 year', '2026-11-24', '04-Pravo-a-Smlouvy/den-1-pravni-minimum.md'),
-    ('TEST-D1-LIMITY', 'Shoda výchozích lhůt a limitů se záznamy', '15001', '1 year', '2026-11-24', '04-Pravo-a-Smlouvy/den-1-pravni-minimum.md'),
-    ('TEST-D1-STARI', 'Úplnost a stáří záznamů v bázi', '17004', '1 month', '2026-11-24', '04-Pravo-a-Smlouvy/den-1-pravni-minimum.md');
+    ('TEST-D1-PREDPIS', 'Bibliografický záznam předpisu', '3501', '1 week', '2026-11-24', '04-Pravo-a-Smlouvy/den-1-registr-zdroje.md'),
+    ('TEST-D1-NORMY', 'Metodiky a nové edice norem', '3502', '1 month', '2026-11-24', '03-Normy-a-Metodiky/den-1-metodika.md'),
+    ('TEST-D1-SMLOUVY', 'Smlouvy, směrnice a informační doložky', '3501', '1 year', '2026-11-24', '04-Pravo-a-Smlouvy/den-1-pravni-minimum.md'),
+    ('TEST-D1-LIMITY', 'Shoda výchozích lhůt a limitů se záznamy', '3501', '1 year', '2026-11-24', '04-Pravo-a-Smlouvy/den-1-pravni-minimum.md'),
+    ('TEST-D1-STARI', 'Úplnost a stáří záznamů v bázi', '3704', '1 month', '2026-11-24', '04-Pravo-a-Smlouvy/den-1-pravni-minimum.md');
 INSERT INTO polarita_test_lhutnik.kontroly SELECT * FROM ocekavane ON CONFLICT (kod) DO NOTHING;
 DO $$
 BEGIN

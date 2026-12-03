@@ -135,7 +135,7 @@ Pokud se kauce nevybírala (stav `WAIVED`), oddíl se nevyplňuje a případná 
 | Vrácená část | `{{kauce_vraceno}}` `{{kauce_mena}}` |
 | Rozhodnutí `1001` v `Decisions` | `{{deposit_settlement_decisions_ref}}` |
 
-Návrh vypořádání připraví `16001 ucetni` jako `DRAFT`. Vrácení i zadržení kauce potvrzuje `1001`; `ai` žádnou platbu neodesílá.
+Návrh vypořádání připraví `3601 ucetni` jako `DRAFT`. Vrácení i zadržení kauce potvrzuje `1001`; `ai` žádnou platbu neodesílá.
 
 ---
 
@@ -161,4 +161,4 @@ Návrh vypořádání připraví `16001 ucetni` jako `DRAFT`. Vrácení i zadrž
 
 ## Poznámka k návrhu
 
-Vzor je návrh. Smluvní podmínky půjčovny (odpovědnost za škodu, pojištění, sankce za pozdní vrácení, rozsah poučení) připraví `15001 pravni-specialista` a schvaluje je `1001`; do té doby nejde o závazný smluvní dokument.
+Vzor je návrh. Smluvní podmínky půjčovny (odpovědnost za škodu, pojištění, sankce za pozdní vrácení, rozsah poučení) připraví `3501 pravni-specialista` a schvaluje je `1001`; do té doby nejde o závazný smluvní dokument.

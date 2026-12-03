@@ -9,9 +9,9 @@
 #     (greenfield návrh).
 # EN: No prices here. The price list is a PROPOSAL to be approved by 1001.
 # CZ: Žádné ceny. Ceník je NÁVRH — ke schválení 1001.
-# EN: The exact DSL of metadata-schema-kernel is fixed by 17001 during
+# EN: The exact DSL of metadata-schema-kernel is fixed by 3701 during
 #     implementation; this file is a design input, not a tested migration.
-# CZ: Přesný formát (DSL) metadata-schema-kernel určí 17001 při implementaci;
+# CZ: Přesný formát (DSL) metadata-schema-kernel určí 3701 při implementaci;
 #     tento soubor je návrhový podklad, ne otestovaná migrace.
 # =============================================================================
 
@@ -23,10 +23,10 @@ schema:
   release: Polarita-3.31
   schema_version: 0.1.0-draft
   status: DRAFT                 # EN: proposal only / CZ: pouze návrh
-  owner_ai: 17001               # EN: 17001 programator / CZ: 17001 programator
-  operator_ai: 14005            # EN: 14005 zakazky runs the calendar / CZ: 14005 zakazky vede kalendář
-  finance_ai: 16001             # EN: 16001 ucetni, billing drafts / CZ: 16001 ucetni, návrhy fakturace
-  judges: [15001, 17004]        # EN: terms and security review / CZ: kontrola podmínek a bezpečnosti
+  owner_ai: 3701               # EN: 3701 programator / CZ: 3701 programator
+  operator_ai: 3405            # EN: 3405 zakazky runs the calendar / CZ: 3405 zakazky vede kalendář
+  finance_ai: 3601             # EN: 3601 ucetni, billing drafts / CZ: 3601 ucetni, návrhy fakturace
+  judges: [3501, 3704]        # EN: terms and security review / CZ: kontrola podmínek a bezpečnosti
   approver_person_no: 1001      # EN: human approval in Decisions / CZ: lidské schválení v Decisions
 
 storage:
@@ -773,7 +773,7 @@ guards:
   reservation_confirmed: "EN: a CONFIRMED rental_reservation of this asset covers today / CZ: dnešní den pokrývá výpůjčka tohoto zdroje ve stavu CONFIRMED"
   asset_not_overdue_or_lost: "EN: no reservation of the asset is OVERDUE or NOT_RETURNED, and none is HANDED_OVER with period_to in the past / CZ: žádná výpůjčka zdroje není ve stavu OVERDUE ani NOT_RETURNED a žádná není HANDED_OVER s period_to v minulosti"
   return_period_elapsed: "EN: period_to of the reservation has passed and no RETURN protocol of it is SEALED / CZ: period_to výpůjčky uplynulo a žádný její protokol RETURN není SEALED"
-  follow_up_bookings_escalated: "EN: follow_up_decisions_ref is recorded and the Decisions item lists every live resource_booking of the asset that starts after the planned return: HELD rental requests stay unconfirmable (asset_not_overdue_or_lost) until rejected or moved to another asset, CONFIRMED rentals are decided by 1001 (never cancelled automatically), internal trips and service windows are passed to 14005; an empty list is recorded as well / CZ: je zapsáno follow_up_decisions_ref a položka Decisions vyjmenovává každou živou rezervaci kalendáře zdroje, která začíná po plánovaném vrácení: držené půjčovní žádosti nelze potvrdit (asset_not_overdue_or_lost), dokud nejsou zamítnuty nebo převedeny na jiný zdroj, o potvrzených výpůjčkách rozhodne 1001 (nikdy se neruší automaticky), interní výjezdy a servisní okna se předají 14005; zapisuje se i prázdný seznam"
+  follow_up_bookings_escalated: "EN: follow_up_decisions_ref is recorded and the Decisions item lists every live resource_booking of the asset that starts after the planned return: HELD rental requests stay unconfirmable (asset_not_overdue_or_lost) until rejected or moved to another asset, CONFIRMED rentals are decided by 1001 (never cancelled automatically), internal trips and service windows are passed to 3405; an empty list is recorded as well / CZ: je zapsáno follow_up_decisions_ref a položka Decisions vyjmenovává každou živou rezervaci kalendáře zdroje, která začíná po plánovaném vrácení: držené půjčovní žádosti nelze potvrdit (asset_not_overdue_or_lost), dokud nejsou zamítnuty nebo převedeny na jiný zdroj, o potvrzených výpůjčkách rozhodne 1001 (nikdy se neruší automaticky), interní výjezdy a servisní okna se předají 3405; zapisuje se i prázdný seznam"
   internal_booking_confirmed: "EN: a CONFIRMED resource_booking of kind INTERNAL_REVISION or INTERNAL_JOB covers the whole trip / CZ: celý výjezd pokrývá rezervace kalendáře druhu INTERNAL_REVISION nebo INTERNAL_JOB ve stavu CONFIRMED"
   service_booking_held: "EN: a resource_booking of kind SERVICE was inserted for the service window / CZ: pro servisní okno byla vložena rezervace kalendáře druhu SERVICE"
   protocols_discarded: "EN: no protocol of the reservation is in DRAFT or SIGNED, and none is SEALED (asset never left the store) / CZ: žádný protokol výpůjčky není DRAFT ani SIGNED a žádný není SEALED (zdroj sklad neopustil)"
@@ -787,7 +787,7 @@ guards:
   all_lines_priced: "EN: every price line has a rate and a deposit / CZ: každý řádek ceníku má sazbu i kauci"
   renter_approved: "EN: renter status is APPROVED / CZ: nájemce je ve stavu APPROVED"
   asset_rentable: "EN: asset has rentable = true and is not BLOCKED or RETIRED / CZ: zdroj má rentable = true a není BLOCKED ani RETIRED"
-  internal_revision_request_approved: "EN: an internal revision trip that needs the asset in the period is approved by 14005 with a file number / CZ: interní revizní výjezd, který zdroj v období potřebuje, schválil 14005 pod číslem spisu"
+  internal_revision_request_approved: "EN: an internal revision trip that needs the asset in the period is approved by 3405 with a file number / CZ: interní revizní výjezd, který zdroj v období potřebuje, schválil 3405 pod číslem spisu"
   price_list_approved: "EN: price list status is APPROVED / CZ: ceník je ve stavu APPROVED"
   price_list_matches_reservation: "EN: price_list_id equals the price list of the reservation, which was APPROVED when the reservation was confirmed (it may be RETIRED now) / CZ: price_list_id je ceník výpůjčky, který byl při jejím potvrzení APPROVED (nyní může být RETIRED)"
   deposit_terms_set: "EN: price_list_id, deposit_amount and deposit_currency are set / CZ: price_list_id, deposit_amount a deposit_currency jsou nastaveny"

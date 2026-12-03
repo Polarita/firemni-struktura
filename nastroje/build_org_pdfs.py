@@ -470,8 +470,8 @@ def build_poster_html() -> str:
     </div>
     <div class="top-right">
       <div class="pill-row">
-        <span class="hpill">IČO: __ICO__ · DIČ: __DIC__ · ISDS: __ISDS__ (16002) · Pobočka 101</span>
-        <span class="hpill accent">2c Útvar (11–99) · 3c Pobočka (101+) · 4c Člověk (1001+) · ORG-* · 5c ai (11001+)</span>
+        <span class="hpill">IČO: __ICO__ · DIČ: __DIC__ · ISDS: __ISDS__ (3602) · Pobočka 101</span>
+        <span class="hpill accent">2c Útvar (11–99) · 3c Pobočka (101+) · 4c Člověk (1001+/5xxx) · 4c ai (3101–3899) · ORG-*</span>
       </div>
       <div class="pill-row">
         <span class="hpill">polarita-hq (Ubuntu LTS · Incus · 6+9 PG DB + PgBouncer · 0× MySQL/MongoDB)</span>
@@ -499,8 +499,8 @@ def build_poster_html() -> str:
     </div>
 
     <div class="u-card blue">
-      <div class="u-eyebrow">ÚTVAR 11 · STUPEŇ 2 · VÝKONNÝ ŘEDITEL PROVOZU A HLAVNÍ KOORDINÁTOR (11001 · 35 USD/M)</div>
-      <div class="u-title">11001 · Marek Kovář · ai · ID: <code>ceo</code></div>
+      <div class="u-eyebrow">ÚTVAR 11 · STUPEŇ 2 · VÝKONNÝ ŘEDITEL PROVOZU A HLAVNÍ KOORDINÁTOR (3101 · 35 USD/M)</div>
+      <div class="u-title">3101 · Marek Kovář · ai · ID: <code>ceo</code></div>
       <ul class="u-list">
         <li>Ploché řízení 19 ai v 7 odděleních (<code>12–18</code>) + živého týmu <code>1002+</code> v tématech <code>Zulip</code> (<code>#kanál -&gt; POL-RRRR-NNNNN</code>, kanonický <code>case_id</code> + <code>branch_id</code>)</li>
         <li>Řídí <strong>360° Kartu spisu</strong>, matici zdrojů dle úkolu, <code>Decisions</code>, <strong>Pojistnou matici</strong> a <strong>Partnerský ledger 100 % + 10–15 % MRR</strong></li>
@@ -537,7 +537,7 @@ def build_poster_html() -> str:
       <div class="col-body">
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">12001 · Tomáš Dvořák</span>
+            <span class="mcard-title">3201 · Tomáš Dvořák</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">marketing</span><span class="mtag usd">25 $</span></span>
           </div>
           <div class="mcard-role">Manažer výkonnostní reklamy a kampaní</div>
@@ -545,11 +545,11 @@ def build_poster_html() -> str:
         </div>
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">12002 · Klára Novotná</span>
+            <span class="mcard-title">3202 · Klára Novotná</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">obsah-geo</span><span class="mtag usd">20 $</span></span>
           </div>
           <div class="mcard-role">Specialistka obsahu, SEO, GEO a recenzí</div>
-          <div class="mcard-desc">Správa <code>llms.txt</code>, <code>JSON-LD</code> a Kalkulačky SVJ (<code>/kalkulacka-svj</code>), FAQ z anonymizovaných dotazů (ověřené <code>15002</code>); jmenné reference jen se souhlasem klienta + <code>1001</code>.</div>
+          <div class="mcard-desc">Správa <code>llms.txt</code>, <code>JSON-LD</code> a Kalkulačky SVJ (<code>/kalkulacka-svj</code>), FAQ z anonymizovaných dotazů (ověřené <code>3502</code>); jmenné reference jen se souhlasem klienta + <code>1001</code>.</div>
         </div>
         <div class="mcard summary">
           <div class="mcard-role">Pásma POAS &amp; Brand Safety (F34)</div>
@@ -569,7 +569,7 @@ def build_poster_html() -> str:
       <div class="col-body">
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">13001 · Jakub Černý</span>
+            <span class="mcard-title">3301 · Jakub Černý</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">eshop</span><span class="mtag usd">25 $</span></span>
           </div>
           <div class="mcard-role">Manažer e-shopu polarita.eu, Elektro WMS a RMA</div>
@@ -577,7 +577,7 @@ def build_poster_html() -> str:
         </div>
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">13002 · Petra Veselá</span>
+            <span class="mcard-title">3302 · Petra Veselá</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">nakupci</span><span class="mtag usd">20 $</span></span>
           </div>
           <div class="mcard-role">Manažerka nákupu, doplňování VAN-* a tendrů</div>
@@ -601,7 +601,7 @@ def build_poster_html() -> str:
       <div class="col-body">
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">14001 · Pavel Horák</span>
+            <span class="mcard-title">3401 · Pavel Horák</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">projektant</span><span class="mtag usd">40 $</span></span>
           </div>
           <div class="mcard-role">Specialista elektroprojekce a schémat QElectroTech</div>
@@ -609,7 +609,7 @@ def build_poster_html() -> str:
         </div>
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">14002 · Radek Beneš</span>
+            <span class="mcard-title">3402 · Radek Beneš</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">rozpoctar</span><span class="mtag usd">30 $</span></span>
           </div>
           <div class="mcard-role">Přípravář a rozpočtář zakázek (CS ÚRS a vícepráce)</div>
@@ -617,7 +617,7 @@ def build_poster_html() -> str:
         </div>
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">14003 · Lukáš Král</span>
+            <span class="mcard-title">3403 · Lukáš Král</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">revizak</span><span class="mtag usd">25 $</span></span>
           </div>
           <div class="mcard-role">Příprava kladných i negativních revizních zpráv</div>
@@ -625,7 +625,7 @@ def build_poster_html() -> str:
         </div>
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">14004 · Martin Pokorný</span>
+            <span class="mcard-title">3404 · Martin Pokorný</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">skolitel</span><span class="mtag usd">25 $</span></span>
           </div>
           <div class="mcard-role">Koordinátor Elektro Akademie (Moodle LTS)</div>
@@ -633,7 +633,7 @@ def build_poster_html() -> str:
         </div>
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">14005 · Lucie Krejčová</span>
+            <span class="mcard-title">3405 · Lucie Krejčová</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">zakazky</span><span class="mtag usd">20 $</span></span>
           </div>
           <div class="mcard-role">360° Karta spisu „Pracuj“, WebRTC a Lhůtník</div>
@@ -653,7 +653,7 @@ def build_poster_html() -> str:
       <div class="col-body">
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">15001 · Tereza Jelínková</span>
+            <span class="mcard-title">3501 · Tereza Jelínková</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">pravni-specialista</span><span class="mtag usd">30 $</span></span>
           </div>
           <div class="mcard-role">Smluvní, pracovněprávní a GDPR kontrola</div>
@@ -661,7 +661,7 @@ def build_poster_html() -> str:
         </div>
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">15002 · Zdeněk Fiala</span>
+            <span class="mcard-title">3502 · Zdeněk Fiala</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">normovac</span><span class="mtag usd">30 $</span></span>
           </div>
           <div class="mcard-role">Metodik normové báze (Vault) a metrologie</div>
@@ -685,7 +685,7 @@ def build_poster_html() -> str:
       <div class="col-body">
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">16001 · Eva Kučerová</span>
+            <span class="mcard-title">3601 · Eva Kučerová</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">ucetni</span><span class="mtag usd">25 $</span></span>
           </div>
           <div class="mcard-role">Finanční kontrolorka, ADIS, 3-Way Match a UOL</div>
@@ -693,7 +693,7 @@ def build_poster_html() -> str:
         </div>
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">16002 · Anna Sedláčková</span>
+            <span class="mcard-title">3602 · Anna Sedláčková</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">tajemnik</span><span class="mtag usd">15 $</span></span>
           </div>
           <div class="mcard-role">Tajemnice, recepce Asterisk, Stalwart a Podatelna ISDS</div>
@@ -717,7 +717,7 @@ def build_poster_html() -> str:
       <div class="col-body">
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">17001 · Ondřej Němec</span>
+            <span class="mcard-title">3701 · Ondřej Němec</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">programator</span><span class="mtag usd">35 $</span></span>
           </div>
           <div class="mcard-role">Hlavní vývojář 10 vlastních modulů a jader</div>
@@ -725,7 +725,7 @@ def build_poster_html() -> str:
         </div>
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">17002 · Filip Urban</span>
+            <span class="mcard-title">3702 · Filip Urban</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">webmaster</span><span class="mtag usd">15 $</span></span>
           </div>
           <div class="mcard-role">Správce webů, WebRTC softphonu a 360° Karty</div>
@@ -733,7 +733,7 @@ def build_poster_html() -> str:
         </div>
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">17003 · Michal Vlček</span>
+            <span class="mcard-title">3703 · Michal Vlček</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">spravce-site</span><span class="mtag usd">15 $</span></span>
           </div>
           <div class="mcard-role">Správce Ubuntu LTS, Incus/OpenTofu, PBX a 6+9 PG DB + PgBouncer</div>
@@ -741,7 +741,7 @@ def build_poster_html() -> str:
         </div>
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">17004 · Roman Hájek</span>
+            <span class="mcard-title">3704 · Roman Hájek</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">klicnik</span><span class="mtag usd">10 $</span></span>
           </div>
           <div class="mcard-role">Kyberbezpečnost, OpenBao, 3vrstvý CaMeL a QES/pečeť</div>
@@ -749,7 +749,7 @@ def build_poster_html() -> str:
         </div>
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">17005 · Viktor Šimek</span>
+            <span class="mcard-title">3705 · Viktor Šimek</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">ai-provoz</span><span class="mtag usd">10 $</span></span>
           </div>
           <div class="mcard-role">Paperclip, Zulip boti, FinOps __BUDGET_TOTAL__ USD a Eval Stage 1/2</div>
@@ -769,7 +769,7 @@ def build_poster_html() -> str:
       <div class="col-body">
         <div class="mcard">
           <div class="mcard-top">
-            <span class="mcard-title">18001 · Šárka Benešová</span>
+            <span class="mcard-title">3801 · Šárka Benešová</span>
             <span class="pill-grp"><span class="mtag ai">ai</span><span class="mtag id">personalista</span><span class="mtag usd">20 $</span></span>
           </div>
           <div class="mcard-role">Evidence osob, přednástupní JMHZ, pravidla sledování a flotila</div>
@@ -816,8 +816,8 @@ def build_poster_html() -> str:
   <footer class="bottom-strip">
     <div class="b-flow">
       <h4>CELOFIREMNÍ TOK HOVORU (ASTERISK + WHISPERX), 360° KARTY „PRACUJ“, ISDS, ELEKTRO WMS, STAVEBNÍHO DENÍKU A MRR (VERZE __VER__)</h4>
-      <p><strong>1. Hovor, Omnichannel &amp; Projekce:</strong> Hovor <code>Asterisk</code> (IVR s poučením GDPR, stereo <code>90d</code>/<code>LEGAL_HOLD</code>) + offline <code>WhisperX #t=MM:SS</code> (<code>airgap-spool</code>) + <code>Silero VAD + librosa Kanál L</code> / <code>Stalwart</code> / dělený <code>Chatwoot</code> / ISDS <code>06:50</code> → 3vrstvý CaMeL <code>comm-gateway</code> (webhook &lt; 30 m) → <strong>360° Karta + „Pracuj“ + WebRTC</strong> (<code>14005</code>, ADIS / DTM ČR) → <code>14001</code> <code>QElectroTech .qet/.dxf</code> + Pas rozváděče → Judge <code>15002/15001</code> → <code>mutation_confirm</code>.</p>
-      <p><strong>2. Elektro WMS, Zulip, Mapy.cz &amp; Revize:</strong> Rezervace v <strong>Elektro WMS</strong> (schéma <code>wms</code>, <code>VAN-*</code>, <code>S/N</code>, <code>Balíkobot</code>) + téma <code>Zulip</code> (<code>POL-RRRR-NNNNN</code>) + matice zdrojů dle úkolu &amp; <code>Mapy.cz</code> → <strong>Stavební deník</strong> (pečeť <code>pyHanko</code>) + <code>48h šanony</code> + kladná či negativní revize (<code>14003</code>) → osobní <code>QES</code> podpis RT (<code>1001</code> / <code>SUB-1007</code> pod vl. TIČR).</p>
+      <p><strong>1. Hovor, Omnichannel &amp; Projekce:</strong> Hovor <code>Asterisk</code> (IVR s poučením GDPR, stereo <code>90d</code>/<code>LEGAL_HOLD</code>) + offline <code>WhisperX #t=MM:SS</code> (<code>airgap-spool</code>) + <code>Silero VAD + librosa Kanál L</code> / <code>Stalwart</code> / dělený <code>Chatwoot</code> / ISDS <code>06:50</code> → 3vrstvý CaMeL <code>comm-gateway</code> (webhook &lt; 30 m) → <strong>360° Karta + „Pracuj“ + WebRTC</strong> (<code>3405</code>, ADIS / DTM ČR) → <code>3401</code> <code>QElectroTech .qet/.dxf</code> + Pas rozváděče → Judge <code>3502/3501</code> → <code>mutation_confirm</code>.</p>
+      <p><strong>2. Elektro WMS, Zulip, Mapy.cz &amp; Revize:</strong> Rezervace v <strong>Elektro WMS</strong> (schéma <code>wms</code>, <code>VAN-*</code>, <code>S/N</code>, <code>Balíkobot</code>) + téma <code>Zulip</code> (<code>POL-RRRR-NNNNN</code>) + matice zdrojů dle úkolu &amp; <code>Mapy.cz</code> → <strong>Stavební deník</strong> (pečeť <code>pyHanko</code>) + <code>48h šanony</code> + kladná či negativní revize (<code>3403</code>) → osobní <code>QES</code> podpis RT (<code>1001</code> / <code>SUB-1007</code> pod vl. TIČR).</p>
       <p><strong>3. Kniha objektu, ISDOC/EET 2.0, 3úrovňové OCPP &amp; MRR:</strong> Štítek <code>polarita.cz/objekt/&lt;token&gt;</code> + <strong>OCPP</strong> (<code>wss://ocpp.polarita.cz</code>: <code>RO</code> / <code>Reset</code> / <code>UpdateFirmware</code> s <code>mutation_confirm</code>) → faktura ISDOC/Peppol (DB mutex řad vč. <code>ORG-UOL</code>, ADIS, podmíněné <code>EET 2.0</code>) → paušál <strong>MRR</strong> (partner <code>100 % + 10–15 % MRR</code>).</p>
     </div>
     <div class="b-rules">
@@ -834,7 +834,7 @@ def build_poster_html() -> str:
 
 
 ODD_META = [
-    ("11-vedeni-a-governance.md", "ÚTVAR 11 · VEDENÍ A GOVERNANCE", "Dvoustupňové vedení firmy (1001 Václav Šercl + 11001 Marek Kovář), Decisions (mutation_confirm), Zulip, Pojistná matice a Break-Glass"),
+    ("11-vedeni-a-governance.md", "ÚTVAR 11 · VEDENÍ A GOVERNANCE", "Dvoustupňové vedení firmy (1001 Václav Šercl + 3101 Marek Kovář), Decisions (mutation_confirm), Zulip, Pojistná matice a Break-Glass"),
     ("12-marketing-reklama-a-ai-rust.md", "ODDĚLENÍ 12 · MARKETING, REKLAMA A ai RŮST", "Řízení kampaní na čistou marži POAS (polarita-ads-mcp v PAUSED), Umami, Kalkulačka SVJ, GEO/SEO a atribuce hovorů Asterisk"),
     ("13-eshop-obchod-nakup-a-logistika.md", "ODDĚLENÍ 13 · E-SHOP, ELEKTRO WMS, NÁKUP A LOGISTIKA", "B2C/B2B e-shop polarita.eu, Elektro WMS (VAN-*, bubny, S/N, PHE, pasy baterií pro LMT, EV a průmyslové baterie > 2 kWh od 18. 2. 2027, SCRAP-CU), Balíkobot, RMA (complaint_asserted_at) a 3-Way Match"),
     ("14-elektro-projekce-rozpocty-revize-akademie.md", "ODDĚLENÍ 14 · ELEKTRO, PROJEKCE, ÚRS, REVIZE A AKADEMIE", "QElectroTech + LibreDWG/ezdxf (+ pilot CadCraft), Výrobní pas rozváděče dle platné normy, 9vrstvé rozpočty, kladné i negativní revize, 360° Karta + WebRTC, 3úrovňové OCPP a Akademie"),
@@ -845,26 +845,26 @@ ODD_META = [
 ]
 
 AG_META = [
-    ("11001-ceo-marek-kovar.md", "11001 · MAREK KOVÁŘ (ai · ceo · 35 USD)", "Výkonný ředitel provozu a hlavní koordinátor 19 ai a živého týmu v Zulip tématech POL-RRRR-NNNNN"),
-    ("12001-marketing-tomas-dvorak.md", "12001 · TOMÁŠ DVOŘÁK (ai · marketing · 25 USD)", "Manažer výkonnostní reklamy a kampaní (pásma POAS ≥ 1,8× / 3,0×, stop < 1,5×, polarita-ads-mcp v PAUSED a Umami)"),
-    ("12002-obsah-geo-klara-novotna.md", "12002 · KLÁRA NOVOTNÁ (ai · obsah-geo · 20 USD)", "Specialistka obsahu, SEO, GEO (llms.txt), Kalkulačky SVJ a správy recenzí"),
-    ("13001-eshop-jakub-cerny.md", "13001 · JAKUB ČERNÝ (ai · eshop · 25 USD)", "Manažer e-shopu polarita.eu, skladu Elektro WMS, expedice a RMA (complaint_asserted_at + LEGAL_HOLD)"),
-    ("13002-nakupci-petra-vesela.md", "13002 · PETRA VESELÁ (ai · nakupci · 20 USD)", "Manažerka nákupu, doplňování pojízdných skladů VAN-*, prověrky ADIS (ručení za DPH), 3-Way Match a tendrů NEN"),
-    ("14001-projektant-pavel-horak.md", "14001 · PAVEL HORÁK (ai · projektant · 40 USD)", "Specialista elektroprojekce, QElectroTech, Výrobních pasů rozváděčů dle platné normy (CE), DSPS a zámku výkopů DTM ČR"),
-    ("14002-rozpoctar-radek-benes.md", "14002 · RADEK BENEŠ (ai · rozpoctar · 30 USD)", "Přípravář a rozpočtář zakázek (9 vrstev CS ÚRS a Změnové listy víceprací #t=MM:SS LEGAL_HOLD)"),
-    ("14003-revizak-lukas-kral.md", "14003 · LUKÁŠ KRÁL (ai · revizak · 25 USD)", "Specialista přípravy kladných i negativních revizních zpráv, hlasového Stavebního deníku, 48h šanonů a 3úrovňového OCPP"),
-    ("14004-skolitel-martin-pokorny.md", "14004 · MARTIN POKORNÝ (ai · skolitel · 25 USD)", "Koordinátor výuky Elektro Akademie (Moodle LTS, poučení osoby poučené vs. zkoušky elektrotechnika a vedoucího elektrotechnika před 3čl. komisí a Certified Partner SUB)"),
-    ("14005-zakazky-lucie-krejcova.md", "14005 · LUCIE KREJČOVÁ (ai · zakazky · 20 USD)", "Koordinátorka 360° Karty spisu „Pracuj“, WebRTC, událostního SLA < 30 min, Silero VAD + librosa Kanál L, Mapy.cz a Lhůtníku"),
-    ("15001-pravni-specialista-tereza-jelinkova.md", "15001 · TEREZA JELÍNKOVÁ (ai · pravni-specialista · 30 USD)", "Specialistka smluvní, přednástupního JMHZ, obecné odpovědnosti za vozidla, pravidel sledování zaměstnanců, zákazu emocí Kanál R a GDPR kontroly"),
-    ("15002-normovac-zdenek-fiala.md", "15002 · ZDENĚK FIALA (ai · normovac · 30 USD)", "Metodik normové báze 03-Normy-a-Metodiky/ (vč. platné normy pro rozváděče nízkého napětí), 5r Osvědčení / 10r Oprávnění TIČR a metrologie"),
-    ("16001-ucetni-eva-kucerova.md", "16001 · EVA KUČEROVÁ (ai · ucetni · 25 USD)", "Finanční kontrolorka, ADIS (ručení za DPH), DB mutexu, 3-Way Match, UOL Read-Only (ORG-UOL) a MRR ledgeru"),
-    ("16002-tajemnik-anna-sedlackova.md", "16002 · ANNA SEDLÁČKOVÁ (ai · tajemnik · 15 USD)", "Tajemnice, recepce Asterisk + WhisperX, Stalwart Mail, Chatwoot CE, comm-gateway a Podatelny ISDS (06:50 / PAUSED)"),
-    ("17001-programator-ondrej-nemec.md", "17001 · ONDŘEJ NĚMEC (ai · programator · 35 USD)", "Hlavní vývojář 10 vlastních modulů, metadata/registry kernelu a 8cestného routeru comm-gateway"),
-    ("17002-webmaster-filip-urban.md", "17002 · FILIP URBAN (ai · webmaster · 15 USD)", "Správce webů, 360° Karty s WebRTC a přehrávačem #t=MM:SS, Kalkulačky SVJ, Chatwoot WebChat a Umami"),
-    ("17003-spravce-site-michal-vlcek.md", "17003 · MICHAL VLČEK (ai · spravce-site · 15 USD)", "Správce serveru polarita-hq, Incus/OpenTofu, Asterisk, Zulip, Stalwart, Chatwoot za oauth2-proxy, 6+9 PG DB a DR drillů"),
-    ("17004-klicnik-roman-hajek.md", "17004 · ROMAN HÁJEK (ai · klicnik · 10 USD)", "Specialista kyberbezpečnosti, OpenBao, oddělení osobního QES a pečeti pyHanko, Clean Room, 3vrstvého CaMeL a AigisCode"),
-    ("17005-ai-provoz-viktor-simek.md", "17005 · VIKTOR ŠIMEK (ai · ai-provoz · 10 USD)", "Specialista Paperclipu, Zulip botů, wt-worker/judge, Stage 1/2 Eval Suite a tvrdého stropu 470 USD (85 % + 15 % P1)"),
-    ("18001-personalista-sarka-benesova.md", "18001 · ŠÁRKA BENEŠOVÁ (ai · personalista · 20 USD)", "Manažerka evidence osob v db_hr_lide (0 PII ve Vaultu), přednástupního JMHZ, směn ≥ 14d/3d, BOZP a flotily"),
+    ("3101-ceo-marek-kovar.md", "3101 · MAREK KOVÁŘ (ai · ceo · 35 USD)", "Výkonný ředitel provozu a hlavní koordinátor 19 ai a živého týmu v Zulip tématech POL-RRRR-NNNNN"),
+    ("3201-marketing-tomas-dvorak.md", "3201 · TOMÁŠ DVOŘÁK (ai · marketing · 25 USD)", "Manažer výkonnostní reklamy a kampaní (pásma POAS ≥ 1,8× / 3,0×, stop < 1,5×, polarita-ads-mcp v PAUSED a Umami)"),
+    ("3202-obsah-geo-klara-novotna.md", "3202 · KLÁRA NOVOTNÁ (ai · obsah-geo · 20 USD)", "Specialistka obsahu, SEO, GEO (llms.txt), Kalkulačky SVJ a správy recenzí"),
+    ("3301-eshop-jakub-cerny.md", "3301 · JAKUB ČERNÝ (ai · eshop · 25 USD)", "Manažer e-shopu polarita.eu, skladu Elektro WMS, expedice a RMA (complaint_asserted_at + LEGAL_HOLD)"),
+    ("3302-nakupci-petra-vesela.md", "3302 · PETRA VESELÁ (ai · nakupci · 20 USD)", "Manažerka nákupu, doplňování pojízdných skladů VAN-*, prověrky ADIS (ručení za DPH), 3-Way Match a tendrů NEN"),
+    ("3401-projektant-pavel-horak.md", "3401 · PAVEL HORÁK (ai · projektant · 40 USD)", "Specialista elektroprojekce, QElectroTech, Výrobních pasů rozváděčů dle platné normy (CE), DSPS a zámku výkopů DTM ČR"),
+    ("3402-rozpoctar-radek-benes.md", "3402 · RADEK BENEŠ (ai · rozpoctar · 30 USD)", "Přípravář a rozpočtář zakázek (9 vrstev CS ÚRS a Změnové listy víceprací #t=MM:SS LEGAL_HOLD)"),
+    ("3403-revizak-lukas-kral.md", "3403 · LUKÁŠ KRÁL (ai · revizak · 25 USD)", "Specialista přípravy kladných i negativních revizních zpráv, hlasového Stavebního deníku, 48h šanonů a 3úrovňového OCPP"),
+    ("3404-skolitel-martin-pokorny.md", "3404 · MARTIN POKORNÝ (ai · skolitel · 25 USD)", "Koordinátor výuky Elektro Akademie (Moodle LTS, poučení osoby poučené vs. zkoušky elektrotechnika a vedoucího elektrotechnika před 3čl. komisí a Certified Partner SUB)"),
+    ("3405-zakazky-lucie-krejcova.md", "3405 · LUCIE KREJČOVÁ (ai · zakazky · 20 USD)", "Koordinátorka 360° Karty spisu „Pracuj“, WebRTC, událostního SLA < 30 min, Silero VAD + librosa Kanál L, Mapy.cz a Lhůtníku"),
+    ("3501-pravni-specialista-tereza-jelinkova.md", "3501 · TEREZA JELÍNKOVÁ (ai · pravni-specialista · 30 USD)", "Specialistka smluvní, přednástupního JMHZ, obecné odpovědnosti za vozidla, pravidel sledování zaměstnanců, zákazu emocí Kanál R a GDPR kontroly"),
+    ("3502-normovac-zdenek-fiala.md", "3502 · ZDENĚK FIALA (ai · normovac · 30 USD)", "Metodik normové báze 03-Normy-a-Metodiky/ (vč. platné normy pro rozváděče nízkého napětí), 5r Osvědčení / 10r Oprávnění TIČR a metrologie"),
+    ("3601-ucetni-eva-kucerova.md", "3601 · EVA KUČEROVÁ (ai · ucetni · 25 USD)", "Finanční kontrolorka, ADIS (ručení za DPH), DB mutexu, 3-Way Match, UOL Read-Only (ORG-UOL) a MRR ledgeru"),
+    ("3602-tajemnik-anna-sedlackova.md", "3602 · ANNA SEDLÁČKOVÁ (ai · tajemnik · 15 USD)", "Tajemnice, recepce Asterisk + WhisperX, Stalwart Mail, Chatwoot CE, comm-gateway a Podatelny ISDS (06:50 / PAUSED)"),
+    ("3701-programator-ondrej-nemec.md", "3701 · ONDŘEJ NĚMEC (ai · programator · 35 USD)", "Hlavní vývojář 10 vlastních modulů, metadata/registry kernelu a 8cestného routeru comm-gateway"),
+    ("3702-webmaster-filip-urban.md", "3702 · FILIP URBAN (ai · webmaster · 15 USD)", "Správce webů, 360° Karty s WebRTC a přehrávačem #t=MM:SS, Kalkulačky SVJ, Chatwoot WebChat a Umami"),
+    ("3703-spravce-site-michal-vlcek.md", "3703 · MICHAL VLČEK (ai · spravce-site · 15 USD)", "Správce serveru polarita-hq, Incus/OpenTofu, Asterisk, Zulip, Stalwart, Chatwoot za oauth2-proxy, 6+9 PG DB a DR drillů"),
+    ("3704-klicnik-roman-hajek.md", "3704 · ROMAN HÁJEK (ai · klicnik · 10 USD)", "Specialista kyberbezpečnosti, OpenBao, oddělení osobního QES a pečeti pyHanko, Clean Room, 3vrstvého CaMeL a AigisCode"),
+    ("3705-ai-provoz-viktor-simek.md", "3705 · VIKTOR ŠIMEK (ai · ai-provoz · 10 USD)", "Specialista Paperclipu, Zulip botů, wt-worker/judge, Stage 1/2 Eval Suite a tvrdého stropu 470 USD (85 % + 15 % P1)"),
+    ("3801-personalista-sarka-benesova.md", "3801 · ŠÁRKA BENEŠOVÁ (ai · personalista · 20 USD)", "Manažerka evidence osob v db_hr_lide (0 PII ve Vaultu), přednástupního JMHZ, směn ≥ 14d/3d, BOZP a flotily"),
 ]
 
 
@@ -1283,7 +1283,7 @@ def build_book_html() -> str:
     <div>
       <div class="cov-pill">GREENFIELD HYBRID ai-first BLUEPRINT · VERZE {VER} · JÁDRO PO AUDITU + BALÍČKY S1–S7 · 2026</div>
       <h1 class="cov-h1">POLARITA S.R.O.</h1>
-      <div class="cov-sub">Kompletní návrh čisté společnosti řízené lidmi (1001+) a 20 ai zaměstnanci (11001–18001) · Verze {VER}</div>
+      <div class="cov-sub">Kompletní návrh čisté společnosti řízené lidmi (1001+) a 20 ai zaměstnanci (3101–3801) · Verze {VER}</div>
       <p class="cov-lead">
         Architektura od nuly · Server Ubuntu LTS (<code>polarita-hq</code> · <code>Incus + OpenTofu</code> · <code>6+9 DB PostgreSQL</code> · <code>0× MySQL</code> · <code>0× MongoDB</code>) ·
         Útvar <code>11</code> + 7 oddělení (<code>12–18</code>) · Živý tým fyzických osob <code>1001–9999</code> (<code>STAT / EMP / BRI / SUB</code>), registr dodavatelských firem <code>ORG-*</code> (<code>ORG-UOL</code>) a síť <code>Certified Partner SUB</code> (<code>100 % + 10–15 % MRR</code>) ·
@@ -1315,10 +1315,10 @@ def build_book_html() -> str:
     </div>
 
     <div class="cov-meta">
-      <div><strong>Subjekt:</strong> Polarita s.r.o. · IČO: {COMPANY['ico']} · DIČ: {COMPANY['dic']} · Sp. zn. C 361683 (MS v Praze) · ISDS: <code>{COMPANY['isds']}</code> (Podatelna <code>16002</code>)</div>
+      <div><strong>Subjekt:</strong> Polarita s.r.o. · IČO: {COMPANY['ico']} · DIČ: {COMPANY['dic']} · Sp. zn. C 361683 (MS v Praze) · ISDS: <code>{COMPANY['isds']}</code> (Podatelna <code>3602</code>)</div>
       <div><strong>Sídlo a výchozí pobočka:</strong> Pobočka <code>101</code> (<code>{COMPANY['branch']}</code> Praha — Centrála), Na Folimance 2155/15, 120 00 Praha 2</div>
       <div><strong>Jednatel a odborný garant elektro:</strong> Václav Šercl (os. č. <code>1001</code> · <code>STAT-1001</code> · 10leté Oprávnění TIČR + 5leté Osvědčení RT · osobní <code>QES</code> na <code>QSCD</code>)</div>
-      <div><strong>Číselná soustava:</strong> 2c Útvar (<code>11–99</code>) · 3c Pobočka (<code>101–999</code>) · 4c Člověk (<code>1001–9999</code>) · <code>ORG-*</code> Dodavatelská firma · 5c ai (<code>11001–99999</code>)</div>
+      <div><strong>Číselná soustava:</strong> 2c Útvar (<code>11–99</code>) · 3c Pobočka (<code>101–999</code>) · 4c Jednotná řada a telefon (<code>1000–9999</code>: lidé <code>1001–1099</code>/<code>5xxx</code>, ai <code>3101–3899</code>, kanceláře <code>70xx/80xx/90xx</code>, záznamník <code>9999</code>) · <code>ORG-*</code> Dodavatelská firma</div>
       <div><strong>Obsah knihy (Verze {VER}):</strong> Část 0 — Návod po blocích 0–12 · Část I — Hlavní plán + Master Playbook · Část II — Charty útvarů (11–18) · Část III — Společné jádro + 20 ai zaměstnanců · Část IV — Metodika rozšiřování · Část V — Balíčky S1–S7 · Část VI — Právní a normová báze</div>
     </div>
   </div>
@@ -1359,7 +1359,7 @@ def build_book_html() -> str:
         </tr>
         <tr>
           <td><strong>ČÁST III</strong><br>Jádro &amp; karty 20 ai zaměstnanců</td>
-          <td><a href="#{doc_slug('agenti-a-prompty/00-SPOLECNE-JADRO-PROMPTU.md')}">00-SPOLECNE-JADRO-PROMPTU.md</a> a <code>11001</code> až <code>18001</code></td>
+          <td><a href="#{doc_slug('agenti-a-prompty/00-SPOLECNE-JADRO-PROMPTU.md')}">00-SPOLECNE-JADRO-PROMPTU.md</a> a <code>3101</code> až <code>3801</code></td>
           <td>Společné jádro pravidel (jediný zdroj) a atomická karta každého z 20 ai zaměstnanců se <strong>100% sjednocenými omezeními přímo v kopírovatelném <code>System Promptu</code></strong>, stropy v rámci <code>{BUDGET_TOTAL} USD</code> (85 % provoz + 15 % P1 rezerva) a provozními prompty Verze {VER}.</td>
         </tr>
         <tr>
@@ -1381,9 +1381,9 @@ def build_book_html() -> str:
     </table>
   </div>
 
-  <!-- PAGE 3: QUICK ATOMIC REGISTRY OF PEOPLE (1001+), ORG-* & 20 ai (11001-18001) -->
+  <!-- PAGE 3: QUICK ATOMIC REGISTRY OF PEOPLE (1001+), ORG-* & 20 ai (3101-3801) -->
   <div class="overview-page">
-    <h1>Rychlý atomický rejstřík osob (1001+), dodavatelských organizací (ORG-*) a 20 ai (11001–18001)</h1>
+    <h1>Rychlý atomický rejstřík osob (1001+), dodavatelských organizací (ORG-*) a 20 ai (3101–3801)</h1>
     <table class="reg-table">
       <thead>
         <tr>
@@ -1401,26 +1401,26 @@ def build_book_html() -> str:
         <tr><td><code>1001</code></td><td>11 Vedení</td><td><code>člověk</code></td><td><strong>Václav</strong></td><td><strong>Šercl</strong></td><td><code>STAT-1001</code></td><td>Vlastník, jednatel a garant elektro (10r Oprávnění + 5r Osvědčení TIČR)</td><td>SoVF</td></tr>
         <tr><td><code>1002+</code></td><td>18 Lidé</td><td><code>člověk</code></td><td><em>Živý tým</em></td><td><em>Fyzické osoby</em></td><td><code>EMP/BRI/SUB</code></td><td>Montéři (elektrotechnik / vedoucí elektrotechnik), sklad (os. poučená), zástupný RT <code>SUB-1007</code>, komise, ČKAIT, Partner SUB</td><td>dle sml.</td></tr>
         <tr><td><code>ORG-UOL</code></td><td>16 Externí</td><td><code>organizace</code></td><td><em>Smluvní</em></td><td><strong>UOL Účetnictví</strong></td><td><code>ORG-UOL</code></td><td>Smluvní účetní a mzdový zpracovatel / daňový zmocněnec (mimo 4místná ID osob!)</td><td>B2B</td></tr>
-        <tr><td><code>11001</code></td><td>11 Vedení</td><td><code>ai</code></td><td><strong>Marek</strong></td><td><strong>Kovář</strong></td><td><code>ceo</code></td><td>Výkonný ředitel provozu a koordinátor (Zulip témata, matice zdrojů, Decisions)</td><td>35 USD</td></tr>
-        <tr><td><code>12001</code></td><td>12 Marketing</td><td><code>ai</code></td><td><strong>Tomáš</strong></td><td><strong>Dvořák</strong></td><td><code>marketing</code></td><td>Manažer výkonnostní reklamy (pásma POAS, polarita-ads-mcp v PAUSED)</td><td>25 USD</td></tr>
-        <tr><td><code>12002</code></td><td>12 Marketing</td><td><code>ai</code></td><td><strong>Klára</strong></td><td><strong>Novotná</strong></td><td><code>obsah-geo</code></td><td>Specialistka obsahu, SEO, GEO, Kalkulačky SVJ a recenzí</td><td>20 USD</td></tr>
-        <tr><td><code>13001</code></td><td>13 Obchod</td><td><code>ai</code></td><td><strong>Jakub</strong></td><td><strong>Černý</strong></td><td><code>eshop</code></td><td>Manažer polarita.eu, Elektro WMS, pasů baterií pro LMT, EV a průmyslové baterie &gt; 2 kWh a RMA (complaint_asserted_at)</td><td>25 USD</td></tr>
-        <tr><td><code>13002</code></td><td>13 Obchod</td><td><code>ai</code></td><td><strong>Petra</strong></td><td><strong>Veselá</strong></td><td><code>nakupci</code></td><td>Manažerka nákupu, VAN-*, prověrky ADIS (ručení za DPH), 3-Way Match a tendrů NEN</td><td>20 USD</td></tr>
-        <tr><td><code>14001</code></td><td>14 Inženýring</td><td><code>ai</code></td><td><strong>Pavel</strong></td><td><strong>Horák</strong></td><td><code>projektant</code></td><td>Specialista elektroprojekce, QElectroTech, pasů rozváděčů dle platné normy a DTM ČR</td><td>40 USD</td></tr>
-        <tr><td><code>14002</code></td><td>14 Inženýring</td><td><code>ai</code></td><td><strong>Radek</strong></td><td><strong>Beneš</strong></td><td><code>rozpoctar</code></td><td>Přípravář a rozpočtář zakázek (9 vrstev CS ÚRS a vícepráce #t=MM:SS)</td><td>30 USD</td></tr>
-        <tr><td><code>14003</code></td><td>14 Inženýring</td><td><code>ai</code></td><td><strong>Lukáš</strong></td><td><strong>Král</strong></td><td><code>revizak</code></td><td>Příprava kladných i negativních revizí, stavebního deníku, 48h šanonů a 3úrovňového OCPP</td><td>25 USD</td></tr>
-        <tr><td><code>14004</code></td><td>14 Akademie</td><td><code>ai</code></td><td><strong>Martin</strong></td><td><strong>Pokorný</strong></td><td><code>skolitel</code></td><td>Koordinátor Elektro Akademie (Moodle LTS, poučení vs. zkoušky před 3čl. komisí, Partner SUB)</td><td>25 USD</td></tr>
-        <tr><td><code>14005</code></td><td>14 Inženýring</td><td><code>ai</code></td><td><strong>Lucie</strong></td><td><strong>Krejčová</strong></td><td><code>zakazky</code></td><td>360° Karta „Pracuj“, WebRTC, SLA &lt; 30 m, Silero VAD + librosa Kanál L, Mapy.cz</td><td>20 USD</td></tr>
-        <tr><td><code>15001</code></td><td>15 Verifikace</td><td><code>ai</code></td><td><strong>Tereza</strong></td><td><strong>Jelínková</strong></td><td><code>pravni-specialista</code></td><td>Smlouvy, přednástupní JMHZ, odpovědnost za vozidla, pravidla sledování, Kanál R FAIL_CLOSED</td><td>30 USD</td></tr>
-        <tr><td><code>15002</code></td><td>15 Verifikace</td><td><code>ai</code></td><td><strong>Zdeněk</strong></td><td><strong>Fiala</strong></td><td><code>normovac</code></td><td>Metodik normové báze 03-Normy-a-Metodiky/ (vč. rozváděčů NN), 5r/10r TIČR a metrologie</td><td>30 USD</td></tr>
-        <tr><td><code>16001</code></td><td>16 Finance</td><td><code>ai</code></td><td><strong>Eva</strong></td><td><strong>Kučerová</strong></td><td><code>ucetni</code></td><td>Finanční kontrolorka, ADIS, 3-Way Match, ORG-UOL (mzdy 2.–3. den) a MRR</td><td>25 USD</td></tr>
-        <tr><td><code>16002</code></td><td>16 Kancelář</td><td><code>ai</code></td><td><strong>Anna</strong></td><td><strong>Sedláčková</strong></td><td><code>tajemnik</code></td><td>Recepce Asterisk + WhisperX, Stalwart, Chatwoot a ISDS w9bbdva (06:50 / PAUSED)</td><td>15 USD</td></tr>
-        <tr><td><code>17001</code></td><td>17 IT &amp; ai</td><td><code>ai</code></td><td><strong>Ondřej</strong></td><td><strong>Němec</strong></td><td><code>programator</code></td><td>Hlavní vývojář 10 modulů (metadata-schema-kernel jen vlastní schémata, comm-gateway)</td><td>35 USD</td></tr>
-        <tr><td><code>17002</code></td><td>17 IT &amp; ai</td><td><code>ai</code></td><td><strong>Filip</strong></td><td><strong>Urban</strong></td><td><code>webmaster</code></td><td>Správce webů, 360° Karty + WebRTC, Kalkulačky SVJ, Umami a UX</td><td>15 USD</td></tr>
-        <tr><td><code>17003</code></td><td>17 IT &amp; ai</td><td><code>ai</code></td><td><strong>Michal</strong></td><td><strong>Vlček</strong></td><td><code>spravce-site</code></td><td>Správce Ubuntu LTS, Incus/OpenTofu, Zulip, Chatwoot oauth2-proxy, 6+9 DB a DR</td><td>15 USD</td></tr>
-        <tr><td><code>17004</code></td><td>17 IT &amp; ai</td><td><code>ai</code></td><td><strong>Roman</strong></td><td><strong>Hájek</strong></td><td><code>klicnik</code></td><td>Kyberbezpečnost, OpenBao, QES vs. pyHanko, Clean Room, 3vrstvý CaMeL a AigisCode</td><td>10 USD</td></tr>
-        <tr><td><code>17005</code></td><td>17 IT &amp; ai</td><td><code>ai</code></td><td><strong>Viktor</strong></td><td><strong>Šimek</strong></td><td><code>ai-provoz</code></td><td>Paperclip, Zulip boti, wt-worker/judge, Stage 1/2 Eval a strop {BUDGET_TOTAL} USD (85+15 %)</td><td>10 USD</td></tr>
-        <tr><td><code>18001</code></td><td>18 Lidé &amp; BOZP</td><td><code>ai</code></td><td><strong>Šárka</strong></td><td><strong>Benešová</strong></td><td><code>personalista</code></td><td>Evidence osob v db_hr_lide (0 PII ve Vaultu), přednástupní JMHZ, směny ≥ 14d/3d</td><td>20 USD</td></tr>
+        <tr><td><code>3101</code></td><td>11 Vedení</td><td><code>ai</code></td><td><strong>Marek</strong></td><td><strong>Kovář</strong></td><td><code>ceo</code></td><td>Výkonný ředitel provozu a koordinátor (Zulip témata, matice zdrojů, Decisions)</td><td>35 USD</td></tr>
+        <tr><td><code>3201</code></td><td>12 Marketing</td><td><code>ai</code></td><td><strong>Tomáš</strong></td><td><strong>Dvořák</strong></td><td><code>marketing</code></td><td>Manažer výkonnostní reklamy (pásma POAS, polarita-ads-mcp v PAUSED)</td><td>25 USD</td></tr>
+        <tr><td><code>3202</code></td><td>12 Marketing</td><td><code>ai</code></td><td><strong>Klára</strong></td><td><strong>Novotná</strong></td><td><code>obsah-geo</code></td><td>Specialistka obsahu, SEO, GEO, Kalkulačky SVJ a recenzí</td><td>20 USD</td></tr>
+        <tr><td><code>3301</code></td><td>13 Obchod</td><td><code>ai</code></td><td><strong>Jakub</strong></td><td><strong>Černý</strong></td><td><code>eshop</code></td><td>Manažer polarita.eu, Elektro WMS, pasů baterií pro LMT, EV a průmyslové baterie &gt; 2 kWh a RMA (complaint_asserted_at)</td><td>25 USD</td></tr>
+        <tr><td><code>3302</code></td><td>13 Obchod</td><td><code>ai</code></td><td><strong>Petra</strong></td><td><strong>Veselá</strong></td><td><code>nakupci</code></td><td>Manažerka nákupu, VAN-*, prověrky ADIS (ručení za DPH), 3-Way Match a tendrů NEN</td><td>20 USD</td></tr>
+        <tr><td><code>3401</code></td><td>14 Inženýring</td><td><code>ai</code></td><td><strong>Pavel</strong></td><td><strong>Horák</strong></td><td><code>projektant</code></td><td>Specialista elektroprojekce, QElectroTech, pasů rozváděčů dle platné normy a DTM ČR</td><td>40 USD</td></tr>
+        <tr><td><code>3402</code></td><td>14 Inženýring</td><td><code>ai</code></td><td><strong>Radek</strong></td><td><strong>Beneš</strong></td><td><code>rozpoctar</code></td><td>Přípravář a rozpočtář zakázek (9 vrstev CS ÚRS a vícepráce #t=MM:SS)</td><td>30 USD</td></tr>
+        <tr><td><code>3403</code></td><td>14 Inženýring</td><td><code>ai</code></td><td><strong>Lukáš</strong></td><td><strong>Král</strong></td><td><code>revizak</code></td><td>Příprava kladných i negativních revizí, stavebního deníku, 48h šanonů a 3úrovňového OCPP</td><td>25 USD</td></tr>
+        <tr><td><code>3404</code></td><td>14 Akademie</td><td><code>ai</code></td><td><strong>Martin</strong></td><td><strong>Pokorný</strong></td><td><code>skolitel</code></td><td>Koordinátor Elektro Akademie (Moodle LTS, poučení vs. zkoušky před 3čl. komisí, Partner SUB)</td><td>25 USD</td></tr>
+        <tr><td><code>3405</code></td><td>14 Inženýring</td><td><code>ai</code></td><td><strong>Lucie</strong></td><td><strong>Krejčová</strong></td><td><code>zakazky</code></td><td>360° Karta „Pracuj“, WebRTC, SLA &lt; 30 m, Silero VAD + librosa Kanál L, Mapy.cz</td><td>20 USD</td></tr>
+        <tr><td><code>3501</code></td><td>15 Verifikace</td><td><code>ai</code></td><td><strong>Tereza</strong></td><td><strong>Jelínková</strong></td><td><code>pravni-specialista</code></td><td>Smlouvy, přednástupní JMHZ, odpovědnost za vozidla, pravidla sledování, Kanál R FAIL_CLOSED</td><td>30 USD</td></tr>
+        <tr><td><code>3502</code></td><td>15 Verifikace</td><td><code>ai</code></td><td><strong>Zdeněk</strong></td><td><strong>Fiala</strong></td><td><code>normovac</code></td><td>Metodik normové báze 03-Normy-a-Metodiky/ (vč. rozváděčů NN), 5r/10r TIČR a metrologie</td><td>30 USD</td></tr>
+        <tr><td><code>3601</code></td><td>16 Finance</td><td><code>ai</code></td><td><strong>Eva</strong></td><td><strong>Kučerová</strong></td><td><code>ucetni</code></td><td>Finanční kontrolorka, ADIS, 3-Way Match, ORG-UOL (mzdy 2.–3. den) a MRR</td><td>25 USD</td></tr>
+        <tr><td><code>3602</code></td><td>16 Kancelář</td><td><code>ai</code></td><td><strong>Anna</strong></td><td><strong>Sedláčková</strong></td><td><code>tajemnik</code></td><td>Recepce Asterisk + WhisperX, Stalwart, Chatwoot a ISDS w9bbdva (06:50 / PAUSED)</td><td>15 USD</td></tr>
+        <tr><td><code>3701</code></td><td>17 IT &amp; ai</td><td><code>ai</code></td><td><strong>Ondřej</strong></td><td><strong>Němec</strong></td><td><code>programator</code></td><td>Hlavní vývojář 10 modulů (metadata-schema-kernel jen vlastní schémata, comm-gateway)</td><td>35 USD</td></tr>
+        <tr><td><code>3702</code></td><td>17 IT &amp; ai</td><td><code>ai</code></td><td><strong>Filip</strong></td><td><strong>Urban</strong></td><td><code>webmaster</code></td><td>Správce webů, 360° Karty + WebRTC, Kalkulačky SVJ, Umami a UX</td><td>15 USD</td></tr>
+        <tr><td><code>3703</code></td><td>17 IT &amp; ai</td><td><code>ai</code></td><td><strong>Michal</strong></td><td><strong>Vlček</strong></td><td><code>spravce-site</code></td><td>Správce Ubuntu LTS, Incus/OpenTofu, Zulip, Chatwoot oauth2-proxy, 6+9 DB a DR</td><td>15 USD</td></tr>
+        <tr><td><code>3704</code></td><td>17 IT &amp; ai</td><td><code>ai</code></td><td><strong>Roman</strong></td><td><strong>Hájek</strong></td><td><code>klicnik</code></td><td>Kyberbezpečnost, OpenBao, QES vs. pyHanko, Clean Room, 3vrstvý CaMeL a AigisCode</td><td>10 USD</td></tr>
+        <tr><td><code>3705</code></td><td>17 IT &amp; ai</td><td><code>ai</code></td><td><strong>Viktor</strong></td><td><strong>Šimek</strong></td><td><code>ai-provoz</code></td><td>Paperclip, Zulip boti, wt-worker/judge, Stage 1/2 Eval a strop {BUDGET_TOTAL} USD (85+15 %)</td><td>10 USD</td></tr>
+        <tr><td><code>3801</code></td><td>18 Lidé &amp; BOZP</td><td><code>ai</code></td><td><strong>Šárka</strong></td><td><strong>Benešová</strong></td><td><code>personalista</code></td><td>Evidence osob v db_hr_lide (0 PII ve Vaultu), přednástupní JMHZ, směny ≥ 14d/3d</td><td>20 USD</td></tr>
       </tbody>
     </table>
   </div>

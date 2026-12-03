@@ -11,7 +11,7 @@ def main():
     scope = json.loads(raw)
     for key in ("navrh","ukol"):
         UUID(scope[key])
-    if scope["rezim"]!="TEST" or scope["pozice"]!="16002" or scope["centy"]!=1:
+    if scope["rezim"]!="TEST" or scope["pozice"]!="3602" or scope["centy"]!=1:
         raise ValueError("Neplatný zkušební návrh")
     board = Board(fqdn)
     user = board.login(sys.stdin.readline().rstrip("\r\n"))
@@ -19,7 +19,7 @@ def main():
         company, = [c for c in board.call("GET","/api/companies") if c["name"]=="Polarita s.r.o." and c["budgetMonthlyCents"]==47000]
         path = "/api/companies/"+company["id"]+"/approvals"
         payload = {"title":"Zkouška rezervy P1 · "+scope["mesic"],
-                   "summary":"Před změnou má tento zkušební úkol uvolněno 0,00 USD. Po potvrzení může technická role uvolnit 0,01 USD pro pozici 16002.",
+                   "summary":"Před změnou má tento zkušební úkol uvolněno 0,00 USD. Po potvrzení může technická role uvolnit 0,01 USD pro pozici 3602.",
                    "recommendedAction":"Automatická zkouška ověří potvrzení a pročte jeho rozsah. Model se nespouští.",
                    "polaritaFinOps":scope}
         rows = [a for a in board.call("GET",path) if (a.get("payload") or {}).get("polaritaFinOps",{}).get("navrh")==scope["navrh"]]

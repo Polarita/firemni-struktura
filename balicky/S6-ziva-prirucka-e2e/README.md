@@ -1,6 +1,6 @@
 # Blok 18 · Balíček S6 — Samo-dokumentující E2E testy a 30min vývojová smyčka UI · Verze 3.31
 
-Tento dokument je řídicím dokumentem **`Bloku 18`** Rozvojové Etapy II společnosti **Polarita s.r.o.** (balíček `S6` ze zásobníku `03-NAVRHY-BALICKU-NA-POZDEJI.md`, release `Polarita-3.31`). Definuje dvě navazující věci: *(1)* **živou ilustrovanou příručku** — každý end-to-end test klíčového firemního procesu v **`Playwright`** pořizuje během běhu v `Gitea Actions` popsané snímky obrazovky a generátor **`manual-builder`** z nich po každém úspěšném běhu na hlavní větvi skládá vždy aktuální provozní příručku (`Markdown → PDF`) pro zaškolení montérů, skladníků a partnerů `SUB`; *(2)* **řízenou 30minutovou vývojovou smyčku** výhradně pro ne-normové UI a tiskové sestavy nad **`metadata-schema-kernel`**, ve které `17001 programator` (*Worker*) připraví úpravu v odděleném klonu **`wt-worker`**, **`AigisCode`** + `17004 klicnik` (*Judge*) ji ověří v **`wt-judge`** a do **`Decisions`** dorazí náhled se screenshoty **`před → po`**. Blok 18 lze spustit až po `12/12 PASS` Go-Live Gate (`Blok 12`), nezávisí na `Blocích 13–17`, nezakládá žádného nového `ai` zaměstnance ani oddělení a celý běží uvnitř stropu **`470 USD / měsíc`**.
+Tento dokument je řídicím dokumentem **`Bloku 18`** Rozvojové Etapy II společnosti **Polarita s.r.o.** (balíček `S6` ze zásobníku `03-NAVRHY-BALICKU-NA-POZDEJI.md`, release `Polarita-3.31`). Definuje dvě navazující věci: *(1)* **živou ilustrovanou příručku** — každý end-to-end test klíčového firemního procesu v **`Playwright`** pořizuje během běhu v `Gitea Actions` popsané snímky obrazovky a generátor **`manual-builder`** z nich po každém úspěšném běhu na hlavní větvi skládá vždy aktuální provozní příručku (`Markdown → PDF`) pro zaškolení montérů, skladníků a partnerů `SUB`; *(2)* **řízenou 30minutovou vývojovou smyčku** výhradně pro ne-normové UI a tiskové sestavy nad **`metadata-schema-kernel`**, ve které `3701 programator` (*Worker*) připraví úpravu v odděleném klonu **`wt-worker`**, **`AigisCode`** + `3704 klicnik` (*Judge*) ji ověří v **`wt-judge`** a do **`Decisions`** dorazí náhled se screenshoty **`před → po`**. Blok 18 lze spustit až po `12/12 PASS` Go-Live Gate (`Blok 12`), nezávisí na `Blocích 13–17`, nezakládá žádného nového `ai` zaměstnance ani oddělení a celý běží uvnitř stropu **`470 USD / měsíc`**.
 
 Soubory balíčku: tento `README.md`, vzorový test [`priklad/karta-spisu.spec.ts`](priklad/karta-spisu.spec.ts), sdílená pomocná funkce [`priklad/krok.ts`](priklad/krok.ts) a pravidla fronty [`fronta-30min-smycka.md`](fronta-30min-smycka.md).
 
@@ -10,12 +10,12 @@ Soubory balíčku: tento `README.md`, vzorový test [`priklad/karta-spisu.spec.t
 
 | Oblast | Vybraný software / modul | Kanál / Režim | Role a použití | Odpovědný `ai` / garant |
 | :--- | :--- | :--- | :--- | :--- |
-| **E2E testy klíčových procesů s popsanými screenshoty** | **`Playwright`** *(`TypeScript`, testovací běžec `@playwright/test`)* + sdílená pomocná funkce **`krok(page, popisek)`** *(`priklad/krok.ts`; každý test si ji naváže na svou kapitolu voláním `vytvorKrok(kapitola)`)* | `latest` *(open-source; běh výhradně proti testovacímu prostředí se syntetickými daty)* | Automaticky prochází 6 pokrytých procesů (360° Karta spisu, `portal-spolupracovniku`, výdej z `Elektro WMS`, Elektronický stavební deník, `mutation_confirm` v `Decisions`, podání ISDS v Podatelně); každý krok má český popisek, pořídí snímek obrazovky a zapíše řádek do manifestu `JSON`. | `17001` `programator` / `17002` `webmaster` |
-| **Generátor živé příručky** | Vlastní modul **`manual-builder`** *(manifest `JSON` + screenshoty → `Markdown` → `PDF` sazbou `Typst`, která už je součástí sady)* | `latest` *(vlastní čistý kód v `Gitea`)* | Z manifestů a snímků složí kapitoly příručky (1 test = 1 kapitola, 1 krok = 1 odstavec + obrázek), uloží `Markdown` i `PDF` do Vaultu `/srv/polarita/vault/07-IT-a-Architektura/` a vystaví školicí kopii pro montéry, skladníky a partnery `SUB` (kanál distribuce kopie: `NÁVRH — ke schválení 1001`). | `17002` `webmaster` *(provoz `17005` `ai-provoz`)* |
-| **CI brána a plánovač běhů** | **`Gitea Actions`** *(lokální CI v `Gitea`; vyhrazená instance `gitea-runner` v `app_internal`, režim `host`, bez přístupu k produkčním tajemstvím)* | `latest` *(self-hosted za VPN `Headscale`; workflow soubory mění jen `1001` / `17004`)* | Spouští E2E testy u každého pull requestu a na hlavní větvi; příručku generuje a publikuje pouze po úspěšném běhu na hlavní větvi; neúspěšný běh nic nepřepisuje. | `17005` `ai-provoz` / `17003` `spravce-site` |
-| **Izolace tvůrce a kontrolora 30min smyčky** | **`wt-worker`** / **`wt-judge`** *(dva oddělené klony repozitáře, každý s vlastním `.git`, ne sdílené worktree)* | `latest` *(vzor `Worker / Judge` z `Bloku 7`)* | `Worker` píše úpravu ve `wt-worker`; `Judge` běží ve `wt-judge` na modelu jiného výrobce a dostává výhradně Zadání, diff, výstup testů a screenshoty — nikdy úvahy tvůrce. | `17001` `programator` *(Worker)* / `17004` `klicnik` *(Judge)* |
-| **Statický strážce hranic smyčky** | **`AigisCode`** *(`Draivix/aigiscode`, `MIT`)* + **`gitleaks`** | `latest` *(čistý open-source)* | Deterministicky odmítne diff, který sahá mimo povolené cesty smyčky (`cad-urs-engine`, `Hard-Stop` zámky `db_hr_lide`, `Clean Room`, vendor schémata, autorizace) nebo obsahuje tajemství. | `17004` `klicnik` / `17005` `ai-provoz` |
-| **Předmět a výstup smyčky** | **`metadata-schema-kernel`** *(formuláře a tiskové sestavy)* + fronta **`Decisions`** *(`mutation_confirm` / `mutation_cancel`)* | `latest` *(vlastní kód / `Paperclip`)* | Smyčka upravuje pouze prezentační vrstvu vlastních formulářů a interních tiskových sestav; výsledkem je položka v `Decisions` s diffem a screenshoty `před → po`, kterou potvrzuje `1001`. | `17001` `programator` / garant `1001` |
+| **E2E testy klíčových procesů s popsanými screenshoty** | **`Playwright`** *(`TypeScript`, testovací běžec `@playwright/test`)* + sdílená pomocná funkce **`krok(page, popisek)`** *(`priklad/krok.ts`; každý test si ji naváže na svou kapitolu voláním `vytvorKrok(kapitola)`)* | `latest` *(open-source; běh výhradně proti testovacímu prostředí se syntetickými daty)* | Automaticky prochází 6 pokrytých procesů (360° Karta spisu, `portal-spolupracovniku`, výdej z `Elektro WMS`, Elektronický stavební deník, `mutation_confirm` v `Decisions`, podání ISDS v Podatelně); každý krok má český popisek, pořídí snímek obrazovky a zapíše řádek do manifestu `JSON`. | `3701` `programator` / `3702` `webmaster` |
+| **Generátor živé příručky** | Vlastní modul **`manual-builder`** *(manifest `JSON` + screenshoty → `Markdown` → `PDF` sazbou `Typst`, která už je součástí sady)* | `latest` *(vlastní čistý kód v `Gitea`)* | Z manifestů a snímků složí kapitoly příručky (1 test = 1 kapitola, 1 krok = 1 odstavec + obrázek), uloží `Markdown` i `PDF` do Vaultu `/srv/polarita/vault/07-IT-a-Architektura/` a vystaví školicí kopii pro montéry, skladníky a partnery `SUB` (kanál distribuce kopie: `NÁVRH — ke schválení 1001`). | `3702` `webmaster` *(provoz `3705` `ai-provoz`)* |
+| **CI brána a plánovač běhů** | **`Gitea Actions`** *(lokální CI v `Gitea`; vyhrazená instance `gitea-runner` v `app_internal`, režim `host`, bez přístupu k produkčním tajemstvím)* | `latest` *(self-hosted za VPN `Headscale`; workflow soubory mění jen `1001` / `3704`)* | Spouští E2E testy u každého pull requestu a na hlavní větvi; příručku generuje a publikuje pouze po úspěšném běhu na hlavní větvi; neúspěšný běh nic nepřepisuje. | `3705` `ai-provoz` / `3703` `spravce-site` |
+| **Izolace tvůrce a kontrolora 30min smyčky** | **`wt-worker`** / **`wt-judge`** *(dva oddělené klony repozitáře, každý s vlastním `.git`, ne sdílené worktree)* | `latest` *(vzor `Worker / Judge` z `Bloku 7`)* | `Worker` píše úpravu ve `wt-worker`; `Judge` běží ve `wt-judge` na modelu jiného výrobce a dostává výhradně Zadání, diff, výstup testů a screenshoty — nikdy úvahy tvůrce. | `3701` `programator` *(Worker)* / `3704` `klicnik` *(Judge)* |
+| **Statický strážce hranic smyčky** | **`AigisCode`** *(`Draivix/aigiscode`, `MIT`)* + **`gitleaks`** | `latest` *(čistý open-source)* | Deterministicky odmítne diff, který sahá mimo povolené cesty smyčky (`cad-urs-engine`, `Hard-Stop` zámky `db_hr_lide`, `Clean Room`, vendor schémata, autorizace) nebo obsahuje tajemství. | `3704` `klicnik` / `3705` `ai-provoz` |
+| **Předmět a výstup smyčky** | **`metadata-schema-kernel`** *(formuláře a tiskové sestavy)* + fronta **`Decisions`** *(`mutation_confirm` / `mutation_cancel`)* | `latest` *(vlastní kód / `Paperclip`)* | Smyčka upravuje pouze prezentační vrstvu vlastních formulářů a interních tiskových sestav; výsledkem je položka v `Decisions` s diffem a screenshoty `před → po`, kterou potvrzuje `1001`. | `3701` `programator` / garant `1001` |
 
 ---
 
@@ -36,23 +36,23 @@ Soubory balíčku: tento `README.md`, vzorový test [`priklad/karta-spisu.spec.t
    * Po úspěšném běhu všech E2E testů na hlavní větvi `manual-builder` vygeneruje novou verzi příručky (`Markdown` + `PDF`), uloží ji do Vaultu `07-IT-a-Architektura` a vystaví školicí kopii; verze příručky nese identifikátor commitu, ze kterého vznikla.
    * Při neúspěšném běhu se příručka negeneruje a poslední platná verze zůstává beze změny; běhy u pull requestů příručku nikdy nepublikují.
 5. **30min smyčka je VÝHRADNĚ pro ne-normové UI a tiskové sestavy nad `metadata-schema-kernel`:**
-   * `17001 programator` pracuje jako `Worker` v odděleném klonu `wt-worker`; `AigisCode` + `17004 klicnik` pracují jako `Judge` ve `wt-judge` a ověřují úpravu E2E testy; výstupem je náhled se screenshoty `před → po` ve frontě `Decisions`, kde změnu potvrdí nebo zamítne `1001` (`mutation_confirm` / `mutation_cancel`).
-   * **`Worker` (`17001`)**, **`Judge` (`17004` + `AigisCode`)** a kontrola hlavní větve před sloučením zajišťují, že v diffu neslábnou E2E aserce (žádné mazání `expect` ani `.skip`), že `wt-worker` nemá nekontrolovaný rozchod proti `main` (po každém rebase se úprava vrací k `Judge`, do `Decisions` jde jen commit, který `Judge` skutečně posoudil) a že snímky `před → po` neobsahují PII.
+   * `3701 programator` pracuje jako `Worker` v odděleném klonu `wt-worker`; `AigisCode` + `3704 klicnik` pracují jako `Judge` ve `wt-judge` a ověřují úpravu E2E testy; výstupem je náhled se screenshoty `před → po` ve frontě `Decisions`, kde změnu potvrdí nebo zamítne `1001` (`mutation_confirm` / `mutation_cancel`).
+   * **`Worker` (`3701`)**, **`Judge` (`3704` + `AigisCode`)** a kontrola hlavní větve před sloučením zajišťují, že v diffu neslábnou E2E aserce (žádné mazání `expect` ani `.skip`), že `wt-worker` nemá nekontrolovaný rozchod proti `main` (po každém rebase se úprava vrací k `Judge`, do `Decisions` jde jen commit, který `Judge` skutečně posoudil) a že snímky `před → po` neobsahují PII.
    * **Výslovný zákaz:** smyčka nikdy nezasahuje do normového jádra ČSN `cad-urs-engine` ani do `Hard-Stop` zámků `db_hr_lide`; stejně tak ne do `Clean Room` pohledů, vendor schémat cizích aplikací, autorizace a tajemství. Úplný výčet zakázaných oblastí i výčet povolených cest je v `fronta-30min-smycka.md` (kapitoly 2 a 3).
 6. **Limit změn, časový box a zahození při neúspěchu:**
    * Jedna iterace = jeden požadavek = jeden formulář nebo jedna tisková sestava; platí limit rozsahu změny na iteraci (číselná hodnota je v `fronta-30min-smycka.md` vedena jako `NÁVRH — ke schválení 1001`) a kanonický limit nejvýše 2 samo-oprav.
    * Časový box je 30 minut od převzetí požadavku po položku v `Decisions`. Při překročení času, překročení limitu nebo neúspěchu kterékoliv kontroly se změna zahodí (klon `wt-worker` se smaže, nic se neslučuje) a požadavek se eskaluje člověku.
 7. **Vše uvnitř stropu `470 USD / měsíc`:**
-   * Blok 18 nezvyšuje žádný rozpočet: spotřeba 30min smyčky se účtuje do stávajících alokací `17001` (*Worker*), `17004` (*Judge*) a `17005` (třídění); příprava E2E testů a modulu `manual-builder` do alokací `17001` a `17002`. Při vyčerpání kvóty se smyčka pozastaví (`PAUSED`) stejně jako ostatní nekritické úlohy. Samotné E2E testy a `manual-builder` jsou deterministické a nevolají žádné placené API.
+   * Blok 18 nezvyšuje žádný rozpočet: spotřeba 30min smyčky se účtuje do stávajících alokací `3701` (*Worker*), `3704` (*Judge*) a `3705` (třídění); příprava E2E testů a modulu `manual-builder` do alokací `3701` a `3702`. Při vyčerpání kvóty se smyčka pozastaví (`PAUSED`) stejně jako ostatní nekritické úlohy. Samotné E2E testy a `manual-builder` jsou deterministické a nevolají žádné placené API.
 
 ---
 
 ## 3. Pokyny pro `ai` (Prompty)
 
-### Prompt 1 — E2E testy `Playwright` s funkcí `krok(page, popisek)` nad testovacím prostředím (`pro 17001 programator` + `17002 webmaster`)
+### Prompt 1 — E2E testy `Playwright` s funkcí `krok(page, popisek)` nad testovacím prostředím (`pro 3701 programator` + `3702 webmaster`)
 
 ```text
-Jsi 17001 programator ve spolupráci s 17002 webmaster. Připrav v Bloku 18 sadu end-to-end testů Playwright (latest), které zároveň dokumentují klíčové firemní procesy Polarita s.r.o.:
+Jsi 3701 programator ve spolupráci s 3702 webmaster. Připrav v Bloku 18 sadu end-to-end testů Playwright (latest), které zároveň dokumentují klíčové firemní procesy Polarita s.r.o.:
 
 1. Testovací prostředí a bezpečnostní hranice:
    - Testy smí běžet pouze proti testovacímu prostředí v Incus se syntetickými daty. Adresu čti VÝHRADNĚ z proměnné prostředí POLARITA_E2E_BASE_URL; do repozitáře nikdy nezapisuj žádnou skutečnou adresu.
@@ -69,10 +69,10 @@ Jsi 17001 programator ve spolupráci s 17002 webmaster. Připrav v Bloku 18 sadu
    - Otevři pull request v Gitea; připoj výpis běhu testů a seznam pořízených snímků. Nic nevydávej za spuštěné, pokud to neproběhlo.
 ```
 
-### Prompt 2 — Generátor `manual-builder` a pipeline `Gitea Actions` pro živou příručku (`pro 17002 webmaster` + `17005 ai-provoz`)
+### Prompt 2 — Generátor `manual-builder` a pipeline `Gitea Actions` pro živou příručku (`pro 3702 webmaster` + `3705 ai-provoz`)
 
 ```text
-Jsi 17002 webmaster ve spolupráci s 17005 ai-provoz. Zprovozni generování živé příručky z výstupů E2E testů:
+Jsi 3702 webmaster ve spolupráci s 3705 ai-provoz. Zprovozni generování živé příručky z výstupů E2E testů:
 
 1. Modul manual-builder (latest, vlastní kód v Gitea):
    - Vstupem jsou pouze manifesty JSON a snímky obrazovky z běhu Playwright. Jeden test = jedna kapitola, jeden krok = jeden odstavec s obrázkem.
@@ -88,19 +88,19 @@ Jsi 17002 webmaster ve spolupráci s 17005 ai-provoz. Zprovozni generování ži
    - Zapiš do Vaultu 07-IT-a-Architektura protokol prvního úspěšného vygenerování (commit, počet kapitol, počet snímků).
 ```
 
-### Prompt 3 — Řízená 30minutová smyčka `Worker / Judge` pro ne-normové UI a tiskové sestavy (`pro 17001 programator`, `17004 klicnik` a `17005 ai-provoz`)
+### Prompt 3 — Řízená 30minutová smyčka `Worker / Judge` pro ne-normové UI a tiskové sestavy (`pro 3701 programator`, `3704 klicnik` a `3705 ai-provoz`)
 
 ```text
-Zaveď a provozuj 30minutovou vývojovou smyčku podle balicky/S6-ziva-prirucka-e2e/fronta-30min-smycka.md. Role: 17005 ai-provoz třídí frontu a měří čas, 17001 programator je Worker, 17004 klicnik s nástrojem AigisCode je Judge.
+Zaveď a provozuj 30minutovou vývojovou smyčku podle balicky/S6-ziva-prirucka-e2e/fronta-30min-smycka.md. Role: 3705 ai-provoz třídí frontu a měří čas, 3701 programator je Worker, 3704 klicnik s nástrojem AigisCode je Judge.
 
-1. Třídění požadavku (17005 ai-provoz):
+1. Třídění požadavku (3705 ai-provoz):
    - Přijmi pouze požadavek ve vstupní šabloně, který se týká ne-normového UI nebo interní tiskové sestavy nad metadata-schema-kernel. Vše ostatní vrať zadavateli s odkazem na běžný vývojový postup.
    - Spusť časový box 30 minut.
-2. Worker (17001 programator):
+2. Worker (3701 programator):
    - Pracuj výhradně v odděleném klonu wt-worker (vlastní .git, ne sdílený worktree). Před úpravou pořiď E2E testem snímky stavu „před“.
    - Proveď jednu úpravu v povolených cestách (výčet v kapitole 2 pravidel fronty) a dodrž limit změn na iteraci. Nikdy nesahej do cad-urs-engine, Hard-Stop zámků db_hr_lide, Clean Room pohledů, vendor schémat ani autorizace.
    - Pořiď snímky stavu „po“ a předej Zadání, diff, výstup testů a snímky.
-3. Judge (AigisCode + 17004 klicnik):
+3. Judge (AigisCode + 3704 klicnik):
    - Pracuj ve wt-judge (druhý oddělený klon) na modelu jiného výrobce než Worker. Dostáváš výhradně Zadání, diff, výstup testů a snímky; úvahy tvůrce nečti.
    - Ověř: 0 porušení v AigisCode a gitleaks, diff jen v povolených cestách, E2E aserce nebyly oslabeny ani přeskočeny, E2E testy dotčeného procesu prošly proti aktuální hlavní větvi (bez rozchodu s main), snímky „před“ a „po“ odpovídají Zadání, žádné osobní údaje.
 4. Výsledek:
@@ -117,7 +117,7 @@ Zaveď a provozuj 30minutovou vývojovou smyčku podle balicky/S6-ziva-prirucka-
 - [ ] Každý krok každého testu má český popisek a záznam v manifestu `JSON`; **`manual-builder`** z nich po úspěšném běhu na hlavní větvi vygeneroval příručku (`Markdown` + `PDF`) uloženou ve Vaultu `07-IT-a-Architektura` včetně školicí kopie.
 - [ ] Záměrně rozbitý test na hlavní větvi prokazatelně nezpůsobil přepsání poslední platné verze příručky.
 - [ ] 30min smyčka prošla zkušebním požadavkem od vstupní šablony po položku v `Decisions` se screenshoty `před → po` a změna byla sloučena až po `mutation_confirm` od `1001`.
-- [ ] Zkušební požadavek mířící do `cad-urs-engine` a zkušební požadavek mířící na `Hard-Stop` zámek `db_hr_lide` byly odmítnuty (`AigisCode` + `17004`), zahozeny a eskalovány člověku; totéž při umělém překročení 30 minut.
+- [ ] Zkušební požadavek mířící do `cad-urs-engine` a zkušební požadavek mířící na `Hard-Stop` zámek `db_hr_lide` byly odmítnuty (`AigisCode` + `3704`), zahozeny a eskalovány člověku; totéž při umělém překročení 30 minut.
 - [ ] Spotřeba Bloku 18 je vidět ve FinOps přehledu uvnitř stropu `470 USD / měsíc` bez navýšení jakékoliv alokace.
 
 ---

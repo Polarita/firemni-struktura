@@ -26,7 +26,7 @@ def cesta(kod):
 
 def stranka(metoda):
     return (f"# {metoda['kod']}\n\nTestovací metodika pro model {metoda['model']}. "
-            f"Správce báze 15002 normovac. Platnost od {metoda['od']} do {metoda['do']}.\n\n"
+            f"Správce báze 3502 normovac. Platnost od {metoda['od']} do {metoda['do']}.\n\n"
             "Parametry modelu TEST\n\n" + "```json\n" + json_text(metoda) + "\n```\n")
 
 

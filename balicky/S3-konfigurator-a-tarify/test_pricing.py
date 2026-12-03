@@ -394,7 +394,7 @@ class PricingTests(unittest.TestCase):
         self.assertIsNotNone(match)
         self.assertEqual(json.loads(match.group(1)), pub)
         self.assertEqual(page.count("<script"), 1)
-        for forbidden in ("hourly_rates", "material_markup_pct", "minimum_contribution_margin_pct", "retention_pct", "partner_commission", "14005"):
+        for forbidden in ("hourly_rates", "material_markup_pct", "minimum_contribution_margin_pct", "retention_pct", "partner_commission", "3405"):
             self.assertNotIn(forbidden, page)
         self.assertEqual(pricing.OVERVIEW_PATH.read_text(encoding="utf-8"), pricing.render_overview(self.price_list))
 

@@ -2,7 +2,7 @@
 
 Tato složka obsahuje **zapracované rozvojové balíčky `S1–S7`** ze zásobníku [`03-NAVRHY-BALICKU-NA-POZDEJI.md`](../03-NAVRHY-BALICKU-NA-POZDEJI.md). Každá podsložka je samostatný balíček s řídicím dokumentem bloku (`README.md`) ve stejné stavbě jako vrstvy [`software/01–11`](../software/00-SEZNAM-SOFTWARU-README.md): seznam softwaru a modulů, architektonická pravidla, tři realizační prompty, ověřitelné podmínky dokončení a poctivý stav ve Verzi 3.31.
 
-Balíčky navazují na jádro **Etapy I (`Bloky 0–12`)** a nemění ho: počet `ai` zaměstnanců zůstává `20` (`11001`–`18001`), strop `470 USD / měsíc`, `6 + 9` databází `PostgreSQL`, žádné nové oddělení.
+Balíčky navazují na jádro **Etapy I (`Bloky 0–12`)** a nemění ho: počet `ai` zaměstnanců zůstává `20` (`3101`–`3801`), strop `470 USD / měsíc`, `6 + 9` databází `PostgreSQL`, žádné nové oddělení.
 
 ## Přehled bloků Etapy II a III
 

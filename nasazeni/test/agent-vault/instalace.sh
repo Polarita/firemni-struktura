@@ -68,6 +68,6 @@ dest=$(cd "$src/../../.." && pwd)
 python3 "$src/puvod.py" "$dest"
 rev=${dest##*/}
 [[ $rev =~ ^[0-9a-f]{40}$ ]]
-printf 'Ověřeno v TEST na polarita-hq. Znalostní účet 11001 ve stavu SHADOW přečetl schválené podklady a měl zablokován zápis. Role 17005 uložila předávku a ADR. Český dotaz našel odpovědný útvar přes místní E5 a PostgreSQL pgvector. Zdroj instalační revize %s je ověřený proti soukromé Gitea.
+printf 'Ověřeno v TEST na polarita-hq. Znalostní účet 3101 ve stavu SHADOW přečetl schválené podklady a měl zablokován zápis. Role 3705 uložila předávku a ADR. Český dotaz našel odpovědný útvar přes místní E5 a PostgreSQL pgvector. Zdroj instalační revize %s je ověřený proti soukromé Gitea.
 ' "$rev" |
     /usr/local/sbin/agent_vault log "overeni-pameti-$rev"

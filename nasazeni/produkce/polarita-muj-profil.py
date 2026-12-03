@@ -398,6 +398,7 @@ def sync_asterisk_from_store(data: dict[str, Any]) -> None:
         "",
     ]
 
+    vm_pin = data.get("vm_1000_pin", "000000")
     vm_lines = [
         "[general]",
         "format=wav",
@@ -410,14 +411,42 @@ def sync_asterisk_from_store(data: dict[str, Any]) -> None:
         "delete=no",
         "",
         "[polarita]",
-        f"1000 => {data.get('vm_1000_pin', '000000')},Recepce Polarita 16002",
+        f"9999 => {vm_pin},Spolecny zaznamnik Polarita 9999",
+        f"9011 => {vm_pin},Zaznamnik Kancelar 11 Vedeni",
+        f"9012 => {vm_pin},Zaznamnik Kancelar 12 Marketing",
+        f"9013 => {vm_pin},Zaznamnik Kancelar 13 Eshop",
+        f"9014 => {vm_pin},Zaznamnik Kancelar 14 Elektro",
+        f"9015 => {vm_pin},Zaznamnik Kancelar 15 Pravo",
+        f"9016 => {vm_pin},Zaznamnik Kancelar 16 Finance",
+        f"9017 => {vm_pin},Zaznamnik Kancelar 17 IT SecOps",
+        f"9018 => {vm_pin},Zaznamnik Kancelar 18 Lide Teren",
+        f"3101 => {vm_pin},Marek Kovar CEO 3101",
+        f"3201 => {vm_pin},Tomas Dvorak Marketing 3201",
+        f"3202 => {vm_pin},Klara Novotna Obsah 3202",
+        f"3301 => {vm_pin},Jakub Cerny Eshop 3301",
+        f"3302 => {vm_pin},Petra Vesela Nakupci 3302",
+        f"3401 => {vm_pin},Pavel Horak Projektant 3401",
+        f"3402 => {vm_pin},Radek Benes Rozpoctar 3402",
+        f"3403 => {vm_pin},Lukas Kral Revizak 3403",
+        f"3404 => {vm_pin},Martin Pokorny Skolitel 3404",
+        f"3405 => {vm_pin},Lucie Krejcova Zakazky 3405",
+        f"3501 => {vm_pin},Tereza Jelinkova Pravo 3501",
+        f"3502 => {vm_pin},Zdenek Fiala Normovac 3502",
+        f"3601 => {vm_pin},Eva Kucerova Ucetni 3601",
+        f"3602 => {vm_pin},Anna Sedlackova Tajemnik 3602",
+        f"3701 => {vm_pin},Ondrej Nemec Programator 3701",
+        f"3702 => {vm_pin},Filip Urban Webmaster 3702",
+        f"3703 => {vm_pin},Michal Vlcek Spravce site 3703",
+        f"3704 => {vm_pin},Roman Hajek Klicnik 3704",
+        f"3705 => {vm_pin},Viktor Simek ai provoz 3705",
+        f"3801 => {vm_pin},Sarka Benesova Personalista 3801",
     ]
 
     for ext, info in sorted((data.get("extensions") or {}).items()):
         if not re.fullmatch(r"[1-9][0-9]{3}", ext):
             continue
         cid = ascii_callerid(info.get("name", f"Linka {ext}"))
-        mboxes = f"{ext}@polarita,1000@polarita" if ext == "1001" else f"{ext}@polarita"
+        mboxes = f"{ext}@polarita,9999@polarita" if ext == "1001" else f"{ext}@polarita"
         lines.extend([
             f"[{ext}](polarita-ep)",
             f"auth={ext}-auth",
@@ -436,21 +465,21 @@ def sync_asterisk_from_store(data: dict[str, Any]) -> None:
         ])
         vm_lines.append(f"{ext} => {info.get('vm_pin', '000000')},{cid} {ext}")
 
-    # Diagnostická klapka 1099
+    # Diagnostická klapka 9099 (mimo lidský rozsah 1001-1099)
     if data.get("sip_1099_password"):
         lines.extend([
-            "[1099](polarita-ep)",
-            "auth=1099-auth",
-            "aors=1099",
-            'callerid="Polarita Dohled" <1099>',
+            "[9099](polarita-ep)",
+            "auth=9099-auth",
+            "aors=9099",
+            'callerid="Polarita Dohled" <9099>',
             "",
-            "[1099-auth]",
+            "[9099-auth]",
             "type=auth",
             "auth_type=userpass",
-            "username=1099",
+            "username=9099",
             f"password={data['sip_1099_password']}",
             "",
-            "[1099](polarita-aor)",
+            "[9099](polarita-aor)",
             "",
         ])
 
@@ -740,9 +769,10 @@ def render_profile_page(
               </div>
             </div>
             """
-        vm_block = f'<div class="alert">PIN vaší hlasové schránky (<code>9001</code>): <code>{esc(show_vm_pin)}</code></div>' if show_vm_pin else ""
+        vm_block = f'<div class="alert">PIN hlasové schránky (vlastní <code>9001</code> / firemní <code>9002</code>): <code>{esc(show_vm_pin)}</code></div>' if show_vm_pin else ""
         phone_section = f"""
-        <p>Vaše přidělená linka je <strong><code>{esc(emp_id)}</code></strong> (seznámení potvrzeno {esc(consent_ts[:10])}). Hlavní recepce firmy: <code>1000</code> · diktát: <code>16002</code> · echo test: <code>9000</code> · hlasová schránka: <code>9001</code>.</p>
+        <p>Vaše přidělená linka je <strong><code>{esc(emp_id)}</code></strong> (seznámení potvrzeno {esc(consent_ts[:10])}).<br>
+        <strong>4místný telefonní seznam:</strong> recepce <code>1000</code> · kmenoví lidé <code>1001–1099</code> · brigádníci/partneři <code>5xxx</code> · ai kolegové <code>3101–3801</code> (CEO <code>3101</code>, tajemnice <code>3602</code>, obecná ai <code>3000</code>) · kanceláře <code>7011–7018</code> · porady <code>8000</code> / <code>8011–8018</code> · echo test <code>9000</code> · vlastní schránka <code>9001</code> · poslech firemního záznamníku <code>9002</code> · záznamníky kanceláří <code>9011–9018</code> · společný firemní záznamník <code>9999</code>.</p>
         {qr_block}
         {vm_block}
         <div class="row">

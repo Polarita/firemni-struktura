@@ -26,7 +26,7 @@ def organization(root, source):
     for agent in canon["agents"]:
         card = card_path(agent, root).read_bytes().decode("utf-8")
         match = re.search(r"^\| \*\*Přímý nadřízený\*\* \| ([^\n]+)", card, re.M)
-        expected_manager = "1001" if agent["sysid"] == "ceo" else "11001"
+        expected_manager = "1001" if agent["sysid"] == "ceo" else "3101"
         if not match or f"`{expected_manager}`" not in match[1]:
             raise ValueError("Nejasná hierarchie pozice " + agent["id"])
         lines = card.splitlines(keepends=True)

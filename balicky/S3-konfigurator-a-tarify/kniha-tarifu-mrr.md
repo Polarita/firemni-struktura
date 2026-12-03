@@ -1,6 +1,6 @@
 # GTM kniha tarifů MRR — paušál „Elektro Správa SVJ a Firem“ · Verze 3.31
 
-Obchodní kniha pro `12001 marketing`, `12002 obsah-geo`, `14005 zakazky` a živé obchodníky. Popisuje, **co který tarif obsahuje a jak se prodává**. Částky zde záměrně nejsou — jediným zdrojem cen je [`cenik.json`](./cenik.json) a z něj generovaný [`prehled-cen.md`](./prehled-cen.md) (stav `SCHVÁLENO 1001`, 15. 11. 2026).
+Obchodní kniha pro `3201 marketing`, `3202 obsah-geo`, `3405 zakazky` a živé obchodníky. Popisuje, **co který tarif obsahuje a jak se prodává**. Částky zde záměrně nejsou — jediným zdrojem cen je [`cenik.json`](./cenik.json) a z něj generovaný [`prehled-cen.md`](./prehled-cen.md) (stav `SCHVÁLENO 1001`, 15. 11. 2026).
 
 ## 1. Zásady tarifů
 
@@ -26,7 +26,7 @@ Obchodní kniha pro `12001 marketing`, `12002 obsah-geo`, `14005 zakazky` a živ
 | **Garantovaná pohotovostní SLA lhůta** | — | — | ano |
 | **Preventivní údržba trafostanic, kompenzací a nouzového osvětlení** | — | — | ano |
 | **Zvýhodněná hodinová sazba montérů** | — | sleva 5 % | sleva 10 % |
-| **Prioritní dispečink a koordinace zakázek (`14005 zakazky`)** | — | — | ano |
+| **Prioritní dispečink a koordinace zakázek (`3405 zakazky`)** | — | — | ano |
 
 ## 3. Produktizované balíčky na klíč (cena od–do)
 
@@ -34,14 +34,14 @@ Obchodní kniha pro `12001 marketing`, `12002 obsah-geo`, `14005 zakazky` a živ
 2. **Modernizace stoupaček a hlavního elektroměrového rozváděče SVJ** — s Výrobním pasem CE podle platné normy pro rozváděče nízkého napětí.
 3. **Komunitní a firemní FVE + BESS** — s datovou připraveností pasu baterie (předpisy EU o bateriích, povinné od 18. 2. 2027 pro LMT, EV a průmyslové baterie > 2 kWh), registrací EDC a požární revizí.
 
-Rozsah „od–do“ se zákazníkovi vždy vysvětluje: dolní mez = nejjednodušší provedení, horní mez = složité trasy, vyšší výkon nebo stavební přípomoce. Přesnou cenu určí rozpočet `14002 rozpoctar` po prohlídce.
+Rozsah „od–do“ se zákazníkovi vždy vysvětluje: dolní mez = nejjednodušší provedení, horní mez = složité trasy, vyšší výkon nebo stavební přípomoce. Přesnou cenu určí rozpočet `3402 rozpoctar` po prohlídce.
 
 ## 4. Prodejní postup
 
 1. **Vstup:** Kalkulačka rizik a úspor SVJ (`/kalkulacka-svj`, `N6`) → konfigurátor → poptávka do 360° Karty spisu.
-2. **Kvalifikace (`14005 zakazky`):** počet objektů a vchodů, stav dokumentace (šanony), termíny propadlých revizí.
-3. **Nabídka (`14002 rozpoctar`):** tarif z konfigurace + případné balíčky na klíč; kontrola minimální marže; schválení `1001` v `Decisions`.
-4. **Smlouva:** paušální servisní smlouva MRR ze šablony `S1` (kontrola `15001`), podpis `1001`; s balíčkem `S5` dvoustranně elektronicky.
+2. **Kvalifikace (`3405 zakazky`):** počet objektů a vchodů, stav dokumentace (šanony), termíny propadlých revizí.
+3. **Nabídka (`3402 rozpoctar`):** tarif z konfigurace + případné balíčky na klíč; kontrola minimální marže; schválení `1001` v `Decisions`.
+4. **Smlouva:** paušální servisní smlouva MRR ze šablony `S1` (kontrola `3501`), podpis `1001`; s balíčkem `S5` dvoustranně elektronicky.
 5. **Start služby:** 48h převzetí šanonů, založení lhůt v Lhůtníku, QR štítky Digitální knihy objektu, aktivace fakturačního kalendáře.
 6. **Partner:** přivedl-li objekt `Certified Partner SUB`, vzniká mu trvalá provize z uhrazeného MRR podle [`kalkulacni-matice.md`](./kalkulacni-matice.md).
 
