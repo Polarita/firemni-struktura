@@ -263,6 +263,9 @@ def wire_haproxy() -> None:
 
 
 def main() -> None:
+    if subprocess.run(["/usr/bin/python3", "-I", "-c", "import segno"], capture_output=True).returncode != 0:
+        print("=== 0. INSTALACE python3-segno PRO STANDARDNÍ QR KÓDY ===")
+        run(["apt-get", "install", "-y", "-qq", "python3-segno"])
     ensure_keycloak_client()
     wire_haproxy()
     install_systemd_services()
