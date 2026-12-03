@@ -169,6 +169,9 @@ load => func_pjsip_contact.so
 load => codec_opus_open_source.so
 load => codec_alaw.so
 load => codec_ulaw.so
+load => codec_gsm.so
+load => codec_g722.so
+load => codec_a_mu.so
 load => codec_resample.so
 load => format_wav.so
 load => format_wav_gsm.so
@@ -178,7 +181,7 @@ load => format_gsm.so
 
     rtp_conf = """[general]
 rtpstart=10000
-rtpend=10040
+rtpend=10038
 strictrtp=yes
 icesupport=no
 """
@@ -192,7 +195,8 @@ endpoint_identifier_order=username,ip,anonymous
 type=transport
 protocol=udp
 bind=0.0.0.0:5060
-local_net=10.239.32.0/24
+; Bez local_net=10.239.32.0/24: provoz z Tailscale prichazi pres masquerade z 10.239.32.1,
+; takze Asterisk musi v SDP vzdy inzerovat external_media_address ({TS_IP}).
 local_net=127.0.0.0/8
 external_media_address={TS_IP}
 external_signaling_address={TS_IP}
@@ -201,7 +205,6 @@ external_signaling_address={TS_IP}
 type=transport
 protocol=tcp
 bind=0.0.0.0:5060
-local_net=10.239.32.0/24
 local_net=127.0.0.0/8
 external_media_address={TS_IP}
 external_signaling_address={TS_IP}
