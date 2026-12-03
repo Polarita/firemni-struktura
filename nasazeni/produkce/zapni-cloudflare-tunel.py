@@ -26,8 +26,8 @@ CF_CRED_PATH = Path("/etc/polarita/acme-cloudflare/cf-api-token.cred")
 TUNNEL_CRED_DIR = Path("/etc/polarita/cloudflare-tunnel")
 TUNNEL_CRED_PATH = TUNNEL_CRED_DIR / "tunnel-token.cred"
 TUNNEL_NAME = "polarita-public"
-WEB_HOST = "novy.polarita.cz"
-SHOP_HOST = "shop.polarita.eu"
+WEB_HOSTS = ("polarita.cz", "www.polarita.cz", "novy.polarita.cz")
+SHOP_HOSTS = ("polarita.eu", "www.polarita.eu", "shop.polarita.eu")
 
 
 def load_cf_token() -> str:
@@ -82,19 +82,13 @@ def ensure_tunnel(tok: str, account_id: str) -> tuple[str, str]:
 
 
 def configure_tunnel_ingress(tok: str, account_id: str, tunnel_id: str) -> None:
-    cfg = {
-        "config": {
-            "ingress": [
-                {"hostname": WEB_HOST, "service": "http://127.0.0.1:18184"},
-                {"hostname": SHOP_HOST, "service": "http://127.0.0.1:18184"},
-                {"service": "http_status:404"},
-            ]
-        }
-    }
+    ingress = [{"hostname": h, "service": "http://127.0.0.1:18184"} for h in (*WEB_HOSTS, *SHOP_HOSTS)]
+    ingress.append({"service": "http_status:404"})
+    cfg = {"config": {"ingress": ingress}}
     res = cf_api(tok, "PUT", f"/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations", cfg)
     if not res.get("success"):
         raise RuntimeError(f"Chyba konfigurace ingress tunelu: {res}")
-    print(f"[cf-tunnel] Ingress nastaven pro {WEB_HOST} a {SHOP_HOST}", flush=True)
+    print(f"[cf-tunnel] Ingress nastaven pro {', '.join((*WEB_HOSTS, *SHOP_HOSTS))}", flush=True)
 
 
 def upsert_proxied_cname(tok: str, zone_id: str, hostname: str, target: str) -> None:
@@ -106,11 +100,16 @@ def upsert_proxied_cname(tok: str, zone_id: str, hostname: str, target: str) -> 
         "proxied": True,
         "ttl": 1,
     }
+    # Pokud na jméně existuje záznam A/AAAA, nelze ho PUTem změnit na CNAME -> nejprve smaž A/AAAA a vytvoř CNAME
     for rec in existing:
-        if rec.get("type") in ("CNAME", "A", "AAAA"):
+        if rec.get("type") == "CNAME":
             res = cf_api(tok, "PUT", f"/zones/{zone_id}/dns_records/{rec['id']}", payload)
             print(f"[cf-tunnel] Aktualizován CNAME {hostname} -> {target} (proxied, ok={res.get('success')})", flush=True)
             return
+    for rec in existing:
+        if rec.get("type") in ("A", "AAAA"):
+            cf_api(tok, "DELETE", f"/zones/{zone_id}/dns_records/{rec['id']}")
+            print(f"[cf-tunnel] Odstraněn původní {rec.get('type')} záznam pro {hostname}", flush=True)
     res = cf_api(tok, "POST", f"/zones/{zone_id}/dns_records", payload)
     print(f"[cf-tunnel] Vytvořen CNAME {hostname} -> {target} (proxied, ok={res.get('success')})", flush=True)
 
@@ -134,39 +133,55 @@ def sync_web_and_caddy() -> None:
     web_dir = conf_dir / "web" / "current"
     web_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Zkopíruj ověřené statické sestavení nového webu z reditelstvi-test na hostitelský read-only mount Caddy
-    subprocess.run(
-        ["bash", "-lc",
-         f"set -euo pipefail; "
-         f"incus exec -T reditelstvi-test -- tar -C /usr/local/share/polarita-web/current -cf - . "
-         f"| tar -C {web_dir} -xf -; "
-         f"chmod -R a+rX {conf_dir / 'web'}"],
-        check=True,
-    )
+    # 1. Pokud statický web ještě není na hostitelském mountu Caddy, zkopíruj jej z reditelstvi-test
+    if not (web_dir / "index.html").is_file():
+        subprocess.run(
+            ["bash", "-lc",
+             f"set -euo pipefail; "
+             f"incus exec -T reditelstvi-test -- tar -C /usr/local/share/polarita-web/current -cf - . "
+             f"| tar -C {web_dir} -xf -; "
+             f"chmod -R a+rX {conf_dir / 'web'}"],
+            check=True,
+        )
 
-    # 2. Přidej izolované veřejné bloky @pub_web a @pub_shop do /srv/polarita/infra/hrana/conf/Caddyfile (idempotentně)
+    # Odstranit noindex z ostrých HTML souborů webu i e-shopu (vyhledávače mohou indexovat)
+    for html_p in (web_dir / "index.html", conf_dir / "obchod" / "current" / "index.html"):
+        if html_p.is_file():
+            raw_h = html_p.read_text(encoding="utf-8", errors="replace")
+            upd_h = raw_h.replace('<meta name="robots" content="noindex,nofollow">', "")
+            if upd_h != raw_h:
+                html_p.write_text(upd_h, encoding="utf-8")
+
+    # 2. Aktualizuj izolované veřejné bloky @pub_web a @pub_shop v /srv/polarita/infra/hrana/conf/Caddyfile
     caddy_file = conf_dir / "Caddyfile"
     caddy_raw = caddy_file.read_text(encoding="utf-8")
-    if "@pub_web host " not in caddy_raw:
+    web_hosts_str = " ".join(WEB_HOSTS)
+    shop_hosts_str = " ".join(SHOP_HOSTS)
+
+    if "@pub_web host " in caddy_raw:
+        caddy_new = caddy_raw
+        caddy_new = caddy_new.replace("@pub_web host novy.polarita.cz", f"@pub_web host {web_hosts_str}")
+        caddy_new = caddy_new.replace("@pub_shop host shop.polarita.eu", f"@pub_shop host {shop_hosts_str}")
+        # Na ostrých doménách umožníme indexaci vyhledávačům (odstranění X-Robots-Tag noindex v @pub_web/@pub_shop)
+        caddy_new = caddy_new.replace('\t\t\theader X-Robots-Tag "noindex, nofollow"\n', "")
+    else:
         anchor = "\troute {\n"
         if anchor not in caddy_raw:
             raise RuntimeError("V Caddyfile nebyl nalezen blok 'route {'.")
         pub_block = (
             "\troute {\n"
-            f"\t\t@pub_web host {WEB_HOST}\n"
+            f"\t\t@pub_web host {web_hosts_str}\n"
             "\t\thandle @pub_web {\n"
             "\t\t\theader X-Content-Type-Options \"nosniff\"\n"
             "\t\t\theader X-Frame-Options \"SAMEORIGIN\"\n"
             "\t\t\theader Referrer-Policy \"strict-origin-when-cross-origin\"\n"
-            "\t\t\theader X-Robots-Tag \"noindex, nofollow\"\n"
             "\t\t\troot * /etc/caddy/web/current\n"
             "\t\t\tfile_server\n"
             "\t\t}\n"
-            f"\t\t@pub_shop host {SHOP_HOST}\n"
+            f"\t\t@pub_shop host {shop_hosts_str}\n"
             "\t\thandle @pub_shop {\n"
             "\t\t\theader X-Content-Type-Options \"nosniff\"\n"
             "\t\t\theader X-Frame-Options \"SAMEORIGIN\"\n"
-            "\t\t\theader X-Robots-Tag \"noindex, nofollow\"\n"
             "\t\t\thandle /store/* {\n"
             "\t\t\t\treverse_proxy 10.239.31.1:18450 {\n"
             "\t\t\t\t\theader_up Cookie \"pol_medusa_sid={http.request.cookie.pol_medusa_sid}\"\n"
@@ -180,6 +195,8 @@ def sync_web_and_caddy() -> None:
             "\t\t}\n"
         )
         caddy_new = caddy_raw.replace(anchor, pub_block, 1)
+
+    if caddy_new != caddy_raw:
         tmp_file = conf_dir / "Caddyfile.new"
         tmp_file.write_text(caddy_new, encoding="utf-8")
         subprocess.run(
@@ -191,9 +208,9 @@ def sync_web_and_caddy() -> None:
             ["incus", "exec", "-T", "caddy-test", "--", "caddy", "reload", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"],
             check=True,
         )
-        print("[cf-tunnel] Caddyfile aktualizován a validně načten pro veřejný web + storefront", flush=True)
+        print("[cf-tunnel] Caddyfile aktualizován a bezvýpadkově reloadován pro ostré polarita.cz + polarita.eu", flush=True)
     else:
-        print("[cf-tunnel] Veřejné bloky v Caddyfile už existují", flush=True)
+        print("[cf-tunnel] Caddyfile už má ostré hosty polarita.cz + polarita.eu", flush=True)
 
 
 def install_cloudflared_and_service() -> None:
@@ -261,11 +278,18 @@ def main() -> int:
     tunnel_id, tunnel_token = ensure_tunnel(tok, account_id)
     configure_tunnel_ingress(tok, account_id, tunnel_id)
     target = f"{tunnel_id}.cfargotunnel.com"
-    upsert_proxied_cname(tok, zones["polarita.cz"]["id"], WEB_HOST, target)
-    upsert_proxied_cname(tok, zones["polarita.eu"]["id"], SHOP_HOST, target)
+    for h in WEB_HOSTS:
+        upsert_proxied_cname(tok, zones["polarita.cz"]["id"], h, target)
+    for h in SHOP_HOSTS:
+        upsert_proxied_cname(tok, zones["polarita.eu"]["id"], h, target)
     save_encrypted_tunnel_token(tunnel_token)
     sync_web_and_caddy()
-    install_cloudflared_and_service()
+    # Pokud tunel už běží, neprováděj restart (Cloudflare přebírá nový ingress za běhu bez výpadku!)
+    active = subprocess.run(["systemctl", "is-active", "--quiet", "polarita-cf-tunnel.service"]).returncode == 0
+    if not active:
+        install_cloudflared_and_service()
+    else:
+        print("[cf-tunnel] Služba polarita-cf-tunnel.service už běží -> nulový restart, nový ingress je aktivní za běhu", flush=True)
     return 0
 
 
