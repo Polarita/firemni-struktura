@@ -62,7 +62,7 @@ def build_html(canon: dict) -> str:
     office_rows = []
     for code, title in OFFICES:
         off_agents = [a for a in agents if a["department"] == code]
-        agents_str = ", ".join(f"<code>{esc(a['id'])}</code> {esc(a['name'])}" for a in off_agents)
+        agents_str = ", ".join(f"<code>{esc(a['id'])}</code> <span class='tag-ai'>ai</span> {esc(a['name'])}" for a in off_agents)
         office_rows.append(
             f"<tr>"
             f"<td class='c-code'><strong>{esc(code)}</strong></td>"
@@ -81,7 +81,7 @@ def build_html(canon: dict) -> str:
         agent_rows.append(
             f"<tr>"
             f"<td class='c-num'><code class='ai-code'>{esc(a['id'])}</code></td>"
-            f"<td><strong>{esc(a['name'])}</strong> <span class='tag-ai'>ai</span></td>"
+            f"<td><span class='tag-ai'>ai</span> <strong>{esc(a['name'])}</strong></td>"
             f"<td>{esc(role)} <span class='muted'>({esc(a['sysid'])})</span></td>"
             f"<td>{esc(dept)} · {esc(office_name.get(dept, ''))}</td>"
             f"</tr>"
@@ -325,7 +325,7 @@ def build_html(canon: dict) -> str:
   <div class="qcard">
     <div class="qnum">3000</div>
     <div class="qtitle">Obecná ai recepce</div>
-    <div class="qdesc">Přesměruje na 3602 Anna Sedláčková</div>
+    <div class="qdesc">Přesměruje na 3602 ai Anna Sedláčková</div>
   </div>
 </div>
 
