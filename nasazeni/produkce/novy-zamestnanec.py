@@ -69,12 +69,26 @@ def slugify_ascii(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", ascii_only.lower())
 
 
-def canonical_email(jmeno: str, prijmeni: str) -> str:
+def canonical_email(jmeno: str, prijmeni: str, cislo: str | None = None) -> str:
     fn = slugify_ascii(jmeno)
     ln = slugify_ascii(prijmeni)
     if not fn or not ln:
         raise ValueError("Jméno i příjmení musí obsahovat alespoň jedno písmeno")
+    if cislo:
+        return f"{fn}.{ln}.{cislo}@polarita.cz"
     return f"{fn}.{ln}@polarita.cz"
+
+
+def resolve_unique_email(tok: str, jmeno: str, prijmeni: str, cislo: str) -> str:
+    """První osoba daného jména dostane jmeno.prijmeni@polarita.cz; při shodě jména jiného člověka jmeno.prijmeni.<cislo>@polarita.cz."""
+    base = canonical_email(jmeno, prijmeni)
+    found = kc_req(tok, "GET", f"{ADMIN_REALM}/users?{urlencode({'email': base, 'exact': 'true'})}") or []
+    if not found:
+        return base
+    owner_emp = ((found[0].get("attributes") or {}).get("employee_id") or [""])[0].strip()
+    if owner_emp == cislo:
+        return base
+    return canonical_email(jmeno, prijmeni, cislo=cislo)
 
 
 def kc_token() -> str:
@@ -217,7 +231,7 @@ def do_nastup(tok: str, args: argparse.Namespace) -> None:
     if not re.fullmatch(r"[A-Z]{2}-[1-9][0-9]{2}", args.pobocka):
         raise SystemExit("Kód pobočky musí mít tvar např. CZ-101, SK-201")
 
-    email = args.email or canonical_email(args.jmeno, args.prijmeni)
+    email = args.email or resolve_unique_email(tok, args.jmeno, args.prijmeni, args.cislo)
     group_path = "/partneri/sub-externi" if args.typ == "SUB" else f"/kancelare/{args.kancelar}"
     gid = find_group_id(tok, group_path)
 
