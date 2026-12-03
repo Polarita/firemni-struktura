@@ -781,7 +781,8 @@ def render_profile_page(
         <div class="row">
           <form method="post" action="/muj-profil/telefon/qr"><button class="btn" type="submit">Vygenerovat jednorázový QR kód pro Linphone</button></form>
           <form method="post" action="/muj-profil/telefon/pin"><button class="btn btn-sec" type="submit">Zobrazit PIN schránky</button></form>
-          <a class="btn btn-sec" href="/muj-profil/telefon/seznam.pdf" target="_blank" rel="noopener">Firemní telefonní seznam (PDF)</a>
+          <a class="btn btn-sec" href="/muj-profil/telefon/seznam">Telefonní seznam (web)</a>
+          <a class="btn btn-sec" href="/muj-profil/telefon/seznam.pdf" target="_blank" rel="noopener">Telefonní seznam (PDF)</a>
           <form method="post" action="/muj-profil/telefon/rotovat" onsubmit="return confirm('Opravdu otočit SIP heslo? Starý telefon přestane volat, dokud nenaskenujete nový QR kód.');">
             <button class="btn btn-danger" type="submit">Ztracený telefon — otočit SIP heslo</button>
           </form>
@@ -928,6 +929,180 @@ def render_profile_page(
 """
 
 
+AI_DIRECTORY: list[tuple[str, str, str, str, str]] = [
+    ("3101", "Marek Kovář", "ceo", "Výkonný ředitel provozu (CEO)", "11"),
+    ("3201", "Tomáš Dvořák", "marketing", "Marketing a kampaně", "12"),
+    ("3202", "Klára Novotná", "obsah-geo", "Obsah, SEO a GEO", "12"),
+    ("3301", "Jakub Černý", "eshop", "Správce e-shopu a obchodu", "13"),
+    ("3302", "Petra Veselá", "nakupci", "Nákupčí a skladová logistika", "13"),
+    ("3401", "Pavel Horák", "projektant", "Projektant elektro", "14"),
+    ("3402", "Radek Beneš", "rozpoctar", "Rozpočtář a kalkulace", "14"),
+    ("3403", "Lukáš Král", "revizak", "Podpora revizí elektro", "14"),
+    ("3404", "Martin Pokorný", "skolitel", "Školitel Akademie Polarita", "14"),
+    ("3405", "Lucie Krejčová", "zakazky", "Koordinace zakázek a spisů", "14"),
+    ("3501", "Tereza Jelínková", "pravni-specialista", "Právní a smluvní podpora", "15"),
+    ("3502", "Zdeněk Fiala", "normovac", "Metodik technických norem", "15"),
+    ("3601", "Eva Kučerová", "ucetni", "Účetní a fakturační agenda", "16"),
+    ("3602", "Anna Sedláčková", "tajemnik", "Tajemnice, podatelna a recepce", "16"),
+    ("3701", "Ondřej Němec", "programator", "Programátor a integrace", "17"),
+    ("3702", "Filip Urban", "webmaster", "Webmaster", "17"),
+    ("3703", "Michal Vlček", "spravce-site", "Správce sítě a infrastruktury", "17"),
+    ("3704", "Roman Hájek", "klicnik", "Bezpečnost a správa přístupů (SecOps)", "17"),
+    ("3705", "Viktor Šimek", "ai-provoz", "Správce ai provozu a registru hlídek", "17"),
+    ("3801", "Šárka Benešová", "personalista", "Personalistika, BOZP a flotila", "18"),
+]
+
+OFFICE_DIR_NAMES: list[tuple[str, str]] = [
+    ("11", "Vedení společnosti a Governance"),
+    ("12", "Marketing, reklama a obsah"),
+    ("13", "E-shop, obchod, nákup a logistika"),
+    ("14", "Elektro služby, projekce, rozpočty, revize a Akademie"),
+    ("15", "Právo, legislativa a technické normy"),
+    ("16", "Finance, fakturace a kancelář"),
+    ("17", "IT, vývoj, bezpečnost a ai provoz"),
+    ("18", "Lidé, personalistika, BOZP a terén"),
+]
+
+
+def render_phone_directory_page(profile: dict[str, Any]) -> str:
+    esc = html.escape
+    domain = urlparse(PORTAL_ORIGIN).hostname or "reditelstvi.polarita.cz"
+    office_map = dict(OFFICE_DIR_NAMES)
+    active_people = list_active_kc_users()
+
+    def sip_link(ext: str) -> str:
+        return f'<a href="sip:{esc(ext)}@{esc(domain)}" style="text-decoration:none"><code>{esc(ext)}</code></a>'
+
+    people_rows = "".join(
+        f'<tr>'
+        f'<td>{sip_link(u["employee_id"])}</td>'
+        f'<td><strong>{esc(u["full_name"])}</strong> <span class="badge">{esc(u["employment_type"])}</span></td>'
+        f'<td><code>{esc(u["email"])}</code></td>'
+        f'</tr>'
+        for u in active_people
+    ) or '<tr><td colspan="3">Zatím nejsou načteni žádní aktivní uživatelé.</td></tr>'
+
+    office_rows = []
+    for code, title in OFFICE_DIR_NAMES:
+        ai_in_off = ", ".join(
+            f'{sip_link(a[0])} <span class="badge" style="background:#cffafe;color:#155e75;padding:1px 5px;font-size:11px">ai</span> {esc(a[1])}'
+            for a in AI_DIRECTORY if a[4] == code
+        )
+        office_rows.append(
+            f'<tr>'
+            f'<td><strong>{esc(code)}</strong></td>'
+            f'<td>{esc(title)}</td>'
+            f'<td>{sip_link("70" + code)}</td>'
+            f'<td>{sip_link("80" + code)}</td>'
+            f'<td>{sip_link("90" + code)}</td>'
+            f'<td style="font-size:13px">{ai_in_off}</td>'
+            f'</tr>'
+        )
+
+    ai_rows = "".join(
+        f'<tr>'
+        f'<td>{sip_link(ext)}</td>'
+        f'<td><span class="badge" style="background:#cffafe;color:#155e75;margin-right:4px">ai</span><strong>{esc(name)}</strong></td>'
+        f'<td>{esc(role)} <span style="color:var(--muted);font-size:12px">({esc(sysid)})</span></td>'
+        f'<td>{esc(dept)} · {esc(office_map.get(dept, ""))}</td>'
+        f'</tr>'
+        for ext, name, sysid, role, dept in AI_DIRECTORY
+    )
+
+    quick_cards = [
+        ("1000", "Hlavní recepce firmy", "Zvoní 20 s na 1001 → záznamník 9999", True),
+        ("1001", "Václav Šercl (jednatel)", "Přímá klapka STAT-1001", True),
+        ("9999", "Společný firemní záznamník", "Přímý diktát / vzkazy celé firmě", True),
+        ("9000", "Echo test (zvuk)", "Ověření mikrofonu a sluchátka", False),
+        ("9001", "Poslech vlastní schránky", "Vaše schránka + PIN#", False),
+        ("9002", "Poslech záznamníku 9999", "Celofiremní záznamník + PIN#", False),
+        ("8000", "Celofiremní porada", "Konferenční místnost (až 25 osob)", False),
+        ("3000", "Obecná ai recepce", "Přesměruje na 3602 ai Anna Sedláčková", False),
+    ]
+    quick_html = "".join(
+        f'<a class="app-tile" href="sip:{esc(num)}@{esc(domain)}" style="{"border-color:#93c5fd;background:#eff6ff" if accent else ""}">'
+        f'<strong style="font-size:18px;font-family:ui-monospace,Consolas,monospace;color:{"#1d4ed8" if accent else "var(--ink)"}">{esc(num)}</strong>'
+        f'<strong>{esc(title)}</strong><span>{esc(desc)}</span></a>'
+        for num, title, desc, accent in quick_cards
+    )
+
+    extra_css = (
+        "table{width:100%;border-collapse:collapse;font-size:14px;margin-top:8px}"
+        "th{text-align:left;padding:8px 10px;background:#f1f5f9;border-bottom:2px solid var(--line);font-size:13px}"
+        "td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}"
+        "tr:hover td{background:#f8fbff}"
+        ".tscroll{overflow-x:auto}"
+    )
+
+    return f"""<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Firemní telefonní seznam · Polarita s.r.o.</title>
+  <style>{CSS}{extra_css}</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <div class="brand">Polarita s.r.o. · Firemní telefonní seznam (4místný)</div>
+        <p style="margin:2px 0 0;font-size:13px">Jednotná 4místná číselná řada (osobní číslo = telefonní klapka v ústředně Asterisk · Tailscale)</p>
+      </div>
+      <div class="row" style="margin:0">
+        <a class="btn" href="/muj-profil/telefon/seznam.pdf" target="_blank" rel="noopener">Stáhnout PDF k tisku</a>
+        <a class="btn btn-sec" href="/muj-profil">Můj profil / Linphone QR</a>
+        {('<a class="btn btn-sec" href="/prehled">Ředitelství</a>' if profile["is_executive"] else '')}
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Rychlá volba — hlavní a servisní linky</h2>
+      <p>Klepnutím na číslo otevřete volání přímo v Linphone (nebo číslo vytočte ručně přes Tailscale).</p>
+      <div class="apps">{quick_html}</div>
+    </div>
+
+    <div class="card">
+      <h2>1. Živí zaměstnanci a partneři (živě z Keycloaku)</h2>
+      <div class="tscroll">
+        <table>
+          <thead><tr><th style="width:90px">Klapka</th><th>Jméno a typ</th><th>Firemní e-mail</th></tr></thead>
+          <tbody>{people_rows}</tbody>
+        </table>
+      </div>
+      <p style="margin-top:8px;font-size:12.5px">Rozsahy: <code>1001–1099</code> kmenoví zaměstnanci (<code>STAT</code>/<code>EMP</code>, 1:1 pro blok 100 veřejných čísel) · <code>2xxx</code> budoucí pobočky · <code>5001–5499</code> brigádníci (<code>BRI</code>) · <code>5501–5999</code> externí partneři (<code>SUB</code>) · <code>6xxx</code> brány, sklady a dílny.</p>
+    </div>
+
+    <div class="card">
+      <h2>2. Kanceláře 11–18 (jednotná logika: 70xx volat · 80xx porada · 90xx záznamník)</h2>
+      <div class="tscroll">
+        <table>
+          <thead><tr><th>Kanc.</th><th>Oddělení</th><th>Volat</th><th>Porada</th><th>Záznamník</th><th>ai kolegové v kanceláři</th></tr></thead>
+          <tbody>{''.join(office_rows)}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>3. Všech 20 ai zaměstnanců — sjednocená 4místná čísla (3101–3801)</h2>
+      <div class="tscroll">
+        <table>
+          <thead><tr><th style="width:90px">Číslo / klapka</th><th style="width:210px">Jméno</th><th>Role a systémové ID</th><th>Kancelář</th></tr></thead>
+          <tbody>{ai_rows}</tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>4. Ovládání záznamníků (9001 a 9002)</h2>
+      <p>Vytočte <code>9001</code> (vlastní schránka) nebo <code>9002</code> (celofiremní záznamník <code>9999</code>), zadejte svůj 6místný PIN z <a href="/muj-profil">/muj-profil</a> a potvrďte <code>#</code>. V menu: <code>1</code> přehrát nové zprávy · <code>5</code> zopakovat · <code>7</code> smazat · <code>9</code> uložit · <code>#</code> ukončit.</p>
+    </div>
+  </div>
+</body>
+</html>
+"""
+
+
 def render_invite_landing(invite: dict[str, Any]) -> str:
     esc = html.escape
     exp_str = datetime.fromtimestamp(invite["expires_at"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -1041,6 +1216,16 @@ class ProfilHandler(BaseHTTPRequestHandler):
 
         if path == "/muj-profil/health":
             self.send_json({"ok": True, "service": "polarita-muj-profil"})
+            return
+
+        if path == "/muj-profil/telefon/seznam":
+            try:
+                profile = self.current_profile()
+                self.send_html(render_phone_directory_page(profile), status=200)
+            except PermissionError as exc:
+                self.send_html(f"<h1>Přístup odepřen</h1><p>{html.escape(str(exc))}</p>", status=403)
+            except Exception as exc:
+                self.send_html(f"<h1>Chyba načtení telefonního seznamu</h1><p>{html.escape(str(exc))}</p>", status=500)
             return
 
         if path == "/muj-profil/telefon/seznam.pdf":
