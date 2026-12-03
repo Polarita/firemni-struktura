@@ -280,16 +280,19 @@ def list_active_kc_users() -> list[dict[str, Any]]:
 
 
 def next_free_employee_id() -> str:
-    """Najde nejbližší neobsazené 4místné osobní číslo (bere v potaz i deaktivované účty kvůli auditu)."""
+    """Najde nejbližší neobsazené 4místné osobní číslo kmenového zaměstnance (1002–1099, bez kolize s 3xxx/5xxx/7xxx–9xxx)."""
     tok = kc_token()
     users = kc_api(tok, "GET", "/users?max=500") or []
     used = {1001}
     for u in users:
         attrs = u.get("attributes") or {}
         raw = (attrs.get("employee_id") or [""])[0].strip()
-        if re.fullmatch(r"[1-9][0-9]{3}", raw):
+        if re.fullmatch(r"10[0-9]{2}", raw):
             used.add(int(raw))
-    return str(max(used) + 1)
+    for cand in range(1002, 1100):
+        if cand not in used:
+            return str(cand)
+    return "1100"
 
 
 OFFICES_LABELS: list[tuple[str, str]] = [
@@ -1160,7 +1163,13 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 if not jmeno or not prijmeni or len(jmeno) > 60 or len(prijmeni) > 60:
                     raise ValueError("Zadejte platné jméno a příjmení.")
                 if not re.fullmatch(r"[1-9][0-9]{3}", cislo) or cislo == "1001":
-                    raise ValueError("Osobní číslo musí být 4místné (1002–9999).")
+                    raise ValueError("Osobní číslo musí být 4místné (1002–1099 pro EMP, 5001–5499 pro BRI, 5501–5999 pro SUB).")
+                num = int(cislo)
+                if not ((1002 <= num <= 2999) or (5001 <= num <= 5999)):
+                    raise ValueError(
+                        "Číslo spadá do rezervovaného bloku (3xxx ai zaměstnanci, 6xxx zařízení, 7xxx kanceláře, 8xxx porady, 9xxx servis/záznamníky). "
+                        "Pro lidi použijte 1002–1099 (EMP) nebo 5001–5999 (BRI/SUB)."
+                    )
                 if typ not in ("EMP", "BRI", "SUB"):
                     raise ValueError("Neplatný typ spolupráce (povoleno EMP, BRI, SUB).")
                 if kancelar not in ALLOWED_OFFICES:
