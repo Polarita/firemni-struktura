@@ -565,6 +565,33 @@ def list_active_kc_users() -> list[dict[str, Any]]:
     return sorted(out, key=lambda x: x["employee_id"])
 
 
+def next_free_employee_id() -> str:
+    """Najde nejbližší neobsazené 4místné osobní číslo (bere v potaz i deaktivované účty kvůli auditu)."""
+    tok = kc_token()
+    users = kc_api(tok, "GET", "/users?max=500") or []
+    used = {1001}
+    for u in users:
+        attrs = u.get("attributes") or {}
+        raw = (attrs.get("employee_id") or [""])[0].strip()
+        if re.fullmatch(r"[1-9][0-9]{3}", raw):
+            used.add(int(raw))
+    return str(max(used) + 1)
+
+
+OFFICES_LABELS: list[tuple[str, str]] = [
+    ("14-elektro-revize", "14 — Elektro služby, projekce, revize a Akademie"),
+    ("18-lide-teren", "18 — Lidé, personalistika, BOZP a terén"),
+    ("13-eshop-obchod", "13 — E-shop, obchod, nákup a logistika"),
+    ("16-finance-kancelar", "16 — Finance, fakturace a kancelář"),
+    ("12-marketing", "12 — Marketing, reklama a obsah"),
+    ("15-pravo-normy", "15 — Právo, legislativa a technické normy"),
+    ("17-it-secops", "17 — IT, vývoj a kyberbezpečnost"),
+    ("11-vedeni", "11 — Vedení společnosti"),
+]
+ALLOWED_OFFICES = {k for k, _ in OFFICES_LABELS}
+NOVY_ZAM_SCRIPT = Path("/srv/polarita/infra/produkce/novy-zamestnanec.py")
+
+
 # =============================================================================
 # Šifrované SIP tajemství + živá synchronizace do Asterisku (`pjsip.conf`)
 # =============================================================================
@@ -919,7 +946,10 @@ p { margin:0 0 10px; color:var(--muted); }
 .qr-box { display:flex; flex-wrap:wrap; gap:18px; align-items:center; padding:14px; background:#f8fafc; border:1px dashed #94a3b8; border-radius:12px; margin:12px 0; }
 pre, textarea { width:100%; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12.5px; background:#0f172a; color:#e2e8f0; padding:12px; border-radius:10px; overflow-x:auto; border:0; }
 .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-top:10px; }
-select { padding:8px 10px; border:1px solid var(--line); border-radius:8px; font-size:14px; background:#fff; }
+select, input[type=text], input[type=email] { padding:8px 10px; border:1px solid var(--line); border-radius:8px; font-size:14px; background:#fff; width:100%; }
+.fgrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:10px 14px; margin:12px 0; }
+.fgrid label { display:block; font-size:12.5px; font-weight:600; color:var(--muted); margin-bottom:4px; }
+hr.sep { border:0; border-top:1px solid var(--line); margin:18px 0; }
 code { background:#edf2f7; padding:2px 6px; border-radius:5px; font-size:13px; }
 """
 
@@ -1006,13 +1036,22 @@ def render_profile_page(
         </div>
         """
 
-    # Sekce Pozvánky (jen pro jednatele / Vedení 11)
+    # Sekce Vedení: Přijetí nového člověka + Pozvánky + Bezpečný odchod (jen STAT-1001 / Vedení 11)
     exec_section = ""
     if profile["is_executive"]:
         users = list_active_kc_users()
+        next_cislo = next_free_employee_id()
         opts = "".join(
             f'<option value="{esc(u["email"])}">{esc(u["employment_type"])}-{esc(u["employee_id"])} · {esc(u["full_name"])} ({esc(u["email"])})</option>'
             for u in users
+        )
+        leaver_opts = "".join(
+            f'<option value="{esc(u["email"])}">{esc(u["employment_type"])}-{esc(u["employee_id"])} · {esc(u["full_name"])} ({esc(u["email"])})</option>'
+            for u in users if u["employee_id"] != "1001" and u["email"] != profile["email"]
+        )
+        office_opts = "".join(
+            f'<option value="{esc(k)}">{esc(lbl)}</option>'
+            for k, lbl in OFFICES_LABELS
         )
         inv_block = ""
         if invite_info:
@@ -1024,15 +1063,48 @@ def render_profile_page(
             <p style="margin-top:10px"><strong>Krátká SMS pozvánka:</strong></p>
             <textarea rows="3" readonly>{esc(invite_info['sms_text'])}</textarea>
             """
+        leaver_block = ""
+        if leaver_opts:
+            leaver_block = f"""
+            <hr class="sep">
+            <h3 style="margin:0 0 8px;font-size:15px">Bezpečný odchod / deaktivace přístupu (Leaver)</h3>
+            <p>Okamžitě deaktivuje účet v Keycloaku (se zachováním auditu), odhlásí relace, odebere YubiKey/Passkey, deaktivuje Zulip, smaže SIP klapku z Asterisku a zneplatní všechny pozvánky i QR tokeny.</p>
+            <form method="post" action="/muj-profil/vedeni/odchod" class="row" onsubmit="return confirm('Opravdu okamžitě deaktivovat vybranou osobu a zneplatnit všechny její přístupy?');">
+              <select name="email" style="max-width:440px">{leaver_opts}</select>
+              <button class="btn btn-danger" type="submit">Deaktivovat účet a odebrat přístupy</button>
+            </form>
+            """
         exec_section = f"""
         <div class="card">
-          <h2>5. Pozvánka pro nového zaměstnance nebo partnera (jen vedení)</h2>
-          <p>Vyberte registrovanou osobu z Keycloaku (založenou přes <code>novy-zamestnanec.py nastup</code>) a vystavte jí jednorázový 48h nástupní odkaz do jejího osobního profilu.</p>
+          <h2>5. Přijmout nového zaměstnance nebo partnera (jen vedení)</h2>
+          <p>Jedním kliknutím založí centrální účet v Keycloaku (s povinným Passkey/YubiKey), účet v Zulipu (u zaměstnanců), aktivní telefonní klapku v Asterisku a rovnou vygeneruje 48h nástupní pozvánku do E-mailu i SMS.</p>
+          <form method="post" action="/muj-profil/vedeni/prijmout">
+            <div class="fgrid">
+              <div><label for="jmeno">Jméno</label><input id="jmeno" name="jmeno" type="text" required placeholder="Jan"></div>
+              <div><label for="prijmeni">Příjmení</label><input id="prijmeni" name="prijmeni" type="text" required placeholder="Novák"></div>
+              <div><label for="cislo">Osobní číslo / SIP klapka</label><input id="cislo" name="cislo" type="text" required value="{esc(next_cislo)}" pattern="[1-9][0-9]{{3}}"></div>
+              <div><label for="typ">Typ spolupráce</label>
+                <select id="typ" name="typ">
+                  <option value="EMP">EMP — kmenový zaměstnanec (HPP)</option>
+                  <option value="BRI">BRI — brigádník (DPP / DPČ)</option>
+                  <option value="SUB">SUB — externí partner / OSVČ (jen Moodle + telefon)</option>
+                </select>
+              </div>
+              <div><label for="kancelar">Kancelář / oddělení</label><select id="kancelar" name="kancelar">{office_opts}</select></div>
+              <div><label for="pobocka">Pobočka</label><input id="pobocka" name="pobocka" type="text" required value="CZ-101" pattern="[A-Z]{{2}}-[1-9][0-9]{{2}}"></div>
+              <div><label for="email_custom">Vlastní e-mail (nepovinné — jinak jmeno.prijmeni@polarita.cz)</label><input id="email_custom" name="email" type="email" placeholder="ponechte prázdné pro firemní"></div>
+            </div>
+            <button class="btn" type="submit">Přijmout a vystavit pozvánku (Keycloak + Zulip + Asterisk + QR)</button>
+          </form>
+
+          <hr class="sep">
+          <h3 style="margin:0 0 8px;font-size:15px">Znovu vystavit 48h pozvánku existující osobě</h3>
           <form method="post" action="/muj-profil/pozvanka/vytvorit" class="row">
-            <select name="email">{opts}</select>
-            <button class="btn" type="submit">Vystavit pozvánku (E-mail + SMS)</button>
+            <select name="email" style="max-width:440px">{opts}</select>
+            <button class="btn btn-sec" type="submit">Vystavit pozvánku (E-mail + SMS)</button>
           </form>
           {inv_block}
+          {leaver_block}
         </div>
         """
 
@@ -1323,6 +1395,83 @@ class ProfilHandler(BaseHTTPRequestHandler):
                         con.close()
                 audit_log({"event": "sip_password_rotated", "employee_id": profile["employee_id"], "email": profile["email"]})
                 self.send_html(render_profile_page(profile, flash="SIP heslo vaší klapky bylo okamžitě otočeno v Asterisku a staré QR odkazy byly zneplatněny. Pro nové zařízení vygenerujte čerstvý QR kód."))
+                return
+
+            if path == "/muj-profil/vedeni/prijmout":
+                if not profile["is_executive"]:
+                    self.send_html("<h1>Přístup odepřen</h1><p>Přijímat zaměstnance a partnery může pouze vedení společnosti.</p>", status=403)
+                    return
+                jmeno = (form.get("jmeno") or "").strip()
+                prijmeni = (form.get("prijmeni") or "").strip()
+                cislo = (form.get("cislo") or "").strip()
+                typ = (form.get("typ") or "EMP").strip()
+                kancelar = (form.get("kancelar") or "14-elektro-revize").strip()
+                pobocka = (form.get("pobocka") or "CZ-101").strip().upper()
+                custom_email = (form.get("email") or "").strip().lower()
+
+                if not jmeno or not prijmeni or len(jmeno) > 60 or len(prijmeni) > 60:
+                    raise ValueError("Zadejte platné jméno a příjmení.")
+                if not re.fullmatch(r"[1-9][0-9]{3}", cislo) or cislo == "1001":
+                    raise ValueError("Osobní číslo musí být 4místné (1002–9999).")
+                if typ not in ("EMP", "BRI", "SUB"):
+                    raise ValueError("Neplatný typ spolupráce (povoleno EMP, BRI, SUB).")
+                if kancelar not in ALLOWED_OFFICES:
+                    raise ValueError("Neplatná kancelář.")
+                if not re.fullmatch(r"[A-Z]{2}-[1-9][0-9]{2}", pobocka):
+                    raise ValueError("Kód pobočky musí mít tvar např. CZ-101.")
+                if custom_email and not re.fullmatch(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", custom_email):
+                    raise ValueError("Neplatný formát e-mailové adresy.")
+
+                cmd = [
+                    "/usr/bin/python3", str(NOVY_ZAM_SCRIPT), "nastup",
+                    "--cislo", cislo,
+                    "--jmeno", jmeno,
+                    "--prijmeni", prijmeni,
+                    "--kancelar", kancelar,
+                    "--pobocka", pobocka,
+                    "--typ", typ,
+                ]
+                if custom_email:
+                    cmd.extend(["--email", custom_email])
+                res = subprocess.run(cmd, text=True, capture_output=True, timeout=60)
+                if res.returncode != 0:
+                    raise RuntimeError(f"Chyba založení účtu: {(res.stderr or res.stdout)[:400]}")
+
+                m_url = re.search(r"https://reditelstvi\.polarita\.cz/muj-profil/pozvanka/[A-Za-z0-9_-]+", res.stdout)
+                m_email = re.search(r"Firemní email:\s*(\S+)", res.stdout)
+                created_email = m_email.group(1) if m_email else custom_email
+                target = fetch_kc_profile(created_email) if created_email else {"full_name": f"{jmeno} {prijmeni}", "employee_id": cislo, "employment_type": typ, "email": created_email}
+                inv_url = m_url.group(0) if m_url else f"{PORTAL_ORIGIN}/muj-profil"
+                info = build_invite_texts(target, inv_url)
+                audit_log({"event": "executive_onboarded_user", "by": profile["email"], "employee_id": cislo, "email": target["email"], "type": typ, "office": kancelar})
+                self.send_html(render_profile_page(
+                    profile,
+                    flash=f"Účet {typ}-{cislo} ({jmeno} {prijmeni}) byl úspěšně založen v Keycloaku, Zulipu i Asterisku. Níže je připravená pozvánka.",
+                    invite_info=info,
+                ))
+                return
+
+            if path == "/muj-profil/vedeni/odchod":
+                if not profile["is_executive"]:
+                    self.send_html("<h1>Přístup odepřen</h1><p>Deaktivovat účty může pouze vedení společnosti.</p>", status=403)
+                    return
+                target_email = (form.get("email") or "").strip().lower()
+                if not target_email or target_email == profile["email"].lower():
+                    raise ValueError("Nelze deaktivovat vlastní účet jednatele.")
+                target = fetch_kc_profile(target_email)
+                if target["employee_id"] == "1001":
+                    raise ValueError("Účet STAT-1001 nelze deaktivovat z webového formuláře.")
+                res = subprocess.run(
+                    ["/usr/bin/python3", str(NOVY_ZAM_SCRIPT), "odchod", "--email", target_email],
+                    text=True, capture_output=True, timeout=60,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(f"Chyba deaktivace účtu: {(res.stderr or res.stdout)[:400]}")
+                audit_log({"event": "executive_offboarded_user", "by": profile["email"], "employee_id": target["employee_id"], "email": target_email})
+                self.send_html(render_profile_page(
+                    profile,
+                    flash=f"Účet {target['full_name']} ({target_email}, klapka {target['employee_id']}) byl bezpečně deaktivován v Keycloaku, Zulipu i Asterisku a všechny aktivní relace i tokeny byly zneplatněny.",
+                ))
                 return
 
             if path == "/muj-profil/pozvanka/vytvorit":
