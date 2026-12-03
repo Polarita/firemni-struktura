@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import sqlite3
 import string
 import subprocess
@@ -34,7 +35,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 LISTEN_HOST = os.environ.get("POLARITA_PROFIL_HOST", "127.0.0.1")
 LISTEN_PORT = int(os.environ.get("POLARITA_PROFIL_PORT", "18203"))
-PORTAL_ORIGIN = os.environ.get("POLARITA_PORTAL_ORIGIN", "https://reditelstvi.polarita.cz")
+PORTAL_ORIGIN = os.environ.get("POLARITA_PORTAL_ORIGIN", "https://firma.polarita.cz")
 AUTH_ORIGIN = os.environ.get("POLARITA_AUTH_ORIGIN", "https://auth.polarita.cz")
 TAILNET_HOST = os.environ.get("POLARITA_TAILNET_HOST", "localhost")
 KC_HOST = os.environ.get("POLARITA_KC_HOST", "10.239.32.11")
@@ -43,6 +44,7 @@ REALM = "polarita"
 IAM_CLIENT = "polarita-iam-sprava"
 ASTERISK_CT = "asterisk-test"
 TS_IP = "100.111.119.111"
+PORTAL_SOCK = "/var/lib/polarita-portal-oidc/portal.sock"
 
 STATE_DIR = Path(os.environ.get("POLARITA_PROFIL_STATE", "/var/lib/polarita-muj-profil"))
 DB_PATH = STATE_DIR / "state.db"
@@ -66,20 +68,20 @@ APPS_CATALOG: dict[str, dict[str, str]] = {
     "umami": {"title": "Webová analytika (Umami)", "url": f"https://{TAILNET_HOST}:8449/", "desc": "Návštěvnost a konverze firemních webů"},
     "medusa": {"title": "E-shop administrace & WMS", "url": f"https://{TAILNET_HOST}:8450/app/", "desc": "Objednávky, katalog, kabelové bubny a ceníky"},
     "eshop_web": {"title": "E-shop (zákaznický pohled)", "url": f"https://{TAILNET_HOST}:8452/", "desc": "Veřejný obchod Polarita pro zákazníky"},
-    "web_cenik": {"title": "Firemní web a ceník", "url": f"{PORTAL_ORIGIN}/web-test/", "desc": "Firemní prezentace a ceník služeb"},
-    "konfigurator": {"title": "Konfigurátor Elektro Správa", "url": f"{PORTAL_ORIGIN}/konfigurator", "desc": "Kalkulace měsíčního paušálu pro SVJ a firmy"},
-    "spisy": {"title": "Spisy zakázek", "url": f"{PORTAL_ORIGIN}/lhutnik-test/spisy", "desc": "Evidence firemních spisů POL-RRRR-NNNNN"},
-    "lhutnik": {"title": "Lhůtník & revize", "url": f"{PORTAL_ORIGIN}/lhutnik-test/", "desc": "Hlídání termínů revizí, kalibrací a kontrol"},
-    "dohled": {"title": "Stav firemních služeb", "url": f"{PORTAL_ORIGIN}/dohled", "desc": "Živý dohled serveru a kontejnerů (Checkmk)"},
+    "web_cenik": {"title": "Firemní web a ceník", "url": "/web-test/", "desc": "Firemní prezentace a ceník služeb"},
+    "konfigurator": {"title": "Konfigurátor Elektro Správa", "url": "/konfigurator", "desc": "Kalkulace měsíčního paušálu pro SVJ a firmy"},
+    "spisy": {"title": "Spisy zakázek", "url": "/lhutnik-test/spisy", "desc": "Evidence firemních spisů POL-RRRR-NNNNN"},
+    "lhutnik": {"title": "Lhůtník & revize", "url": "/lhutnik-test/", "desc": "Hlídání termínů revizí, kalibrací a kontrol"},
+    "dohled": {"title": "Stav firemních služeb", "url": "/dohled", "desc": "Živý dohled serveru a kontejnerů (Checkmk)"},
     "moodle": {"title": "Akademie Polarita (Moodle)", "url": f"https://{TAILNET_HOST}:8451/my/", "desc": "Školení BOZP, odborné kurzy a zkoušky"},
     "chatwoot": {"title": "Zákaznická podpora (Chatwoot)", "url": f"https://{TAILNET_HOST}:8453/", "desc": "Dotazy zákazníků a příchozí požadavky"},
     "traccar": {"title": "GPS flotila (Traccar)", "url": f"https://{TAILNET_HOST}:8454/", "desc": "Sledování firemních vozidel a kniha jízd"},
     "gitea": {"title": "Firemní Git (Gitea)", "url": f"https://{TAILNET_HOST}/git/user/oauth2/keycloak", "desc": "Zdrojové kódy, konfigurace a dokumentace"},
     "kc_account": {"title": "Můj účet (Keycloak)", "url": f"{AUTH_ORIGIN}/identita/realms/{REALM}/account/", "desc": "Správa Passkey, YubiKey a aktivních relací"},
     "kc_admin": {"title": "Správa uživatelů (Keycloak Admin)", "url": f"{AUTH_ORIGIN}/identita/admin/{REALM}/console/", "desc": "Administrace rolí, skupin a kanceláří"},
-    "hesla": {"title": "Správce hesel (Vaultwarden)", "url": f"{PORTAL_ORIGIN}/hesla/", "desc": "Trezor pro běžná hesla k externím portálům"},
-    "telefon_web": {"title": "Telefonní seznam (4místný)", "url": "/muj-profil/telefon/seznam", "desc": "Živý seznam lidí, kanceláří a 20 ai kolegů"},
-    "telefon_pdf": {"title": "Telefonní seznam (PDF)", "url": "/muj-profil/telefon/seznam.pdf", "desc": "Tiskový 2stránkový A4 přehled"},
+    "hesla": {"title": "Správce hesel (Vaultwarden)", "url": "/hesla/", "desc": "Trezor pro běžná hesla k externím portálům"},
+    "telefon_web": {"title": "Telefonní seznam (4místný)", "url": "/telefon", "desc": "Živý seznam lidí, kanceláří a 20 ai kolegů"},
+    "telefon_pdf": {"title": "Telefonní seznam (PDF)", "url": "/telefon.pdf", "desc": "Tiskový 2stránkový A4 přehled"},
 }
 
 EXEC_APP_GROUPS: list[tuple[str, list[str]]] = [
@@ -300,7 +302,7 @@ def create_paperclip_directive(assignee_pid: str, title: str, description: str, 
     }
 
 OFFICE_UI_APPS: dict[str, list[str]] = {
-    "11": ["reditelstvi", "paperclip", "zulip", "vikunja", "vault", "paperless", "moodle", "chatwoot", "medusa", "umami", "traccar", "gitea", "hesla"],
+    "11": ["paperclip", "zulip", "vikunja", "vault", "paperless", "moodle", "chatwoot", "medusa", "umami", "traccar", "gitea", "hesla"],
     "12": ["zulip", "vikunja", "vault", "umami", "moodle", "hesla"],
     "13": ["zulip", "vikunja", "vault", "medusa", "chatwoot", "moodle", "hesla"],
     "14": ["zulip", "vikunja", "vault", "paperless", "traccar", "moodle", "hesla"],
@@ -802,7 +804,7 @@ def consume_sip_qr_token(token: str) -> str | None:
             con.close()
 
     ext_info = ensure_sip_extension(emp_id, full_name, rotate=False)
-    domain = urlparse(PORTAL_ORIGIN).hostname or "reditelstvi.polarita.cz"
+    domain = urlparse(PORTAL_ORIGIN).hostname or "firma.polarita.cz"
     cid = html.escape(ascii_callerid(full_name), quote=True)
     pw = html.escape(ext_info["password"], quote=True)
     ext = html.escape(emp_id, quote=True)
@@ -1010,7 +1012,7 @@ def render_profile_page(
                 <p style="margin-top:6px">1. Na mobilu/PC mějte zapnutý <strong>Tailscale</strong>.<br>
                 2. Otevřete aplikaci <strong>Linphone</strong> a přímo na přihlašovací obrazovce klepněte na <strong>Načíst QR kód</strong> <em>(u starší verze: Načíst vzdálenou konfiguraci → Naskenovat QR kód)</em>.<br>
                 3. Po 1 načtení se odkaz automaticky zničí (<em>burn-after-read</em>). Potom zkuste vytočit <code>9000</code> (echo test).</p>
-                <p style="font-size:12px">Záložní odkaz (nebo ruční nastavení účtu 3. strany — uživatel <code>{esc(emp_id)}</code>, doména <code>reditelstvi.polarita.cz</code>, UDP 5060):<br><code>{esc(qr_url)}</code></p>
+                <p style="font-size:12px">Záložní odkaz (nebo ruční nastavení účtu 3. strany — uživatel <code>{esc(emp_id)}</code>, doména <code>firma.polarita.cz</code>, UDP 5060):<br><code>{esc(qr_url)}</code></p>
               </div>
             </div>
             """
@@ -1321,7 +1323,7 @@ OFFICE_DIR_NAMES: list[tuple[str, str]] = [
 
 def render_phone_directory_page(profile: dict[str, Any]) -> str:
     esc = html.escape
-    domain = urlparse(PORTAL_ORIGIN).hostname or "reditelstvi.polarita.cz"
+    domain = urlparse(PORTAL_ORIGIN).hostname or "firma.polarita.cz"
     office_map = dict(OFFICE_DIR_NAMES)
     active_people = list_active_kc_users()
 
@@ -1637,6 +1639,29 @@ def render_dohled_page(profile: dict[str, Any], *, prefix: str = "") -> str:
 # =============================================================================
 # HTTP Handler
 # =============================================================================
+class UnixHTTPConnection(HTTPConnection):
+    def __init__(self, socket_path: str, timeout: float = 30.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def is_portal_subapp_path(raw_path: str) -> bool:
+    return (
+        raw_path == "/konfigurator"
+        or raw_path == "/lhutnik-test"
+        or raw_path.startswith("/lhutnik-test/")
+        or raw_path == "/web-test"
+        or raw_path.startswith("/web-test/")
+        or raw_path.startswith("/akademie-test/doklady/")
+    )
+
+
 class ProfilHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         # Nikdy nelogovat URL tokeny do access logu!
@@ -1698,6 +1723,63 @@ class ProfilHandler(BaseHTTPRequestHandler):
             return p[len("/muj-profil"):]
         return p
 
+    def proxy_portal_sock(self, method: str, profile: dict[str, Any], raw_target: str, body: bytes | None = None) -> None:
+        """Předá požadavek na interní moduly (/lhutnik-test/, /konfigurator, /web-test/) přes soukromý socket s ověřenou identitou."""
+        if not profile.get("is_executive"):
+            self.send_html("<h1>Přístup odepřen</h1><p>Tento modul je dostupný pouze vedení společnosti.</p>", status=403)
+            return
+        conn = UnixHTTPConnection(PORTAL_SOCK, timeout=30.0)
+        hdrs = {
+            "Host": "firma.polarita.cz",
+            "X-Forwarded-Proto": "https",
+            "X-Forwarded-Host": "firma.polarita.cz",
+            "X-Forwarded-User": profile["uid"],
+            "X-Forwarded-Email": profile["email"],
+        }
+        ct = self.headers.get("Content-Type")
+        if ct:
+            hdrs["Content-Type"] = ct
+        accept = self.headers.get("Accept")
+        if accept:
+            hdrs["Accept"] = accept
+        try:
+            conn.request(method, raw_target, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read()
+            self.send_response(resp.status)
+            skip = {"transfer-encoding", "connection", "keep-alive", "content-length"}
+            own_slug = user_slug(profile)
+            for k, v in resp.getheaders():
+                kl = k.lower()
+                if kl in skip:
+                    continue
+                if kl == "location" and v in ("/", "/prehled"):
+                    v = f"/{own_slug}"
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if method != "HEAD":
+                self.wfile.write(data)
+        finally:
+            conn.close()
+
+    def do_HEAD(self) -> None:
+        parsed = urlparse(self.path)
+        if is_portal_subapp_path(parsed.path):
+            try:
+                profile = self.current_profile()
+                target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+                self.proxy_portal_sock("HEAD", profile, target)
+            except PermissionError:
+                self.send_response(403)
+                self.end_headers()
+            except Exception:
+                self.send_response(502)
+                self.end_headers()
+            return
+        self.send_response(405)
+        self.end_headers()
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         origin, prefix = self.host_context()
@@ -1705,6 +1787,33 @@ class ProfilHandler(BaseHTTPRequestHandler):
 
         if path == "/health":
             self.send_json({"ok": True, "service": "polarita-muj-profil"})
+            return
+
+        if path == "/prehled":
+            try:
+                profile = self.current_profile()
+                slug = user_slug(profile)
+                target = f"{prefix}/{slug}" if prefix else f"/{slug}"
+                self.send_response(302)
+                self.send_header("Location", target)
+                self.send_header("Cache-Control", "no-store, private")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            except PermissionError as exc:
+                self.send_html(f"<h1>Přístup odepřen</h1><p>{html.escape(str(exc))}</p>", status=403)
+            except Exception as exc:
+                self.send_html(f"<h1>Chyba identity</h1><p>{html.escape(str(exc))}</p>", status=500)
+            return
+
+        if is_portal_subapp_path(parsed.path):
+            try:
+                profile = self.current_profile()
+                target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+                self.proxy_portal_sock("GET", profile, target)
+            except PermissionError as exc:
+                self.send_html(f"<h1>Přístup odepřen</h1><p>{html.escape(str(exc))}</p>", status=403)
+            except Exception as exc:
+                self.send_html(f"<h1>Chyba načtení firemního modulu</h1><p>{html.escape(str(exc))}</p>", status=502)
             return
 
         if path == "/dohled":
@@ -1839,9 +1948,6 @@ class ProfilHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         origin, prefix = self.host_context()
         path = self.normalize_route(parsed.path)
-        clen = int(self.headers.get("Content-Length") or "0")
-        raw_body = self.rfile.read(min(clen, 16384)).decode("utf-8", errors="replace")
-        form = {k: v[0] for k, v in parse_qs(raw_body).items()}
 
         try:
             profile = self.current_profile()
@@ -1851,6 +1957,20 @@ class ProfilHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.send_html(f"<h1>Chyba identity</h1><p>{html.escape(str(exc))}</p>", status=500)
             return
+
+        if is_portal_subapp_path(parsed.path):
+            try:
+                clen = int(self.headers.get("Content-Length") or "0")
+                raw_bytes = self.rfile.read(min(clen, 4 * 1024 * 1024)) if clen > 0 else b""
+                target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+                self.proxy_portal_sock("POST", profile, target, body=raw_bytes)
+            except Exception as exc:
+                self.send_html(f"<h1>Chyba odeslání do firemního modulu</h1><p>{html.escape(str(exc))}</p>", status=502)
+            return
+
+        clen = int(self.headers.get("Content-Length") or "0")
+        raw_body = self.rfile.read(min(clen, 16384)).decode("utf-8", errors="replace")
+        form = {k: v[0] for k, v in parse_qs(raw_body).items()}
 
         try:
             if path == "/souhlas-hovory":
