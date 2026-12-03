@@ -103,10 +103,14 @@ def zulip():
 
 
 def paperclip():
-    # Paperclip (:8445) je za Keycloak OIDC branou; zdravi overujeme primo na interni IP kontejneru.
-    req = Request("http://10.239.32.18:3100/api/health")
-    with build_opener(ProxyHandler({})).open(req, timeout=8) as resp:
-        data = json.load(resp)
+    # Paperclip (:8445) je za Keycloak OIDC branou a firewall paperclip.nft blokuje přímé dotazy z hostitele.
+    out = inside(
+        "paperclip-test",
+        "python3",
+        "-c",
+        "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:3100/api/health', timeout=6).read().decode())",
+    )
+    data = json.loads(out)
     ok = isinstance(data, dict) and data.get("status") == "ok" and data.get("deploymentMode") == "authenticated"
     return state(ok, "Orchestrátor přijímá přihlášené uživatele" if ok else "Orchestrátor nepotvrdil ověřovaný provoz")
 

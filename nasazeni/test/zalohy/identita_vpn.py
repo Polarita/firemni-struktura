@@ -14,11 +14,18 @@ from urllib.request import ProxyHandler, build_opener
 BINARY_HASH = "e827fc9b12d958bc95b081c4401dd63f8e0471d025b45b508535a920532150a8"
 
 
-def key_digest(origin):
+def key_digest(origin, timeout=15):
     # Strojový veřejný klíč vrací původní protokol klientům při navázání VPN.
     client = build_opener(ProxyHandler({}))
-    with client.open(origin + "/key?v=200", timeout=2) as response:
-        key = json.load(response)["publicKey"]
+    for attempt in range(3):
+        try:
+            with client.open(origin + "/key?v=200", timeout=timeout) as response:
+                key = json.load(response)["publicKey"]
+            break
+        except (URLError, TimeoutError, OSError):
+            if attempt == 2:
+                raise
+            time.sleep(1.5)
     if not re.fullmatch("mkey:[0-9a-f]{64}", key):
         raise ValueError("Neplatný veřejný klíč Headscale")
     return hashlib.sha256(key.encode("ascii")).hexdigest()
