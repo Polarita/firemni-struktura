@@ -67,11 +67,11 @@ APPS_CATALOG: dict[str, dict[str, str]] = {
     "paperless": {"title": "Archiv dokumentů (Paperless)", "url": f"https://{TAILNET_HOST}:8448/", "desc": "Faktury, smlouvy, protokoly a doklady"},
     "umami": {"title": "Webová analytika (Umami)", "url": f"https://{TAILNET_HOST}:8449/", "desc": "Návštěvnost a konverze firemních webů"},
     "medusa": {"title": "E-shop administrace & WMS", "url": f"https://{TAILNET_HOST}:8450/app/", "desc": "Objednávky, katalog, kabelové bubny a ceníky"},
-    "eshop_web": {"title": "E-shop (zákaznický pohled)", "url": f"https://{TAILNET_HOST}:8452/", "desc": "Veřejný obchod Polarita pro zákazníky"},
-    "web_cenik": {"title": "Firemní web a ceník", "url": "/web-test/", "desc": "Firemní prezentace a ceník služeb"},
+    "eshop_web": {"title": "E-shop (zákaznický pohled)", "url": "https://shop.polarita.eu/", "desc": "Veřejný obchod Polarita pro zákazníky (Cloudflare)"},
+    "web_cenik": {"title": "Firemní web a ceník", "url": "https://novy.polarita.cz/", "desc": "Veřejná prezentace, kalkulačka SVJ a ceník služeb"},
     "konfigurator": {"title": "Konfigurátor Elektro Správa", "url": "/konfigurator", "desc": "Kalkulace měsíčního paušálu pro SVJ a firmy"},
-    "spisy": {"title": "Spisy zakázek", "url": "/lhutnik-test/spisy", "desc": "Evidence firemních spisů POL-RRRR-NNNNN"},
-    "lhutnik": {"title": "Lhůtník & revize", "url": "/lhutnik-test/", "desc": "Hlídání termínů revizí, kalibrací a kontrol"},
+    "spisy": {"title": "Spisy zakázek", "url": "/spisy", "desc": "Evidence firemních spisů POL-RRRR-NNNNN"},
+    "lhutnik": {"title": "Lhůtník & revize", "url": "/lhutnik/", "desc": "Hlídání termínů revizí, kalibrací a kontrol"},
     "dohled": {"title": "Stav firemních služeb", "url": "/dohled", "desc": "Živý dohled serveru a kontejnerů (Checkmk)"},
     "moodle": {"title": "Akademie Polarita (Moodle)", "url": f"https://{TAILNET_HOST}:8451/my/", "desc": "Školení BOZP, odborné kurzy a zkoušky"},
     "chatwoot": {"title": "Zákaznická podpora (Chatwoot)", "url": f"https://{TAILNET_HOST}:8453/", "desc": "Dotazy zákazníků a příchozí požadavky"},
@@ -1654,11 +1654,41 @@ class UnixHTTPConnection(HTTPConnection):
 def is_portal_subapp_path(raw_path: str) -> bool:
     return (
         raw_path == "/konfigurator"
+        or raw_path == "/spisy"
+        or raw_path.startswith("/spisy/")
+        or raw_path == "/lhutnik"
+        or raw_path.startswith("/lhutnik/")
+        or raw_path == "/web"
+        or raw_path.startswith("/web/")
         or raw_path == "/lhutnik-test"
         or raw_path.startswith("/lhutnik-test/")
         or raw_path == "/web-test"
         or raw_path.startswith("/web-test/")
         or raw_path.startswith("/akademie-test/doklady/")
+    )
+
+
+def map_clean_to_internal_path(raw_path: str) -> str:
+    if raw_path == "/spisy":
+        return "/lhutnik-test/spisy"
+    if raw_path.startswith("/spisy/"):
+        return "/lhutnik-test" + raw_path
+    if raw_path == "/lhutnik":
+        return "/lhutnik-test/"
+    if raw_path.startswith("/lhutnik/"):
+        return "/lhutnik-test/" + raw_path[len("/lhutnik/"):]
+    if raw_path == "/web":
+        return "/web-test/"
+    if raw_path.startswith("/web/"):
+        return "/web-test/" + raw_path[len("/web/"):]
+    return raw_path
+
+
+def clean_subapp_urls(text: str) -> str:
+    return (
+        text.replace("/lhutnik-test/spisy", "/spisy")
+        .replace("/lhutnik-test/", "/lhutnik/")
+        .replace("/web-test/", "/web/")
     )
 
 
@@ -1724,10 +1754,29 @@ class ProfilHandler(BaseHTTPRequestHandler):
         return p
 
     def proxy_portal_sock(self, method: str, profile: dict[str, Any], raw_target: str, body: bytes | None = None) -> None:
-        """Předá požadavek na interní moduly (/lhutnik-test/, /konfigurator, /web-test/) přes soukromý socket s ověřenou identitou."""
+        """Předá požadavek na interní moduly (/spisy, /lhutnik/, /konfigurator, /web/) přes soukromý socket s ověřenou identitou."""
         if not profile.get("is_executive"):
             self.send_html("<h1>Přístup odepřen</h1><p>Tento modul je dostupný pouze vedení společnosti.</p>", status=403)
             return
+        parsed_t = urlparse(raw_target)
+        # Staré adresy s `-test` u GET čistě přesměrujeme na ostré URL bez `-test`
+        if method in ("GET", "HEAD") and (parsed_t.path.startswith("/lhutnik-test") or parsed_t.path.startswith("/web-test")):
+            clean_loc = clean_subapp_urls(parsed_t.path)
+            if clean_loc == "/lhutnik-test":
+                clean_loc = "/lhutnik/"
+            elif clean_loc == "/web-test":
+                clean_loc = "/web/"
+            if parsed_t.query:
+                clean_loc += f"?{parsed_t.query}"
+            self.send_response(301)
+            self.send_header("Location", clean_loc)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        internal_path = map_clean_to_internal_path(parsed_t.path)
+        internal_target = internal_path + (f"?{parsed_t.query}" if parsed_t.query else "")
+
         conn = UnixHTTPConnection(PORTAL_SOCK, timeout=30.0)
         hdrs = {
             "Host": "firma.polarita.cz",
@@ -1743,9 +1792,12 @@ class ProfilHandler(BaseHTTPRequestHandler):
         if accept:
             hdrs["Accept"] = accept
         try:
-            conn.request(method, raw_target, body=body, headers=hdrs)
+            conn.request(method, internal_target, body=body, headers=hdrs)
             resp = conn.getresponse()
             data = resp.read()
+            resp_ct = (resp.getheader("Content-Type") or "").lower()
+            if "text/html" in resp_ct and data:
+                data = clean_subapp_urls(data.decode("utf-8", errors="replace")).encode("utf-8")
             self.send_response(resp.status)
             skip = {"transfer-encoding", "connection", "keep-alive", "content-length"}
             own_slug = user_slug(profile)
@@ -1753,8 +1805,11 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 kl = k.lower()
                 if kl in skip:
                     continue
-                if kl == "location" and v in ("/", "/prehled"):
-                    v = f"/{own_slug}"
+                if kl == "location":
+                    if v in ("/", "/prehled"):
+                        v = f"/{own_slug}"
+                    else:
+                        v = clean_subapp_urls(v)
                 self.send_header(k, v)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
