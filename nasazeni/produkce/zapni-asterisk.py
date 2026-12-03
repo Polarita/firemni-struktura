@@ -217,6 +217,7 @@ disallow=all
 allow=opus
 allow=alaw
 allow=ulaw
+media_address={TS_IP}
 direct_media=no
 rtp_symmetric=yes
 force_rport=yes

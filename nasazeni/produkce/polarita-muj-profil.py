@@ -382,6 +382,7 @@ def sync_asterisk_from_store(data: dict[str, Any]) -> None:
         "allow=opus",
         "allow=alaw",
         "allow=ulaw",
+        f"media_address={TS_IP}",
         "direct_media=no",
         "rtp_symmetric=yes",
         "force_rport=yes",
