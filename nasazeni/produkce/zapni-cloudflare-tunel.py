@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Nastaví veřejný Cloudflare Tunnel (`polarita-public`) pro náhled nového webu a MedusaJS e-shopu.
+
+Bezpečnostní zásady:
+- Neotevírá žádné příchozí porty na O2 Smart Boxu ani routeru (jen odchozí spojení `cloudflared`).
+- Veřejně vystavuje VÝHRADNĚ:
+    * `https://novy.polarita.cz`  -> statický veřejný web (`/etc/caddy/web/current`)
+    * `https://shop.polarita.eu`  -> veřejný storefront (`/etc/caddy/obchod/current`) + `/store/*`
+  (Nikdy administraci Medusa `/app/*`, nikdy Keycloak, nikdy Paperclip, nikdy interní portál!)
+- Stávající ostré domény `www.polarita.cz` (FORPSI) a `www.polarita.eu` (Shoptet) zůstávají nedotčené.
+- API token i tunnel token jsou zašifrované přes `systemd-creds` (`0600`), nikdy v Gitu ani v `ps aux`.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import secrets
+import base64
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+CF_CRED_PATH = Path("/etc/polarita/acme-cloudflare/cf-api-token.cred")
+TUNNEL_CRED_DIR = Path("/etc/polarita/cloudflare-tunnel")
+TUNNEL_CRED_PATH = TUNNEL_CRED_DIR / "tunnel-token.cred"
+TUNNEL_NAME = "polarita-public"
+WEB_HOST = "novy.polarita.cz"
+SHOP_HOST = "shop.polarita.eu"
+
+
+def load_cf_token() -> str:
+    return subprocess.check_output(
+        ["systemd-creds", "decrypt", "--name=cf-api-token", str(CF_CRED_PATH), "-"],
+        text=True,
+    ).strip()
+
+
+def cf_api(tok: str, method: str, path: str, body: dict | None = None) -> dict:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    hdrs = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
+    if data is not None:
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(
+        f"https://api.cloudflare.com/client/v4{path}",
+        data=data,
+        headers=hdrs,
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_txt = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Cloudflare API {method} {path} HTTP {exc.code}: {err_txt[:400]}") from exc
+
+
+def ensure_tunnel(tok: str, account_id: str) -> tuple[str, str]:
+    listed = cf_api(tok, "GET", f"/accounts/{account_id}/cfd_tunnel?is_deleted=false").get("result") or []
+    tunnel_id = ""
+    for t in listed:
+        if t.get("name") == TUNNEL_NAME:
+            tunnel_id = t["id"]
+            print(f"[cf-tunnel] Používám existující tunel {TUNNEL_NAME} ({tunnel_id})", flush=True)
+            break
+    if not tunnel_id:
+        secret_b64 = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+        created = cf_api(tok, "POST", f"/accounts/{account_id}/cfd_tunnel", {
+            "name": TUNNEL_NAME,
+            "tunnel_secret": secret_b64,
+            "config_src": "cloudflare",
+        })
+        tunnel_id = created["result"]["id"]
+        print(f"[cf-tunnel] Založen nový tunel {TUNNEL_NAME} ({tunnel_id})", flush=True)
+
+    tok_resp = cf_api(tok, "GET", f"/accounts/{account_id}/cfd_tunnel/{tunnel_id}/token")
+    tunnel_token = tok_resp["result"]
+    if not isinstance(tunnel_token, str) or len(tunnel_token) < 20:
+        raise RuntimeError("Nepodařilo se získat platný tunnel token z Cloudflare API.")
+    return tunnel_id, tunnel_token
+
+
+def configure_tunnel_ingress(tok: str, account_id: str, tunnel_id: str) -> None:
+    cfg = {
+        "config": {
+            "ingress": [
+                {"hostname": WEB_HOST, "service": "http://127.0.0.1:18184"},
+                {"hostname": SHOP_HOST, "service": "http://127.0.0.1:18184"},
+                {"service": "http_status:404"},
+            ]
+        }
+    }
+    res = cf_api(tok, "PUT", f"/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations", cfg)
+    if not res.get("success"):
+        raise RuntimeError(f"Chyba konfigurace ingress tunelu: {res}")
+    print(f"[cf-tunnel] Ingress nastaven pro {WEB_HOST} a {SHOP_HOST}", flush=True)
+
+
+def upsert_proxied_cname(tok: str, zone_id: str, hostname: str, target: str) -> None:
+    existing = cf_api(tok, "GET", f"/zones/{zone_id}/dns_records?name={hostname}").get("result") or []
+    payload = {
+        "type": "CNAME",
+        "name": hostname,
+        "content": target,
+        "proxied": True,
+        "ttl": 1,
+    }
+    for rec in existing:
+        if rec.get("type") in ("CNAME", "A", "AAAA"):
+            res = cf_api(tok, "PUT", f"/zones/{zone_id}/dns_records/{rec['id']}", payload)
+            print(f"[cf-tunnel] Aktualizován CNAME {hostname} -> {target} (proxied, ok={res.get('success')})", flush=True)
+            return
+    res = cf_api(tok, "POST", f"/zones/{zone_id}/dns_records", payload)
+    print(f"[cf-tunnel] Vytvořen CNAME {hostname} -> {target} (proxied, ok={res.get('success')})", flush=True)
+
+
+def save_encrypted_tunnel_token(tunnel_token: str) -> None:
+    TUNNEL_CRED_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(TUNNEL_CRED_DIR, 0o700)
+    tmp = TUNNEL_CRED_PATH.with_suffix(".cred.tmp")
+    subprocess.run(
+        ["systemd-creds", "encrypt", "--name=tunnel-token", "-", str(tmp)],
+        input=tunnel_token.encode("utf-8"),
+        check=True,
+    )
+    os.chmod(tmp, 0o600)
+    tmp.replace(TUNNEL_CRED_PATH)
+    print(f"[cf-tunnel] Tunnel token bezpečně zašifrován do {TUNNEL_CRED_PATH}", flush=True)
+
+
+def sync_web_and_caddy() -> None:
+    conf_dir = Path("/srv/polarita/infra/hrana/conf")
+    web_dir = conf_dir / "web" / "current"
+    web_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Zkopíruj ověřené statické sestavení nového webu z reditelstvi-test na hostitelský read-only mount Caddy
+    subprocess.run(
+        ["bash", "-lc",
+         f"set -euo pipefail; "
+         f"incus exec -T reditelstvi-test -- tar -C /usr/local/share/polarita-web/current -cf - . "
+         f"| tar -C {web_dir} -xf -; "
+         f"chmod -R a+rX {conf_dir / 'web'}"],
+        check=True,
+    )
+
+    # 2. Přidej izolované veřejné bloky @pub_web a @pub_shop do /srv/polarita/infra/hrana/conf/Caddyfile (idempotentně)
+    caddy_file = conf_dir / "Caddyfile"
+    caddy_raw = caddy_file.read_text(encoding="utf-8")
+    if "@pub_web host " not in caddy_raw:
+        anchor = "\troute {\n"
+        if anchor not in caddy_raw:
+            raise RuntimeError("V Caddyfile nebyl nalezen blok 'route {'.")
+        pub_block = (
+            "\troute {\n"
+            f"\t\t@pub_web host {WEB_HOST}\n"
+            "\t\thandle @pub_web {\n"
+            "\t\t\theader X-Content-Type-Options \"nosniff\"\n"
+            "\t\t\theader X-Frame-Options \"SAMEORIGIN\"\n"
+            "\t\t\theader Referrer-Policy \"strict-origin-when-cross-origin\"\n"
+            "\t\t\theader X-Robots-Tag \"noindex, nofollow\"\n"
+            "\t\t\troot * /etc/caddy/web/current\n"
+            "\t\t\tfile_server\n"
+            "\t\t}\n"
+            f"\t\t@pub_shop host {SHOP_HOST}\n"
+            "\t\thandle @pub_shop {\n"
+            "\t\t\theader X-Content-Type-Options \"nosniff\"\n"
+            "\t\t\theader X-Frame-Options \"SAMEORIGIN\"\n"
+            "\t\t\theader X-Robots-Tag \"noindex, nofollow\"\n"
+            "\t\t\thandle /store/* {\n"
+            "\t\t\t\treverse_proxy 10.239.31.1:18450 {\n"
+            "\t\t\t\t\theader_up Cookie \"pol_medusa_sid={http.request.cookie.pol_medusa_sid}\"\n"
+            "\t\t\t\t\theader_up X-Forwarded-Proto https\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t\thandle {\n"
+            "\t\t\t\troot * /etc/caddy/obchod/current\n"
+            "\t\t\t\tfile_server\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+        )
+        caddy_new = caddy_raw.replace(anchor, pub_block, 1)
+        tmp_file = conf_dir / "Caddyfile.new"
+        tmp_file.write_text(caddy_new, encoding="utf-8")
+        subprocess.run(
+            ["incus", "exec", "-T", "caddy-test", "--", "caddy", "validate", "--config", "/etc/caddy/Caddyfile.new", "--adapter", "caddyfile"],
+            check=True,
+        )
+        tmp_file.replace(caddy_file)
+        subprocess.run(
+            ["incus", "exec", "-T", "caddy-test", "--", "caddy", "reload", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"],
+            check=True,
+        )
+        print("[cf-tunnel] Caddyfile aktualizován a validně načten pro veřejný web + storefront", flush=True)
+    else:
+        print("[cf-tunnel] Veřejné bloky v Caddyfile už existují", flush=True)
+
+
+def install_cloudflared_and_service() -> None:
+    bin_path = Path("/usr/local/bin/cloudflared")
+    if not bin_path.is_file():
+        print("[cf-tunnel] Stahuji oficiální binárku cloudflared (linux-amd64)...", flush=True)
+        url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+        tmp = bin_path.with_name(".cloudflared.new")
+        subprocess.run(["curl", "-fsSL", "-o", str(tmp), url], check=True)
+        os.chmod(tmp, 0o755)
+        tmp.replace(bin_path)
+    ver = subprocess.check_output([str(bin_path), "--version"], text=True).strip()
+    print(f"[cf-tunnel] cloudflared připraven: {ver}", flush=True)
+
+    launcher = Path("/usr/local/lib/polarita-portal/spust-cf-tunel.sh")
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "TUNNEL_TOKEN=$(cat \"${CREDENTIALS_DIRECTORY}/tunnel-token\")\n"
+        "export TUNNEL_TOKEN\n"
+        "exec /usr/local/bin/cloudflared tunnel --no-autoupdate --protocol http2 run\n",
+        encoding="utf-8",
+    )
+    os.chmod(launcher, 0o755)
+
+    unit = Path("/etc/systemd/system/polarita-cf-tunnel.service")
+    unit.write_text(
+        "[Unit]\n"
+        "Description=Veřejný Cloudflare Tunnel Polarita (novy.polarita.cz + shop.polarita.eu)\n"
+        "After=network-online.target incus.service\n"
+        "Wants=network-online.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "DynamicUser=yes\n"
+        f"LoadCredentialEncrypted=tunnel-token:{TUNNEL_CRED_PATH}\n"
+        f"ExecStart={launcher}\n"
+        "NoNewPrivileges=yes\n"
+        "ProtectSystem=strict\n"
+        "ProtectHome=yes\n"
+        "PrivateTmp=yes\n"
+        "MemoryMax=128M\n"
+        "Restart=on-failure\n"
+        "RestartSec=5\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", "--now", "polarita-cf-tunnel.service"], check=True)
+    subprocess.run(["systemctl", "restart", "polarita-cf-tunnel.service"], check=True)
+    print("[cf-tunnel] Služba polarita-cf-tunnel.service spuštěna", flush=True)
+
+
+def main() -> int:
+    tok = load_cf_token()
+    zones_raw = cf_api(tok, "GET", "/zones").get("result") or []
+    zones = {z["name"]: z for z in zones_raw}
+    if "polarita.cz" not in zones or "polarita.eu" not in zones:
+        raise RuntimeError("Token nemá přístup k oběma zónám polarita.cz a polarita.eu.")
+    account_id = zones["polarita.cz"]["account"]["id"]
+
+    tunnel_id, tunnel_token = ensure_tunnel(tok, account_id)
+    configure_tunnel_ingress(tok, account_id, tunnel_id)
+    target = f"{tunnel_id}.cfargotunnel.com"
+    upsert_proxied_cname(tok, zones["polarita.cz"]["id"], WEB_HOST, target)
+    upsert_proxied_cname(tok, zones["polarita.eu"]["id"], SHOP_HOST, target)
+    save_encrypted_tunnel_token(tunnel_token)
+    sync_web_and_caddy()
+    install_cloudflared_and_service()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
