@@ -781,6 +781,7 @@ def render_profile_page(
         <div class="row">
           <form method="post" action="/muj-profil/telefon/qr"><button class="btn" type="submit">Vygenerovat jednorázový QR kód pro Linphone</button></form>
           <form method="post" action="/muj-profil/telefon/pin"><button class="btn btn-sec" type="submit">Zobrazit PIN schránky</button></form>
+          <a class="btn btn-sec" href="/muj-profil/telefon/seznam.pdf" target="_blank" rel="noopener">Firemní telefonní seznam (PDF)</a>
           <form method="post" action="/muj-profil/telefon/rotovat" onsubmit="return confirm('Opravdu otočit SIP heslo? Starý telefon přestane volat, dokud nenaskenujete nový QR kód.');">
             <button class="btn btn-danger" type="submit">Ztracený telefon — otočit SIP heslo</button>
           </form>
@@ -1040,6 +1041,26 @@ class ProfilHandler(BaseHTTPRequestHandler):
 
         if path == "/muj-profil/health":
             self.send_json({"ok": True, "service": "polarita-muj-profil"})
+            return
+
+        if path == "/muj-profil/telefon/seznam.pdf":
+            try:
+                self.current_profile()
+            except PermissionError as exc:
+                self.send_html(f"<h1>Přístup odepřen</h1><p>{html.escape(str(exc))}</p>", status=403)
+                return
+            pdf_path = Path("/usr/local/lib/polarita-portal/FIREMNI-TELEFONNI-SEZNAM-POLARITA.pdf")
+            if not pdf_path.is_file():
+                self.send_html("<h1>Telefonní seznam PDF není zatím vygenerován</h1>", status=404)
+                return
+            raw = pdf_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", 'inline; filename="FIREMNI-TELEFONNI-SEZNAM-POLARITA.pdf"')
+            self.send_header("Cache-Control", "no-store, private")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
             return
 
         # 1. Jednorázové vydání Linphone XML (bez OIDC cookie, jen 256bit token + Tailscale VPN, burn-after-read)
