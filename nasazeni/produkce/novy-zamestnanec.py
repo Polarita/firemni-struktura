@@ -34,9 +34,12 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
+import sqlite3
 import subprocess
 import sys
+import time
 import unicodedata
 from urllib.parse import urlencode
 
@@ -44,6 +47,9 @@ REALM = "polarita"
 ADMIN_REALM = f"/admin/realms/{REALM}"
 IAM_CLIENT = "polarita-iam-sprava"
 IAM_CRED_PATH = Path("/etc/polarita/iam-proxy/polarita-iam-sprava.cred")
+PROFIL_DB_PATH = Path("/var/lib/polarita-muj-profil/state.db")
+PROFIL_SCRIPT = Path("/usr/local/lib/polarita-portal/polarita-muj-profil.py")
+PORTAL_ORIGIN = "https://reditelstvi.polarita.cz"
 
 OFFICE_ZULIP_CHANNELS = {
     "11-vedeni": ["11-vedeni", "general"],
@@ -76,7 +82,7 @@ def kc_token() -> str:
         ["systemd-creds", "decrypt", f"--name={IAM_CLIENT}", str(IAM_CRED_PATH), "-"],
         text=True,
     ).strip()
-    conn = HTTPConnection("127.0.0.1", 8080, timeout=60)
+    conn = HTTPConnection("10.239.32.11", 8080, timeout=60)
     form = urlencode({
         "grant_type": "client_credentials",
         "client_id": IAM_CLIENT,
@@ -99,7 +105,7 @@ def kc_token() -> str:
 
 
 def kc_req(tok: str, method: str, path: str, data=None, ok_codes=(200, 201, 204)):
-    conn = HTTPConnection("127.0.0.1", 8080, timeout=60)
+    conn = HTTPConnection("10.239.32.11", 8080, timeout=60)
     headers = {"Authorization": f"Bearer {tok}"}
     body = None
     if data is not None:
@@ -129,6 +135,80 @@ def find_group_id(tok: str, target_path: str) -> str:
     if not child:
         raise RuntimeError(f"Skupina {target_path} neexistuje v Keycloaku")
     return child["id"]
+
+
+def load_profil_module():
+    import importlib.util
+    if not PROFIL_SCRIPT.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("polarita_muj_profil", str(PROFIL_SCRIPT))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def issue_invite_and_print(emp_id: str, email: str, full_name: str, emp_type: str, office_label: str) -> None:
+    mod = load_profil_module()
+    if mod is None:
+        print("Pozvánka: polarita-muj-profil není nasazen, přeskakuji generování pozvánky.")
+        return
+    mod.init_db()
+    target = {
+        "employee_id": emp_id,
+        "email": email,
+        "full_name": full_name,
+        "employment_type": emp_type,
+        "groups": [office_label],
+    }
+    tok, _ = mod.create_onboarding_invite(target, created_by="cli:novy-zamestnanec")
+    inv_url = f"{PORTAL_ORIGIN}/muj-profil/pozvanka/{tok}"
+    texts = mod.build_invite_texts(target, inv_url)
+    print("\n=== NÁSTUPNÍ POZVÁNKA (PLATNOST 48 HODIN) ===")
+    print(f"Odkaz: {inv_url}\n")
+    print("--- Text do E-mailu ---")
+    print(texts["email_text"])
+    print("\n--- Text do SMS ---")
+    print(texts["sms_text"])
+
+
+def revoke_sip_and_tokens(emp_id: str, email: str) -> None:
+    mod = load_profil_module()
+    if mod is not None and emp_id:
+        with mod.SIP_LOCK:
+            data = mod.load_sip_store()
+            exts = data.get("extensions") or {}
+            if emp_id in exts:
+                del exts[emp_id]
+                mod.save_sip_store(data)
+                mod.sync_asterisk_from_store(data)
+                print(f"Asterisk: SIP klapka [{emp_id}] okamžitě odstraněna a PJSIP přenačten.")
+    if PROFIL_DB_PATH.is_file():
+        now = int(time.time())
+        con = sqlite3.connect(PROFIL_DB_PATH)
+        try:
+            con.execute("UPDATE sip_qr_tokens SET used_at = ? WHERE email = ? AND used_at IS NULL", (now, email))
+            con.execute("DELETE FROM onboarding_invites WHERE email = ?", (email,))
+            con.commit()
+        finally:
+            con.close()
+        print(f"Profil: všechny aktivní QR a zvací tokeny pro {email} zneplatněny.")
+
+
+def do_pozvanka(tok: str, args: argparse.Namespace) -> None:
+    users = kc_req(tok, "GET", f"{ADMIN_REALM}/users?{urlencode({'email': args.email, 'exact': 'true'})}")
+    if len(users) != 1 or not users[0].get("enabled", False):
+        raise SystemExit(f"Aktivní účet {args.email} nenalezen v Keycloaku")
+    u = users[0]
+    attrs = u.get("attributes") or {}
+    emp_id = (attrs.get("employee_id") or [""])[0].strip()
+    emp_type = (attrs.get("employment_type") or ["EMP"])[0].strip()
+    full_name = f"{u.get('firstName') or ''} {u.get('lastName') or ''}".strip() or args.email
+    groups = kc_req(tok, "GET", f"{ADMIN_REALM}/users/{u['id']}/groups") or []
+    office_label = ", ".join(g.get("path", "") for g in groups) or emp_type
+    mod = load_profil_module()
+    if mod and re.fullmatch(r"[1-9][0-9]{3}", emp_id):
+        mod.ensure_sip_extension(emp_id, full_name, rotate=False)
+    issue_invite_and_print(emp_id, args.email, full_name, emp_type, office_label)
 
 
 def do_nastup(tok: str, args: argparse.Namespace) -> None:
@@ -211,11 +291,17 @@ def do_nastup(tok: str, args: argparse.Namespace) -> None:
     else:
         print("Zulip: přeskočeno pro externího partnera SUB (nulový přístup do interní firmy).")
 
-    # Výpis připravené konfigurace SIP klapky a schránky Stalwart Mail
-    print("\n--- Připravený podklad pro SIP klapku (Asterisk PJSIP) a e-mail (Stalwart Mail) ---")
+    # Automatické zřízení živé SIP klapky v Asterisku + vystavení 48h pozvánky do /muj-profil
+    full_name = f"{args.jmeno} {args.prijmeni}"
+    mod = load_profil_module()
+    if mod is not None:
+        mod.ensure_sip_extension(args.cislo, full_name, rotate=False)
+        print(f"Asterisk: živá SIP klapka [{args.cislo}] založena a aktivována v PJSIP.")
+    print("\n--- Přehled zřízených služeb ---")
     print(f"  Stalwart Mail schránka: {email} (doména polarita.cz)")
-    print(f"  Asterisk SIP klapka:    [{args.cislo}] callerid=\"{args.jmeno} {args.prijmeni} <{args.cislo}>\"")
-    print("  SSO aplikace:           připraveno okamžitě přes Keycloak (Traccar, Vikunja, Paperless, Moodle, Vault, Chatwoot dle kanceláře).")
+    print(f"  Asterisk SIP klapka:    [{args.cislo}] callerid=\"{full_name} <{args.cislo}>\" (přihlášení QR kódem v /muj-profil)")
+    print("  SSO aplikace:           připraveno okamžitě přes Keycloak (dle kanceláře/role).")
+    issue_invite_and_print(args.cislo, email, full_name, args.typ, group_path)
 
 
 def do_presun(tok: str, args: argparse.Namespace) -> None:
@@ -270,7 +356,9 @@ def do_odchod(tok: str, args: argparse.Namespace) -> None:
          "/home/zulip/deployments/current/manage.py", "shell", "-c", py_zulip],
         check=True,
     )
-    print("ODCHOD_OK: Přístupy v celé firmě zneplatněny.")
+    emp_id = ((u.get("attributes") or {}).get("employee_id") or [""])[0].strip()
+    revoke_sip_and_tokens(emp_id, args.email)
+    print("ODCHOD_OK: Přístupy v celé firmě (Keycloak, Zulip, Asterisk SIP, pozvánky/QR) zneplatněny.")
 
 
 def main() -> int:
@@ -295,15 +383,14 @@ def main() -> int:
     p_out = sub.add_parser("odchod", help="Bezpečně deaktivovat odcházejícího zaměstnance (Leaver)")
     p_out.add_argument("--email", required=True)
 
+    p_inv = sub.add_parser("pozvanka", help="Vystavit čerstvou 48h nástupní pozvánku (E-mail + SMS) pro existující účet")
+    p_inv.add_argument("--email", required=True)
+
     args = parser.parse_args()
     if os.geteuid() != 0 or socket.gethostname().split(".")[0] != "polarita-hq":
         raise SystemExit("Skript patří spustit jako root na polarita-hq")
 
-    if not args.lokalne:
-        pid = json.loads(subprocess.check_output(["incus", "query", "/1.0/instances/keycloak-test/state"]))["pid"]
-        cmd = ["nsenter", "--target", str(pid), "--net", "--", sys.executable, __file__, "--lokalne", *sys.argv[1:]]
-        return subprocess.call(cmd)
-
+    # Keycloak běží na 10.239.32.11:8080 (přímo z hostitele polarita-hq bez nsenter, takže funguje i Incus + Asterisk + SQLite)
     tok = kc_token()
     if args.cmd == "nastup":
         do_nastup(tok, args)
@@ -311,6 +398,8 @@ def main() -> int:
         do_presun(tok, args)
     elif args.cmd == "odchod":
         do_odchod(tok, args)
+    elif args.cmd == "pozvanka":
+        do_pozvanka(tok, args)
     return 0
 
 
