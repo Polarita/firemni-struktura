@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Unit and integration tests of the Polarita Eval Suite runner (package S2, Version 3.32).
-Jednotkové a integrační testy runneru Eval Suite Polarita (balíček S2, Verze 3.32).
+Unit and integration tests of the Polarita Eval Suite runner (package S2, Version 3.33).
+Jednotkové a integrační testy runneru Eval Suite Polarita (balíček S2, Verze 3.33).
 
 Usage / Použití:  python -m unittest -v test_eval_suite
 """

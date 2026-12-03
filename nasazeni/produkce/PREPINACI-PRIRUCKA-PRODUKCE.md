@@ -1,4 +1,4 @@
-# Přepínací příručka do ostrého provozu — Polarita s.r.o. (Verze 3.32)
+# Přepínací příručka do ostrého provozu — Polarita s.r.o. (Verze 3.33)
 
 Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáze 2 a Fáze 3** pro jednatele `STAT-1001` (Václav Šercl) na základě stavu VM `polarita-hq` ke **2. prosinci 2026 (Fáze 1 dokončena na 100 %, rozhodnutí jednatele k Fázi 2 zaznamenána)**.
 
@@ -44,8 +44,8 @@ Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáz
 
 ### 2.1 Hardwarové klíče, kvalifikované podpisy a `Break-Glass`
 - [x] **2. YubiKey jednatele (`č. 2`, HOTOVO 2. 12. 2026):** Ověřeno v DB Keycloaku pro `vaclav.sercl@polarita.cz` — registrovány 2 hardwarové WebAuthn klíče (`a5599f04` záložní z 27. 11. + `6438d4bd` hlavní YubiKey 5C NFC z 2. 12. 2026); záložní klíč uložit v zapečetěné obálce `Break-Glass`.
-- [ ] **Osobní `QES` na `QSCD`:** Zapsáno na společnou objednávku u PostSignum (`TokenME EVO` + `QES`; na stanici je zatím jen softwarový certifikát PostSignum). Po doručení provést ostrý zkušební podpis v `JSignPdf` s čipem `QSCD` a uložit protokol do `blok-12/`.
-- [ ] **Organizační pečeť + `TSA`:** Zapsáno na společnou objednávku u PostSignum (softwarový certifikát `.p12`/`.pfx` + `TSA`), nahrát do `OpenBao` (`pyHanko`) a ověřit zkušební razítko.
+- [ ] **Osobní `QES` na `QSCD`:** Zapsáno na společnou objednávku u PostSignum (`TokenME EVO` + `QES`). **Rozhodnutí jednatele `1001` (3. 12. 2026):** pro rozjezd revizí používá jednatel stávající platný osobní softwarový certifikát PostSignum; po doručení čipu `QSCD` provést zkušební podpis v `JSignPdf` a uložit protokol do `blok-12/`.
+- [ ] **Organizační pečeť + `TSA`:** Odloženo na pokyn jednatele (`3. 12. 2026`) až na fázi automatického razítkování odchozích faktur a archivních PDF ze serveru (`OpenBao` + `pyHanko`).
 - [x] **Zástupci `Break-Glass` (rozhodnutí jednatele 2. 12. 2026):** Pro Den 1 bez externích zástupců `Break-Glass`; při případné nepřítomnosti jednatele zůstávají všechny závazné úkony bezpečně ve stavu `PAUSED` do návratu `1001` (záloha = 2. YubiKey v trezoru).
 
 ### 2.2 Právní a normová báze Dne 1 (Go-Live bod 10 & Registr 06)
@@ -62,7 +62,17 @@ Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáz
 
 ### 2.4 Kompletní rotace a revokace tajemství stavby (Blok 12, krok 2)
 - Aktuální inventura je v `/srv/polarita/workspace/dukazy/blok-12/protokol-rotace-tajemstvi-20261201.md` (`spravce` odstaven v Keycloaku i Paperclipu; připraveno `6` skupin `bootstrap-test`).
-- [ ] **Rozhodnutí jednatele (2. 12. 2026):** Provést finální rotaci všech `6` aktivních skupin v `/srv/polarita/data/bootstrap-test/` (`openbao-test`, `restic-test`, `gitea-sprava`, `keycloak-test`, `agent-vault`, smazat `test-login/heslo` po ověření odmítnutí ve Vaultwardenu/Zulipu/Gitee) v jeden čistý krok **těsně před ostrým přepnutím `SHADOW` → `LIVE`** (spolu s odstraněním účtu stavitele `polarita-relay`), ověřit odmítnutí starých tokenů a doplnit data do protokolu rotace.
+- [x] **Večerní rotace tajemství a servisní okno (HOTOVO 3. 12. 2026, schváleno `1001` a koordinováno s CEO `3101` přes `POL-212`):**
+  - **Skartováno a odstaveno (`test-login`):** soubor `test-login/heslo` skartován (`shred -u`), vypnut zastaralý časovač `polarita-umami-sber.timer`, zneplatněno heslo `spravce` v Umami.
+  - **Otočeno a negativně/pozitivně ověřeno (`old=401/rejected`, `new=200/OK`):** `agent-vault` (DB role `pol_vault_read` a `pol_vault_index` + živý test `agent_vault search`), `gitea-sprava` (`polarita-sprava-gitu` + nová TPM2 obálka), `restic-test` (`restic-http` + nový bcrypt `htpasswd`), `keycloak-test` (`polarita-sprava-klientu-test` + nová TPM2 obálka).
+  - **Ověření účtu `polarita-relay`:** zjištěno, že nejde o shellový účet stavitele, ale o přísně omezený port-forwarding tunel bez shellu (`command="/bin/false"`, `permitopen="127.0.0.1:18184"`) — ponechán v platnosti.
+  - **Otevřeno na osobní ceremoniál `1001`:** statická pečeť OpenBao (`pecet.cred` / Shamir podíly `obnova-podily.cms`), AppRole `sprava-test` a šifrovací klíč repozitáře `restic-repozitar.cred` (vyžaduje fyzické převzetí obnovovacích podílů `1001`).
+
+### 2.5 Servisní okno výkonu, studeného startu a off-site záloh (`3. 12. 2026`)
+- [x] **Výkon `polarita-hq` navýšen (po studeném Ceph snapshotu `pred-udrzbou-20261203`):** `4 vCPU` / `8 704 MiB RAM` (`8,5 GiB`), trvalý strop ZFS ARC `options zfs zfs_arc_max=536870912` (`/etc/modprobe.d/zfs.conf`) a `vm.swappiness=10` (`/etc/sysctl.d/99-polarita-vm.conf`) — odstraněno zahlcování swapu při zálohách Restic.
+- [x] **Oprava 2 skrytých chyb studeného startu:** hostitelská brána `polarita-agent-brana.service` přeřazena na `Before=incus.service` (odstraněn kruhový deadlock s `paperclip-test`) a do `paperclip-test` doplněn `/etc/tmpfiles.d/pol-agent-brana.conf` pro adresář socketu `/run/pol-agent-brana`.
+- [x] **Oprava prevence výpadku hypervizoru po aktualizaci balíků (`needrestart`):** výjimka `/etc/needrestart/conf.d/99-polarita-hypervisor.conf` rozšířena na všech online uzlech clusteru na `qr(^incus(-startup|-user|-lxcfs)?(\.service)?$)` a obnoven off-site záložní uzel i kontejner `polarita-zaloha-offsite` (`RUNNING`, `0` chyb).
+- [x] **Veřejné přepnutí DNS a webů na Cloudflare (`3. 12. 2026`):** ostré domény `www.polarita.cz`, `www.polarita.eu` (přes Cloudflare Tunnel `polarita-public`), automatická obnova TLS `ACME DNS-01`, `SPF`/`DMARC` a čistá registrace Linphone na `firma.polarita.cz` jsou v plném ostrém provozu.
 
 ---
 

@@ -1,7 +1,7 @@
 {
   "_comment": "Jediný zdroj kanonických hodnot návrhu Polarita s.r.o. Kontroluje je nastroje/check_consistency.py; verzi mění nastroje/bump_version.py.",
-  "version": "3.32",
-  "release_tag": "Polarita-3.32",
+  "version": "3.33",
+  "release_tag": "Polarita-3.33",
   "company": {
     "name": "Polarita s.r.o.",
     "ico": "14180324",
