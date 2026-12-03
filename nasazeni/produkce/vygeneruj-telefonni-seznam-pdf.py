@@ -281,7 +281,7 @@ def build_html(canon: dict) -> str:
   </div>
   <div class="meta">
     IČO: {esc(company['ico'])} · DIČ: {esc(company['dic'])}<br>
-    Pobočka: {esc(company['branch'])} · Ústředna: reditelstvi.polarita.cz<br>
+    Pobočka: {esc(company['branch'])} · Ústředna: firma.polarita.cz<br>
     Verze dokumentace {esc(canon['version'])} · {today}
   </div>
 </div>
@@ -409,7 +409,7 @@ def build_html(canon: dict) -> str:
     <h3>Jak nastavit firemní telefon (Linphone — 1 QR kód)</h3>
     <ul>
       <li>Na mobilu nebo počítači mějte zapnutou VPN <strong>Tailscale</strong>.</li>
-      <li>Otevřete svůj osobní profil: <code>https://reditelstvi.polarita.cz/muj-profil</code>.</li>
+      <li>Otevřete svůj osobní profil: <code>https://firma.polarita.cz/</code>.</li>
       <li>Klikněte na <strong>„Vygenerovat jednorázový QR kód pro Linphone“</strong> (platí 5 minut, po 1 načtení se zničí).</li>
       <li>V aplikaci <strong>Linphone</strong> na přihlašovací obrazovce zvolte <strong>Načíst QR kód</strong> a namiřte na obrazovku.</li>
       <li>Ověřte zvuk vytočením <code>9000</code> (echo test).</li>

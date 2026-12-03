@@ -46,7 +46,7 @@ async function otevri(url, options) {
             const odkaz = document.createElement("a");
             odkaz.href = "api/pasy/" + encodeURIComponent(data.case_id) + "/" + encodeURIComponent(row.vyrobni_cislo) + "/vyrobni-pas.pdf";
             odkaz.download = row.vyrobni_cislo + "-pas-test.pdf";
-            odkaz.textContent = "Stáhnout výrobní pas a štítek (TEST, PDF)";
+            odkaz.textContent = "Stáhnout výrobní pas a štítek (PDF)";
             item.append(" · ", odkaz);
         }
         return item;
@@ -405,11 +405,11 @@ async function ukazVykopy(kod, current) {
     for (const row of rows) {
         const item = document.createElement("li");
         item.textContent = row.trasa + " · " + (row.duvody.length ? row.duvody.join(" ") : "Podklady jsou úplné.");
-        if (row.stav === "uvolneno-test") item.textContent = row.trasa + " · Uvolněno v testu pro den " + row.den + ".";
+        if (row.stav === "uvolneno-test") item.textContent = row.trasa + " · Uvolněno pro den " + row.den + ".";
         if (row.stav === "pripraveno-test") {
             const submit = document.createElement("button");
             submit.type = "button";
-            submit.textContent = "Uvolnit v testu";
+            submit.textContent = "Uvolnit trasu";
             submit.addEventListener("click", async () => {
                 submit.disabled = true;
                 try {
@@ -417,7 +417,7 @@ async function ukazVykopy(kod, current) {
                         body:JSON.stringify({trasa:row.trasa, revize:row.revize})});
                     const saved = await res.json();
                     if (!res.ok) throw new Error(saved.error);
-                    item.textContent = saved.trasa + " · Uvolněno v testu pro den " + saved.den + ".";
+                    item.textContent = saved.trasa + " · Uvolněno pro den " + saved.den + ".";
                 } catch (error) {
                     item.textContent = row.trasa + " · " + error.message;
                 }

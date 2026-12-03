@@ -1,7 +1,7 @@
 "use strict";
 const el = (id) => document.getElementById(id);
 const money = (amount, code) => new Intl.NumberFormat("cs-CZ", { style: "currency", currency: code.toUpperCase() }).format(amount);
-const cartStorageName = "polarita-obchod-test-v1";
+const cartStorageName = "polarita-obchod-v1";
 let config, product, variant, cart;
 let busy = false;
 
@@ -28,7 +28,7 @@ function receipt(order) {
 }
 async function confirmCart() {
     const result = await store("carts/" + state().cart + "/complete", {});
-    if (result.type !== "order") throw new Error("Obchod zatím nepotvrdil testovací platbu.");
+    if (result.type !== "order") throw new Error("Obchod zatím nepotvrdil platbu.");
     const order = { display_id: result.order.display_id, total: result.order.total, currency_code: result.order.currency_code };
     save({ ...state(), order });
     receipt(order);
@@ -49,7 +49,7 @@ async function showCart() {
         cart = await readCart();
     }
     const item = cart.items[0];
-    if (cart.items.length !== 1 || item.quantity !== 1 || item.variant_id !== variant.id) throw new Error("Obsah testovacího košíku se změnil.");
+    if (cart.items.length !== 1 || item.quantity !== 1 || item.variant_id !== variant.id) throw new Error("Obsah košíku se změnil.");
     el("radek").textContent = item.quantity + " × " + item.title;
     el("doprava").textContent = cart.shipping_methods[0].name + " · " + money(cart.shipping_total, cart.currency_code);
     el("celkem").textContent = money(cart.total, cart.currency_code);

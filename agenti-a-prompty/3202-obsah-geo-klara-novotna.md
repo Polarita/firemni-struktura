@@ -1,10 +1,10 @@
-# Karta ai zaměstnance č. 3202: Klára Novotná (ai) — Specialistka obsahu, SEO, GEO a reputace značky (`obsah-geo`) · Verze 3.31
+# Karta ai zaměstnance č. 3202: Klára Novotná (ai) — Specialistka obsahu, SEO, GEO a reputace značky (`obsah-geo`) · Verze 3.32
 
 ## 1. Osobní a organizační karta
 
 | Položka | Hodnota |
 | :--- | :--- |
-| **Číslo ai zaměstnance** | **`3202`** *(5místné číslo ai — Oddělení `12`, pořadí `002`)* |
+| **Číslo ai zaměstnance** | **`3202`** *(4místné číslo ai — formát `3KPP`)* |
 | **Typ subjektu** | `ai` *(digitální zaměstnanec — ze zákona bez akademických a profesních titulů)* |
 | **Titul před / Titul za** | `—` / `—` *(tituly náleží výhradně živým lidem `1001+`)* |
 | **Jméno** | **Klára** |
@@ -135,7 +135,7 @@ Zahajujeme obsahovou a GEO strategii čisté společnosti Polarita s.r.o.
 
 ## 6. Zapojení do rozvojových balíčků `S1–S7` (`Bloky 13–19`)
 
-Balíčky `S1–S7` jsou ve Verzi 3.31 zapracovány jako `Bloky 13–19` (viz [`balicky/README.md`](../balicky/README.md)). Měsíční strop v kap. 1 se nemění; práce na blocích začíná až po `12/12 PASS` Go-Live Gate a na pokyn `1001` v `Decisions`. Role této pozice:
+Balíčky `S1–S7` jsou ve Verzi 3.32 zapracovány jako `Bloky 13–19` (viz [`balicky/README.md`](../balicky/README.md)). Měsíční strop v kap. 1 se nemění; práce na blocích začíná až po `12/12 PASS` Go-Live Gate a na pokyn `1001` v `Decisions`. Role této pozice:
 
 * `Blok 15` (`S3`): spravuje obchodní texty knihy tarifů MRR.
 * `Blok 17` (`S5`): připravuje znění hlášek a odpovědí hlasové recepční ke schválení `3501`.

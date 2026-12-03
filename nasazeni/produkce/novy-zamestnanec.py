@@ -49,7 +49,7 @@ IAM_CLIENT = "polarita-iam-sprava"
 IAM_CRED_PATH = Path("/etc/polarita/iam-proxy/polarita-iam-sprava.cred")
 PROFIL_DB_PATH = Path("/var/lib/polarita-muj-profil/state.db")
 PROFIL_SCRIPT = Path("/usr/local/lib/polarita-portal/polarita-muj-profil.py")
-PORTAL_ORIGIN = "https://reditelstvi.polarita.cz"
+PORTAL_ORIGIN = "https://firma.polarita.cz"
 
 OFFICE_ZULIP_CHANNELS = {
     "11-vedeni": ["11-vedeni", "general"],
@@ -175,7 +175,7 @@ def issue_invite_and_print(emp_id: str, email: str, full_name: str, emp_type: st
         "groups": [office_label],
     }
     tok, _ = mod.create_onboarding_invite(target, created_by="cli:novy-zamestnanec")
-    inv_url = f"{PORTAL_ORIGIN}/muj-profil/pozvanka/{tok}"
+    inv_url = f"{PORTAL_ORIGIN}/pozvanka/{tok}"
     texts = mod.build_invite_texts(target, inv_url)
     print("\n=== NÁSTUPNÍ POZVÁNKA (PLATNOST 48 HODIN) ===")
     print(f"Odkaz: {inv_url}\n")

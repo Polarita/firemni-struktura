@@ -14,10 +14,10 @@ const structured = JSON.stringify({"@context":"https://schema.org","@graph":[
 <script type="application/ld+json" set:html={structured}></script><script is:inline defer src={base+"souhlas.js"}></script></head>
 <body><a class="skip" href="#obsah">Přeskočit na obsah</a>
 <header><a href={base} class="brand">Polarita</a><nav aria-label="Hlavní nabídka"><a href={base+"#cenik"}>Ceník</a><a href={base+"prevzeti-sanonu/"}>Převzetí šanonů</a></nav></header>
-<main id="obsah"><slot/></main><footer><span>Polarita s.r.o. · Praha</span><a href="/prehled">Zpět na testovací ředitelství</a>
+<main id="obsah"><slot/></main><footer><span>Polarita s.r.o. · Praha</span>
 <details id="reklamni-souhlas" hidden>
   <summary>Nastavení reklamního měření</summary>
-  <p>V testu si můžeš vyzkoušet místní reklamní značku. Svou volbu můžeš kdykoli změnit.</p>
+  <p>Zde můžete nastavit souhlas s reklamním měřením. Svou volbu můžete kdykoli změnit.</p>
   <p><output aria-live="polite">Reklamní měření je vypnuté.</output></p>
   <button type="button" data-volba="granted">Povolit měření</button>
   <button type="button" data-volba="denied">Odmítnout měření</button>

@@ -1,4 +1,4 @@
-# Metodika rozšiřování společnosti Polarita s.r.o. (2026 · Verze 3.31)
+# Metodika rozšiřování společnosti Polarita s.r.o. (2026 · Verze 3.32)
 
 **Kompletní provozní návod, kontrolní checklisty, šablony a prompty pro regionální partnerskou síť `Certified Partner SUB` (`100 % realizace + trvalé % z MRR`), zřizování nových poboček (v ČR i v zahraničí vč. `cz-sk-registry-kernel`, SIP klapek `Asterisk / Linphone`, `Zulip` kanálů, `Elektro WMS`, `PHE / SCRAP-CU / ISPOP`, `DTM ČR`, `Mapy.cz` okruhů a `fleet-gps-bridge`), nových oddělení, nových ai zaměstnanců (vč. `metadata-schema-kernel`, `Zulip` bot identity, `Clean Room`, `mutation_confirm` a `Eval Suite`) a přijímání (vč. JMHZ před zahájením práce a pravidel pro sledování zaměstnanců) i ukončování živých lidí**
 
@@ -223,13 +223,13 @@ Chceme ve společnosti Polarita s.r.o. zřídit nové odborné oddělení zamě�
 
 ---
 
-## 4. Návod: Jak vytvořit, otestovat, upravit nebo vyřadit ai zaměstnance (`ÚÚPPP`)
+## 4. Návod: Jak vytvořit, otestovat, upravit nebo vyřadit ai zaměstnance (`3KPP`)
 
 Nového ai zaměstnance přidáváme buď do **stávajícího oddělení** (když roste objem zakázek nebo přibyla nová specializace — např. **`3406`** *Specialista projekce FVE a BESS* v Oddělení `14` nebo **`3503`** *Metodik slovenských a německých norem STN/VDE* v Oddělení `15`), nebo jako prvního člena **nového oddělení** (např. **`3901`**).
 
 ### 4.1 Osm kroků přijetí a nasazení nového ai zaměstnance
 
-1. **Přidělení 5místného čísla `ÚÚPPP` a systémového `ID` (`3705 ai-provoz`):**
+1. **Přidělení 4místného čísla `3KPP` a systémového `ID` (`3705 ai-provoz`):**
    * První dvě číslice = číslo oddělení (`11`–`99`), další tři číslice = první volné pořadové číslo v tomto oddělení (`001`–`999`). Žádný stávající agent se nikdy nepřečíslovává!
    * Zvolí se krátké, jednoznačné systémové ID bez diakritiky a bez chráněných profesních označení (např. `fve-projektant`, `pravni-specialista`, `normovac-de`, `vyroba-rozvadecu` — **nikdy** `pravnik` ani `inzenyr`!) a v evidenci se zapíšou **oddělené atomické sloupce**: `Typ = ai` (vždy malými písmeny `ai`), `Titul před = —`, `Jméno`, `Příjmení`, `Titul za = —`. **Žádný `ai` zaměstnanec nikdy nesmí dostat akademický ani profesní titul (`Ing.`, `Mgr.`, `JUDr.`, `Bc.`, `Ph.D.`)!**
 2. **Volba výkonnostní třídy modelu a měsíčního rozpočtu (*Token Salary*):**
@@ -257,9 +257,9 @@ Nového ai zaměstnance přidáváme buď do **stávajícího oddělení** (kdy�
 
 ### 4.2 Jak bezpečně upravit, přezkušovat (`Eval Suite`) nebo vyřadit stávajícího ai zaměstnance
 * **Úprava promptu nebo modelu a povinný 100% průchod `Eval Suite`:** Žádný agent si nikdy nesmí upravit svůj vlastní prompt. Změnu připraví `3705 ai-provoz` formou porovnání *Původní znění vs. Nové znění + Důvod*, prověří ji `3704 klicnik` a před předložením do `Decisions` musí automaticky proběhnout celá **Zlatá testovací sada (`Eval Suite` — 20 referenčních chytáků z praxe)** se skóre **100 %** (jakýkoliv pokles pod 100 % změnu okamžitě zablokuje!). Kromě změn se `Eval Suite` spouští pravidelně **každé 1. pondělí v měsíci v `02:00`** na kvótu `3705` v rámci stávajícího stropu `470 USD / měsíc`.
-* **Vyřazení (deaktivace) ai agenta:** (1) Přesměrování otevřených spisů a lhůtníkových úloh u `3101 ceo`, (2) Odebrání přístupových tokenů v **OpenBao** u `3704 klicnik`, (3) Vypnutí Heartbeat rozvrhu a nulování měsíčního rozpočtu u `3705 ai-provoz`, (4) Archivace karty s příznakem `ARCHIVOVÁNO` (5místné číslo `ÚÚPPP` se již nikdy nepřiděluje jinému agentovi, aby zůstala zachována auditní stopa starých spisů!).
+* **Vyřazení (deaktivace) ai agenta:** (1) Přesměrování otevřených spisů a lhůtníkových úloh u `3101 ceo`, (2) Odebrání přístupových tokenů v **OpenBao** u `3704 klicnik`, (3) Vypnutí Heartbeat rozvrhu a nulování měsíčního rozpočtu u `3705 ai-provoz`, (4) Archivace karty s příznakem `ARCHIVOVÁNO` (5místné číslo `3KPP` se již nikdy nepřiděluje jinému agentovi, aby zůstala zachována auditní stopa starých spisů!).
 
-### Šablona C: Osobní karta a Systémový Prompt nového ai zaměstnance (`agenti-a-prompty/ÚÚPPP-id-jmeno.md`)
+### Šablona C: Osobní karta a Systémový Prompt nového ai zaměstnance (`agenti-a-prompty/3KPP-id-jmeno.md`)
 
 ````markdown
 # Karta ai zaměstnance č. [ÚÚPPP]: [Jméno Příjmení] (ai) — [Název pracovní pozice] (`[system-id]`)

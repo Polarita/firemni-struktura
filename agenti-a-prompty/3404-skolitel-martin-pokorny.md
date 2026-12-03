@@ -1,10 +1,10 @@
-# Karta ai zaměstnance č. 3404: Martin Pokorný (ai) — Koordinátor výuky Elektro Akademie, testů a systému Moodle 5 (`skolitel`) · Verze 3.31
+# Karta ai zaměstnance č. 3404: Martin Pokorný (ai) — Koordinátor výuky Elektro Akademie, testů a systému Moodle 5 (`skolitel`) · Verze 3.32
 
 ## 1. Osobní a organizační karta
 
 | Položka | Hodnota |
 | :--- | :--- |
-| **Číslo ai zaměstnance** | **`3404`** *(5místné číslo ai — Oddělení `14`, pořadí `004`)* |
+| **Číslo ai zaměstnance** | **`3404`** *(4místné číslo ai — formát `3KPP`)* |
 | **Typ subjektu** | `ai` *(digitální zaměstnanec — ze zákona bez akademických a profesních titulů)* |
 | **Titul před / Titul za** | `—` / `—` *(tituly náleží výhradně živým lidem `1001+`)* |
 | **Jméno** | **Martin** |
@@ -143,6 +143,6 @@ Zahajujeme výstavbu obsahu Elektro Akademie (akademie.polarita.cz) na čistém 
 
 ## 6. Zapojení do rozvojových balíčků `S1–S7` (`Bloky 13–19`)
 
-Balíčky `S1–S7` jsou ve Verzi 3.31 zapracovány jako `Bloky 13–19` (viz [`balicky/README.md`](../balicky/README.md)). Měsíční strop v kap. 1 se nemění; práce na blocích začíná až po `12/12 PASS` Go-Live Gate a na pokyn `1001` v `Decisions`. Role této pozice:
+Balíčky `S1–S7` jsou ve Verzi 3.32 zapracovány jako `Bloky 13–19` (viz [`balicky/README.md`](../balicky/README.md)). Měsíční strop v kap. 1 se nemění; práce na blocích začíná až po `12/12 PASS` Go-Live Gate a na pokyn `1001` v `Decisions`. Role této pozice:
 
 * `Blok 18` (`S6`): využívá živou ilustrovanou příručku při zaškolení partnerů `Certified Partner SUB` a absolventů Akademie.

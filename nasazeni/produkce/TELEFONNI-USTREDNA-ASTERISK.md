@@ -38,8 +38,8 @@
 ## 2. Architektura a bezpečnostní parametry
 
 - **Kontejner:** `asterisk-test` na `polarita-hq` (`10.239.32.28`, síť `app_internal`, `boot.autostart=true`, `limits.memory=512MiB`, `limits.processes=512`).
-- **Síťová izolace (Tailscale-only):** Porty SIP `5060` (`UDP/TCP`) a RTP `10000–10040` (`UDP`, `rtpstart=10000`, `rtpend=10038`) jsou zpřístupněny výhradně přes Tailscale rozhraní `ts-reditelstvi` (`100.111.119.111` / `reditelstvi.polarita.cz`). **0 veřejných internetových SIP/RTP portů.**
+- **Síťová izolace (Tailscale-only):** Porty SIP `5060` (`UDP/TCP`) a RTP `10000–10040` (`UDP`, `rtpstart=10000`, `rtpend=10038`) jsou zpřístupněny výhradně přes Tailscale rozhraní `ts-reditelstvi` (`100.111.119.111` / `firma.polarita.cz`). **0 veřejných internetových SIP/RTP portů.**
 - **SDP NAT & kodeky:** šablona endpointu `polarita-ep` vynucuje `media_address=100.111.119.111`, `rtp_symmetric=yes`, `force_rport=yes`, `rewrite_contact=yes`; aktivní kodeky `opus`, `alaw`, `ulaw` + překlad `codec_gsm.so`, `codec_g722.so`, `codec_a_mu.so`, `codec_resample.so`.
 - **Šifrovaná tajemství:** Všechna SIP hesla a PINy hlasových schránek jsou uloženy výhradně šifrovaně v `/etc/polarita/asterisk/sip-creds.cred` (`systemd-creds`, `0600`).
-- **Nastavení telefonu 1 QR kódem:** Každý zaměstnanec a partner si po přihlášení přes Keycloak SSO otevře `https://reditelstvi.polarita.cz/muj-profil` a vygeneruje jednorázový 5minutový *burn-after-read* QR kód (`python3-segno` + `transient_provisioning=1`) pro **Linphone**.
+- **Nastavení telefonu 1 QR kódem:** Každý zaměstnanec a partner si po přihlášení přes Keycloak SSO otevře `https://firma.polarita.cz/` a vygeneruje jednorázový 5minutový *burn-after-read* QR kód (`python3-segno` + `transient_provisioning=1`) pro **Linphone**.
 - **Záznam hovorů a soukromí:** Nahrávky v `/var/spool/asterisk/monitor/` běží ve stereu (`-in.wav` / `-out.wav`); interní hovory ani kanál zaměstnance nikdy nepodléhají emoční analýze.
