@@ -79,3 +79,13 @@ Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáz
    - [ ] Po potvrzení samostatného SSH přístupu `1001` (`wwwenda` + obnova) **trvale odstranit instalační účet a klíče stavitele** (`polarita-relay` a případné klíče stavitele v `/root/.ssh`).
 3. **Zahájení provozního rytmu:**
    - [ ] Provést první dvě schvalovací okna `Decisions` (`07:30` a `16:30`) se zápisem.
+
+---
+
+## Pravidlo pojmenování produkčních kontejnerů a servisní dluh (`3. 12. 2026`)
+
+- **Rozhodnutí jednatele `STAT-1001` (3. 12. 2026):** Přípona `-test` v názvech produkčních kontejnerů (`postgres-test`, `paperclip-test`, `reditelstvi-test`, `asterisk-test` aj.) byla **chybou převzetí původní testovací VM (`aa2c3b6`) přímo do ostrého provozu** — k jejímu zavlečení do produkce nemělo dojít.
+- **Závazné pravidlo od 3. 12. 2026:**
+  1. **Žádný nový kontejner, služba ani URL nesmí nést příponu `-test`** (viz kanonické názvy v `software/02-virtualizace-a-kontejnery.md`: `postgres`, `keycloak`, `paperclip`, `asterisk`, `caddy`, `medusa`, `zulip`, `moodle`, `vaultwarden`, `checkmk`, `portal`…).
+  2. **Veškeré uživatelské URL na `https://firma.polarita.cz` jsou vyčištěny (`523a94b`):** `/spisy`, `/lhutnik/`, `/konfigurator`, `/dohled`, `/telefon`, `/hesla/`, `https://novy.polarita.cz/`, `https://shop.polarita.eu/` (`0` výskytů `-test`).
+  3. **Plánovaný servisní zásah (technický dluh):** Stávající kontejnery `*-test` na `polarita-hq` čistě přejmenovat přes `incus rename` + sjednocení `systemd` jednotek a skriptů v jednom plánovaném servisním okně (po ověřené záloze), aby zmizela přípona `-test` i z interní vrstvy serveru.

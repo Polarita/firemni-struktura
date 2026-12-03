@@ -115,6 +115,12 @@ Co v tabulce není, je zakázáno (`nftables` `default drop`). Konkrétní čís
 * **Obrazy:** Instance v `data_vault` a `sandbox_airgap` nemají odchozí síť, a proto se v nich nic neinstaluje ani nestahuje. Jejich obrazy (balíčky, rozšíření, modely, `Dangerzone`) se sestavují v dočasné sestavovací instanci v `dmz_edge` s odchozím přístupem jen po dobu sestavení; hotový obraz se publikuje do místního úložiště obrazů `Incus` a instance se spouštějí z něj. Aktualizace = nové sestavení obrazu a výměna instance (měsíčně a při bezpečnostní záplatě). Počet zón zůstává `4`.
 * **Jediný tok do `sandbox_airgap`:** karanténa `/srv/polarita/workspace/karantena` → `/srv/polarita/data/airgap-spool` (vstup) → zpracování → `/srv/polarita/data/airgap-spool` (výstup). Přesun provádí hostitelská jednotka `systemd`, ne aplikace. Modely (`/srv/polarita/data/airgap-models`) a signatury `ClamAV` (`/srv/polarita/data/clamav-db`) jsou do zóny připojeny pouze pro čtení.
 
+### Závazné pravidlo pojmenování kontejnerů, služeb a URL *(rozhodnutí jednatele 3. 12. 2026)*
+
+* **Zákaz přípony `-test` v produkci:** Veškeré nově zakládané produkční kontejnery `Incus`, `systemd` služby, interní databáze i uživatelské URL se pojmenovávají výhradně čistými funkčními názvy **bez přípony `-test`** (kanonické názvy: `postgres`, `pgbouncer`, `valkey`, `garage`, `openbao`, `vaultwarden`, `keycloak`, `caddy`, `portal`, `paperclip`, `asterisk`, `zulip`, `vikunja`, `paperless`, `medusa`, `moodle`, `chatwoot`, `traccar`, `umami`, `gitea`, `checkmk`).
+* **Ostré URL bez `-test`:** Veškeré adresy viditelné uživatelům na `https://firma.polarita.cz` jsou bez výjimky čisté (`/vaclav-sercl-1001`, `/spisy`, `/lhutnik/`, `/konfigurator`, `/dohled`, `/telefon`, `/hesla/`).
+* **Historický relikt první instalace:** Stávající kontejnery na VM `polarita-hq` z počátečního instalačního commitu `aa2c3b6` nesou historickou příponu `-test` jen jako technický dluh z doby, kdy se z původně testovací VM přešlo přímo do ostrého provozu; jejich řízené přejmenování na čisté kanonické názvy proběhne v plánovaném servisním okně (viz `nasazeni/produkce/PREPINACI-PRIRUCKA-PRODUKCE.md`).
+
 ---
 
 ## 3. Pokyny k instalaci a konfiguraci pro `ai` (Prompty)
