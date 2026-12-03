@@ -109,6 +109,7 @@ def user_slug(profile: dict[str, Any]) -> str:
 METRICS_LOCK = threading.Lock()
 METRICS_CACHE: dict[str, Any] = {
     "ts": 0.0,
+    "samples": {},
     "data": {
         "decisions_pending": None,
         "ai_total": 20,
@@ -177,6 +178,7 @@ def _refresh_executive_metrics_once() -> None:
     except Exception:
         pass
 
+    chk_samples: dict[str, Any] = {}
     try:
         chk_raw = subprocess.check_output(
             ["incus", "exec", "-T", "reditelstvi-test", "--", "cat", "/usr/local/share/polarita-dohled.json"],
@@ -184,6 +186,7 @@ def _refresh_executive_metrics_once() -> None:
         )
         samples = json.loads(chk_raw)
         if isinstance(samples, dict):
+            chk_samples = samples
             data["chk_total"] = len(samples)
             for v in samples.values():
                 st = v.get("stav")
@@ -199,6 +202,18 @@ def _refresh_executive_metrics_once() -> None:
     with METRICS_LOCK:
         METRICS_CACHE["ts"] = time.time()
         METRICS_CACHE["data"] = data
+        if chk_samples:
+            METRICS_CACHE["samples"] = chk_samples
+
+
+def get_checkmk_samples() -> dict[str, Any]:
+    with METRICS_LOCK:
+        cached = dict(METRICS_CACHE.get("samples") or {})
+    if cached:
+        return cached
+    _refresh_executive_metrics_once()
+    with METRICS_LOCK:
+        return dict(METRICS_CACHE.get("samples") or {})
 
 
 def _metrics_bg_loop() -> None:
@@ -949,6 +964,7 @@ def render_profile_page(
     p = prefix.rstrip("/")
     phone_web_url = f"{p}/telefon/seznam" if p else "/telefon"
     phone_pdf_url = f"{p}/telefon/seznam.pdf" if p else "/telefon.pdf"
+    dohled_url = f"{p}/dohled" if p else "/dohled"
     signout_url = f"{p}/oauth2/sign_out?rd=/odhlaseno"
     consent_ts = get_consent(emp_id) if emp_id != "—" else None
     app_keys = visible_apps_for(profile)
@@ -1144,7 +1160,7 @@ def render_profile_page(
             <strong style="font-size:24px;margin:2px 0">{m['vm9999_msgs']} zpráv</strong>
             <span>Připojených telefonů: {m['sip_avail']} · poslech na 9002</span>
           </a>
-          <a class="app-tile" href="{esc(PORTAL_ORIGIN)}/dohled" target="_blank" rel="noopener" style="{chk_style}">
+          <a class="app-tile" href="{dohled_url}" style="{chk_style}">
             <span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#475569">Stav služeb (Checkmk)</span>
             <strong style="font-size:24px;margin:2px 0">{m['chk_ok']}/{m['chk_total']} OK</strong>
             <span>Upozornění: {m['chk_warn']} · výpadky: {m['chk_down']}</span>
@@ -1178,7 +1194,14 @@ def render_profile_page(
             for k in keys:
                 if k not in APPS_CATALOG:
                     continue
-                href = phone_web_url if k == "telefon_web" else (phone_pdf_url if k == "telefon_pdf" else APPS_CATALOG[k]["url"])
+                if k == "telefon_web":
+                    href = phone_web_url
+                elif k == "telefon_pdf":
+                    href = phone_pdf_url
+                elif k == "dohled":
+                    href = dohled_url
+                else:
+                    href = APPS_CATALOG[k]["url"]
                 blank = ' target="_blank" rel="noopener"' if href.startswith("http") or k == "telefon_pdf" else ""
                 g_tiles.append(
                     f'<a class="app-tile" href="{esc(href)}"{blank}>'
@@ -1494,6 +1517,123 @@ def build_invite_texts(target: dict[str, Any], invite_url: str) -> dict[str, str
     }
 
 
+def render_dohled_page(profile: dict[str, Any], *, prefix: str = "") -> str:
+    """Živý přehled stavu firemních služeb (Checkmk · polarita-hq) přímo v portálu."""
+    from zoneinfo import ZoneInfo
+
+    esc = html.escape
+    slug = user_slug(profile)
+    p = prefix.rstrip("/")
+    back_url = f"{p}/{slug}" if p else f"/{slug}"
+    self_url = f"{p}/dohled" if p else "/dohled"
+    samples = get_checkmk_samples()
+    tz_prg = ZoneInfo("Europe/Prague")
+
+    state_meta = {
+        0: ("V provozu", "#dcfce7", "#166534", 3),
+        1: ("Upozornění", "#fef3c7", "#92400e", 1),
+        2: ("Výpadek", "#fee2e2", "#991b1b", 0),
+        3: ("Neznámý", "#e2e8f0", "#334155", 2),
+    }
+
+    rows_data = []
+    cnt_ok = cnt_warn = cnt_down = 0
+    for name, info in samples.items():
+        if not isinstance(info, dict):
+            continue
+        st = int(info.get("stav", 3))
+        if st == 0:
+            cnt_ok += 1
+        elif st == 1:
+            cnt_warn += 1
+        else:
+            cnt_down += 1
+        label, bg, fg, prio = state_meta.get(st, state_meta[3])
+        ts_val = info.get("cas")
+        if isinstance(ts_val, (int, float)) and ts_val > 0:
+            when_str = datetime.fromtimestamp(float(ts_val), tz=timezone.utc).astimezone(tz_prg).strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            when_str = "—"
+        fluct = info.get("zmeny_pct")
+        fluct_str = f"{float(fluct):.1f} %" if isinstance(fluct, (int, float)) else "—"
+        rows_data.append((prio, name.lower(), name, label, bg, fg, fluct_str, when_str))
+
+    rows_data.sort(key=lambda x: (x[0], x[1]))
+    total = len(rows_data)
+    if rows_data:
+        tbody = "".join(
+            f"<tr>"
+            f"<td><strong>{esc(name)}</strong></td>"
+            f"<td><span class='badge' style='background:{bg};color:{fg}'>{esc(label)}</span></td>"
+            f"<td>{esc(fluct_str)}</td>"
+            f"<td><code>{esc(when_str)}</code></td>"
+            f"</tr>"
+            for _, _, name, label, bg, fg, fluct_str, when_str in rows_data
+        )
+    else:
+        tbody = "<tr><td colspan='4'>Výsledky Checkmk se právě načítají — zkuste stránku za pár sekund obnovit.</td></tr>"
+
+    return f"""<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stav firemních služeb (Checkmk) · Polarita s.r.o.</title>
+<style>
+  :root{{--bg:#f4f6f9;--card:#fff;--ink:#132030;--muted:#526173;--pri:#0b5fff;--line:#dce3ec;--r:12px}}
+  *{{box-sizing:border-box}}
+  body{{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink);line-height:1.5}}
+  header{{background:#0f1d33;color:#fff;padding:14px 22px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}}
+  header a{{color:#dbeafe;text-decoration:none;font-size:14px}}
+  main{{max-width:980px;margin:24px auto;padding:0 16px 40px}}
+  .card{{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:20px;margin-bottom:18px;box-shadow:0 1px 3px rgba(15,29,51,.05)}}
+  .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:18px}}
+  .kpi{{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px 16px}}
+  .kpi span{{display:block;font-size:12px;font-weight:700;text-transform:uppercase;color:var(--muted)}}
+  .kpi strong{{font-size:24px}}
+  .badge{{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700}}
+  .btn{{display:inline-block;padding:8px 14px;border-radius:8px;background:var(--pri);color:#fff;text-decoration:none;font-weight:600;font-size:14px}}
+  .btn-sec{{background:#e2e8f0;color:var(--ink)}}
+  table{{width:100%;border-collapse:collapse;font-size:14px}}
+  th,td{{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line)}}
+  th{{background:#f8fafc;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.3px}}
+  code{{background:#eef2f7;padding:2px 6px;border-radius:5px;font-size:12.5px}}
+</style>
+</head>
+<body>
+<header>
+  <div><strong>Polarita s.r.o.</strong> · Stav firemních služeb (Checkmk · polarita-hq)</div>
+  <div style="display:flex;gap:14px;align-items:center">
+    <a href="{esc(back_url)}">← Zpět do Kokpitu</a>
+  </div>
+</header>
+<main>
+  <div class="grid">
+    <div class="kpi" style="border-color:#86efac;background:#f0fdf4"><span>V provozu</span><strong style="color:#166534">{cnt_ok} / {total}</strong></div>
+    <div class="kpi" style="border-color:{'#fcd34d' if cnt_warn else '#dce3ec'};background:{'#fffbeb' if cnt_warn else '#fff'}"><span>Upozornění</span><strong style="color:{'#92400e' if cnt_warn else '#132030'}">{cnt_warn}</strong></div>
+    <div class="kpi" style="border-color:{'#fca5a5' if cnt_down else '#dce3ec'};background:{'#fef2f2' if cnt_down else '#fff'}"><span>Výpadky</span><strong style="color:{'#991b1b' if cnt_down else '#132030'}">{cnt_down}</strong></div>
+  </div>
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px">
+      <div>
+        <h1 style="margin:0;font-size:20px">Živý dohled Checkmk · polarita-hq</h1>
+        <div style="font-size:13px;color:var(--muted)">Výpadky a upozornění jsou řazeny vždy nahoře · obnovováno automaticky každých 30 s.</div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <a class="btn" href="{esc(self_url)}">Obnovit stav</a>
+        <a class="btn btn-sec" href="{esc(back_url)}">Zpět do Kokpitu</a>
+      </div>
+    </div>
+    <table>
+      <thead><tr><th>Služba / sonda</th><th>Stav</th><th>Kolísání</th><th>Poslední měření (Praha)</th></tr></thead>
+      <tbody>{tbody}</tbody>
+    </table>
+  </div>
+</main>
+</body>
+</html>"""
+
+
 # =============================================================================
 # HTTP Handler
 # =============================================================================
@@ -1565,6 +1705,19 @@ class ProfilHandler(BaseHTTPRequestHandler):
 
         if path == "/health":
             self.send_json({"ok": True, "service": "polarita-muj-profil"})
+            return
+
+        if path == "/dohled":
+            try:
+                profile = self.current_profile()
+                if not (profile["is_executive"] or "17" in profile["offices"]):
+                    self.send_html("<h1>Přístup odepřen</h1><p>Stav firemních služeb je dostupný vedení a IT.</p>", status=403)
+                    return
+                self.send_html(render_dohled_page(profile, prefix=prefix), status=200)
+            except PermissionError as exc:
+                self.send_html(f"<h1>Přístup odepřen</h1><p>{html.escape(str(exc))}</p>", status=403)
+            except Exception as exc:
+                self.send_html(f"<h1>Chyba načtení dohledu Checkmk</h1><p>{html.escape(str(exc))}</p>", status=500)
             return
 
         if path in ("/telefon/seznam", "/telefon"):
