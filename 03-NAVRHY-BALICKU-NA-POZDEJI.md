@@ -51,4 +51,4 @@ Neověřené právní a normové údaje balíčků a hodnoty čekající na rozh
 
 ## Zásobník dalších návrhů (`S8+`)
 
-Zásobník je po zapracování `S1–S7` prázdný. Nové návrhy se sem zapisují jako `S8`, `S9`… se stejnou strukturou (cíl, obsah, podmínka dokončení, primární oddělení) a do architektury se zapracují až rozhodnutím jednatele `1001` v další verzi.
+Navazující rozvoj nad rámec `S1–S7` (sjednocení hlasové `ai` vrstvy `S8` — `gemini-4-live`, `Parakeet-TDT-0.6B-v3`, živá sekretářka v Kokpitu, `Scriberr` pro učebny `Moodle` a porady — a ERP/terénních/SVJ rozšíření `S9` inspirovaných architekturou Draivix a vybranými open-source repozitáři) je podrobně rozpracován krok za krokem (`M-00` až `M-24`) v dokumentu [`07-MASTER-PLAN-ROZVOJE-ERP-A-HLASOVE-KOMUNIKACE-2026.md`](./07-MASTER-PLAN-ROZVOJE-ERP-A-HLASOVE-KOMUNIKACE-2026.md). Každá vlna a jednotlivé kroky se aktivují postupným rozhodnutím jednatele `1001` v `Decisions` bez navýšení počtu `ai` (`20`) či stropu `470 USD / měsíc`.

@@ -1,7 +1,7 @@
 {
   "_comment": "Jediný zdroj kanonických hodnot návrhu Polarita s.r.o. Kontroluje je nastroje/check_consistency.py; verzi mění nastroje/bump_version.py.",
-  "version": "3.33",
-  "release_tag": "Polarita-3.33",
+  "version": "3.34",
+  "release_tag": "Polarita-3.34",
   "company": {
     "name": "Polarita s.r.o.",
     "ico": "14180324",
@@ -39,7 +39,7 @@
   "network_zones": ["dmz_edge", "app_internal", "data_vault", "sandbox_airgap"],
   "blocks": {"stage_1": [0, 12], "stage_2": [13, 18], "stage_3": [19, 19]},
   "documents": {
-    "core_markdown": 46,
+    "core_markdown": 47,
     "core_pdf": 4,
     "agent_cards": 20,
     "department_charters": 8,

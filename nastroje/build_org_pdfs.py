@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Generátor tiskových PDF výstupů organizační struktury Polarita s.r.o. (Verze 3.33):
+Generátor tiskových PDF výstupů organizační struktury Polarita s.r.o. (Verze 3.34):
   1) 01-ORGANIZACNI-MAPA-A3-2026.pdf (1 strana A3 na šířku 420×297 mm, čitelná sazba bez zmenšení)
   2) 00-KOMPLETNI-NAVRH-FIRMY-POLARITA-2026.pdf (souborná Modrá kniha A4: Část 0–VI, 0× file:// URI, 1:1 měřítko)
 Cesty jsou relativní k umístění skriptu (nastroje/ ve složce firemni-struktura/); HTML předlohy vznikají
@@ -900,6 +900,7 @@ def build_book_html() -> str:
         "02-METODIKA-ROZSIROVANI-FIRMY-POBOCKY-ODDELENI-AI-LIDE.md",
         "03-NAVRHY-BALICKU-NA-POZDEJI.md",
         "06-REGISTR-OVERENI-PRAVA-A-NOREM.md",
+        "07-MASTER-PLAN-ROZVOJE-ERP-A-HLASOVE-KOMUNIKACE-2026.md",
         "agenti-a-prompty/00-SPOLECNE-JADRO-PROMPTU.md",
     }
     for fname, _, _ in ODD_META:
@@ -957,6 +958,11 @@ def build_book_html() -> str:
         "06-REGISTR-OVERENI-PRAVA-A-NOREM.md",
         included_rels,
     )
+    part7_html = md_to_html(
+        (ROOT_STRUCT / "07-MASTER-PLAN-ROZVOJE-ERP-A-HLASOVE-KOMUNIKACE-2026.md").read_text(encoding="utf-8"),
+        "07-MASTER-PLAN-ROZVOJE-ERP-A-HLASOVE-KOMUNIKACE-2026.md",
+        included_rels,
+    )
     for fname, eyebrow, title in AG_META:
         rel = f"agenti-a-prompty/{fname}"
         rendered = md_to_html((AG_DIR / fname).read_text(encoding="utf-8"), rel, included_rels)
@@ -979,7 +985,7 @@ def build_book_html() -> str:
 <html lang="cs">
 <head>
 <meta charset="UTF-8">
-<title>Polarita s.r.o. — Kompletní návrh čisté společnosti řízené lidmi (1001+) a 20 ai zaměstnanci · Verze 3.33</title>
+<title>Polarita s.r.o. — Kompletní návrh čisté společnosti řízené lidmi (1001+) a 20 ai zaměstnanci · Verze 3.34</title>
 <style>
   @page {{
     size: A4 portrait;
@@ -1345,7 +1351,7 @@ def build_book_html() -> str:
         <tr>
           <td><strong>ČÁST 0</strong><br>Výchozí bod &amp; Bloky 0–12</td>
           <td><a href="#{doc_slug('README.md')}">README.md</a></td>
-          <td>Hlavní rozcestník systému, <strong>automatická instalace TEST podle kapitoly 0</strong>, první přihlášení účtem <code>spravce</code> a předání systému správci, číselná soustava (<code>2/3/4</code> + <code>ORG-*</code>), <strong>návod po blocích (<code>Blok 0–12</code> · <code>Týdny 0–12</code> · <code>Eval 20/20</code>)</strong> a katalog všech 50 dokumentů.</td>
+          <td>Hlavní rozcestník systému, <strong>automatická instalace TEST podle kapitoly 0</strong>, první přihlášení účtem <code>spravce</code> a předání systému správci, číselná soustava (<code>2/3/4</code> + <code>ORG-*</code>), <strong>návod po blocích (<code>Blok 0–12</code> · <code>Týdny 0–12</code> · <code>Eval 20/20</code>)</strong> a katalog všech 51 dokumentů.</td>
         </tr>
         <tr>
           <td><strong>ČÁST I</strong><br>Hlavní plán &amp; Master Playbook</td>
@@ -1376,6 +1382,11 @@ def build_book_html() -> str:
           <td><strong>ČÁST VI</strong><br>Právní a normová báze</td>
           <td><a href="#{doc_slug('06-REGISTR-OVERENI-PRAVA-A-NOREM.md')}">06-REGISTR-OVERENI-PRAVA-A-NOREM.md</a></td>
           <td>Zásada, že návod neobsahuje čísla předpisů ani označení norem: předpisy, normy a smlouvy se načítají z úředních zdrojů až po nasazení, pravidelně se hlídají a aktualizují. Postup při jejich změně, ověřené technické údaje a rozhodnutí čekající na jednatele <code>1001</code>.</td>
+        </tr>
+        <tr>
+          <td><strong>ČÁST VII</strong><br>Master plán rozvoje (<code>M-00</code>–<code>M-24</code>)</td>
+          <td><a href="#{doc_slug('07-MASTER-PLAN-ROZVOJE-ERP-A-HLASOVE-KOMUNIKACE-2026.md')}">07-MASTER-PLAN-ROZVOJE-ERP-A-HLASOVE-KOMUNIKACE-2026.md</a></td>
+          <td>Sjednocený realizační plán krok za krokem (<code>M-00</code> až <code>M-24</code> ve 4 vlnách): spojení výzkumu hlasové <code>ai</code> komunikace (<code>gemini-4-live</code>, <code>Parakeet</code>, Kokpit sekretářka, noční recepční <code>S5</code>, <code>Moodle</code> přepisy) s inspirací ERP Draivix (Stream, <code>Cmd+K</code>, <code>AigisCode</code>, offline terénní PWA, aktivní SVJ portál, OCR, cash-flow, <code>BOM</code>) uvnitř stropu <code>{BUDGET_TOTAL} USD</code>.</td>
         </tr>
       </tbody>
     </table>
@@ -1483,6 +1494,17 @@ def build_book_html() -> str:
     </div>
     <div class="md-content">
       {part6_html}
+    </div>
+  </section>
+
+  <!-- ČÁST VII: MASTER DEVELOPMENT PLAN -->
+  <section class="chapter-section" id="{doc_slug('07-MASTER-PLAN-ROZVOJE-ERP-A-HLASOVE-KOMUNIKACE-2026.md')}">
+    <div class="part-banner">
+      <div class="pb-eyebrow">ČÁST VII · SOUBOR 07-MASTER-PLAN-ROZVOJE-ERP-A-HLASOVE-KOMUNIKACE-2026.md</div>
+      <div class="pb-title">Master plán rozvoje ERP, informačního systému a hlasové komunikace (krok za krokem M-00 až M-24)</div>
+    </div>
+    <div class="md-content">
+      {part7_html}
     </div>
   </section>
 
