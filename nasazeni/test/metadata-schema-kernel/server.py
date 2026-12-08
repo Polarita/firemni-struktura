@@ -8,9 +8,10 @@ import re
 import socketserver
 import sys
 from uuid import UUID
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from projektove_vypocty import cast_karty
+import hierarchie
 import kniha
 import ocpp_cteni
 import sqlite3
@@ -62,7 +63,9 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(int(size)), object_pairs_hook=unique)
 
     def dispatch(self):
-        path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        qs = {k: v[0] for k, v in parse_qs(parsed.query, keep_blank_values=False).items() if v}
         data = self.server.data
         route = "/api/" + data["entity"]
         static = {"/": ("index.html", "text/html; charset=utf-8"),
@@ -84,6 +87,27 @@ class Handler(BaseHTTPRequestHandler):
                     'content="width=device-width,initial-scale=1"><title>Termíny zkoušek Akademie</title>'
                     '<main><a href="./">Lhůtník</a><h1>Termíny zkoušek Akademie</h1>' + listing + '</main></html>')
             self.reply(200, page.encode(), "text/html; charset=utf-8")
+            return
+        if self.command == "GET" and path == "/api/klienti":
+            self.reply(200, hierarchie.seznam_klientu(data))
+            return
+        if self.command == "POST" and path == "/api/klienti":
+            self.reply(201, hierarchie.vytvor_klienta(data, self.request_body()))
+            return
+        if self.command == "GET" and path.startswith("/api/klienti/"):
+            self.reply(200, hierarchie.detail_klienta(data, path.removeprefix("/api/klienti/")))
+            return
+        if self.command == "POST" and path == "/api/objekty":
+            self.reply(201, hierarchie.vytvor_objekt(data, self.request_body()))
+            return
+        if self.command == "POST" and path == "/api/zarizeni":
+            self.reply(201, hierarchie.vytvor_zarizeni(data, self.request_body()))
+            return
+        if self.command == "GET" and path == "/api/spisy":
+            self.reply(200, hierarchie.prehled_spisu(data, qs))
+            return
+        if self.command == "POST" and path == "/api/spisy/prehled":
+            self.reply(200, hierarchie.prehled_spisu(data, self.request_body()))
             return
         if self.command == "POST" and path == "/api/spisy":
             self.reply(200, zaloz(data, self.request_body()))
@@ -167,12 +191,29 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET" and path.startswith("/api/sanony/"):
             self.reply(200, prevzate_sanony(data, path.removeprefix("/api/sanony/")))
             return
+        if self.command == "PUT" and path.startswith("/api/spisy/"):
+            parts = path.removeprefix("/api/spisy/").split("/")
+            if len(parts) == 2 and parts[1] == "vazba":
+                self.reply(200, hierarchie.uloz_vazbu(data, parts[0], self.request_body()))
+                return
+            raise Problem(404, "Neznámá cesta spisu.")
+        if self.command == "POST" and path.startswith("/api/spisy/"):
+            parts = path.removeprefix("/api/spisy/").split("/")
+            if len(parts) == 2 and parts[1] == "stream":
+                self.reply(201, hierarchie.pridej_do_streamu(data, parts[0], self.request_body()))
+                return
+            raise Problem(404, "Neznámá cesta spisu.")
         if self.command == "GET" and path.startswith("/api/spisy/"):
             parts = path.removeprefix("/api/spisy/").split("/")
             if len(parts) in (2, 3) and parts[1] == "osa":
                 self.reply(200, casova_osa(data, parts[0], parts[2] if len(parts) == 3 else None))
+            elif len(parts) == 2 and parts[1] == "stream":
+                self.reply(200, hierarchie.stream_spisu(data, parts[0], qs.get("zdroj", "")))
             else:
                 karta = najdi(data, parts[0] if len(parts) == 1 else "")
+                vazba = hierarchie.vazba_spisu(data, karta["case_id"])
+                if vazba:
+                    karta["hierarchie"] = vazba
                 if (slozka_spisu(karta, "rozpocty") / "SHA256SUMS").is_file():
                     karta["ma_rozpocet"] = True
                 rozvadece = query(data, """SELECT coalesce(json_agg(r ORDER BY vyrobni_cislo),'[]') FROM

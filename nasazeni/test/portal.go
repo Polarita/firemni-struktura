@@ -194,7 +194,11 @@ func (p *portal) serveMetadata(w http.ResponseWriter, r *http.Request) {
 		prijmiSanon(w, r, match[1])
 		return
 	}
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://localhost/"+path, nil)
+	targetURL := "http://localhost/" + path
+	if r.URL.RawQuery != "" {
+		targetURL += "?" + r.URL.RawQuery
+	}
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, nil)
 	if err != nil {
 		http.Error(w, "Neplatná cesta", http.StatusBadRequest)
 		return

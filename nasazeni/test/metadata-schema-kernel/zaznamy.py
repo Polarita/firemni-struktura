@@ -1,9 +1,13 @@
 """Ověřená data a atomický zápis s verzí v PostgreSQL přes místní peer účet."""
+import glob
 import json
 import subprocess
 from uuid import UUID
 
 from model import table
+
+_PSQL_CANDIDATES = sorted(glob.glob("/usr/lib/postgresql/*/bin/psql"), reverse=True)
+PSQL_BIN = _PSQL_CANDIDATES[0] if _PSQL_CANDIDATES else "psql"
 
 
 class Problem(Exception):
@@ -44,7 +48,7 @@ def values(data, body):
 
 def query(data, sql, **bindings):
     # Data putují citovanými proměnnými psql. SQL obsahuje jen generované identifikátory.
-    cmd = ["psql", "-XqAtw", "-v", "ON_ERROR_STOP=1", "-d", data["database"]]
+    cmd = [PSQL_BIN, "-XqAtw", "-v", "ON_ERROR_STOP=1", "-d", data["database"]]
     for key, value in bindings.items():
         cmd.extend(["-v", key + "=" + value])
     try:

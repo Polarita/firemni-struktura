@@ -6,6 +6,401 @@ const storageKey = "polarita-test-rozpracovane-zalozeni-spisu";
 let request = 0;
 let nacteniOsy = 0;
 let dalsiPozice = null;
+let klientiCache = [];
+let aktualniStreamZdroj = "";
+let aktualniCaseId = "";
+
+const STAVY_POPIS = {
+    novy: "Nový",
+    v_reseni: "V řešení",
+    ceka_klient: "Čeká na klienta",
+    ceka_decisions: "Čeká na Decisions",
+    dokonceny: "Dokončený",
+    archivovany: "Archivovaný",
+};
+const TYPY_POPIS = {
+    revize: "Revize",
+    servis: "Servis",
+    montaz: "Montáž",
+    rozvadec: "Rozváděč",
+    projekce: "Projekce",
+    havarie: "Havárie P1",
+    skoleni: "Školení",
+    jine: "Jiné",
+};
+const ZDROJ_POPIS = {
+    "": "Vše",
+    email: "E-mail (Stalwart)",
+    hovor: "Hovor (Asterisk)",
+    ukol: "Úkol (Vikunja)",
+    dokument: "Dokument (Paperless)",
+    lhutnik: "Lhůtník",
+    decisions: "Decisions",
+    spis: "Spis",
+    poznamka: "Poznámka",
+};
+const REVIZE_POPIS = {
+    "ve-lhute": "Ve lhůtě",
+    "blizi-se": "Blíží se",
+    "po-lhute": "Po lhůtě",
+    "bez-terminu": "Bez termínu",
+};
+
+function fmtDate(iso) {
+    if (!iso) return "—";
+    const parts = String(iso).slice(0, 10).split("-");
+    return parts.length === 3 ? `${parts[2]}.${parts[1]}.${parts[0]}` : iso;
+}
+
+function makeBadge(text, cls) {
+    const s = document.createElement("span");
+    s.className = "badge " + cls;
+    s.textContent = text;
+    return s;
+}
+
+async function nactiKlienty() {
+    const res = await fetch("api/klienti");
+    if (!res.ok) return;
+    klientiCache = await res.json();
+    naplnSelectyKlientu();
+    vykresliStromKlientu();
+}
+
+function naplnSelectyKlientu() {
+    const fKlient = byId("filtr-klient");
+    const selF = fKlient.value;
+    fKlient.replaceChildren(new Option("Všichni klienti", ""));
+    const oKlient = byId("objekt-klient-id");
+    const vKlient = byId("v-klient");
+    const selVK = vKlient.value;
+    oKlient.replaceChildren();
+    vKlient.replaceChildren(new Option("— bez klienta —", ""));
+    const zObjekt = byId("zarizeni-objekt-id");
+    zObjekt.replaceChildren();
+
+    for (const k of klientiCache) {
+        const label = `${k.nazev}${k.ico ? " (IČO " + k.ico + ")" : ""}`;
+        fKlient.add(new Option(label, k.id));
+        oKlient.add(new Option(label, k.id));
+        vKlient.add(new Option(label, k.id));
+        for (const o of k.objekty || []) {
+            zObjekt.add(new Option(`${k.nazev} · ${o.kod} (${o.nazev})`, o.id));
+        }
+    }
+    if ([...fKlient.options].some((o) => o.value === selF)) fKlient.value = selF;
+    if ([...vKlient.options].some((o) => o.value === selVK)) vKlient.value = selVK;
+    obnovSelectyObjektuZarizeni(vKlient.value, byId("v-objekt").value, byId("v-zarizeni").value);
+}
+
+function obnovSelectyObjektuZarizeni(klientId, vybranyObjekt, vybraneZarizeni) {
+    const vObj = byId("v-objekt");
+    const vZar = byId("v-zarizeni");
+    vObj.replaceChildren(new Option("— bez objektu —", ""));
+    vZar.replaceChildren(new Option("— bez zařízení —", ""));
+    const klient = klientiCache.find((k) => k.id === klientId);
+    const objekty = klient ? klient.objekty || [] : klientiCache.flatMap((k) => k.objekty || []);
+    for (const o of objekty) {
+        vObj.add(new Option(`${o.kod} · ${o.nazev} (${o.mesto || o.ulice || ""})`, o.id));
+    }
+    if (vybranyObjekt && [...vObj.options].some((o) => o.value === vybranyObjekt)) {
+        vObj.value = vybranyObjekt;
+    }
+    const obj = objekty.find((o) => o.id === vObj.value);
+    for (const z of obj ? obj.zarizeni || [] : []) {
+        vZar.add(new Option(`${z.kod} · ${z.nazev} (${z.kategorie})`, z.id));
+    }
+    if (vybraneZarizeni && [...vZar.options].some((o) => o.value === vybraneZarizeni)) {
+        vZar.value = vybraneZarizeni;
+    }
+}
+
+function vykresliStromKlientu() {
+    const box = byId("seznam-klientu");
+    if (!klientiCache.length) {
+        box.textContent = "Zatím není zapsán žádný klient ani SVJ.";
+        return;
+    }
+    const ul = document.createElement("ul");
+    for (const k of klientiCache) {
+        const li = document.createElement("li");
+        const strong = document.createElement("strong");
+        strong.textContent = `[${k.typ.toUpperCase()}] ${k.nazev}`;
+        li.append(strong, ` · IČO: ${k.ico || "—"} · ${k.pocet_objektu} obj. · ${k.pocet_spisu} spisů`);
+        if ((k.objekty || []).length) {
+            const oul = document.createElement("ul");
+            for (const o of k.objekty) {
+                const oli = document.createElement("li");
+                oli.textContent = `${o.kod} — ${o.nazev} (${[o.ulice, o.mesto, o.psc].filter(Boolean).join(", ")})`;
+                if (o.gps_lat != null && o.gps_lon != null) {
+                    const mapa = document.createElement("a");
+                    mapa.href = `https://mapy.cz/zakladni?x=${encodeURIComponent(o.gps_lon)}&y=${encodeURIComponent(o.gps_lat)}&z=17`;
+                    mapa.target = "_blank";
+                    mapa.rel = "noopener";
+                    mapa.textContent = `GPS ${o.gps_lat.toFixed(4)}, ${o.gps_lon.toFixed(4)}`;
+                    oli.append(" · ", mapa);
+                }
+                if ((o.zarizeni || []).length) {
+                    const zTxt = o.zarizeni.map((z) => `${z.kod} (${z.nazev}${z.dalsi_revize ? ", rev. " + fmtDate(z.dalsi_revize) : ""})`).join("; ");
+                    const div = document.createElement("div");
+                    div.className = "muted";
+                    div.textContent = "Zařízení: " + zTxt;
+                    oli.append(div);
+                }
+                oul.append(oli);
+            }
+            li.append(oul);
+        }
+        ul.append(li);
+    }
+    box.replaceChildren(ul);
+}
+
+async function nactiPrehled() {
+    const t0 = performance.now();
+    const filtry = {
+        q: byId("filtr-q").value.trim(),
+        stav: byId("filtr-stav").value,
+        branch_id: byId("filtr-pobocka").value,
+        typ_zakazky: byId("filtr-typ").value,
+        odpovedna_osoba: byId("filtr-osoba").value,
+        klient_id: byId("filtr-klient").value,
+        blizi_se_revize: byId("filtr-blizi").checked ? "1" : "",
+    };
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(filtry)) {
+        if (v) qs.set(k, v);
+    }
+    const res = await fetch("api/spisy" + (qs.toString() ? "?" + qs.toString() : ""));
+    if (!res.ok) {
+        byId("rychlost-filtru").textContent = "Přehled se nepodařilo načíst.";
+        return;
+    }
+    const data = await res.json();
+    const clientMs = Math.round(performance.now() - t0);
+    byId("rychlost-filtru").textContent =
+        `Nalezeno ${data.celkem} spisů · DB ${data.query_ms} ms / celkem ${clientMs} ms · blížící se revize: ${data.facety?.blizi_se_pocet ?? 0}`;
+
+    // Doplnit facety odpovědných osob a poboček
+    const fOsoba = byId("filtr-osoba");
+    const selOs = fOsoba.value;
+    fOsoba.replaceChildren(new Option("Všichni", ""));
+    for (const os of data.facety?.odpovedni || []) fOsoba.add(new Option(os, os));
+    if ([...fOsoba.options].some((o) => o.value === selOs)) fOsoba.value = selOs;
+
+    const fPob = byId("filtr-pobocka");
+    const selPob = fPob.value;
+    fPob.replaceChildren(new Option("Všechny pobočky", ""));
+    for (const b of data.facety?.pobocky || []) fPob.add(new Option(`CZ-${b}`, String(b)));
+    if ([...fPob.options].some((o) => o.value === selPob)) fPob.value = selPob;
+
+    const tbody = byId("tabulka-spisu");
+    if (!data.spisy.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="muted">Žádný spis neodpovídá zvoleným filtrům.</td></tr>';
+        return;
+    }
+    tbody.replaceChildren(...data.spisy.map((row) => {
+        const tr = document.createElement("tr");
+        tr.className = "klik" + (row.case_id === aktualniCaseId ? " vybrany" : "");
+        tr.addEventListener("click", () => otevri("api/spisy/" + encodeURIComponent(row.case_id)));
+
+        const tdSpis = tr.insertCell();
+        const strong = document.createElement("strong");
+        strong.textContent = row.case_id;
+        const sub = document.createElement("div");
+        sub.className = "muted";
+        sub.textContent = `CZ-${row.branch_id}`;
+        tdSpis.append(strong, sub);
+
+        const tdHier = tr.insertCell();
+        if (row.klient_nazev) {
+            const kLine = document.createElement("div");
+            kLine.textContent = `${row.klient_nazev}${row.klient_ico ? " (" + row.klient_ico + ")" : ""}`;
+            tdHier.append(kLine);
+            if (row.objekt_nazev) {
+                const oLine = document.createElement("div");
+                oLine.className = "muted";
+                oLine.textContent = `↳ ${row.objekt_kod} · ${row.objekt_nazev}${row.zarizeni_kod ? " → " + row.zarizeni_kod : ""}`;
+                tdHier.append(oLine);
+            }
+        } else {
+            tdHier.textContent = "— bez vazby —";
+            tdHier.className = "muted";
+        }
+
+        const tdPred = tr.insertCell();
+        tdPred.textContent = row.predmet || "—";
+        const typSub = document.createElement("div");
+        typSub.className = "muted";
+        typSub.textContent = TYPY_POPIS[row.typ_zakazky] || row.typ_zakazky;
+        tdPred.append(typSub);
+
+        const tdStav = tr.insertCell();
+        tdStav.append(makeBadge(STAVY_POPIS[row.stav] || row.stav, "st-" + row.stav));
+
+        tr.insertCell().textContent = row.odpovedna_osoba || "3405";
+
+        const tdRev = tr.insertCell();
+        tdRev.append(makeBadge(REVIZE_POPIS[row.stav_revize] || row.stav_revize, row.stav_revize));
+        if (row.nejblizsi_revize) {
+            const d = document.createElement("div");
+            d.className = "muted";
+            d.textContent = fmtDate(row.nejblizsi_revize);
+            tdRev.append(d);
+        }
+
+        tr.insertCell().textContent = `${row.pocet_udalosti_stream} udál.`;
+        return tr;
+    }));
+}
+
+function vykresliHierarchiiKarty(h) {
+    const odznaky = byId("karta-odznaky");
+    odznaky.replaceChildren();
+    const klBox = byId("h-klient");
+    const obBox = byId("h-objekt");
+    const zaBox = byId("h-zarizeni");
+
+    if (!h) {
+        klBox.textContent = "Nepřiřazeno (otevřete formulář níže)";
+        obBox.textContent = "Nepřiřazeno";
+        zaBox.textContent = "Nepřiřazeno";
+        byId("v-klient").value = "";
+        obnovSelectyObjektuZarizeni("", "", "");
+        byId("v-predmet").value = "";
+        byId("v-typ").value = "revize";
+        byId("v-stav").value = "novy";
+        byId("v-osoba").value = "3405";
+        byId("v-termin").value = "";
+        return;
+    }
+
+    odznaky.append(
+        makeBadge(STAVY_POPIS[h.stav] || h.stav, "st-" + h.stav),
+        makeBadge(TYPY_POPIS[h.typ_zakazky] || h.typ_zakazky, "bez-terminu"),
+        makeBadge((REVIZE_POPIS[h.stav_revize] || h.stav_revize) + (h.nejblizsi_revize ? " · " + fmtDate(h.nejblizsi_revize) : ""), h.stav_revize),
+    );
+
+    klBox.replaceChildren();
+    if (h.klient_nazev) {
+        const s = document.createElement("strong");
+        s.textContent = h.klient_nazev;
+        klBox.append(s, document.createElement("br"), `Typ: ${(h.klient_typ || "").toUpperCase()} · IČO: ${h.klient_ico || "—"}`);
+    } else {
+        klBox.textContent = "Nepřiřazeno";
+    }
+
+    obBox.replaceChildren();
+    if (h.objekt_nazev) {
+        const s = document.createElement("strong");
+        s.textContent = `${h.objekt_kod} · ${h.objekt_nazev}`;
+        obBox.append(s, document.createElement("br"), [h.objekt_ulice, h.objekt_mesto].filter(Boolean).join(", "));
+        if (h.objekt_gps_lat != null && h.objekt_gps_lon != null) {
+            const mapa = document.createElement("a");
+            mapa.href = `https://mapy.cz/zakladni?x=${encodeURIComponent(h.objekt_gps_lon)}&y=${encodeURIComponent(h.objekt_gps_lat)}&z=17`;
+            mapa.target = "_blank";
+            mapa.rel = "noopener";
+            mapa.textContent = `GPS ${h.objekt_gps_lat.toFixed(4)}, ${h.objekt_gps_lon.toFixed(4)}`;
+            obBox.append(document.createElement("br"), mapa);
+        }
+    } else {
+        obBox.textContent = "Nepřiřazeno";
+    }
+
+    zaBox.replaceChildren();
+    const lines = [];
+    if (h.zarizeni_nazev) lines.push(`${h.zarizeni_kod} · ${h.zarizeni_nazev} (${h.zarizeni_kategorie})`);
+    if (h.predmet) lines.push(`Předmět: ${h.predmet}`);
+    lines.push(`Odpovídá: ${h.odpovedna_osoba || "3405"}`);
+    zaBox.textContent = lines.join(" · ");
+
+    byId("v-klient").value = h.klient_id || "";
+    obnovSelectyObjektuZarizeni(h.klient_id || "", h.objekt_id || "", h.zarizeni_id || "");
+    byId("v-predmet").value = h.predmet || "";
+    byId("v-typ").value = h.typ_zakazky || "revize";
+    byId("v-stav").value = h.stav || "novy";
+    byId("v-osoba").value = h.odpovedna_osoba || "3405";
+    byId("v-termin").value = h.nejblizsi_revize || "";
+}
+
+async function nactiStream(kod, current, zdroj = "") {
+    aktualniStreamZdroj = zdroj;
+    const stavS = byId("stav-streamu");
+    const seznam = byId("stream-seznam");
+    const filtryBox = byId("stream-filtry");
+    stavS.textContent = "Načítám 360° Stream…";
+    const url = "api/spisy/" + encodeURIComponent(kod) + "/stream" + (zdroj ? "?zdroj=" + encodeURIComponent(zdroj) : "");
+    const res = await fetch(url);
+    if (current !== request) return;
+    if (!res.ok) {
+        stavS.textContent = "360° Stream se nepodařilo načíst.";
+        return;
+    }
+    const data = await res.json();
+    if (current !== request) return;
+
+    const pocty = data.pocty_zdroju || {};
+    const celkem = Object.values(pocty).reduce((a, b) => a + b, 0);
+    const zdrojePoradi = ["", "email", "hovor", "ukol", "dokument", "lhutnik", "decisions", "spis", "poznamka"];
+    filtryBox.replaceChildren(...zdrojePoradi
+        .filter((z) => z === "" || pocty[z])
+        .map((z) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "chip" + (z === aktualniStreamZdroj ? " active" : "");
+            btn.textContent = `${ZDROJ_POPIS[z] || z} (${z === "" ? celkem : pocty[z]})`;
+            btn.addEventListener("click", () => nactiStream(kod, current, z));
+            return btn;
+        }));
+
+    seznam.replaceChildren(...(data.udalosti || []).map((ev) => {
+        const li = document.createElement("li");
+        li.className = "stream-item";
+        const head = document.createElement("div");
+        head.className = "head";
+        head.append(makeBadge(ZDROJ_POPIS[ev.zdroj] || ev.zdroj, "src-" + ev.zdroj));
+        const tit = document.createElement("strong");
+        tit.textContent = ev.titulek;
+        const cas = document.createElement("time");
+        cas.className = "muted";
+        cas.dateTime = ev.cas;
+        cas.textContent = new Date(ev.cas).toLocaleString("cs-CZ");
+        head.append(tit, cas);
+        li.append(head);
+
+        if (ev.popis) {
+            const p = document.createElement("p");
+            p.className = "desc";
+            p.textContent = ev.popis;
+            li.append(p);
+        }
+
+        const foot = document.createElement("div");
+        foot.className = "foot";
+        if (ev.autor) {
+            const a = document.createElement("span");
+            a.textContent = "Autor: " + ev.autor;
+            foot.append(a);
+        }
+        if (ev.odkaz_url) {
+            const link = document.createElement("a");
+            link.href = ev.odkaz_url;
+            if (ev.odkaz_url.startsWith("https://")) {
+                link.target = "_blank";
+                link.rel = "noopener";
+            }
+            link.textContent = "Otevřít zdrojový záznam →";
+            foot.append(link);
+        } else if (ev.dokument) {
+            foot.append(odkazNaDokument(res, ev.dokument));
+        }
+        if (foot.childElementCount) li.append(foot);
+        return li;
+    }));
+    stavS.textContent = seznam.childElementCount
+        ? `Zobrazeno ${seznam.childElementCount} událostí ze ${Object.keys(pocty).length} typů zdrojů.`
+        : "Pro tento filtr nejsou ve Streamu žádné události.";
+}
 
 async function otevri(url, options) {
     const current = ++request;
@@ -20,6 +415,7 @@ async function otevri(url, options) {
     const data = await response.json();
     if (current !== request) return;
     if (!response.ok) throw new Error(data.error || "Požadavek se nezdařil.");
+    aktualniCaseId = data.case_id;
     byId("oznaceni").textContent = data.case_id;
     byId("alias").textContent = data.alias;
     byId("pobocka").textContent = String(data.branch_id);
@@ -30,6 +426,7 @@ async function otevri(url, options) {
     byId("cislo").value = data.case_id;
     byId("karta").hidden = false;
     stav.textContent = "Spis je otevřený.";
+    vykresliHierarchiiKarty(data.hierarchie || null);
     byId("prijem").textContent = "";
     byId("sken").value = "";
     byId("prevzate").replaceChildren();
@@ -95,7 +492,13 @@ async function otevri(url, options) {
     byId("ocpp").hidden = true;
     byId("vykopy").hidden = true;
     byId("trasy").replaceChildren();
-    await Promise.all([ukazVykopy(data.case_id, current), ukazPrijem(data.case_id, current), ukazKnihu(data.case_id, current), ukazOcpp(data.case_id, current)]);
+    await Promise.all([
+        nactiStream(data.case_id, current, ""),
+        ukazVykopy(data.case_id, current),
+        ukazPrijem(data.case_id, current),
+        ukazKnihu(data.case_id, current),
+        ukazOcpp(data.case_id, current),
+    ]);
     if (otevritKnihu && current === request) byId("kniha-objektu").scrollIntoView();
 }
 
@@ -107,6 +510,7 @@ button.addEventListener("click", async () => {
         await otevri("api/spisy", {method: "POST", headers: {"Content-Type":"application/json"},
             body: JSON.stringify({pozadavek: id, branch_id: 101})});
         sessionStorage.removeItem(storageKey);
+        await nactiPrehled();
     } catch (err) {
         stav.textContent = "Založení se nepodařilo ověřit. Můžete ho zopakovat. " + err.message;
     } finally {
@@ -123,10 +527,83 @@ byId("hledani").addEventListener("submit", async (e) => {
     }
 });
 
+byId("filtry-form").addEventListener("submit", (e) => { e.preventDefault(); nactiPrehled(); });
+for (const id of ["filtr-stav", "filtr-pobocka", "filtr-typ", "filtr-osoba", "filtr-klient", "filtr-blizi"]) {
+    byId(id).addEventListener("change", nactiPrehled);
+}
+byId("filtr-reset").addEventListener("click", () => {
+    byId("filtry-form").reset();
+    nactiPrehled();
+});
+
+byId("v-klient").addEventListener("change", () => obnovSelectyObjektuZarizeni(byId("v-klient").value, "", ""));
+byId("v-objekt").addEventListener("change", () => obnovSelectyObjektuZarizeni(byId("v-klient").value, byId("v-objekt").value, ""));
+
+byId("form-klient").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const body = Object.fromEntries(new FormData(e.currentTarget));
+    body.branch_id = 101;
+    const res = await fetch("api/klienti", {method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(body)});
+    const out = await res.json();
+    byId("stav-hierarchie").textContent = res.ok ? `Klient „${out.nazev}“ uložen.` : (out.error || "Chyba uložení klienta.");
+    if (res.ok) { e.currentTarget.reset(); await nactiKlienty(); }
+});
+
+byId("form-objekt").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const body = Object.fromEntries(new FormData(e.currentTarget));
+    if (body.gps_lat === "") delete body.gps_lat;
+    if (body.gps_lon === "") delete body.gps_lon;
+    const res = await fetch("api/objekty", {method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(body)});
+    const out = await res.json();
+    byId("stav-hierarchie").textContent = res.ok ? `Objekt „${out.kod}“ uložen.` : (out.error || "Chyba uložení objektu.");
+    if (res.ok) { e.currentTarget.reset(); await nactiKlienty(); }
+});
+
+byId("form-zarizeni").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const body = Object.fromEntries(new FormData(e.currentTarget));
+    const res = await fetch("api/zarizeni", {method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(body)});
+    const out = await res.json();
+    byId("stav-hierarchie").textContent = res.ok ? `Zařízení „${out.kod}“ uloženo.` : (out.error || "Chyba uložení zařízení.");
+    if (res.ok) { e.currentTarget.reset(); await nactiKlienty(); }
+});
+
+byId("form-vazba").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const kod = byId("oznaceni").textContent;
+    const body = Object.fromEntries(new FormData(e.currentTarget));
+    const res = await fetch("api/spisy/" + encodeURIComponent(kod) + "/vazba", {
+        method: "PUT", headers: {"Content-Type":"application/json"}, body: JSON.stringify(body),
+    });
+    const out = await res.json();
+    byId("stav-vazby").textContent = res.ok ? "Zařazení spisu uloženo." : (out.error || "Chyba uložení.");
+    if (res.ok) {
+        vykresliHierarchiiKarty(out);
+        await Promise.all([nactiPrehled(), nactiKlienty()]);
+    }
+});
+
+byId("form-stream").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const kod = byId("oznaceni").textContent;
+    const body = Object.fromEntries(new FormData(e.currentTarget));
+    const res = await fetch("api/spisy/" + encodeURIComponent(kod) + "/stream", {
+        method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(body),
+    });
+    const out = await res.json();
+    byId("stav-pridat-stream").textContent = res.ok ? "Událost přidána do 360° Streamu." : (out.error || "Chyba zápisu.");
+    if (res.ok) {
+        e.currentTarget.reset();
+        await Promise.all([nactiStream(kod, request, ""), nactiPrehled()]);
+    }
+});
+
 async function otevriOdkaz() {
     const code = new URL(location.href).searchParams.get("spis") || location.hash.slice(1);
     if (!code) {
         ++request;
+        aktualniCaseId = "";
         byId("karta").hidden = true;
         stav.textContent = "";
         return;
@@ -139,7 +616,11 @@ async function otevriOdkaz() {
 }
 window.addEventListener("hashchange", otevriOdkaz);
 window.addEventListener("popstate", otevriOdkaz);
-if (location.search || location.hash) otevriOdkaz();
+
+(async () => {
+    await Promise.all([nactiKlienty(), nactiPrehled()]);
+    if (location.search || location.hash) await otevriOdkaz();
+})();
 
 function ukazMetodiky(karta) {
     byId("chyba-metodik").hidden = !karta.chyba_metodik;
@@ -169,9 +650,9 @@ function ukazRiziko(model) {
     byId("lps").hidden = !model;
     if (!model) return;
     const cislo = text => text.replace(".", ",");
-    const stav = model.po_v_mezi ? "Po opatření v mezi." : "Po opatření zůstává nad mezí.";
+    const stavTxt = model.po_v_mezi ? "Po opatření v mezi." : "Po opatření zůstává nad mezí.";
     byId("lps-vysledek").textContent = model.metodika + " · " + model.opatreni + ". Roční podíl ztráty "
-        + cislo(model.pred) + " → " + cislo(model.po) + ", modelová mez " + cislo(model.mez) + ". " + stav;
+        + cislo(model.pred) + " → " + cislo(model.po) + ", modelová mez " + cislo(model.mez) + ". " + stavTxt;
     byId("lps-slozky").replaceChildren(...model.slozky.map(v => {
         const tr = document.createElement("tr");
         for (const hodnota of [v.nazev, cislo(v.cetnost_rok), cislo(v.pred), cislo(v.po)]) {
@@ -193,9 +674,9 @@ function ukazVedeni(model) {
         vypinaci_schopnost: "vypínací schopnost"};
     byId("vedeni-varianty").replaceChildren(...model.varianty.map(v => {
         const tr = document.createElement("tr");
-        const stav = v.chyby.length ? v.chyby.map(k => duvody[k]).join(", ") : "Vyhovuje v modelu";
+        const stavTxt = v.chyby.length ? v.chyby.map(k => duvody[k]).join(", ") : "Vyhovuje v modelu";
         for (const udaj of [cislo(v.prurez_mm2) + " mm²", cislo(v.Iz_A) + " A", cislo(v.dU_V) + " V",
-                cislo(v.Zs_ohm) + " Ω", cislo(v.Id_LPE_min_A) + " A", cislo(v.Ik_LN_min_A) + " A", stav]) {
+                cislo(v.Zs_ohm) + " Ω", cislo(v.Id_LPE_min_A) + " A", cislo(v.Ik_LN_min_A) + " A", stavTxt]) {
             tr.insertCell().textContent = udaj;
         }
         return tr;
@@ -206,11 +687,11 @@ function ukazBilanci(bilance) {
     byId("dlm").hidden = !bilance;
     if (!bilance) return;
     const cislo = value => Number(value).toLocaleString("cs-CZ", {maximumFractionDigits: 12});
-    const stav = bilance.pretizene_faze.length
+    const stavTxt = bilance.pretizene_faze.length
         ? "Přetížení " + bilance.pretizene_faze.join(", ") + ". Příděl pro nabíjení je nulový."
         : "Zatížení všech fází se vejde do limitu.";
     byId("dlm-souhrn").textContent = bilance.metodika + " · " + bilance.den + " · Soudobý příkon "
-        + cislo(bilance.soudoby_prikon_W) + " W. " + stav;
+        + cislo(bilance.soudoby_prikon_W) + " W. " + stavTxt;
     byId("dlm-faze").replaceChildren(...Object.entries(bilance.faze).map(([faze, hodnoty]) => {
         const tr = document.createElement("tr");
         for (const udaj of [faze, cislo(hodnoty.soudoby_prikon_W) + " W", hodnoty.prideleno_EV_A + " A",
@@ -290,7 +771,7 @@ byId("sanony").addEventListener("submit", async event => {
         if (receipt.case_id !== kod || receipt.priloha !== key) throw new Error("Potvrzení nesouhlasí se spisem.");
         if (request === current) {
             byId("prijem").textContent = "Příjem do karantény potvrzen.";
-            await Promise.all([ukazPrijem(kod, current), obnovOsu()]);
+            await Promise.all([ukazPrijem(kod, current), obnovOsu(), nactiStream(kod, current, aktualniStreamZdroj)]);
         }
     } catch (err) {
         if (request === current) byId("prijem").textContent = err.message;
@@ -329,8 +810,8 @@ byId("kniha").addEventListener("submit", async event => {
     const form = event.currentTarget;
     const kod = byId("oznaceni").textContent;
     const current = request;
-    const button = form.querySelector("button");
-    button.disabled = true;
+    const btn = form.querySelector("button");
+    btn.disabled = true;
     try {
         const res = await fetch("api/kniha/" + encodeURIComponent(kod), {method:"POST",
             headers:{"Content-Type":"application/json"}, body:JSON.stringify(Object.fromEntries(new FormData(form)))});
@@ -338,11 +819,11 @@ byId("kniha").addEventListener("submit", async event => {
         if (current !== request) return;
         if (!res.ok) throw new Error(result.error || "Zápis se nezdařil.");
         byId("stav-knihy").textContent = "Revize zapsána.";
-        await Promise.all([ukazKnihu(kod, current), obnovOsu()]);
+        await Promise.all([ukazKnihu(kod, current), obnovOsu(), nactiStream(kod, current, aktualniStreamZdroj), nactiPrehled()]);
     } catch (err) {
         if (current === request) byId("stav-knihy").textContent = err.message;
     } finally {
-        button.disabled = false;
+        btn.disabled = false;
     }
 });
 

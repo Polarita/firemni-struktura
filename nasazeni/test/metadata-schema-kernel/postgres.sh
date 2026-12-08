@@ -65,6 +65,7 @@ SQL
 "${db[@]}" <"$src/vykop.sql"
 "${db[@]}" <"$src/kniha.sql"
 "${db[@]}" <"$src/osa.sql"
+"${db[@]}" <"$src/hierarchie.sql"
 "${db[@]}" <"$src/zkousky.sql"
 "${db[@]}" <"$src/zkouska_knihy.sql"
 ln -sfn "$src" "$base/.current.next"

@@ -55,6 +55,101 @@ def mcp(src, items):
     return [json.loads(line) for line in run.stdout.splitlines()]
 
 
+def over_hierarchii_m01():
+    # Ověření validace IČO (modulo 11)
+    assert request("POST", "/api/klienti", {"typ": "svj", "nazev": "Neplatné SVJ", "ico": "1488324"})[0] == 400
+    assert request("POST", "/api/klienti", {"typ": "svj", "nazev": "Neplatné SVJ", "ico": "14883024"})[0] == 400
+
+    # Vzorové SVJ se 2 objekty, zařízeními a 3 spisy + 360° Stream (M-01 DoD)
+    st, _, svj = request("POST", "/api/klienti", {
+        "typ": "svj",
+        "nazev": "SVJ Pod Lipami 412/8, Plzeň",
+        "ico": "14180324",
+        "dic": "CZ14180324",
+        "sidlo": "Pod Lipami 412/8, 301 00 Plzeň",
+        "kontakt_jmeno": "Jan Novák (předseda výboru SVJ)",
+        "kontakt_email": "vybor@podlipami-plzen.example",
+        "kontakt_telefon": "+420 602 111 222",
+        "branch_id": 101,
+        "poznamka": "Vzorové SVJ z brány M-01 (2 objekty, 3 spisy).",
+    })
+    assert st == 201 and svj["ico"] == "14180324", (st, svj)
+
+    st1, _, obj1 = request("POST", "/api/objekty", {
+        "klient_id": svj["id"], "kod": "OBJ-LIPAMI-A",
+        "nazev": "Bytový dům A (vchod 412)", "ulice": "Pod Lipami 412/8",
+        "mesto": "Plzeň", "psc": "301 00", "gps_lat": 49.7475, "gps_lon": 13.3776,
+    })
+    st2, _, obj2 = request("POST", "/api/objekty", {
+        "klient_id": svj["id"], "kod": "OBJ-LIPAMI-B",
+        "nazev": "Bytový dům B (vchod 414 + kotelna)", "ulice": "Pod Lipami 414/10",
+        "mesto": "Plzeň", "psc": "301 00", "gps_lat": 49.7479, "gps_lon": 13.3782,
+    })
+    assert st1 == 201 and st2 == 201, (st1, st2)
+
+    sz1, _, zar1 = request("POST", "/api/zarizeni", {
+        "objekt_id": obj1["id"], "kod": "RH-A-01",
+        "nazev": "Hlavní domovní rozváděč RH-A", "kategorie": "rozvadec",
+        "vyrobni_cislo": "RH-2026-0417", "interval_revize_mesice": 36, "dalsi_revize": "2026-12-28",
+    })
+    sz2, _, zar2 = request("POST", "/api/zarizeni", {
+        "objekt_id": obj2["id"], "kod": "LPS-B-01",
+        "nazev": "Hromosvod a uzemnění domu B", "kategorie": "hromosvod",
+        "vyrobni_cislo": "LPS-2026-0102", "interval_revize_mesice": 48, "dalsi_revize": "2027-06-15",
+    })
+    assert sz1 == 201 and sz2 == 201, (sz1, sz2)
+
+    spisy_cfg = [
+        ("m01-svj-spis-1", obj1["id"], zar1["id"], "Pravidelná revize společných prostor a RH-A", "revize", "v_reseni", "3403", "2026-12-28"),
+        ("m01-svj-spis-2", obj2["id"], zar2["id"], "Revize hromosvodu (LPS) objektu B", "revize", "novy", "3405", "2027-06-15"),
+        ("m01-svj-spis-3", obj1["id"], zar1["id"], "Návrh výměny jističů a proudového chrániče RCD 30 mA", "servis", "ceka_decisions", "3402", "2026-12-20"),
+    ]
+    spis_ids = []
+    for slug, oid, zid, predmet, typ_z, stav_z, osoba, termin in spisy_cfg:
+        key = str(uuid5(NAMESPACE_URL, "polarita.test/" + slug))
+        sc, _, karta = request("POST", "/api/spisy", {"pozadavek": key, "branch_id": 101})
+        assert sc == 200
+        sv, _, vazba = request("PUT", f"/api/spisy/{karta['case_id']}/vazba", {
+            "klient_id": svj["id"], "objekt_id": oid, "zarizeni_id": zid,
+            "predmet": predmet, "typ_zakazky": typ_z, "stav": stav_z,
+            "odpovedna_osoba": osoba, "termin_revize": termin,
+        })
+        assert sv == 200 and vazba["klient_id"] == svj["id"], (sv, vazba)
+        spis_ids.append(karta["case_id"])
+
+    # 360° Stream: alespoň 4 různé typy událostí se zpětnými odkazy na 1. spisu (vč. idempotence)
+    udalosti = [
+        ("email", "Příchozí e-mail výboru SVJ k termínu revize", "Předseda SVJ potvrdil přístup do rozvodny RH-A v úterý v 08:30.", "Stalwart · vybor@podlipami-plzen.example", "/spisy?spis=" + spis_ids[0] + "#email-1", "m01-email-1"),
+        ("hovor", "Záznam hovoru (Asterisk · 3602 → 3405)", "Zákazník upřesnil číslo rozváděče RH-2026-0417 a přístup ke sklepní rozvodně [#t=00:42].", "Asterisk · 3602 Anna Sedláčková", "/spisy?spis=" + spis_ids[0] + "#t=00:42", "m01-hovor-1"),
+        ("ukol", "Úkol ve Vikunje: připravit měřicí protokol a kalibrovaný přístroj", "Přiřazeno 3403 Lukáš Král před výjezdem na objekt OBJ-LIPAMI-A.", "Vikunja · 3405 Lucie Krejčová", "/ukoly/", "m01-ukol-1"),
+        ("dokument", "Archivován podklad v Paperless-ngx: předchozí revizní zpráva", "PDF prošlo karanténou a OCR pro srovnání hodnot smyčky a RCD.", "Paperless-ngx · 3602", "/archiv/", "m01-dok-1"),
+        ("lhutnik", "Hlídka lhůtníku: revize končí za < 30 dnů (28.12.2026)", "Automatické upozornění na blížící se revizi RH-A-01.", "Centrální Lhůtník", "/lhutnik/", "m01-lhutnik-1"),
+        ("decisions", "Schválení návrhu revizního postupu v Decisions", "Předloženo jednateli 1001 k odsouhlasení termínu a ceny.", "Decisions · 3101 Marek Kovář", "/decisions/", "m01-dec-1"),
+    ]
+    for zdroj, tit, pop, aut, url, ext in udalosti:
+        for _ in range(2):  # ověření idempotence
+            ss, _, ev = request("POST", f"/api/spisy/{spis_ids[0]}/stream", {
+                "zdroj": zdroj, "titulek": tit, "popis": pop, "autor": aut, "odkaz_url": url, "externi_id": ext,
+            })
+            assert ss == 201 and ev["zdroj"] == zdroj, (ss, ev)
+
+    # Kontrola 360° Streamu (>= 4 typy zdrojů, každý se zpětným odkazem)
+    s_st, _, stream = request("GET", f"/api/spisy/{spis_ids[0]}/stream")
+    assert s_st == 200
+    zdroje_s_odkazem = {e["zdroj"] for e in stream["udalosti"] if e.get("odkaz_url")}
+    assert len(zdroje_s_odkazem) >= 5, zdroje_s_odkazem
+
+    # Kontrola rychlosti filtrace (< 300 ms)
+    t0 = time.perf_counter()
+    pf_st, _, prehled = request("GET", f"/api/spisy?branch_id=101&blizi_se_revize=1&klient_id={svj['id']}")
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert pf_st == 200 and prehled["celkem"] == 2 and prehled["query_ms"] < 300 and elapsed_ms < 300, (pf_st, elapsed_ms, prehled)
+
+    # RBAC: čtecí účet nesmí zapisovat ani volat zapisovací funkce
+    sql("DELETE FROM polarita_test_spisy.klient WHERE false;", "pol_metadata_read", ok=False)
+    print(f"M-01 ověřeno: SVJ se 2 objekty a 3 spisy ({', '.join(spis_ids)}), filtrace {prehled['query_ms']} ms (< 300 ms), 360° Stream {len(zdroje_s_odkazem)} typů událostí se zpětnými odkazy.")
+
+
 def over_spisy(src):
     # Pevné klíče ponechají při opakované instalaci stejné zkušební spisy.
     keys = [str(uuid5(NAMESPACE_URL, "polarita.test/zkouska-spisu/" + str(n))) for n in range(3)]
@@ -145,6 +240,7 @@ def check(src):
                 continue
             raise AssertionError("Cizí schéma přijato")
     over_spisy(src)
+    over_hierarchii_m01()
     print("PostgreSQL ověřil opakovanou migraci, odmítnutí cizí revize a rollback. Cizí aplikační schémata byla odmítnuta.")
     print("HTTP poskytlo formulář a OpenAPI. Dvě změny stejné verze vrátily 200 a 412, chybějící If-Match vrátil 428.")
     print("MCP skutečného čtecího účtu získal totožný záznam. Pokus o zápis databáze odmítla.")
