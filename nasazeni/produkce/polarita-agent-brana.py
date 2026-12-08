@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
-"""Jednotná živá nástrojová brána Polarita s.r.o. pro všech 10 firemních aplikací.
+"""Jednotná živá nástrojová brána Polarita s.r.o. pro firemní aplikace a ERP/WMS.
 
 Běží na hostiteli `polarita-hq` mimo kontejner `paperclip-test`, naslouchá
 výhradně na Unix socketu `/run/pol-agent-brana/brana.sock` (namapovaném do
 `paperclip-test` přes Incus proxy) a deterministicky vynucuje:
-  1. matici oprávnění podle kanceláře (`11`–`18`),
+  1. matici oprávnění podle kanceláře (`11`–`18`) a podmíněnou registraci akcí
+     podle role (`3601` Eva Kučerová je přísně Read-Only bez zápisových nástrojů),
   2. tvrdé bezpečnostní hranice (žádné mazání v Paperless, v Chatwootu jen
      interní poznámky `private=true`, Moodle/Traccar/Umami/Medusa/Vault jen
      čtení, Zulip pod vlastní identitou bota jen do kanálu své kanceláře),
-  3. neměnný JSONL auditní záznam každého volání do `/var/lib/polarita-agent-brana/audit.jsonl`.
+  3. dvoukrokové vyhledávání (`search_ids` -> `get_detail`) pro FinOps úsporu,
+     povinnou dry-run validaci `validate_only=true` a směrování veškerých
+     návrhů mutací ERP/WMS výhradně přes frontu `Decisions` (`request_board_approval`),
+  4. neměnný JSONL auditní záznam každého volání do `/var/lib/polarita-agent-brana/audit.jsonl`.
 """
 
 from __future__ import annotations
 
 import base64
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import hmac
+import http.client
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -32,23 +38,26 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from uuid import UUID
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 SOCK_PATH = Path(os.environ.get("POLARITA_BRANA_SOCK", "/run/pol-agent-brana/brana.sock"))
 AUDIT_PATH = Path(os.environ.get("POLARITA_BRANA_AUDIT", "/var/lib/polarita-agent-brana/audit.jsonl"))
 VAULT_ROOT = Path(os.environ.get("POLARITA_VAULT_ROOT", "/srv/polarita/vault")).resolve()
+METADATA_SOCK = Path(os.environ.get("POLARITA_METADATA_SOCK", "/srv/polarita/infra/metadata-test/api.sock"))
+COMPANY_ID = os.environ.get("POLARITA_COMPANY_ID", "13f88077-751a-43e1-9b84-3f49b02242a3")
 
 # Matice oprávnění: kancelář -> povolené aplikace
 OFFICE_APPS: dict[str, set[str]] = {
-    "11": {"moodle", "zulip", "vikunja", "vault", "paperless", "traccar", "chatwoot", "medusa", "umami", "gitea", "rutiny"},
+    "11": {"moodle", "zulip", "vikunja", "vault", "paperless", "traccar", "chatwoot", "medusa", "umami", "gitea", "rutiny", "spisy", "lhutnik", "wms"},
     "12": {"zulip", "vikunja", "vault", "umami"},
-    "13": {"zulip", "vikunja", "vault", "chatwoot", "medusa"},
-    "14": {"zulip", "vikunja", "vault", "paperless", "traccar"},
-    "15": {"zulip", "vikunja", "vault", "paperless", "moodle"},
-    "16": {"zulip", "vikunja", "vault", "paperless", "chatwoot"},
-    "17": {"zulip", "vikunja", "vault", "gitea"},
-    "18": {"zulip", "vikunja", "vault", "moodle", "traccar"},
+    "13": {"zulip", "vikunja", "vault", "chatwoot", "medusa", "wms", "spisy"},
+    "14": {"zulip", "vikunja", "vault", "paperless", "traccar", "spisy", "lhutnik", "wms"},
+    "15": {"zulip", "vikunja", "vault", "paperless", "moodle", "spisy", "lhutnik"},
+    "16": {"zulip", "vikunja", "vault", "paperless", "chatwoot", "spisy", "lhutnik"},
+    "17": {"zulip", "vikunja", "vault", "gitea", "spisy", "lhutnik", "wms"},
+    "18": {"zulip", "vikunja", "vault", "moodle", "traccar", "spisy", "lhutnik"},
 }
 
 # Jmenovitá rozšíření nad rámec kanceláře (princip nejmenších oprávnění):
@@ -59,9 +68,79 @@ AGENT_EXTRA_APPS: dict[str, set[str]] = {
     "3705": {"rutiny"},
 }
 
+# Agenti s přísným Read-Only profilem: v MCP `tools/list` ani při `dispatch`
+# nedostanou ŽÁDNOU zápisovou ani návrhovou (mutační) akci.
+READ_ONLY_AGENTS: set[str] = {"3601"}
+
+# Jednotná definice čtecích a zápisových/návrhových akcí pro podmíněnou registraci MCP nástrojů.
+APP_READ_ACTIONS: dict[str, tuple[str, ...]] = {
+    "moodle": ("list_courses", "list_enrolled_users", "get_grades", "list_users"),
+    "zulip": ("list_streams", "get_messages"),
+    "vikunja": ("list_projects", "list_tasks"),
+    "vault": ("list_files", "search", "read_file"),
+    "paperless": ("list_documents", "search_documents", "get_document"),
+    "traccar": ("list_devices", "get_positions"),
+    "chatwoot": ("list_conversations", "get_messages"),
+    "medusa": ("list_products", "list_orders"),
+    "umami": ("list_websites", "get_stats"),
+    "gitea": ("list_repos", "list_issues"),
+    "rutiny": ("list_routines", "list_recent_runs", "audit_overview"),
+    "spisy": ("search_ids", "get_detail", "list_clients"),
+    "lhutnik": ("search_deadlines", "get_kpi"),
+    "wms": ("search_stock_ids", "get_stock_detail", "list_warehouses"),
+}
+
+APP_WRITE_ACTIONS: dict[str, tuple[str, ...]] = {
+    "zulip": ("send_message",),
+    "vikunja": ("create_task", "update_task"),
+    "paperless": ("add_note",),
+    "chatwoot": ("add_private_note",),
+    "gitea": ("create_issue", "add_comment"),
+    "spisy": ("propose_spis_vazba", "propose_stream_note"),
+    "lhutnik": ("propose_deadline_alert",),
+    "wms": ("propose_stock_issue",),
+}
+
+# Kanceláře s omezeným Read-Only přístupem ke konkrétní aplikaci
+OFFICE_READ_ONLY_APPS: dict[str, set[str]] = {
+    "13": {"spisy"},
+}
+
+VALID_STREAM_SOURCES: set[str] = {
+    "email", "chatwoot", "hovor", "paperless", "fotka", "revize", "faktura", "zapis",
+}
+VALID_WMS_UNITS: set[str] = {"ks", "m", "bal", "sada", "kg"}
+CASE_ID_RE = re.compile(r"^POL-[0-9]{4}-[0-9]{5}$")
+SKU_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
+
+
+class ValidationError(ValueError):
+    """Chyba deterministické validace vstupu (nikdy nezapisuje do DB ani Decisions)."""
+
 
 def allowed_apps_for(pid: str, office: str) -> set[str]:
     return OFFICE_APPS.get(office, set()) | AGENT_EXTRA_APPS.get(pid, set())
+
+
+def allowed_actions_for(pid: str, office: str, app: str) -> list[str]:
+    """Vrátí přesný seznam povolených akcí daného agenta pro danou aplikaci."""
+    if app not in allowed_apps_for(pid, office):
+        return []
+    read_acts = list(APP_READ_ACTIONS.get(app, ()))
+    if pid in READ_ONLY_AGENTS or app in OFFICE_READ_ONLY_APPS.get(office, set()):
+        return read_acts
+    write_acts = list(APP_WRITE_ACTIONS.get(app, ()))
+    return read_acts + write_acts
+
+
+def allowed_tools_map(pid: str, office: str) -> dict[str, list[str]]:
+    """Mapa povolených aplikací a akcí pro podmíněnou registraci v MCP `tools/list`."""
+    out: dict[str, list[str]] = {}
+    for app in sorted(allowed_apps_for(pid, office)):
+        acts = allowed_actions_for(pid, office, app)
+        if acts:
+            out[app] = acts
+    return out
 
 # Mapování kanceláře -> hlavní kanál v Zulipu
 OFFICE_STREAM: dict[str, str] = {
@@ -141,6 +220,46 @@ def http_json(
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         text = resp.read().decode("utf-8", errors="replace")
         return json.loads(text) if text.strip() else {}
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path: str, timeout: float = 15.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self) -> None:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._sock_path)
+        self.sock = s
+
+
+def unix_http_json(
+    sock_path: Path | str,
+    path: str,
+    method: str = "GET",
+    body: dict | None = None,
+    timeout: float = 15.0,
+) -> tuple[int, dict | list]:
+    """Read-only / API volání na lokální Unix HTTP socket (metadata-schema-kernel)."""
+    conn = _UnixHTTPConnection(str(sock_path), timeout=timeout)
+    hdrs = {"Accept": "application/json", "Host": "localhost"}
+    raw_body = None
+    if body is not None:
+        raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    try:
+        conn.request(method, path, body=raw_body, headers=hdrs)
+        resp = conn.getresponse()
+        text = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(text) if text.strip() else {}
+        return resp.status, parsed
+    finally:
+        conn.close()
+
+
+def _sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
 
 
 def audit_log(entry: dict) -> None:
@@ -249,8 +368,11 @@ class BranaEngine:
     def __init__(self, creds: dict) -> None:
         self.creds = creds
         self.agents_by_uuid: dict[str, str] = creds.get("agents_by_uuid", {})
+        self.uuids_by_pid: dict[str, str] = {pid: uid for uid, pid in self.agents_by_uuid.items()}
         self.zulip_bots: dict[str, dict[str, str]] = creds.get("zulip_bots", {})
         self.tailnet_host: str = creds.get("tailnet_host") or os.environ.get("POLARITA_TAILNET_HOST", "localhost")
+        self.metadata_sock: Path = Path(creds.get("metadata_sock") or METADATA_SOCK)
+        self.company_id: str = str(creds.get("company_id") or COMPANY_ID)
 
     def lookup_active_paperclip_agent(self, app: str) -> str | None:
         if not re.fullmatch(r"[a-z0-9_-]{2,32}", app):
@@ -310,9 +432,30 @@ class BranaEngine:
             allowed = allowed_apps_for(pid, office)
             if app == "_meta" and action == "allowed_apps":
                 return {"ok": True, "agent": pid, "office": office, "apps": sorted(allowed)}
+            if app == "_meta" and action == "allowed_tools":
+                return {
+                    "ok": True,
+                    "agent": pid,
+                    "office": office,
+                    "read_only": pid in READ_ONLY_AGENTS,
+                    "apps": allowed_tools_map(pid, office),
+                }
             if app not in allowed:
                 raise PermissionError(
                     f"Kancelář {office} (agent {pid}) nemá oprávnění k aplikaci '{app}'."
+                )
+            permitted_actions = allowed_actions_for(pid, office, app)
+            if action not in permitted_actions:
+                if pid in READ_ONLY_AGENTS and action in APP_WRITE_ACTIONS.get(app, ()):
+                    raise PermissionError(
+                        f"Agent {pid} má přísně Read-Only profil a nesmí volat zápisovou/návrhovou akci '{app}.{action}'."
+                    )
+                if action in APP_WRITE_ACTIONS.get(app, ()):
+                    raise PermissionError(
+                        f"Kancelář {office} (agent {pid}) má pro '{app}' pouze Read-Only přístup (akce '{action}' zakázána)."
+                    )
+                raise ValueError(
+                    f"Aplikace '{app}' nepodporuje akci '{action}' (povolené: {', '.join(permitted_actions)})."
                 )
 
             handler = getattr(self, f"handle_{app}", None)
@@ -340,6 +483,16 @@ class BranaEngine:
                 "error": f"FORBIDDEN: {exc}",
             })
             return {"ok": False, "error": str(exc), "code": "FORBIDDEN"}
+        except ValidationError as exc:
+            audit_log({
+                "ts": utc_now(),
+                "agent": str(raw_agent),
+                "app": app,
+                "action": action,
+                "ok": False,
+                "error": f"VALIDATION_ERROR: {exc}",
+            })
+            return {"ok": False, "error": str(exc), "code": "VALIDATION_ERROR", "mutated": False}
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")[:300]
             audit_log({
@@ -867,6 +1020,472 @@ class BranaEngine:
 
         raise ValueError(f"Rutiny nepodporují akci '{action}' (jen čtení).")
 
+    # --- Pomocné metody pro ERP/WMS (Decisions gate + metadata-schema-kernel + Medusa JWT) ---
+    def _metadata_get(self, path: str) -> tuple[int, dict | list]:
+        return unix_http_json(self.metadata_sock, path, method="GET", timeout=15.0)
+
+    def _medusa_headers(self) -> dict[str, str]:
+        now = int(time.time())
+        actor = self.creds.get("medusa_actor_id", "user_01M899W942E8ZJSHE1JHSS6KT3")
+        auth_id = self.creds.get("medusa_auth_id", "authid_01M899WA2CW0H55MPCQFX4TN9D")
+        jwt_tok = sign_hs256_jwt(
+            {
+                "actor_id": actor,
+                "actor_type": "user",
+                "auth_identity_id": auth_id,
+                "app_metadata": {"user_id": actor},
+                "user_metadata": {},
+                "iat": now,
+                "exp": now + 120,
+            },
+            self.creds["medusa_jwt"],
+        )
+        return {"Authorization": f"Bearer {jwt_tok}", "X-Forwarded-Proto": "https"}
+
+    @staticmethod
+    def _parse_validate_only(args: dict) -> bool:
+        raw = args.get("validate_only", False)
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str) and raw.strip().lower() in ("true", "1", "yes"):
+            return True
+        if isinstance(raw, str) and raw.strip().lower() in ("false", "0", "no", ""):
+            return False
+        raise ValidationError("Parametr 'validate_only' musí být boolean (true/false).")
+
+    @staticmethod
+    def _validate_case_id_format(raw: object) -> str:
+        case_id = str(raw or "").strip().upper()
+        if not CASE_ID_RE.fullmatch(case_id):
+            raise ValidationError(f"Neplatný formát čísla spisu '{case_id}' (očekáváno POL-RRRR-NNNNN).")
+        return case_id
+
+    @staticmethod
+    def _validate_uuid(raw: object, field: str) -> str:
+        val = str(raw or "").strip()
+        try:
+            return str(UUID(val))
+        except Exception as exc:
+            raise ValidationError(f"Neplatné UUID v poli '{field}': {val}") from exc
+
+    def _require_existing_case(self, case_id: str) -> dict:
+        status, data = self._metadata_get(f"/api/spisy/{urllib.parse.quote(case_id, safe='')}")
+        if status == 404 or not isinstance(data, dict) or not data.get("case_id"):
+            raise ValidationError(f"Spis '{case_id}' v /spisy neexistuje.")
+        if status >= 400:
+            raise RuntimeError(f"Metadata API vrátilo HTTP {status} pro spis '{case_id}'.")
+        return data
+
+    def submit_decision(
+        self,
+        pid: str,
+        office: str,
+        title: str,
+        summary: str,
+        proposal: dict,
+    ) -> str:
+        """Zapíše návrh mutace výhradně jako `pending` žádost ve frontě Paperclip `Decisions`.
+
+        Nikdy nemění obchodní databázi `db_erp_lhutnik` ani sklad `MAIN-101` přímo.
+        """
+        host = self.creds.get("pg_ro_host")
+        pw = self.creds.get("pg_ro_password")
+        if not host or not pw:
+            raise RuntimeError("Chybí konfigurace DB připojení pro předání návrhu do Decisions.")
+        agent_uuid = self.uuids_by_pid.get(pid)
+        if not agent_uuid:
+            raise RuntimeError(f"Chybí UUID agenta {pid} pro založení Decisions.")
+        payload = {
+            "title": title[:220],
+            "summary": summary[:2000],
+            "source": "polarita-agent-brana",
+            "requestedByPid": pid,
+            "requestedByOffice": office,
+            "mutationConfirm": True,
+            "proposal": proposal,
+        }
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        sql = (
+            "SELECT public.brana_submit_decision("
+            f"{_sql_literal(self.company_id)}::uuid, "
+            f"{_sql_literal(agent_uuid)}::uuid, "
+            f"{_sql_literal(payload_json)}::jsonb"
+            ")::text;"
+        )
+        approval_id = pg_query_scalar(
+            host=host,
+            port=int(self.creds.get("pg_ro_port", 5432)),
+            db=str(self.creds.get("pg_ro_db", "db_paperclip")),
+            user=str(self.creds.get("pg_ro_user", "brana_ro")),
+            password=str(pw),
+            sql=sql,
+            timeout=10.0,
+        )
+        if not approval_id:
+            raise RuntimeError("Nepodařilo se založit požadavek ve frontě Decisions.")
+        return approval_id.strip()
+
+    def _finalize_proposal(
+        self,
+        pid: str,
+        office: str,
+        validate_only: bool,
+        title: str,
+        summary: str,
+        proposal: dict,
+    ) -> dict:
+        if validate_only:
+            return {
+                "validated": True,
+                "dry_run": True,
+                "mutated": False,
+                "submitted_to_decisions": False,
+                "would_require_decisions": True,
+                "proposal": proposal,
+            }
+        approval_id = self.submit_decision(pid, office, title, summary, proposal)
+        return {
+            "validated": True,
+            "dry_run": False,
+            "mutated": False,
+            "submitted_to_decisions": True,
+            "approval_id": approval_id,
+            "status": "pending",
+            "proposal": proposal,
+        }
+
+    # --- 12. SPISY (/spisy — ERP jádro Klient/SVJ -> Objekt -> Zařízení -> Spis + 360° Stream) ---
+    def handle_spisy(self, action: str, args: dict, pid: str, office: str):
+        if action == "search_ids":
+            # Dvoukrokové vyhledávání (krok 1): vrací jen kompaktní seznam ID bez detailů/streamu (FinOps úspora)
+            params: dict[str, str] = {}
+            if args.get("query"):
+                params["q"] = str(args["query"]).strip()[:120]
+            if args.get("branch"):
+                params["branch_id"] = str(int(args["branch"]))
+            if args.get("client_id"):
+                params["klient_id"] = self._validate_uuid(args["client_id"], "client_id")
+            qs = f"?{urllib.parse.urlencode(params)}" if params else ""
+            status, rows = self._metadata_get(f"/api/spisy{qs}")
+            if status >= 400:
+                raise RuntimeError(f"/api/spisy vrátilo HTTP {status}.")
+            limit = min(max(int(args.get("limit", 20)), 1), 50)
+            if isinstance(rows, dict):
+                items = rows.get("spisy") or rows.get("items") or []
+            elif isinstance(rows, list):
+                items = rows
+            else:
+                items = []
+            compact = [
+                {
+                    "case_id": r.get("case_id"),
+                    "nazev": r.get("nazev") or r.get("predmet"),
+                    "odbor": r.get("odbor") or r.get("branch_id"),
+                    "stav": r.get("stav"),
+                    "klient": r.get("klient_nazev"),
+                }
+                for r in items[:limit]
+                if isinstance(r, dict)
+            ]
+            return {
+                "step": "1_compact_ids",
+                "total_matched": len(items),
+                "returned": len(compact),
+                "items": compact,
+                "next_step_hint": "Pro detail zavolej spisy.get_detail(case_id).",
+            }
+
+        if action == "get_detail":
+            # Dvoukrokové vyhledávání (krok 2): načte detail konkrétního spisu
+            case_id = self._validate_case_id_format(args.get("case_id"))
+            karta = self._require_existing_case(case_id)
+            out = {"step": "2_detail", "case": karta}
+            if bool(args.get("include_stream", False)):
+                st_status, st_rows = self._metadata_get(f"/api/spisy/{urllib.parse.quote(case_id, safe='')}/stream")
+                out["stream"] = st_rows[:30] if st_status == 200 and isinstance(st_rows, list) else []
+            return out
+
+        if action == "list_clients":
+            status, rows = self._metadata_get("/api/klienti")
+            if status >= 400:
+                raise RuntimeError(f"/api/klienti vrátilo HTTP {status}.")
+            items = rows if isinstance(rows, list) else []
+            q = str(args.get("query") or "").strip().lower()
+            if q:
+                items = [
+                    r for r in items
+                    if isinstance(r, dict)
+                    and (q in str(r.get("nazev") or "").lower() or q in str(r.get("ico") or "").lower())
+                ]
+            limit = min(max(int(args.get("limit", 30)), 1), 50)
+            return [
+                {
+                    "id": r.get("id"),
+                    "nazev": r.get("nazev"),
+                    "typ": r.get("typ"),
+                    "ico": r.get("ico"),
+                    "pocet_objektu": r.get("pocet_objektu"),
+                    "pocet_spisu": r.get("pocet_spisu"),
+                }
+                for r in items[:limit]
+                if isinstance(r, dict)
+            ]
+
+        if action == "propose_spis_vazba":
+            validate_only = self._parse_validate_only(args)
+            case_id = self._validate_case_id_format(args.get("case_id"))
+            reason = str(args.get("reason") or "").strip()
+            if len(reason) < 5 or len(reason) > 500:
+                raise ValidationError("Pole 'reason' musí mít délku 5–500 znaků.")
+            vazba: dict[str, str] = {}
+            for fld in ("klient_id", "objekt_id", "zarizeni_id"):
+                if args.get(fld):
+                    vazba[fld] = self._validate_uuid(args[fld], fld)
+            if not vazba:
+                raise ValidationError("Je nutné zadat alespoň jedno z polí: klient_id, objekt_id, zarizeni_id.")
+            karta = self._require_existing_case(case_id)
+            proposal = {
+                "target": "erp_spisy",
+                "operation": "PUT /api/spisy/{case_id}/vazba",
+                "case_id": case_id,
+                "case_name": karta.get("nazev"),
+                "vazba": vazba,
+                "reason": reason,
+            }
+            return self._finalize_proposal(
+                pid,
+                office,
+                validate_only,
+                title=f"ERP Spis {case_id} · Návrh změny vazby ({pid})",
+                summary=f"Agent {pid} (kancelář {office}) navrhuje upravit hierarchickou vazbu spisu {case_id}: {reason}",
+                proposal=proposal,
+            )
+
+        if action == "propose_stream_note":
+            validate_only = self._parse_validate_only(args)
+            case_id = self._validate_case_id_format(args.get("case_id"))
+            zdroj = str(args.get("zdroj") or "").strip().lower()
+            if zdroj not in VALID_STREAM_SOURCES:
+                raise ValidationError(
+                    f"Neplatný zdroj 360° streamu '{zdroj}' (povolené: {', '.join(sorted(VALID_STREAM_SOURCES))})."
+                )
+            titulek = str(args.get("titulek") or "").strip()
+            if len(titulek) < 3 or len(titulek) > 180:
+                raise ValidationError("Pole 'titulek' musí mít délku 3–180 znaků.")
+            detail = str(args.get("detail") or "").strip()[:1000]
+            odkaz = str(args.get("odkaz") or "").strip()
+            if odkaz and not (odkaz.startswith("/") or odkaz.startswith("https://")):
+                raise ValidationError("Pole 'odkaz' musí být relativní cesta (/...) nebo https:// URL.")
+            karta = self._require_existing_case(case_id)
+            proposal = {
+                "target": "erp_spisy",
+                "operation": "POST /api/spisy/{case_id}/stream",
+                "case_id": case_id,
+                "case_name": karta.get("nazev"),
+                "zdroj": zdroj,
+                "titulek": titulek,
+                "detail": detail,
+                "odkaz": odkaz or None,
+            }
+            return self._finalize_proposal(
+                pid,
+                office,
+                validate_only,
+                title=f"ERP Spis {case_id} · Návrh zápisu do 360° streamu ({pid})",
+                summary=f"Agent {pid} navrhuje přidat událost [{zdroj}] '{titulek}' do 360° streamu spisu {case_id}.",
+                proposal=proposal,
+            )
+
+        raise ValueError(f"Spisy nepodporují akci '{action}'.")
+
+    # --- 13. LHŮTNÍK (/lhutnik/ + /api/kpi + /api/hledat) ---
+    def handle_lhutnik(self, action: str, args: dict, pid: str, office: str):
+        is_exec = "1" if office == "11" else "0"
+        if action == "search_deadlines":
+            query = str(args.get("query") or "").strip()[:120]
+            limit = min(max(int(args.get("limit", 20)), 1), 50)
+            qs = urllib.parse.urlencode({"q": query or "POL", "offices": office, "exec": is_exec, "limit": str(limit)})
+            status, data = self._metadata_get(f"/api/hledat?{qs}")
+            if status >= 400 or not isinstance(data, dict):
+                raise RuntimeError(f"/api/hledat vrátilo HTTP {status}.")
+            hits = [
+                {
+                    "id": h.get("zdroj_id"),
+                    "titulek": h.get("titulek"),
+                    "podtitulek": h.get("podtitulek"),
+                    "odkaz": h.get("odkaz"),
+                    "druh": h.get("druh"),
+                }
+                for h in (data.get("vysledky") or [])
+                if isinstance(h, dict) and h.get("druh") in ("termin", "spis")
+            ]
+            return {
+                "step": "1_compact_ids",
+                "query": query or "POL",
+                "returned": len(hits[:limit]),
+                "items": hits[:limit],
+            }
+
+        if action == "get_kpi":
+            qs = urllib.parse.urlencode({"offices": office, "exec": is_exec})
+            status, data = self._metadata_get(f"/api/kpi?{qs}")
+            if status == 403:
+                raise PermissionError(
+                    str(data.get("error")) if isinstance(data, dict) and data.get("error") else "KPI vyžaduje kancelář 11/14/16."
+                )
+            if status >= 400:
+                raise RuntimeError(f"/api/kpi vrátilo HTTP {status}.")
+            return data
+
+        if action == "propose_deadline_alert":
+            validate_only = self._parse_validate_only(args)
+            case_id = self._validate_case_id_format(args.get("case_id"))
+            datum_do = str(args.get("datum_do") or "").strip()
+            try:
+                parsed_date = date.fromisoformat(datum_do)
+            except ValueError as exc:
+                raise ValidationError(f"Neplatné datum 'datum_do' ('{datum_do}', očekáváno YYYY-MM-DD).") from exc
+            poznamka = str(args.get("poznamka") or "").strip()
+            if len(poznamka) < 5 or len(poznamka) > 500:
+                raise ValidationError("Pole 'poznamka' musí mít délku 5–500 znaků.")
+            karta = self._require_existing_case(case_id)
+            proposal = {
+                "target": "erp_lhutnik",
+                "operation": "PROPOSE_DEADLINE_ALERT",
+                "case_id": case_id,
+                "case_name": karta.get("nazev"),
+                "datum_do": parsed_date.isoformat(),
+                "poznamka": poznamka,
+            }
+            return self._finalize_proposal(
+                pid,
+                office,
+                validate_only,
+                title=f"Lhůtník {case_id} · Návrh termínu {parsed_date.isoformat()} ({pid})",
+                summary=f"Agent {pid} navrhuje zapsat/upozornit na termín {parsed_date.isoformat()} u spisu {case_id}: {poznamka}",
+                proposal=proposal,
+            )
+
+        raise ValueError(f"Lhůtník nepodporuje akci '{action}'.")
+
+    # --- 14. ELEKTRO WMS (Sklad MAIN-101 přes MedusaJS Admin API + Decisions gate) ---
+    def handle_wms(self, action: str, args: dict, pid: str, office: str):
+        base = "http://10.239.31.1:18450/admin"
+        hdrs = self._medusa_headers()
+
+        if action == "list_warehouses":
+            res = http_json(f"{base}/stock-locations?limit=20", headers=hdrs, timeout=25)
+            locs = res.get("stock_locations", []) if isinstance(res, dict) else []
+            return [
+                {
+                    "id": loc.get("id"),
+                    "name": loc.get("name"),
+                    "warehouse_code": "MAIN-101" if "MAIN-101" in str(loc.get("name") or "").upper() else loc.get("name"),
+                    "city": (loc.get("address") or {}).get("city") if isinstance(loc.get("address"), dict) else None,
+                }
+                for loc in locs
+            ]
+
+        if action == "search_stock_ids":
+            # Dvoukrokové vyhledávání skladu MAIN-101 (krok 1: kompaktní ID/SKU)
+            limit = min(max(int(args.get("limit", 20)), 1), 50)
+            q = str(args.get("query") or "").strip()
+            params: dict[str, str] = {"limit": str(limit)}
+            if q:
+                params["q"] = q[:120]
+            qs = urllib.parse.urlencode(params)
+            res = http_json(f"{base}/inventory-items?{qs}", headers=hdrs, timeout=25)
+            items = res.get("inventory_items", []) if isinstance(res, dict) else []
+            compact = [
+                {
+                    "id": it.get("id"),
+                    "sku": it.get("sku"),
+                    "title": it.get("title"),
+                    "warehouse": "MAIN-101",
+                }
+                for it in items[:limit]
+                if isinstance(it, dict)
+            ]
+            return {
+                "step": "1_compact_ids",
+                "warehouse": "MAIN-101",
+                "total_matched": res.get("count", len(compact)) if isinstance(res, dict) else len(compact),
+                "returned": len(compact),
+                "items": compact,
+                "next_step_hint": "Pro stavy a rezervace zavolej wms.get_stock_detail(item_id).",
+            }
+
+        if action == "get_stock_detail":
+            item_id = str(args.get("item_id") or "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9_-]{4,80}", item_id):
+                raise ValidationError(f"Neplatný identifikátor skladové položky 'item_id': {item_id}")
+            res = http_json(f"{base}/inventory-items/{urllib.parse.quote(item_id, safe='')}", headers=hdrs, timeout=25)
+            item = res.get("inventory_item", res) if isinstance(res, dict) else {}
+            levels = item.get("location_levels") or []
+            return {
+                "step": "2_detail",
+                "warehouse": "MAIN-101",
+                "id": item.get("id"),
+                "sku": item.get("sku"),
+                "title": item.get("title"),
+                "description": item.get("description"),
+                "requires_shipping": item.get("requires_shipping"),
+                "location_levels": [
+                    {
+                        "location_id": lv.get("location_id"),
+                        "stocked_quantity": lv.get("stocked_quantity"),
+                        "reserved_quantity": lv.get("reserved_quantity"),
+                        "available_quantity": lv.get("available_quantity"),
+                    }
+                    for lv in levels
+                    if isinstance(lv, dict)
+                ],
+            }
+
+        if action == "propose_stock_issue":
+            validate_only = self._parse_validate_only(args)
+            case_id = self._validate_case_id_format(args.get("case_id"))
+            sku = str(args.get("sku") or "").strip()
+            if not SKU_RE.fullmatch(sku):
+                raise ValidationError(f"Neplatný kód SKU '{sku}' (povoleno 2–64 znaků [A-Za-z0-9._-]).")
+            raw_qty = args.get("quantity")
+            if isinstance(raw_qty, bool) or not isinstance(raw_qty, (int, float)):
+                raise ValidationError("Pole 'quantity' musí být kladné číslo.")
+            qty = float(raw_qty)
+            if not math.isfinite(qty) or qty <= 0 or qty > 100000:
+                raise ValidationError("Pole 'quantity' musí být v intervalu (0, 100000].")
+            unit = str(args.get("unit") or "ks").strip().lower()
+            if unit not in VALID_WMS_UNITS:
+                raise ValidationError(f"Neplatná jednotka '{unit}' (povolené: {', '.join(sorted(VALID_WMS_UNITS))}).")
+            warehouse = str(args.get("warehouse") or "MAIN-101").strip().upper()
+            if warehouse != "MAIN-101":
+                raise ValidationError(f"Nepovolený sklad '{warehouse}' (jediný centrální sklad je MAIN-101).")
+            reason = str(args.get("reason") or "").strip()
+            if len(reason) < 5 or len(reason) > 500:
+                raise ValidationError("Pole 'reason' musí mít délku 5–500 znaků.")
+            karta = self._require_existing_case(case_id)
+            proposal = {
+                "target": "elektro_wms",
+                "operation": "PROPOSE_STOCK_ISSUE",
+                "warehouse": warehouse,
+                "case_id": case_id,
+                "case_name": karta.get("nazev"),
+                "sku": sku,
+                "quantity": int(qty) if qty.is_integer() else qty,
+                "unit": unit,
+                "reason": reason,
+            }
+            return self._finalize_proposal(
+                pid,
+                office,
+                validate_only,
+                title=f"WMS MAIN-101 · Návrh výdeje {proposal['quantity']} {unit} {sku} pro {case_id} ({pid})",
+                summary=f"Agent {pid} navrhuje výdej materiálu {sku} ({proposal['quantity']} {unit}) ze skladu MAIN-101 na zakázku {case_id}: {reason}",
+                proposal=proposal,
+            )
+
+        raise ValueError(f"WMS nepodporuje akci '{action}'.")
+
 
 class BranaRequestHandler(socketserver.StreamRequestHandler):
     engine: BranaEngine
@@ -907,7 +1526,7 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-    sys.stderr.write(f"[polarita-agent-brana] Aktivní na {SOCK_PATH} (10 firemních aplikací)\n")
+    sys.stderr.write(f"[polarita-agent-brana] Aktivní na {SOCK_PATH} ({len(APP_READ_ACTIONS)} firemních aplikací + RBAC/Decisions)\n")
     sys.stderr.flush()
     server.serve_forever()
 

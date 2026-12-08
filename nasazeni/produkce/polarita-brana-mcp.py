@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """MCP local_stdio most uvnitř `paperclip-test` pro `polarita-agent-brana`.
 
-Spouští se pro konkrétní aplikaci (`--app moodle|zulip|vikunja|vault|paperless|
-traccar|chatwoot|medusa|umami|gitea`), automaticky rozpozná volajícího `ai`
-agenta z proměnné prostředí `PAPERCLIP_AGENT_ID` nebo z pracovního adresáře
-`/agents/<uuid>/` a předá požadavek přes Unix socket `/run/pol-agent-brana/brana.sock`
-na nezávislou hostitelskou bránu `polarita-agent-brana.service`.
+Spouští se s `--all` nebo pro konkrétní aplikaci (`--app ...`), automaticky
+rozpozná volajícího `ai` agenta z proměnné prostředí `PAPERCLIP_AGENT_ID` nebo
+z pracovního adresáře `/agents/<uuid>/`, podmíněně zaregistruje výhradně
+povolené nástroje a akce podle jeho role (např. `3601` nedostane žádný
+zápisový ani návrhový nástroj) a předá požadavek přes Unix socket
+`/run/pol-agent-brana/brana.sock` na hostitelskou bránu `polarita-agent-brana.service`.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -196,7 +198,164 @@ APP_TOOLS: dict[str, list[dict]] = {
             },
         }
     ],
+    "spisy": [
+        {
+            "name": "call",
+            "description": "ERP /spisy (2-krokové vyhledávání pro FinOps úsporu + návrhy mutací výhradně přes Decisions s validate_only=true): search_ids(query?, branch?, client_id?, limit?), get_detail(case_id, include_stream?), list_clients(query?, limit?), propose_spis_vazba(case_id, klient_id?, objekt_id?, zarizeni_id?, reason, validate_only?), propose_stream_note(case_id, zdroj, titulek, detail?, odkaz?, validate_only?).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "search_ids",
+                            "get_detail",
+                            "list_clients",
+                            "propose_spis_vazba",
+                            "propose_stream_note",
+                        ],
+                    },
+                    "query": {"type": "string"},
+                    "branch": {"type": "integer"},
+                    "client_id": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "case_id": {"type": "string"},
+                    "include_stream": {"type": "boolean"},
+                    "klient_id": {"type": "string"},
+                    "objekt_id": {"type": "string"},
+                    "zarizeni_id": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "zdroj": {"type": "string", "enum": ["email", "chatwoot", "hovor", "paperless", "fotka", "revize", "faktura", "zapis"]},
+                    "titulek": {"type": "string"},
+                    "detail": {"type": "string"},
+                    "odkaz": {"type": "string"},
+                    "validate_only": {"type": "boolean", "description": "Pokud true, provede pouze dry-run validaci vstupu bez zápisu do DB i bez založení Decisions."},
+                },
+            },
+        }
+    ],
+    "lhutnik": [
+        {
+            "name": "call",
+            "description": "ERP Lhůtník a obchodní KPI (/lhutnik/, /api/kpi): search_deadlines(query?, limit?), get_kpi, propose_deadline_alert(case_id, datum_do, poznamka, validate_only?).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["search_deadlines", "get_kpi", "propose_deadline_alert"],
+                    },
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "case_id": {"type": "string"},
+                    "datum_do": {"type": "string", "description": "Datum ve formátu YYYY-MM-DD."},
+                    "poznamka": {"type": "string"},
+                    "validate_only": {"type": "boolean", "description": "Pokud true, provede pouze dry-run validaci bez zápisu do DB i bez Decisions."},
+                },
+            },
+        }
+    ],
+    "wms": [
+        {
+            "name": "call",
+            "description": "Elektro WMS sklad MAIN-101 (2-krokové vyhledávání + návrhy výdeje přes Decisions s validate_only=true): list_warehouses, search_stock_ids(query?, limit?), get_stock_detail(item_id), propose_stock_issue(case_id, sku, quantity, unit?, warehouse?, reason, validate_only?).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list_warehouses",
+                            "search_stock_ids",
+                            "get_stock_detail",
+                            "propose_stock_issue",
+                        ],
+                    },
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "item_id": {"type": "string"},
+                    "case_id": {"type": "string"},
+                    "sku": {"type": "string"},
+                    "quantity": {"type": "number"},
+                    "unit": {"type": "string", "enum": ["ks", "m", "bal", "sada", "kg"]},
+                    "warehouse": {"type": "string", "enum": ["MAIN-101"]},
+                    "reason": {"type": "string"},
+                    "validate_only": {"type": "boolean", "description": "Pokud true, provede pouze dry-run validaci bez zápisu do DB i bez Decisions."},
+                },
+            },
+        }
+    ],
 }
+
+WRITE_ACTION_NAMES: set[str] = {
+    "send_message",
+    "create_task",
+    "update_task",
+    "add_note",
+    "add_private_note",
+    "create_issue",
+    "add_comment",
+    "propose_spis_vazba",
+    "propose_stream_note",
+    "propose_deadline_alert",
+    "propose_stock_issue",
+}
+
+
+def filter_tool_schema(app: str, allowed_actions: list[str], tool_name: str, read_only: bool = False) -> dict | None:
+    """Podmíněně sestaví definici MCP nástroje pouze s povolenými akcemi daného agenta."""
+    if app not in APP_TOOLS or not allowed_actions:
+        return None
+    tool = copy.deepcopy(APP_TOOLS[app][0])
+    tool["name"] = tool_name
+    action_prop = tool["inputSchema"]["properties"]["action"]
+    valid_enum = [a for a in action_prop["enum"] if a in allowed_actions]
+    if not valid_enum:
+        return None
+    action_prop["enum"] = valid_enum
+    has_write = any(a in WRITE_ACTION_NAMES for a in valid_enum)
+    if not has_write:
+        # Pro Read-Only agenta odstraň i parametry používané výhradně pro zápis/návrhy
+        for prop_key in ("validate_only", "reason", "klient_id", "objekt_id", "zarizeni_id", "zdroj", "titulek", "detail", "odkaz", "datum_do", "poznamka", "sku", "quantity", "unit", "warehouse", "note", "content", "topic", "title", "description", "priority", "due_date", "done", "body"):
+            tool["inputSchema"]["properties"].pop(prop_key, None)
+        base_desc = tool["description"].split(":", 1)[0]
+        badge = " [READ-ONLY]" if read_only else ""
+        tool["description"] = f"{base_desc}{badge}: povolené akce {', '.join(valid_enum)}."
+    return tool
+
+
+def build_tools_for_agent(
+    all_mode: bool,
+    single_app: str | None,
+    aid: str | None,
+    brana_caller=None,
+) -> list[dict]:
+    """Podmíněná registrace MCP nástrojů podle živého RBAC z `polarita-agent-brana` (FAIL_CLOSED)."""
+    caller = brana_caller or call_brana
+    if not aid:
+        return []
+    try:
+        meta = caller({"app": "_meta", "action": "allowed_tools", "args": {}, "agent_id": aid})
+    except Exception:
+        return []
+    if not meta.get("ok") or not isinstance(meta.get("apps"), dict):
+        return []
+    apps_map: dict[str, list[str]] = meta["apps"]
+    read_only = bool(meta.get("read_only", False))
+    tools: list[dict] = []
+    if all_mode:
+        for app in sorted(apps_map.keys()):
+            t = filter_tool_schema(app, apps_map[app], tool_name=app, read_only=read_only)
+            if t is not None:
+                tools.append(t)
+    elif single_app and single_app in apps_map:
+        t = filter_tool_schema(single_app, apps_map[single_app], tool_name="call", read_only=read_only)
+        if t is not None:
+            tools.append(t)
+    return tools
 
 
 def detect_agent_id(explicit: str | None) -> str | None:
@@ -264,25 +423,14 @@ def main() -> None:
                 {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": server_name, "version": "1.1.0"},
+                    "serverInfo": {"name": server_name, "version": "1.2.0"},
                 },
             )
         elif method == "notifications/initialized":
             continue
         elif method == "tools/list":
-            if args.all:
-                aid = detect_agent_id(args.agent_id)
-                allowed_apps = sorted(APP_TOOLS.keys())
-                if aid:
-                    try:
-                        meta = call_brana({"app": "_meta", "action": "allowed_apps", "args": {}, "agent_id": aid})
-                        if meta.get("ok") and isinstance(meta.get("apps"), list):
-                            allowed_apps = [a for a in meta["apps"] if a in APP_TOOLS]
-                    except Exception:
-                        pass
-                tools = [{**APP_TOOLS[a][0], "name": a} for a in allowed_apps]
-            else:
-                tools = APP_TOOLS[args.app]
+            aid = detect_agent_id(args.agent_id)
+            tools = build_tools_for_agent(args.all, args.app, aid)
             respond(msg_id, {"tools": tools})
         elif method == "tools/call":
             params = msg.get("params") or {}

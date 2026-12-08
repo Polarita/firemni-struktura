@@ -16,14 +16,14 @@ COMPANY = "13f88077-751a-43e1-9b84-3f49b02242a3"
 EXEC_PATH = "/usr/local/bin/polarita-brana-mcp"
 
 OFFICE_APPS: dict[str, set[str]] = {
-    "11": {"moodle", "zulip", "vikunja", "vault", "paperless", "traccar", "chatwoot", "medusa", "umami", "gitea", "rutiny"},
+    "11": {"moodle", "zulip", "vikunja", "vault", "paperless", "traccar", "chatwoot", "medusa", "umami", "gitea", "rutiny", "spisy", "lhutnik", "wms"},
     "12": {"zulip", "vikunja", "vault", "umami"},
-    "13": {"zulip", "vikunja", "vault", "chatwoot", "medusa"},
-    "14": {"zulip", "vikunja", "vault", "paperless", "traccar"},
-    "15": {"zulip", "vikunja", "vault", "paperless", "moodle"},
-    "16": {"zulip", "vikunja", "vault", "paperless", "chatwoot"},
-    "17": {"zulip", "vikunja", "vault", "gitea"},
-    "18": {"zulip", "vikunja", "vault", "moodle", "traccar"},
+    "13": {"zulip", "vikunja", "vault", "chatwoot", "medusa", "wms", "spisy"},
+    "14": {"zulip", "vikunja", "vault", "paperless", "traccar", "spisy", "lhutnik", "wms"},
+    "15": {"zulip", "vikunja", "vault", "paperless", "moodle", "spisy", "lhutnik"},
+    "16": {"zulip", "vikunja", "vault", "paperless", "chatwoot", "spisy", "lhutnik"},
+    "17": {"zulip", "vikunja", "vault", "gitea", "spisy", "lhutnik", "wms"},
+    "18": {"zulip", "vikunja", "vault", "moodle", "traccar", "spisy", "lhutnik"},
 }
 
 AGENT_EXTRA_APPS: dict[str, set[str]] = {
@@ -141,6 +141,39 @@ APP_SPECS: dict[str, dict[str, Any]] = {
         "actions": ["list_routines", "list_recent_runs", "audit_overview"],
         "props": {
             "limit": {"type": "integer"},
+        },
+    },
+    "spisy": {
+        "name": "Polarita ERP Spisy (/spisy)",
+        "description": "ERP jádro Klient/SVJ -> Objekt -> Zařízení -> Spis + 360° Stream (2-krokové vyhledávání + návrhy mutací přes Decisions s validate_only=true; 3601 pouze Read-Only): search_ids, get_detail, list_clients, propose_spis_vazba, propose_stream_note.",
+        "actions": ["search_ids", "get_detail", "list_clients", "propose_spis_vazba", "propose_stream_note"],
+        "props": {
+            "query": {"type": "string"},
+            "case_id": {"type": "string"},
+            "validate_only": {"type": "boolean"},
+        },
+    },
+    "lhutnik": {
+        "name": "Polarita Lhůtník & KPI (/lhutnik/)",
+        "description": "Lhůty revizí a obchodní KPI (návrhy termínů výhradně přes Decisions s validate_only=true; 3601 pouze Read-Only): search_deadlines, get_kpi, propose_deadline_alert.",
+        "actions": ["search_deadlines", "get_kpi", "propose_deadline_alert"],
+        "props": {
+            "query": {"type": "string"},
+            "case_id": {"type": "string"},
+            "validate_only": {"type": "boolean"},
+        },
+    },
+    "wms": {
+        "name": "Polarita Elektro WMS (MAIN-101)",
+        "description": "Centrální sklad MAIN-101 (2-krokové vyhledávání + návrhy výdeje materiálu výhradně přes Decisions s validate_only=true): list_warehouses, search_stock_ids, get_stock_detail, propose_stock_issue.",
+        "actions": ["list_warehouses", "search_stock_ids", "get_stock_detail", "propose_stock_issue"],
+        "props": {
+            "query": {"type": "string"},
+            "item_id": {"type": "string"},
+            "case_id": {"type": "string"},
+            "sku": {"type": "string"},
+            "quantity": {"type": "number"},
+            "validate_only": {"type": "boolean"},
         },
     },
 }

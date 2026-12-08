@@ -1,0 +1,15 @@
+[Unit]
+Description=Minutový provozní watchdog Polarita s.r.o. (M-03)
+After=network-online.target incus.service polarita-agent-brana.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+LoadCredentialEncrypted=brana-creds:/etc/polarita/agent-brana/brana-creds.cred
+StateDirectory=polarita-watchdog
+ProtectSystem=strict
+NoNewPrivileges=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/polarita-watchdog
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/polarita-portal/polarita-watchdog.py --once
