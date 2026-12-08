@@ -1,0 +1,71 @@
+# Ostrá inženýrská brána kvality pro Gitea Actions (krok M-07).
+# Inspirováno balicky/ci-gitea-actions-priklad.yml (režim host v polarita-incus, bez Dockeru a bez akcí z tržiště).
+name: polarita-ci-quality
+
+on:
+  push:
+    branches: [main, "release/**", "lane/**", "ci/**"]
+  pull_request:
+    # Runner běží v režimu host v kontejneru Incus bez izolace mezi joby; spouštět jen na důvěryhodných větvích.
+    branches: [main]
+
+jobs:
+  kvalita:
+    runs-on: polarita-incus
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Checkout místním gitem (bez akce z tržiště)
+        env:
+          POLARITA_JOB_TOKEN: ${{ github.token }}
+        run: |
+          test -z "$(ls -A .)" || { echo "pracovní složka není prázdná"; exit 1; }
+          AUTH="$(printf 'x-access-token:%s' "$POLARITA_JOB_TOKEN" | base64 | tr -d '\n')"
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          TARGET_REF="${GITHUB_SHA:-$GITHUB_REF}"
+          if ! git -c "http.extraheader=Authorization: Basic $AUTH" fetch -q --no-tags --depth=1 origin "$TARGET_REF"; then
+            if [ -n "${GITHUB_REF:-}" ] && [ "$TARGET_REF" != "$GITHUB_REF" ]; then
+              git -c "http.extraheader=Authorization: Basic $AUTH" fetch -q --no-tags --depth=1 origin "$GITHUB_REF"
+            else
+              exit 1
+            fi
+          fi
+          git checkout -q --detach FETCH_HEAD
+          WORK="$(mktemp -d)"
+          echo "POLARITA_CI_WORK=$WORK" >> "$GITHUB_ENV"
+
+      - name: Ostrá architektonická a bezpečnostní brána AigisCode
+        run: |
+          (cd /opt/polarita-aigis && sha256sum -c --status SHA256SUMS)
+          if [ -f nastroje/aigis_ci_gate.py ]; then
+            /usr/bin/python3 -I nastroje/aigis_ci_gate.py "$PWD" --require-native --json-out "$POLARITA_CI_WORK/aigis-report.json"
+          else
+            /usr/bin/python3 -I /opt/polarita-aigis/kontrola.py "$PWD"
+          fi
+
+      - name: Kontrola konzistence proti kánonu
+        run: |
+          if [ -f nastroje/check_consistency.py ]; then
+            if [ -f nastroje/sync_prompt_core.py ]; then
+              python3 nastroje/sync_prompt_core.py --check
+            fi
+            python3 nastroje/check_consistency.py
+          fi
+
+      - name: Jednotkové testy
+        run: |
+          if [ -d nastroje ]; then
+            python3 -m unittest discover -s nastroje -p "test_*.py"
+          fi
+
+      - name: Pracovní strom musí zůstat čistý
+        run: |
+          test -z "$(git status --porcelain)" || { git status --porcelain; exit 1; }
+
+      - name: Úklid dočasné složky
+        if: always()
+        run: |
+          case "${POLARITA_CI_WORK:-}" in
+            /*) rm -rf -- "$POLARITA_CI_WORK" ;;
+          esac
