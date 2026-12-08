@@ -1,0 +1,2208 @@
+{
+  "schema_version": 1,
+  "question_categories": [
+    {
+      "code": "BEZP",
+      "name": "Bezpečnost práce a ochrana před úrazem elektrickým proudem",
+      "questions": [
+        {
+          "code": "BEZP-001",
+          "name": "Vlastnosti sítě TN-C a vodiče PEN",
+          "text": "Jakou základní vlastnost má elektrická síť typu TN-C z hlediska ochranného a středního vodiče?",
+          "answers": [
+            {
+              "text": "Funkce ochranného vodiče PE a středního vodiče N jsou v celé síti sloučeny do jediného vodiče PEN.",
+              "fraction": 1.0,
+              "feedback": "Správně. V síti TN-C plní ochrannou i pracovní střední funkci společný vodič PEN (zelenožlutý se světle modrým označením konců)."
+            },
+            {
+              "text": "Vodič PE a vodič N jsou v celé síti vedeny přísně odděleně již od zdroje napětí.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Oddělené vedení PE a N v celé síti charakterizuje síť typu TN-S, nikoli TN-C."
+            },
+            {
+              "text": "Zdroj je od země zcela izolován a neživé části se spojují s místním zemničem přes hlídač izolace.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Izolovaný zdroj od země a použití hlídače izolačního stavu jsou typické znaky sítě IT."
+            },
+            {
+              "text": "Vodič PEN v jednofázovém obvodu může mít průřez 1,5 mm² Cu a lze za něj zapojit proudový chránič.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Vodič PEN v pevné instalaci musí mít minimální průřez 10 mm² Cu (16 mm² Al) a proudový chránič nesmí být zapojen v obvodu s vodičem PEN."
+            }
+          ]
+        },
+        {
+          "code": "BEZP-002",
+          "name": "Rozdělení vodiče PEN v síti TN-C-S",
+          "text": "Co je bezpodmínečně zakázáno provést za místem rozdělení vodiče PEN na samostatné vodiče PE a N v síti TN-C-S?",
+          "answers": [
+            {
+              "text": "Opětovně spojit ochranný vodič PE a střední vodič N kdekoli dále za bodem rozdělení.",
+              "fraction": 1.0,
+              "feedback": "Správně. Za bodem rozdělení PEN na PE a N už nesmí být tyto dva vodiče nikdy znovu propojeny, jinak by tekly pracovní proudy ochrannou soustavou a přestaly by správně fungovat proudové chrániče."
+            },
+            {
+              "text": "Připojit na svorkovnici PE v místě rozdělení hlavní ochranné pospojování a uzemnění.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Místo rozdělení vodiče PEN se naopak doporučuje a v hlavním rozváděči zpravidla připojuje k uzemnění a hlavnímu pospojování."
+            },
+            {
+              "text": "Použít za místem rozdělení v navazující části TN-S proudový chránič s jmenovitým reziduálním proudem 30 mA.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Rozdělení PEN na oddělené PE a N je naopak předpokladem pro správnou funkci proudových chráničů v navazující části TN-S."
+            },
+            {
+              "text": "Jistit samostatně pracovní fázové vodiče a případně spínat i střední vodič N dvoupólovým spínačem.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Střední vodič N v části TN-S spínat společně s fázemi lze (např. dvoupólovým chráničem nebo hlavním vypínačem), zakázáno je spínat nebo jistit samostatně ochranný vodič PE."
+            }
+          ]
+        },
+        {
+          "code": "BEZP-003",
+          "name": "Poruchová ochrana v síti TT",
+          "text": "Který ochranný prvek je v síti typu TT zpravidla nezbytný pro splnění požadavku samočinného odpojení od zdroje při poruše izolace?",
+          "answers": [
+            {
+              "text": "Proudový chránič (RCD), protože impedance poruchové smyčky přes místní uzemnění bývá příliš vysoká pro včasné vybavení jističe.",
+              "fraction": 1.0,
+              "feedback": "Správně. V síti TT se poruchový proud vrací ke zdroji přes místní zemnič a zemnič zdroje, takže odpor smyčky je řádově v ohmech či desítkách ohmů a nadproudový jistič by nevypnul včas."
+            },
+            {
+              "text": "Pouze tavná pojistka s charakteristikou gG, která spolehlivě vypne při proudu několika ampérů do 0,2 s.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Tavná pojistka potřebuje pro rychlé vypnutí do 0,2 s mnohonásobek svého jmenovitého proudu, čehož v síti TT přes zemní odpor nelze obvykle dosáhnout."
+            },
+            {
+              "text": "Hlídač izolačního stavu (IMD), který při první poruše ponechá síť v chodu a rozsvítí pouze optickou signalizaci.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Hlídač izolačního stavu bez okamžitého odpojení se používá v izolovaných sítích IT, nikoli v síti TT s uzemněným zdrojem."
+            },
+            {
+              "text": "Odpojovač ochranného vodiče PE, který při dotykovém napětí nad 50 V přeruší spojení se zemničem.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Ochranný vodič PE se nikdy nesmí přerušovat ani odpojovat."
+            }
+          ]
+        },
+        {
+          "code": "BEZP-004",
+          "name": "Chování sítě IT při první poruše",
+          "text": "Jak se chová elektrická síť typu IT při vzniku prvního zemního spojení jednoho fázového vodiče na uzemněnou neživou část?",
+          "answers": [
+            {
+              "text": "Obvod se automaticky nevypne a pokračuje v provozu, hlídač izolačního stavu poruchu signalizuje pro její odstranění.",
+              "fraction": 1.0,
+              "feedback": "Správně. Díky izolaci živých částí od země teče při první poruše jen zanedbatelný kapacitní/svodový proud, nevzniká nebezpečné dotykové napětí a provoz (např. operační sál) není přerušen."
+            },
+            {
+              "text": "Okamžitě do 0,2 s vypne hlavní jistič v důsledku velkého jednopólového zkratového proudu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. V síti IT není pracovní střední bod přímo uzemněn, takže se při první poruše neuzavře smyčka pro velký zkratový proud."
+            },
+            {
+              "text": "Na všech neživých částech v celém objektu vzroste trvale napětí proti zemi na sdruženou hodnotu 400 V.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Neživé části zůstávají bezpečně uzemněny, zvýší se pouze napětí zdravých fází vůči zemi, nikoli napětí na neživých částech."
+            },
+            {
+              "text": "Proudový chránič s proudem 30 mA odpojí pouze poškozenou fázi, zatímco ostatní dvě fáze pracují dál.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Při první poruše v síti IT se odpojení nepožaduje a ochranné přístroje neodpojují pouze jednotlivé fáze mimo specifické případy."
+            }
+          ]
+        },
+        {
+          "code": "BEZP-005",
+          "name": "Barevné značení vodičů v sítích AC",
+          "text": "Jaké barevné značení izolace žil je v elektroinstalacích nízkého napětí v ČR vyhrazeno výhradně pro ochranný vodič PE (a základ vodiče PEN)?",
+          "answers": [
+            {
+              "text": "Kombinace zelené a žluté barvy po celé délce vodiče.",
+              "fraction": 1.0,
+              "feedback": "Správně. Zelenožlutá kombinace je mezinárodně i v ČR přísně vyhrazena pro ochranný vodič PE a vodič PEN (u PEN doplněno modrým označením konců)."
+            },
+            {
+              "text": "Světle modrá barva po celé délce vodiče.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Světle modrá barva označuje střední (nulový) vodič N."
+            },
+            {
+              "text": "Zelená barva bez žlutého pruhu nebo žlutá barva bez zeleného pruhu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Jednobarevné zelené nebo žluté izolace se pro ochranný vodič nepoužívají, povinná je výhradně kombinace zelené a žluté."
+            },
+            {
+              "text": "Černá nebo šedá barva s červeným návlekem na koncích.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Černá, hnědá a šedá barva jsou vyhrazeny pro fázové vodiče L1, L2, L3."
+            }
+          ]
+        },
+        {
+          "code": "BEZP-006",
+          "name": "Základní a poruchová ochrana",
+          "text": "Jaký je hlavní rozdíl mezi základní ochranou a poruchovou ochranou před úrazem elektrickým proudem?",
+          "answers": [
+            {
+              "text": "Základní ochrana brání dotyku živých částí v bezporuchovém stavu; poruchová ochrana chrání před dotykem neživých částí, na které se napětí dostalo při poruše.",
+              "fraction": 1.0,
+              "feedback": "Správně. Základní izolace nebo kryty kryjí živé části za normálního provozu; samočinné odpojení nebo dvojitá izolace řeší poruchový stav."
+            },
+            {
+              "text": "Základní ochrana se používá pouze do 230 V, zatímco poruchová ochrana až od 400 V výše.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Obě ochrany platí obecně pro elektrické instalace bez ohledu na hranici 230 V / 400 V."
+            },
+            {
+              "text": "Základní ochranu tvoří proudový chránič 30 mA, kdežto poruchovou ochranu tvoří pouze výstražná tabulka.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Proudový chránič 30 mA je doplňková ochrana (případně prvek poruchové ochrany), nikoli základní ochrana; výstražná tabulka není ochranou konstrukční."
+            },
+            {
+              "text": "Základní ochrana chrání pouze přístroj před zkratem a poruchová ochrana chrání kabel před přetížením.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Ochrana před úrazem elektrickým proudem chrání osoby a zvířata, nikoli jen vodiče proti přetížení."
+            }
+          ]
+        },
+        {
+          "code": "BEZP-007",
+          "name": "Rozdíl mezi obvody SELV a PELV",
+          "text": "V čem spočívá zásadní technický rozdíl mezi ochranou malým napětím SELV a PELV?",
+          "answers": [
+            {
+              "text": "Obvod SELV nesmí být nikde spojen se zemí ani s ochranným vodičem PE, zatímco obvod PELV může být s ochranným uzemněním spojen.",
+              "fraction": 1.0,
+              "feedback": "Správně. SELV je plně oddělený neuzemněný obvod bezpečného malého napětí; PELV má bezpečné oddělení od vyšších napětí, ale jeho obvod nebo neživé části mohou být uzemněny."
+            },
+            {
+              "text": "SELV má jmenovité napětí do 12 V AC a PELV až do 230 V AC.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Oba systémy pracují v pásmu bezpečného malého napětí (v normálních prostorech do 50 V AC / 120 V DC)."
+            },
+            {
+              "text": "PELV se smí napájet jednoduchým autotransformátorem ze sítě 230 V, kdežto SELV nikoli.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Autotransformátor nemá elektrické oddělení vinutí, proto jej nelze použít ani pro SELV, ani pro PELV."
+            },
+            {
+              "text": "SELV je určen výhradně pro stejnosměrný proud z baterií a PELV výhradně pro střídavý proud ze sítě.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Oba systémy lze realizovat jak pro střídavý, tak pro stejnosměrný proud při splnění podmínek bezpečného zdroje."
+            }
+          ]
+        },
+        {
+          "code": "BEZP-008",
+          "name": "Funkce proudového chrániče 30 mA",
+          "text": "Před kterým typem nebezpečí nedokáže proudový chránič (RCD) o jmenovitém reziduálním proudu 30 mA uživatele ochránit?",
+          "answers": [
+            {
+              "text": "Před úrazem při současném dotyku fázového vodiče L a středního vodiče N u izolovaného jedince stojícího na nevodivé podložce.",
+              "fraction": 1.0,
+              "feedback": "Správně. Při dotyku mezi L a N protéká tělem proud jako běžnou zátěží, takže součet proudů v součtovém transformátoru chrániče je nulový a chránič nevybaví."
+            },
+            {
+              "text": "Před poruchovým proudem unikajícím přes poškozenou izolaci na uzemněnou kovovou kostru spotřebiče.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Právě tento unikající poruchový proud do ochranného vodiče PE nebo země proudový chránič spolehlivě zachytí a obvod vypne."
+            },
+            {
+              "text": "Před dotykem živého fázového vodiče L osobou stojící na vlhké vodivé podlaze spojené se zemí.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Proud protékající tělem do země vytváří rozdílový proud, na který chránič 30 mA při překročení meze rychle zareaguje."
+            },
+            {
+              "text": "Před vznikem požáru způsobeného dlouhodobým svodovým proudem proti uzemněné konstrukci.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Proudový chránič svodový proud proti zemi detekuje a odpojuje obvod dříve, než se rozvine tepelná porucha."
+            }
+          ]
+        },
+        {
+          "code": "BEZP-009",
+          "name": "Třídy ochrany spotřebičů",
+          "text": "Jak je zkonstruován a označen elektrický spotřebič třídy ochrany II?",
+          "answers": [
+            {
+              "text": "Má dvojitou nebo zesílenou izolaci, nemá svorku pro připojení ochranného vodiče PE a je označen symbolem dvou soustředných čtverců.",
+              "fraction": 1.0,
+              "feedback": "Správně. Spotřebiče třídy II spoléhají na dvojitou nebo zesílenou izolaci a nesmí se u nich připojovat ochranný vodič PE na přístupné vodivé části."
+            },
+            {
+              "text": "Všechny jeho kovové části jsou připojeny na zelenožlutý vodič PE a je označen značkou uzemnění.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Připojení přístupných vodivých částí na ochranný vodič PE charakterizuje spotřebiče třídy ochrany I."
+            },
+            {
+              "text": "Je určen výhradně pro napájení bezpečným malým napětím SELV/PELV a nese symbol římské III v kosočtverci.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Napájení bezpečným malým napětím SELV/PELV přísluší spotřebičům třídy ochrany III."
+            },
+            {
+              "text": "Má pouze základní izolaci bez ochranné svorky a používá se běžně na stavbách.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Popis odpovídá zastaralé třídě ochrany 0, která není v běžném provozu v ČR přípustná."
+            }
+          ]
+        },
+        {
+          "code": "BEZP-010",
+          "name": "Meze bezpečného malého napětí v normálním prostředí",
+          "text": "Jaké jsou horní meze jmenovitého malého napětí (ELV) v běžném suchém prostředí pro střídavý (AC) a hladký stejnosměrný (DC) proud?",
+          "answers": [
+            {
+              "text": "Do 50 V AC a do 120 V DC (bez zvlnění).",
+              "fraction": 1.0,
+              "feedback": "Správně. V normálním prostředí je horní mez bezpečného malého napětí stanovena na 50 V efektivní hodnoty AC a 120 V hladkého DC."
+            },
+            {
+              "text": "Do 230 V AC a do 400 V DC.",
+              "fraction": 0.0,
+              "feedback": "Chybně. 230 V AC a 400 V DC patří již do pásma nízkého napětí (nn), nikoli malého napětí."
+            },
+            {
+              "text": "Do 12 V AC a do 24 V DC ve všech typech vnitřních prostor.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Snížené hodnoty 12 V AC / 30 V DC se uplatňují u zvláštních prostorů, například při ponoření těla do vody, nikoli v běžném suchém prostředí."
+            },
+            {
+              "text": "Do 100 V AC a do 100 V DC bez rozlišení druhu proudu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Stejnosměrný proud má při stejném fyziologickém účinku vyšší mez než střídavý proud síťového kmitočtu; hranice 100 V pro oba druhy neplatí."
+            }
+          ]
+        },
+        {
+          "code": "BEZP-011",
+          "name": "Doba odpojení v koncových obvodech 230 V AC",
+          "text": "Jaká je maximální dovolená doba samočinného odpojení od zdroje pro koncový zásuvkový obvod 230 V AC (do 63 A) v síti TN a v síti TT?",
+          "answers": [
+            {
+              "text": "V síti TN nejvýše 0,4 s; v síti TT nejvýše 0,2 s.",
+              "fraction": 1.0,
+              "feedback": "Správně. Při jmenovitém fázovém napětí 230 V AC proti zemi je v koncových obvodech požadováno odpojení do 0,4 s v síti TN a do 0,2 s v síti TT."
+            },
+            {
+              "text": "V síti TN nejvýše 5,0 s; v síti TT nejvýše 1,0 s.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Časy 5 s (TN) a 1 s (TT) platí pro distribuční obvody a pevně připojené velké obvody, nikoli pro běžné koncové zásuvkové obvody."
+            },
+            {
+              "text": "V obou sítích TN i TT shodně nejvýše 2,0 s.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Čas 2,0 s by byl při dotykovém napětí kolem 230 V smrtelně nebezpečný."
+            },
+            {
+              "text": "V síti TN nejvýše 0,04 s; v síti TT nejvýše 0,1 s.",
+              "fraction": 0.0,
+              "feedback": "Chybně. 0,04 s (40 ms) je typická reakce chrániče při 5× IΔn, nikoli obecný limit doby odpojení pro všechny koncové obvody TN."
+            }
+          ]
+        },
+        {
+          "code": "BEZP-012",
+          "name": "Účinky střídavého proudu na lidské tělo",
+          "text": "Od jakých přibližných hodnot střídavého proudu (50 Hz) procházejícího lidským tělem dochází ke křečovitému sevření svalů (neschopnosti pustit se vodiče) a k riziku fibrilace srdečních komor?",
+          "answers": [
+            {
+              "text": "Křeč svalů vzniká zhruba od 10–15 mA a riziko srdeční fibrilace nastupuje přibližně od 30–50 mA.",
+              "fraction": 1.0,
+              "feedback": "Správně. Již proud kolem 10–15 mA vyvolává svalovou křeč znemožňující odtržení ruky; nad 30–50 mA při delším trvání prudce roste nebezpečí smrtelné fibrilace komor."
+            },
+            {
+              "text": "Křeč svalů nastává až nad 500 mA a fibrilace komor až při proudu nad 10 A.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Lidské srdce je extrémně citlivé; proudy nad 500 mA již způsobují těžké popáleniny a téměř okamžitou zástavu srdce."
+            },
+            {
+              "text": "Práh nebezpečné svalové křeče leží u dospělého člověka okolo 0,1 mA.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Hodnota 0,1 mA je pod prahem vnímání lidského těla (práh vnímání u 50 Hz je přibližně 0,5 až 1 mA)."
+            },
+            {
+              "text": "Střídavý proud 50 Hz nevyvolává svalové křeče ani fibrilaci, nebezpečný je pouze tepelný účinek nad 16 A.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Střídavý proud 50 Hz je pro srdeční rytmus mimořádně nebezpečný právě kvůli frekvenci blízké srdeční aktivitě."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "code": "PRVNI_POMOC",
+      "name": "První pomoc při úrazu elektrickým proudem a požární ochrana EZ",
+      "questions": [
+        {
+          "code": "PRVNI_POMOC-001",
+          "name": "Vyproštění postiženého u nízkého napětí",
+          "text": "Jaký je správný postup při vyprošťování osoby zasažené elektrickým proudem v obvodu nízkého napětí (do 1000 V AC)?",
+          "answers": [
+            {
+              "text": "Nejprve bezpečně vypnout přívod proudu (jistič, vypínač, vytažení vidlice); nelze-li vypnout, oddělit postiženého suchým nevodivým předmětem při vlastní izolaci od země.",
+              "fraction": 1.0,
+              "feedback": "Správně. Bezpečnost zachránce je na prvním místě. Nejbezpečnější je vypnout zdroj napětí; případné odtažení musí proběhnout suchým izolantem (dřevo, plast, suchý oděv) bez dotyku holé kůže postiženého."
+            },
+            {
+              "text": "Okamžitě chytit postiženého za obě ruce a prudce ho odtrhnout od vodiče, aby se zkrátila doba průchodu proudu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Přímý dotyk těla postiženého pod napětím by způsobil zasažení samotného zachránce elektrickým proudem."
+            },
+            {
+              "text": "Polít postiženého i místo dotyku vodou z kbelíku, aby se proud odvedl do země a přestal působit na tělo.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Voda je elektricky vodivá, způsobila by rozšíření nebezpečné zóny a smrtelné ohrožení zasaženého i zachránce."
+            },
+            {
+              "text": "Kovovou tyčí nebo železným páčidlem odrazit vodič od těla zasaženého.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Kovová tyč vede elektrický proud a zachránce by se okamžitě dostal pod napětí."
+            }
+          ]
+        },
+        {
+          "code": "PRVNI_POMOC-002",
+          "name": "Zásah u vysokého napětí nad 1000 V",
+          "text": "Jak musí postupovat svědek úrazu, pokud byl pracovník zasažen vysokým napětím (vn nad 1000 V) nebo v blízkosti leží přetržený vodič vn?",
+          "answers": [
+            {
+              "text": "Nepřibližovat se k postiženému ani ke spadlému vodiči, zajistit okolí proti vstupu dalších osob a ihned přivolat záchrannou službu a provozovatele sítě k vypnutí a uzemnění.",
+              "fraction": 1.0,
+              "feedback": "Správně. U vysokého napětí hrozí přeskok elektrického oblouku vzduchem i bez přímého dotyku a vznik nebezpečného krokového napětí v okolí."
+            },
+            {
+              "text": "Odstrčit spadlý vodič vn suchou dřevěnou násadou od koštěte a začít postiženého ihned resuscitovat.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Běžné suché dřevo ani pracovní rukavice pro nn neizolují proti vysokému napětí; přeskok i průraz jsou smrtelné."
+            },
+            {
+              "text": "Rychle přiběhnout k postiženému dlouhými skoky a odtáhnout jej za suchý kožený opasek.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Dlouhé kroky v poli krokového napětí vedou k průchodu vysokého proudu mezi nohama zachránce."
+            },
+            {
+              "text": "Nasypat na spadlý vodič vn suchý písek, čímž dojde k jeho bezpečnému odizolování od země.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Přibližování k vodiči vn se sypkým materiálem je krajně nebezpečné a písek vysoké napětí spolehlivě neizoluje."
+            }
+          ]
+        },
+        {
+          "code": "PRVNI_POMOC-003",
+          "name": "Krokové napětí a únik z ohrožené zóny",
+          "text": "Jak se má osoba bezpečně pohybovat, pokud se ocitne v blízkosti spadlého vodiče vysokého napětí (v zóně krokového napětí cca do 20 m)?",
+          "answers": [
+            {
+              "text": "Unikat směrem od vodiče drobnými šouravými krůčky s chodidly těsně u sebe, nebo opatrnými poskoky snožmo.",
+              "fraction": 1.0,
+              "feedback": "Správně. Při těsném přiblížení chodidel k sobě je rozdíl potenciálů mezi oběma nohama minimální a nedojde k průchodu nebezpečného proudu tělem."
+            },
+            {
+              "text": "Utíkat co nejdelšími rychlými kroky pryč, aby osoba strávila v zóně co nejméně času.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Dlouhý krok přemostí velký rozdíl potenciálů na povrchu země, což vyvolá nebezpečné krokové napětí mezi nohama."
+            },
+            {
+              "text": "Lehnout si na zem a odplazit se pryč po břiše.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Lehnutím na zem se přemostí velká vzdálenost povrchu země přímo přes hrudník a srdce."
+            },
+            {
+              "text": "Zout si boty a odcházet bosými nohami pomalou běžnou chůzí.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Odstranění obuvi sníží přechodový odpor kůže vůči zemi a běžná délka kroku udrží nebezpečné krokové napětí."
+            }
+          ]
+        },
+        {
+          "code": "PRVNI_POMOC-004",
+          "name": "Kardiopulmonální resuscitace (KPR) dospělého",
+          "text": "Jaký je správný poměr stlačení hrudníku a umělých vdechů, frekvence a hloubka komprese při standardní KPR dospělé osoby?",
+          "answers": [
+            {
+              "text": "30 stlačení hrudníku ku 2 vdechům, frekvence 100–120 stlačení za minutu, hloubka 5–6 cm uprostřed hrudní kosti.",
+              "fraction": 1.0,
+              "feedback": "Správně. Poměr 30 : 2 při frekvenci 100–120/min a hloubce 5–6 cm zajišťuje účinný krevní oběh. Pokud zachránce nechce nebo neumí dýchat z úst do úst, provádí nepřetržitě stlačování hrudníku."
+            },
+            {
+              "text": "15 stlačení hrudníku ku 5 vdechům, frekvence 60 za minutu, hloubka 2 cm.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Frekvence 60/min a hloubka 2 cm nevytvoří dostatečný krevní tlak pro prokrvení mozku."
+            },
+            {
+              "text": "5 stlačení hrudníku ku 1 vdechu, frekvence 150 za minutu, hloubka minimálně 10 cm.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Hloubka 10 cm by způsobila závažná poranění hrudníku a poměr 5 : 1 se u dospělých nepoužívá."
+            },
+            {
+              "text": "Pouze umělé dýchání bez stlačování hrudníku, dokud nepřijede záchranná služba.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Po úrazu elektrickým proudem dochází často k zástavě oběhu (fibrilaci), takže stlačování hrudníku je naprosto klíčové."
+            }
+          ]
+        },
+        {
+          "code": "PRVNI_POMOC-005",
+          "name": "Bezpečné použití přístroje AED",
+          "text": "Na co je nutné bezpodmínečně dbát při použití automatizovaného externího defibrilátoru (AED) během resuscitace?",
+          "answers": [
+            {
+              "text": "Nalepit elektrody na suchý odhalený hrudník a zajistit, aby se postiženého nikdo nedotýkal během analýzy rytmu ani při podání výboje.",
+              "fraction": 1.0,
+              "feedback": "Správně. Dotyk během analýzy zkresluje vyhodnocení EKG a dotyk při výboji ohrožuje zachránce elektrickým šokem."
+            },
+            {
+              "text": "Po nalepení elektrod ihned vypnout přístroj z důvodu ochrany pacienta před dalším elektrickým proudem.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Řízený defibrilační výboj AED je jedinou účinnou léčbou komorové fibrilace vyvolané úrazem elektrickým proudem."
+            },
+            {
+              "text": "Nalepit obě elektrody přímo přes mokré oblečení co nejblíže k sobě na levou stranu zad.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Elektrody patří na suchou kůži přední a boční strany hrudníku (pod pravou klíční kost a na levý bok pod podpaží)."
+            },
+            {
+              "text": "Během výboje pevně přidržet postiženého za ramena, aby se při záškubu nezranil o podložku.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Během výboje platí přísný zákaz dotyku postiženého pro všechny přítomné."
+            }
+          ]
+        },
+        {
+          "code": "PRVNI_POMOC-006",
+          "name": "Tísňová volání v České republice",
+          "text": "Které tísňové číslo zajišťuje v ČR nejpřímější spojení se zdravotnickou záchrannou službou a jaké je pravidlo pro ukončení hovoru?",
+          "answers": [
+            {
+              "text": "Číslo 155 (případně jednotné tísňové číslo 112); volající nikdy nezavěšuje jako první, čeká na ukončení hovoru operátorem.",
+              "fraction": 1.0,
+              "feedback": "Správně. Linka 155 spojí přímo s dispečinkem zdravotnické záchranné služby (112 je jednotná evropská linka). Operátor si může potřebovat ověřit polohu či stav a dát pokyny k telefonicky asistované resuscitaci."
+            },
+            {
+              "text": "Číslo 150; volající po vyslovení adresy hovor okamžitě ukončí, aby šetřil čas pro resuscitaci.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Číslo 150 je linka hasičského záchranného sboru a předčasné zavěšení znemožní upřesnění polohy a asistovanou pomoc."
+            },
+            {
+              "text": "Číslo 158; zdravotníci na místo vyjíždějí pouze na základě předchozího souhlasu zaměstnavatele.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Číslo 158 je Policie ČR a záchranná služba vyjíždí bezodkladně na jakoukoli tísňovou výzvu."
+            },
+            {
+              "text": "Číslo 112 slouží výhradně pro hlášení poruch elektrické sítě distributorovi.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Linka 112 je jednotné evropské číslo tísňového volání pro všechny složky IZS."
+            }
+          ]
+        },
+        {
+          "code": "PRVNI_POMOC-007",
+          "name": "Hašení elektrických zařízení pod napětím",
+          "text": "Které hasicí přístroje lze použít k hašení elektrického zařízení pod nízkým napětím (nelze-li je předem vypnout) a které jsou přísně zakázány?",
+          "answers": [
+            {
+              "text": "Povoleny jsou sněhové (CO2) a práškové hasicí přístroje při dodržení bezpečné vzdálenosti; zakázány jsou vodní a pěnové.",
+              "fraction": 1.0,
+              "feedback": "Správně. Hasivo CO2 ani hasicí prášek nevedou elektrický proud (při dodržení bezpečné vzdálenosti dle štítku přístroje, obvykle min. 1 m u nn). Voda a pěna jsou vodivé a smrtelně nebezpečné."
+            },
+            {
+              "text": "Povoleny jsou pěnové hasicí přístroje; zakázány jsou sněhové (CO2) kvůli riziku zkratu chladem.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Pěnový hasicí přístroj obsahuje vodu se smáčedlem a je elektricky vodivý; pod napětím se nesmí použít."
+            },
+            {
+              "text": "Nejúčinnější je vodní mlha z požárního hydrantu bez omezení napětí.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Použití vody z hydrantu na zařízení pod napětím představuje bezprostřední ohrožení života hasící osoby."
+            },
+            {
+              "text": "Pro hašení pod napětím je povolen výhradně práškový přístroj s kovovou hadicí přiloženou přímo k vodiči.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Při hašení pod napětím se musí dodržet bezpečný odstup uvedený na štítku přístroje a používá se také CO2."
+            }
+          ]
+        },
+        {
+          "code": "PRVNI_POMOC-008",
+          "name": "Bezpečnost při hašení oxidem uhličitým (CO2)",
+          "text": "Jaké specifické riziko pro zasahující osobu představuje použití sněhového hasicího přístroje (CO2) v malé uzavřené kobce nebo rozvodně?",
+          "answers": [
+            {
+              "text": "Vytěsnění kyslíku z prostoru s rizikem udušení a nebezpečí omrzlin při dotyku neizolované proudnice nebo výstupního kuželu.",
+              "fraction": 1.0,
+              "feedback": "Správně. Oxid uhličitý je těžší než vzduch, vytěsňuje kyslík (nutno po zásahu rychle opustit prostor a vyvětrat) a při expanzi ochlazuje kovové části na cca -78 °C."
+            },
+            {
+              "text": "Vysoká elektrická vodivost sněhu CO2, která způsobí probití napětí přes rukojeť přístroje.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Suchý oxid uhličitý je elektricky nevodivý, proto je pro hašení pod napětím určen."
+            },
+            {
+              "text": "Trvalé poleptání veškeré měděné kabeláže kyselinou uhličitou během několika sekund.",
+              "fraction": 0.0,
+              "feedback": "Chybně. CO2 je naopak čisté hasivo nezanechávající zbytky, proto se preferuje u jemné elektroniky a rozváděčů před práškem."
+            },
+            {
+              "text": "Výbuch oxidu uhličitého při kontaktu s rozžhaveným izolátorem.",
+              "fraction": 0.0,
+              "feedback": "Chybně. CO2 je nehořlavý inertní plyn, který hoření dusí, nikoli výbušná látka."
+            }
+          ]
+        },
+        {
+          "code": "PRVNI_POMOC-009",
+          "name": "Charakter popálenin způsobených elektrickým proudem",
+          "text": "Proč mohou být i zdánlivě malé kožní popáleniny v místě vstupu a výstupu elektrického proudu známkou velmi vážného poranění?",
+          "answers": [
+            {
+              "text": "Elektrický proud prochází hlubokými tkáněmi podél cév a svalů, kde způsobuje skrytou tepelnou nekrózu a může narušit srdeční činnost.",
+              "fraction": 1.0,
+              "feedback": "Správně. Na povrchu kůže bývá vidět jen drobná proudová známka, ale vnitřní tkáně podél dráhy proudu mohou být těžce tepelně poškozeny (tzv. efekt ledovce)."
+            },
+            {
+              "text": "Protože elektrický proud působí vždy pouze na horní vrstvu pokožky a dovnitř těla neproniká.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Elektrický proud hledá cestu nejmenšího odporu vnitřkem těla (cévami, nervy a svaly), nikoli jen po povrchu kůže."
+            },
+            {
+              "text": "Protože proudová známka na kůži sama po dvou hodinách bez léčby vždy zmizí.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Kožní popáleniny po proudu bývají hluboké a hojí se obtížně; vyžadují odborné ošetření."
+            },
+            {
+              "text": "Protože drobné popáleniny vznikají jen při napětí do 12 V.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Při 12 V běžnou suchou kůží neprojde proud schopný způsobit tepelnou destrukci tkání (vyjma lokálního zkratu např. kovového prstenu na baterii)."
+            }
+          ]
+        },
+        {
+          "code": "PRVNI_POMOC-010",
+          "name": "První pomoc při popálení elektrickým obloukem",
+          "text": "Jaký je správný postup ošetření popálenin po zásahu elektrickým obloukem (poté, co je postižený v bezpečí mimo dosah napětí)?",
+          "answers": [
+            {
+              "text": "Chladit popálenou oblast čistou chladnou vodou (pokud nehrozí podchlazení u velkých ploch), nestrhávat přiškvařený oděv a ránu sterilně krýt.",
+              "fraction": 1.0,
+              "feedback": "Správně. Rychlé chlazení čistou vodou (cca 8–15 °C, nikoli ledem) omezí šíření tepla do hloubky; přiškvařený oděv se neodtrhává, aby nedošlo k dalšímu poškození tkáně."
+            },
+            {
+              "text": "Strhnout veškeré přiškvařené zbytky pracovního oděvu a rány potřít mastí nebo olejem.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Strhávání oděvu způsobuje stržení kůže a mast/olej brání odvodu tepla a komplikuje následné chirurgické ošetření."
+            },
+            {
+              "text": "Propíchat vzniklé puchýře nůžkami a ránu zasypat hasicím práškem pro dezinfekci.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Puchýře se nepropichují (chrání spodinu rány před infekcí) a na ránu nesmí přijít žádné technické látky ani zásypy."
+            },
+            {
+              "text": "Popálené ruce ponořit na 30 minut do technického lihu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Alkohol dráždí poškozenou tkáň, odnímá vodu a způsobuje krutou bolest i vstřebávání toxických látek."
+            }
+          ]
+        },
+        {
+          "code": "PRVNI_POMOC-011",
+          "name": "Lékařská kontrola po úrazu elektrickým proudem",
+          "text": "Jak se má postupovat u pracovníka, který byl zasažen síťovým napětím 230 V, ale ihned po odpojení proudu je při vědomí a tvrdí, že se cítí úplně zdráv?",
+          "answers": [
+            {
+              "text": "Vždy zajistit odborné lékařské vyšetření (EKG a sledování), protože po průchodu proudu mohou nastat opožděné poruchy srdečního rytmu.",
+              "fraction": 1.0,
+              "feedback": "Správně. I při zdánlivě dobrém stavu po úrazu se mohou s odstupem hodin objevit závažné srdeční arytmie nebo následky rozpadu svalových buněk."
+            },
+            {
+              "text": "Pracovníka nechat ihned pokračovat v práci na žebříku, pokud nemá viditelné krvácení.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Další práce (zvláště ve výšce nebo na EZ) je přísně zakázána bez lékařského vyšetření."
+            },
+            {
+              "text": "Podat mu silnou kávu a nechat ho samostatně odejít pěšky domů.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Kofein zatěžuje srdce a samostatný odchod bez vyšetření může skončit náhlým kolapsem bez pomoci."
+            },
+            {
+              "text": "Lékařské vyšetření je povinné pouze tehdy, když úraz způsobil bezvědomí delší než 5 minut.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Povinnost lékařského vyšetření platí při každém průchodu nebezpečného elektrického proudu tělem (mimo zanedbatelné statické výboje)."
+            }
+          ]
+        },
+        {
+          "code": "PRVNI_POMOC-012",
+          "name": "Vyhodnocení dýchání před zahájením KPR",
+          "text": "Jak správně posoudíte dýchání u bezvědomého po úrazu elektrickým proudem před zahájením nepřímé srdeční masáže?",
+          "answers": [
+            {
+              "text": "Uvolníte dýchací cesty záklonem hlavy a zvednutím brady a sledujete normální dýchání maximálně 10 sekund; ojedinělé lapavé nádechy (gasping) se hodnotí jako zástava dechu.",
+              "fraction": 1.0,
+              "feedback": "Správně. Při zástavě oběhu se často vyskytují agónální lapavé dechy, které nesmí zmást zachránce; pokud nedýchá normálně do 10 s, okamžitě se zahajuje KPR."
+            },
+            {
+              "text": "Hledáte tep na zápěstí po dobu alespoň 60 sekund a dýchání nekontrolujete.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Hmatání tepu je u laiků i v terénu nespolehlivé a ztráta 60 sekund zbytečně oddaluje zahájení KPR."
+            },
+            {
+              "text": "Pokud postižený vydává nepravidelné chrčivé lapavé nádechy, KPR se nesmí zahájit, protože dýchá sám.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Agónální dýchání (gasping) je projevem srdeční zástavy a vyžaduje okamžitou KPR."
+            },
+            {
+              "text": "Přiložíte před ústa zrcátko po dobu dvou minut a čekáte, zda se orosí.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Zrcátko je nespolehlivé a dvouminutové čekání drasticky snižuje šanci na přežití."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "code": "PRACE_EZ",
+      "name": "Obsluha a práce na elektrických zařízeních",
+      "questions": [
+        {
+          "code": "PRACE_EZ-001",
+          "name": "Pět zlatých pravidel práce bez napětí",
+          "text": "Jaké je správné logické pořadí pěti základních kroků (5 zlatých pravidel) pro zajištění pracoviště při práci bez napětí?",
+          "answers": [
+            {
+              "text": "1. Úplně vypnout, 2. Zajistit proti opětovnému zapnutí, 3. Ověřit beznapěťový stav, 4. Uzemnit a zkratovat, 5. Vymezit pracoviště a chránit před živými částmi v okolí.",
+              "fraction": 1.0,
+              "feedback": "Správně. Přesně tato posloupnost zaručuje, že se nezkratuje živé zařízení, neuzemní neověřený obvod a nezapomene se zabezpečit pracoviště před okolními živými částmi."
+            },
+            {
+              "text": "1. Uzemnit a zkratovat, 2. Vypnout, 3. Vymezit pracoviště, 4. Ověřit beznapěťový stav, 5. Zajistit proti zapnutí.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Uzemnění a zkratování před vypnutím a ověřením by vyvolalo tvrdý třífázový zkrat pod plným napětím!"
+            },
+            {
+              "text": "1. Ověřit beznapěťový stav, 2. Vymezit pracoviště, 3. Vypnout, 4. Zajistit proti zapnutí, 5. Uzemnit a zkratovat.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Nejprve je nutné zařízení vypnout a zajistit proti zapnutí, teprve poté lze ověřovat beznapěťový stav na místě práce."
+            },
+            {
+              "text": "1. Vypnout, 2. Uzemnit a zkratovat, 3. Zajistit proti zapnutí, 4. Ověřit beznapěťový stav, 5. Vymezit pracoviště.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Zkratování se smí provést až po spolehlivém ověření beznapěťového stavu."
+            }
+          ]
+        },
+        {
+          "code": "PRACE_EZ-002",
+          "name": "Správné ověření beznapěťového stavu",
+          "text": "Jak musí elektrotechnik správně ověřit beznapěťový stav před zahájením práce na odpojeném elektrickém zařízení?",
+          "answers": [
+            {
+              "text": "Dvoupólovou zkoušečkou napětí, jejíž správnou funkci ověří na známém zdroji napětí bezprostředně před měřením i po měření na všech fázích proti sobě i proti zemi.",
+              "fraction": 1.0,
+              "feedback": "Správně. Kontrola zkoušečky před i po měření vylučuje falešnou nulu způsobenou poruchou zkoušečky nebo přerušením měřicí šňůry."
+            },
+            {
+              "text": "Jednopólovou doutnavkovou fázovkou přiloženou krátce na svorku L1.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Jednopólová doutnavka není spolehlivým prostředkem pro ověření beznapěťového stavu (může nesvítit při izolačních botech nebo přerušení dráhy, případně svítit indukcí)."
+            },
+            {
+              "text": "Bezkontaktním kapacitním detektorem napětí přes izolaci kabelu bez kontroly proti zemi.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Bezkontaktní indikátor je pouze orientační pomůcka a nemůže nahradit dvoupólové ověření beznapěťového stavu."
+            },
+            {
+              "text": "Krátkým škrtnutím izolovaným šroubovákem mezi fází a kostrou rozváděče.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Záměrné vyvolání zkratu šroubovákem je hrubým porušením bezpečnosti práce a hrozí obloukovým popálením."
+            }
+          ]
+        },
+        {
+          "code": "PRACE_EZ-003",
+          "name": "Zajištění proti opětovnému zapnutí",
+          "text": "Co je součástí řádného zajištění vypnutého zařízení proti nežádoucímu opětovnému zapnutí?",
+          "answers": [
+            {
+              "text": "Mechanické uzamčení vypínacího prvku (nebo vyjmutí pojistkových vložek, odpojení pohonu) a vyvěšení výstražné bezpečnostní tabulky s údajem o zákazu zapnutí.",
+              "fraction": 1.0,
+              "feedback": "Správně. Samotná bezpečnostní tabulka nestačí tam, kde lze spínač snadno přepnout; vyžaduje se fyzické zajištění (visací zámek, blokovací prvek) společně s tabulkou."
+            },
+            {
+              "text": "Pouhé ústní upozornění nejbližšího kolegy v místnosti, aby vypínač nepřepínal.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Ústní domluva není technickým ani organizačním zajištěním a snadno selže při střídání směn nebo příchodu jiné osoby."
+            },
+            {
+              "text": "Přelepení páčky jističe obyčejnou papírovou lepicí páskou bez jakéhokoli nápisu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Papírová páska nezabrání mechanickému zapnutí a neobsahuje předepsané varování."
+            },
+            {
+              "text": "Zajištění není nutné, pokud je jistič vypnut v uzamčeném bytovém rozváděči s jedním náhradním klíčem na chodbě.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Kdekoli může k vypínacímu prvku přistoupit jiná osoba, je zajištění proti opětovnému zapnutí povinné."
+            }
+          ]
+        },
+        {
+          "code": "PRACE_EZ-004",
+          "name": "Postup při uzemnění a zkratování",
+          "text": "Jaké je správné pořadí připojování a odpojování přenosné zkratovací a uzemňovací soupravy?",
+          "answers": [
+            {
+              "text": "Při nasazování se nejprve připojí zemnicí svorka k uzemnění a poté se pomocí izolační tyče připojí svorky na všechny fázové vodiče; při snímání se postupuje obráceně.",
+              "fraction": 1.0,
+              "feedback": "Správně. Zemnicí spojení musí být vytvořeno jako první a rozpojeno jako poslední, aby pracovník nikdy nedržel vodič pod indukovaným nebo náhodným napětím vůči zemi."
+            },
+            {
+              "text": "Nejprve se připojí fázové svorky a zemnicí svorka se připojí až úplně nakonec.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Pokud by na vodičích bylo zbytkové nebo indukované napětí, přeneslo by se na dosud neuzemněný zemnicí vodič v rukou pracovníka."
+            },
+            {
+              "text": "Uzemňuje se vždy pouze střední vodič N a fázové vodiče L1, L2, L3 se nezkratují.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Zkratovat a uzemnit je nutné všechny fázové (pracovní) vodiče, ze kterých hrozí napětí."
+            },
+            {
+              "text": "Pořadí připojení svorek je libovolné, důležitá je pouze barva rukojeti izolační tyče.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Pořadí připojení a odpojení je zásadní bezpečnostní pravidlo."
+            }
+          ]
+        },
+        {
+          "code": "PRACE_EZ-005",
+          "name": "Podmínky pro práci pod napětím (PPN)",
+          "text": "Který z následujících požadavků musí být splněn při provádění práce pod napětím (PPN) na zařízení nízkého napětí?",
+          "answers": [
+            {
+              "text": "Zvláštní odborná způsobilost a vyškolení pro PPN, schválený pracovní postup, používání přezkoušeného izolovaného nářadí a osobních ochranných pracovních prostředků (izolační rukavice, štít aj.).",
+              "fraction": 1.0,
+              "feedback": "Správně. Práce pod napětím je výjimečný režim povolený jen při splnění přísných technických, organizačních a personálních podmínek."
+            },
+            {
+              "text": "Postačí běžná kvalifikace osoby poučené a jakékoliv nářadí s plastovou rukojetí z hobby marketu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Osoba poučená nesmí pod napětím na odkrytých částech pracovat vůbec a nářadí pro PPN musí být certifikované a periodicky zkoušené."
+            },
+            {
+              "text": "Práce pod napětím na nn je absolutně zakázána ve všech provozech bez výjimky.",
+              "fraction": 0.0,
+              "feedback": "Chybně. PPN je za přesně stanovených podmínek a postupů přípustná (např. při nezbytnosti zachování dodávky nebo specifických úkonech)."
+            },
+            {
+              "text": "Stačí si nasadit kožené svářečské rukavice a pracovat bez příkazu nebo technologického postupu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Kožené rukavice nechrání spolehlivě před úrazem elektrickým proudem a mohou být zvlhlé či vodivé."
+            }
+          ]
+        },
+        {
+          "code": "PRACE_EZ-006",
+          "name": "Práce v blízkosti živých částí pod napětím",
+          "text": "Jakými základními opatřeními se zajišťuje bezpečnost při práci v blízkosti odkrytých živých částí pod napětím, nelze-li je vypnout?",
+          "answers": [
+            {
+              "text": "Použitím izolačních přepážek, krytů či zábran zabraňujících náhodnému dotyku, nebo dodržením předepsaných bezpečných vzdáleností pod odborným dozorem.",
+              "fraction": 1.0,
+              "feedback": "Správně. Práce v blízkosti živých částí vyžaduje buď spolehlivé mechanické/izolační oddělení (krytí) živých částí, nebo striktní udržení bezpečné zóny pod dozorem."
+            },
+            {
+              "text": "Stačí, aby pracovník pracoval jednou rukou v kapse a měl na sobě bavlněnou čepici.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Taková opatření nezabrání náhodnému dotyku nástrojem ani přeskoku oblouku."
+            },
+            {
+              "text": "Ochrana není potřeba, pokud jsou živé části ve výšce 1,5 m nad podlahou a pracovník se na ně dívá.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Výška 1,5 m je v dosahu ruky i nářadí a pouhá pozornost nezabrání uklouznutí nebo pádu předmětu na živou část."
+            },
+            {
+              "text": "Práce v blízkosti živých částí je možná pouze za deště venku, kdy je vzduch chladnější.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Déšť a zvýšená vlhkost naopak výrazně zhoršují izolační vlastnosti a zakazují práce v blízkosti či pod napětím na venkovních zařízeních."
+            }
+          ]
+        },
+        {
+          "code": "PRACE_EZ-007",
+          "name": "Účel a použití příkazu B",
+          "text": "K čemu slouží písemný dokument nazývaný „Příkaz B“ v provozu elektrických zařízení?",
+          "answers": [
+            {
+              "text": "K písemné organizaci a zajištění bezpečnosti práce na elektrických zařízeních zejména vysokého a velmi vysokého napětí (případně složitých zařízeních nn dle místního předpisu).",
+              "fraction": 1.0,
+              "feedback": "Správně. Příkaz B přesně vymezuje pracoviště, vypínací a zajišťovací úkony, vedoucího práce, složení čety a protokolární předání i ukončení práce."
+            },
+            {
+              "text": "Jde o dodací list pro nákup jističů charakteristiky B do skladové evidence.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Příkaz B je provozně-bezpečnostní dokument pro řízení prací na elektrických zařízeních, nikoli obchodní doklad."
+            },
+            {
+              "text": "Jde o formulář, kterým se laik přihlašuje k odběru elektřiny u distributora.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Přihláška k odběru elektřiny nemá s příkazem B pro práci na EZ nic společného."
+            },
+            {
+              "text": "Jde o zkrácenou revizní zprávu pro bytové zásuvky 230 V.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Revize instalací se dokumentují revizní zprávou, nikoli příkazem B."
+            }
+          ]
+        },
+        {
+          "code": "PRACE_EZ-008",
+          "name": "Rozsah činnosti osoby poučené",
+          "text": "Kterou z uvedených činností smí samostatně vykonávat osoba poučená?",
+          "answers": [
+            {
+              "text": "Obsluhovat jednoduchá elektrická zařízení malého a nízkého napětí a provádět stanovené nenáročné úkony bez napětí v blízkosti krytých živých částí (např. výměna světelného zdroje nebo pojistkové vložky dle poučení).",
+              "fraction": 1.0,
+              "feedback": "Správně. Osoba poučená je seznámena s obsluhou konkrétních zařízení a riziky, ale nesmí samostatně zasahovat do odkrytých živých částí."
+            },
+            {
+              "text": "Samostatně zapojovat hlavní rozváděč objektu pod napětím 400 V AC.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Práce na odkrytých částech pod napětím jsou osobě poučené přísně zakázány."
+            },
+            {
+              "text": "Provádět výchozí revize elektrických instalací a podepisovat revizní zprávy.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Revize smí provádět výhradně revizní technik s platným osvědčením."
+            },
+            {
+              "text": "Řídit pracovní četu pěti elektrotechniků při rekonstrukci trafostanice vn.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Řízení činnosti elektrotechniků přísluší vedoucímu elektrotechnikovi s odpovídající kvalifikací."
+            }
+          ]
+        },
+        {
+          "code": "PRACE_EZ-009",
+          "name": "Rozsah činnosti elektrotechnika",
+          "text": "Jaké činnosti smí samostatně vykonávat elektrotechnik (odborně způsobilá osoba s ukončeným elektrotechnickým vzděláním a zkouškou)?",
+          "answers": [
+            {
+              "text": "Samostatně provádět montáže, opravy, údržbu a obsluhu elektrických zařízení v rozsahu své kvalifikace, ale nesmí samostatně řídit jiné elektrotechniky vyžadující vedení ani provádět revize.",
+              "fraction": 1.0,
+              "feedback": "Správně. Elektrotechnik pracuje samostatně na elektrických zařízeních (včetně prací bez napětí a za stanovených podmínek v blízkosti či pod napětím na nn), řízení složitějších činností však náleží vedoucímu elektrotechnikovi."
+            },
+            {
+              "text": "Smí vykonávat pouze úklid kolem rozváděčů, nesmí se dotknout žádného vodiče.",
+              "fraction": 0.0,
+              "feedback": "Chybně. K úklidu mimo živé části stačí osoba seznámená; elektrotechnik je odborník pro montáže a opravy."
+            },
+            {
+              "text": "Smí vydávat revizní zprávy na všechna zařízení do 1000 V bez zkoušky revizního technika.",
+              "fraction": 0.0,
+              "feedback": "Chybně. K provádění revizí je nutné zvláštní oprávnění a osvědčení revizního technika."
+            },
+            {
+              "text": "Nesmí pracovat samostatně, vždy nad ním musí stát trvale dozorující vedoucí.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Právě složením zkoušky elektrotechnika získává způsobilost k samostatné odborné činnosti."
+            }
+          ]
+        },
+        {
+          "code": "PRACE_EZ-010",
+          "name": "Rozsah činnosti vedoucího elektrotechnika",
+          "text": "Čím se rozšiřuje oprávnění vedoucího elektrotechnika oproti běžnému elektrotechnikovi?",
+          "answers": [
+            {
+              "text": "Smí navíc samostatně řídit činnost pracovníků na elektrických zařízeních, organizovat pracoviště, vydávat pokyny k zajištění bezpečnosti práce a nést odpovědnost za pracovní četu.",
+              "fraction": 1.0,
+              "feedback": "Správně. Vedoucí elektrotechnik má delší praxi a vyšší stupeň zkoušky, který jej opravňuje k řízení činnosti a organizaci prací na vyhrazených elektrických zařízeních."
+            },
+            {
+              "text": "Získává automaticky oprávnění provádět úřední revize vyhrazených zařízení bez dalších zkoušek.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Revizní technik musí složit samostatnou zkoušku pro revize (např. u pověřené organizace TIČR), titul vedoucího elektrotechnika revizní oprávnění nenahrazuje."
+            },
+            {
+              "text": "Nemusí již nikdy dodržovat 5 zlatých pravidel práce bez napětí.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Bezpečnostní pravidla platí pro každého pracovníka bez výjimky, vedoucí elektrotechnik jde příkladem a jejich dodržování kontroluje."
+            },
+            {
+              "text": "Ztrácí právo osobně provádět montážní a servisní práce na rozváděčích.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Vedoucí elektrotechnik může vykonávat veškeré činnosti elektrotechnika a navíc činnosti řídit."
+            }
+          ]
+        },
+        {
+          "code": "PRACE_EZ-011",
+          "name": "Rozdíl mezi prací pod dohledem a pod dozorem",
+          "text": "Jaký je zásadní rozdíl mezi prací „pod dohledem“ a prací „pod dozorem“?",
+          "answers": [
+            {
+              "text": "Při práci pod dozorem vedoucí osoba trvale sleduje a řídí pracovníky a nesmí se věnovat jiné činnosti; při práci pod dohledem provádí pouze občasnou kontrolu podle potřeby.",
+              "fraction": 1.0,
+              "feedback": "Správně. Dozor je trvalý a osoba vykonávající dozor plně odpovídá za bezpečnost dozorovaných pracovníků (např. v blízkosti nekrytých živých částí)."
+            },
+            {
+              "text": "Pod dohledem se smí pracovat jen pod napětím, zatímco pod dozorem jen bez napětí.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Právě u zvýšeného rizika (práce v blízkosti živých částí osobami s nižší kvalifikací) se nařizuje přísnější trvalý dozor, nikoli pouhý dohled."
+            },
+            {
+              "text": "Dohled může vykonávat i osoba bez elektrotechnické kvalifikace (např. vrátný přes kameru).",
+              "fraction": 0.0,
+              "feedback": "Chybně. Dohled i dozor musí vykonávat osoba s příslušnou odbornou elektrotechnickou způsobilostí přímo na pracovišti."
+            },
+            {
+              "text": "Pojmy dohled a dozor jsou v elektrotechnice naprosto totožné synonyma.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Oba pojmy označují rozdílnou míru kontroly a odpovědnosti vedoucího pracovníka."
+            }
+          ]
+        },
+        {
+          "code": "PRACE_EZ-012",
+          "name": "Zajištění objektů se záložními a FVE zdroji",
+          "text": "Na co musí elektrotechnik bezpodmínečně myslet při vypínání objektu vybaveného fotovoltaickou elektrárnou (FVE) a bateriovým úložištěm před prací bez napětí?",
+          "answers": [
+            {
+              "text": "Odpojit objekt nejen od distribuční sítě, ale také vypnout a zajistit střídač, bateriové úložiště a stejnosměrnou stranu od FVE panelů, protože panely jsou za světla trvale pod DC napětím.",
+              "fraction": 1.0,
+              "feedback": "Správně. Vypnutí hlavního jističe od distribuce nestačí; střídač v ostrovním/záložním režimu nebo zpětné napájení i samotné FVE stringy zůstávají nebezpečným zdrojem napětí."
+            },
+            {
+              "text": "Stačí vypnout hlavní jistič na hranici pozemku (HDS), čímž zmizí napětí i na všech DC kabelech ze střechy.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Fotovoltaické panely vyrábějí stejnosměrné napětí vždy, když na ně dopadá světlo, bez ohledu na polohu hlavního jističe AC sítě."
+            },
+            {
+              "text": "Bateriové úložiště nelze vypnout, proto se na přívodu od baterie pracuje vždy bez jištění.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Každé bateriové úložiště musí mít vlastní odpojovací a jisticí prvky umožňující bezpečné odpojení."
+            },
+            {
+              "text": "FVE střídač se při výpadku sítě vybije do pěti sekund sám bez dalšího zásahu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Záložní (hybridní) střídače mohou udržovat napětí na zálohovaných výstupech a kondenzátory vyžadují ověření vybití."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "code": "ROZVADECE",
+      "name": "Rozváděče nn, jištění, vodiče a proudové chrániče",
+      "questions": [
+        {
+          "code": "ROZVADECE-001",
+          "name": "Zkratové vypínací charakteristiky jističů B, C, D",
+          "text": "V jakém rozmezí násobků jmenovitého proudu In vypíná elektromagnetická (zkratová) spoušť jističů s charakteristikami B, C a D?",
+          "answers": [
+            {
+              "text": "Charakteristika B: 3–5× In; charakteristika C: 5–10× In; charakteristika D: 10–20× In.",
+              "fraction": 1.0,
+              "feedback": "Správně. Vyšší násobek In umožňuje tolerovat vyšší krátkodobé rozběhové proudy motorů nebo transformátorů bez nežádoucího vybavení."
+            },
+            {
+              "text": "Charakteristika B: 1–2× In; charakteristika C: 2–4× In; charakteristika D: 4–6× In.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Rozmezí 1,13–1,45× In přísluší tepelné spoušti proti přetížení, nikoli zkratové spoušti."
+            },
+            {
+              "text": "Charakteristika B: 10–20× In; charakteristika C: 5–10× In; charakteristika D: 3–5× In.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Pořadí je přesně opačné: B je nejcitlivější pro běžné obvody, D snese největší proudové rázy."
+            },
+            {
+              "text": "Všechny charakteristiky B, C, D vypínají zkratovou spouští shodně při 5× In, liší se jen barvou páčky.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Písmeno charakteristiky definuje právě pásmo okamžitého elektromagnetického vypnutí."
+            }
+          ]
+        },
+        {
+          "code": "ROZVADECE-002",
+          "name": "Tepelná spoušť jističe při přetížení",
+          "text": "Jaké jsou smluvní proudové meze tepelné spouště běžných instalačních jističů (např. B16) při referenční teplotě pro dobu 1 hodiny?",
+          "answers": [
+            {
+              "text": "Smluvní nevypínací proud je 1,13× In (nesmí vypnout do 1 h) a smluvní vypínací proud je 1,45× In (musí vypnout do 1 h).",
+              "fraction": 1.0,
+              "feedback": "Správně. Tyto koeficienty tepelné spouště chrání kabely před dlouhodobým přetížením a zároveň umožňují krátkodobé drobné překročení jmenovitého proudu."
+            },
+            {
+              "text": "Jistič musí vypnout okamžitě při dosažení přesně 1,01× In do jedné sekundy.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Jistič je dimenzován tak, aby trvale přenesl 100 % In (i 1,13× In po dobu 1 h) bez vybavení."
+            },
+            {
+              "text": "Smluvní nevypínací proud je 3× In a smluvní vypínací proud 5× In.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Hodnoty 3–5× In platí pro elektromagnetickou zkratovou spoušť charakteristiky B, nikoli pro tepelnou spoušť."
+            },
+            {
+              "text": "Tepelná spoušť v jističi slouží pouze k měření teploty rozváděče a nevypíná obvod.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Bimetalový pásek tepelné spouště mechanicky uvolní zámek jističe a obvod při přetížení odpojí."
+            }
+          ]
+        },
+        {
+          "code": "ROZVADECE-003",
+          "name": "Význam selektivity jištění",
+          "text": "Co znamená pojem selektivita jištění v elektrické instalaci?",
+          "answers": [
+            {
+              "text": "Při zkratu nebo přetížení vypne pouze nejbližší předřazený jisticí prvek k místu poruchy, zatímco nadřazené jištění zůstane sepnuté a nenaruší provoz ostatních obvodů.",
+              "fraction": 1.0,
+              "feedback": "Správně. Selektivita zajišťuje vysokou provozní spolehlivost a snadnou lokalizaci poruchy bez výpadku celého objektu."
+            },
+            {
+              "text": "Jistič vypne výhradně v okamžiku, kdy je proud větší než 10 kA.",
+              "fraction": 0.0,
+              "feedback": "Chybně. 10 kA je jmenovitá vypínací schopnost jističe, nikoli definice selektivity."
+            },
+            {
+              "text": "Všechny jističe v domě od hlavního jističe až po zásuvkový vypnou při každé poruše současně pro jistotu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Současné vypnutí všech stupňů znamená neselektivitu (ztrátu selektivity), která je v provozech nežádoucí."
+            },
+            {
+              "text": "Možnost ručně zamknout páčku jističe v zapnuté poloze tak, aby nemohl při zkratu vypnout.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Mechanismus jističe má volnoběžku, takže vypne i při podržení páčky, a blokování vypnutí při poruše by bylo nebezpečné."
+            }
+          ]
+        },
+        {
+          "code": "ROZVADECE-004",
+          "name": "Průřezy měděných vodičů a obvyklé jištění",
+          "text": "Jaký je standardní minimální průřez měděného vodiče (Cu) a maximální obvyklé jištění pro běžný bytový zásuvkový obvod 230 V AC / 16 A?",
+          "answers": [
+            {
+              "text": "Průřez 2,5 mm² Cu a jistič 16 A (světelné obvody typicky 1,5 mm² Cu s jističem 10 A).",
+              "fraction": 1.0,
+              "feedback": "Správně. V běžných pevných instalacích v omítce či chráničce je pro zásuvkový okruh 16 A standardem 2,5 mm² Cu a pro světelný okruh 10 A pak 1,5 mm² Cu."
+            },
+            {
+              "text": "Průřez 0,75 mm² Cu a jistič 25 A.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Vodič 0,75 mm² Cu by se při proudu 25 A okamžitě přehřál a způsobil požár izolace."
+            },
+            {
+              "text": "Průřez 1,0 mm² Cu a jistič 16 A pro všechny zásuvky.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Pro pevnou síťovou instalaci zásuvkových obvodů 16 A je průřez 1,0 mm² Cu nepřípustný."
+            },
+            {
+              "text": "Průřez 10 mm² Cu a jistič 6 A pro každou jednotlivou zásuvku.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Průřez 10 mm² Cu se používá pro hlavní přívody či vodič PEN, do běžné zásuvkové svorky by se ani nevešel."
+            }
+          ]
+        },
+        {
+          "code": "ROZVADECE-005",
+          "name": "Proudový chránič typu A vs. typu AC",
+          "text": "Proč se v moderních instalacích místo proudového chrániče typu AC upřednostňuje minimálně typ A?",
+          "answers": [
+            {
+              "text": "Typ A reaguje kromě čistě střídavých sinusových proudů také na pulzující stejnosměrné reziduální proudy vznikající v elektronice a spínaných zdrojích.",
+              "fraction": 1.0,
+              "feedback": "Správně. Moderní spotřebiče (pračky, myčky, počítače, LED svítidla) obsahují usměrňovače, jejichž porucha vytváří pulzující DC složku, kterou typ AC nemusí spolehlivě vypnout."
+            },
+            {
+              "text": "Typ AC funguje pouze ve stejnosměrných sítích z baterií a v síti 230 V AC nevypne.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Typ AC je právě určen jen pro střídavé sinusové reziduální proudy, nikoli pro stejnosměrné sítě."
+            },
+            {
+              "text": "Typ A nevyžaduje připojení středního vodiče N a chrání i před přepětím od blesku.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Chránič typu A u 1f/3f obvodů s N vodičem N zapojený mít musí a proti bleskovému přepětí chrání SPD, nikoli RCD."
+            },
+            {
+              "text": "Typ A automaticky zálohuje napájení po dobu 10 minut při výpadku sítě.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Proudový chránič je ochranný vypínací prvek, nikoli záložní zdroj energie."
+            }
+          ]
+        },
+        {
+          "code": "ROZVADECE-006",
+          "name": "Proudové chrániče typu F a typu B",
+          "text": "Který typ proudového chrániče dokáže detekovat i hladké stejnosměrné (DC) reziduální proudy (např. u třífázových frekvenčních měničů nebo nabíječek elektromobilů bez vlastní DC detekce)?",
+          "answers": [
+            {
+              "text": "Proudový chránič typu B (typ F je určen pro jednofázové měniče a vyšší frekvence, nikoli pro velké hladké DC proudy).",
+              "fraction": 1.0,
+              "feedback": "Správně. Typ B sleduje střídavé, pulzující DC, vyšší frekvence i hladké stejnosměrné reziduální proudy, které by jinak zahltily jádro běžného chrániče typu A."
+            },
+            {
+              "text": "Proudový chránič typu AC s jmenovitým proudem 100 A.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Hladký stejnosměrný proud může jádro chrániče AC dokonce zmagnetovat („oslepit“), takže přestane reagovat i na AC poruchu."
+            },
+            {
+              "text": "Proudový chránič typu S (selektivní), protože písmeno S znamená stejnosměrný.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Označení S znamená selektivní (zpožděný) chránič z hlediska času vypnutí, nikoli citlivost na hladký DC proud."
+            },
+            {
+              "text": "Standardní jistič s charakteristikou D bez proudového chrániče.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Jistič charakteristiky D chrání pouze proti nadproudu a zkratu, nikoli proti malým reziduálním proudům."
+            }
+          ]
+        },
+        {
+          "code": "ROZVADECE-007",
+          "name": "Stupně přepěťových ochran SPD T1, T2, T3",
+          "text": "Jaká je správná úloha a umístění přepěťových ochran SPD typu T1, T2 a T3 v elektrické instalaci budovy?",
+          "answers": [
+            {
+              "text": "T1 (svodič bleskového proudu) na vstupu do budovy v hlavním rozváděči; T2 (svodič přepětí) v hlavním či podružném rozváděči; T3 jako jemná ochrana těsně u citlivých spotřebičů.",
+              "fraction": 1.0,
+              "feedback": "Správně. Třístupňová (nebo kombinovaná T1+T2 a T3) koordinace postupně snižuje energii a úroveň zbytkového přepětí na hodnotu bezpečnou pro elektroniku."
+            },
+            {
+              "text": "T3 se umisťuje na hlavní přívod na střeše a T1 až přímo do zásuvky u počítače.",
+              "fraction": 0.0,
+              "feedback": "Chybně. T3 má malou energetickou schopnost a při přímém zásahu blesku na vstupu by byl okamžitě zničen; pořadí musí být T1 -> T2 -> T3."
+            },
+            {
+              "text": "SPD T1, T2 a T3 se zapojují do série s fázovým vodičem jako náhrada hlavního jističe.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Přepěťové ochrany se zapojují paralelně mezi chráněné vodiče a ochrannou soustavu PE (případně v tzv. zapojení 3+1 s jiskřištěm mezi N a PE)."
+            },
+            {
+              "text": "Stačí namontovat pouze jednu ochranu T3 do koupelny, která ochrání celý bytový dům před úderem blesku.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Jemná ochrana T3 chrání jen nejbližší spotřebiče a nenahrazuje hrubý a střední stupeň T1/T2."
+            }
+          ]
+        },
+        {
+          "code": "ROZVADECE-008",
+          "name": "Význam stupně krytí IP44",
+          "text": "Co zaručuje stupeň krytí IP44 na elektroinstalační krabici nebo zásuvce?",
+          "answers": [
+            {
+              "text": "První číslice 4: ochrana před vniknutím pevných cizích těles o průměru ≥ 1 mm (a před dotykem drátem); druhá číslice 4: ochrana proti stříkající vodě ze všech směrů.",
+              "fraction": 1.0,
+              "feedback": "Správně. Krytí IP44 je běžným minimem pro vlhké, venkovní kryté nebo prašné prostory s výskytem stříkající vody."
+            },
+            {
+              "text": "Úplnou prachotěsnost a odolnost proti trvalému ponoření do hloubky 4 metry.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Prachotěsnost značí první číslice 6 a ochranu proti ponoření druhá číslice 7 nebo 8 (např. IP67/IP68)."
+            },
+            {
+              "text": "Zařízení je určeno pro jmenovité napětí 440 V při frekvenci 44 Hz.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Kód IP vyjadřuje mechanickou ochranu krytem proti cizím tělesům a vodě, nikoli napětí ani frekvenci."
+            },
+            {
+              "text": "Ochrana proti dotyku prstem a žádná ochrana proti vodě.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Ochrana proti dotyku prstem bez ochrany proti vodě je stupeň krytí IP20."
+            }
+          ]
+        },
+        {
+          "code": "ROZVADECE-009",
+          "name": "Krytí horní vodorovné plochy rozváděčů",
+          "text": "Jaké minimální krytí musí splňovat snadno přístupný horní vodorovný povrch krytu rozváděče nebo elektrického zařízení?",
+          "answers": [
+            {
+              "text": "Minimálně IP4X (nebo IPXXD), tedy ochranu proti vniknutí drátu či předmětů o průměru ≥ 1 mm shora.",
+              "fraction": 1.0,
+              "feedback": "Správně. Shora do rozváděče snadno padají drobné šroubky, kousky vodičů nebo prach, proto je na horní vodorovné ploše požadováno přísnější krytí než IP2X (IPXXB)."
+            },
+            {
+              "text": "Minimálně IP00, aby bylo zajištěno co nejlepší přirozené odvětrávání tepla.",
+              "fraction": 0.0,
+              "feedback": "Chybně. IP00 znamená otevřené živé části bez jakéhokoli krytu, což je v přístupných prostorech nepřípustné."
+            },
+            {
+              "text": "U rozváděčů v suché chodbě se horní stěna vůbec neosazuje.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Rozváděč musí být kompletně uzavřen ze všech stran dle předepsaného stupně krytí."
+            },
+            {
+              "text": "Minimálně IP68 na všech vnitřních suchých rozváděčích.",
+              "fraction": 0.0,
+              "feedback": "Chybně. IP68 je krytí pro trvalé ponoření pod vodu a v suchých interiérech by bránilo běžnému provozu i chlazení."
+            }
+          ]
+        },
+        {
+          "code": "ROZVADECE-010",
+          "name": "Pořadí zapojení svorkovnic při rozdělení PEN",
+          "text": "Jak správně zapojit přívodní vodič PEN v rozváděči při rozdělení sítě TN-C na TN-S?",
+          "answers": [
+            {
+              "text": "Přívodní vodič PEN připojit nejprve na uzemněnou svorkovnici PE a z ní provést propojku na izolovanou svorkovnici N.",
+              "fraction": 1.0,
+              "feedback": "Správně. Ochranná funkce má vždy absolutní přednost: i při případném uvolnění propojky ke svorkovnici N zůstane ochranná svorkovnice PE bezpečně připojena k přívodnímu PEN a uzemnění."
+            },
+            {
+              "text": "Přívodní PEN připojit nejprve na svorkovnici N a odtud tenkým drátkem propojit na PE.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Pokud by se přerušila propojka mezi N a PE, všechny kostry připojené na PE by ztratily ochranu a při zapnutí zátěže by se mohlo na PE objevit fázové napětí."
+            },
+            {
+              "text": "Rozstřihnout konec vodiče PEN napůl a polovinu drátků dát do N, polovinu do PE.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Dělení lanka nebo průřezu svorkou bez řádné svorkovnice a přednostního připojení na PE je hrubá montážní chyba."
+            },
+            {
+              "text": "Všechny vodiče PE i N všech odchozích okruhů zapojit společně pod jednu jedinou svorku bez rozdělení.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Takové zapojení by nevytvořilo síť TN-S a znemožnilo by použití proudových chráničů."
+            }
+          ]
+        },
+        {
+          "code": "ROZVADECE-011",
+          "name": "Vypínací schopnost jističe",
+          "text": "Co udává údaj například „6000“ (6 kA) nebo „10 kA“ na čelní straně modulárního jističe?",
+          "answers": [
+            {
+              "text": "Jmenovitou zkratovou vypínací schopnost — nejvyšší zkratový proud, který je jistič schopen bezpečně vypnout bez zničení či ohrožení okolí.",
+              "fraction": 1.0,
+              "feedback": "Správně. Pokud předpokládaný zkratový proud v místě instalace přesahuje 6 kA (např. blízko trafostanice), musí být použit jistič s vyšší vypínací schopností (např. 10 kA nebo 15 kA)."
+            },
+            {
+              "text": "Minimální počet mechanických sepnutí páčky jističe během životnosti (6000 cyklů).",
+              "fraction": 0.0,
+              "feedback": "Chybně. Mechanická trvanlivost se na čelním štítku v rámečku neuvádí a bývá mnohonásobně vyšší (obvykle 10 000–20 000 cyklů)."
+            },
+            {
+              "text": "Maximální celkový příkon připojených spotřebičů ve wattech (6000 W).",
+              "fraction": 0.0,
+              "feedback": "Chybně. Jmenovitý proud jističe udává údaj před charakteristikou (např. B16 = 16 A), údaj v rámečku je zkratová vypínací schopnost v ampérech."
+            },
+            {
+              "text": "Izolační pevnost plastového krytu rozváděče do 6000 V.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Zkušební či izolační napětí se označuje písmeny Ui nebo Uimp ve voltech/kilovoltech, nikoli číslem v rámečku v ampérech."
+            }
+          ]
+        },
+        {
+          "code": "ROZVADECE-012",
+          "name": "Nadproudové jištění proudového chrániče",
+          "text": "Proč musí mít samostatný proudový chránič (RCCB bez vestavěné nadproudové ochrany) zajištěno správné předřazené nebo zařazené nadproudové jištění?",
+          "answers": [
+            {
+              "text": "Protože samotný proudový chránič nevypíná při přetížení ani při zkratu mezi L a N a jeho kontakty by se mohly tepelně zničit.",
+              "fraction": 1.0,
+              "feedback": "Správně. Samostatný chránič (RCCB) chrání jen proti reziduálním proudům; součet proudů odchozích jističů za chráničem (nebo hodnota hlavního předřazeného jističe) nesmí překročit jeho jmenovitý proud In."
+            },
+            {
+              "text": "Protože bez předřazeného jističe by proudový chránič vůbec nepropouštěl střídavý proud.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Kontakty chrániče proud vedou normálně, ale nemají tepelnou ani zkratovou spoušť."
+            },
+            {
+              "text": "Protože jistič dodává proudovému chrániči řídicí napětí 12 V pro jeho funkci.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Běžné instalační chrániče pracují na principu součtového transformátoru bez napájecího zdroje z jističe."
+            },
+            {
+              "text": "Předřazené jištění není potřeba, jmenovitý proud In = 40 A znamená, že chránič při 41 A sám vypne tepelnou spouští.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Čistý proudový chránič (RCCB) nemá tepelnou spoušť a při trvalém proudu nad In shoří (výjimkou je kombinovaný přístroj RCBO)."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "code": "REVIZE_MERENI",
+      "name": "Měření, revize elektrických instalací a dokumentace",
+      "questions": [
+        {
+          "code": "REVIZE_MERENI-001",
+          "name": "Druhy revizí elektrických zařízení",
+          "text": "Kdy se provádí výchozí revize elektrického zařízení na rozdíl od pravidelné a mimořádné revize?",
+          "answers": [
+            {
+              "text": "Výchozí revize se provádí u nového elektrického zařízení nebo po jeho podstatné rekonstrukci či rozšíření před uvedením do provozu.",
+              "fraction": 1.0,
+              "feedback": "Správně. Bez platné výchozí revize se zjištěním bezpečného stavu nesmí být nové nebo rekonstruované vyhrazené elektrické zařízení uvedeno do řádného provozu."
+            },
+            {
+              "text": "Výchozí revize se provádí až po pěti letech provozu jako první kontrola opotřebení.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Kontrola po uplynutí stanovené lhůty během provozu je revize pravidelná (periodická)."
+            },
+            {
+              "text": "Výchozí revize se provádí výhradně po úderu blesku nebo požáru v rozvodně.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Revize po mimořádné události, nehodě, záplavě či požáru je revize mimořádná."
+            },
+            {
+              "text": "Výchozí revize je dobrovolná prohlídka prováděná majitelem bytu bez měřicích přístrojů.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Výchozí revize je zákonnou povinností u vyhrazených a nových instalací a provádí ji výhradně revizní technik včetně předepsaných měření."
+            }
+          ]
+        },
+        {
+          "code": "REVIZE_MERENI-002",
+          "name": "Měření izolačního odporu obvodů 230/400 V",
+          "text": "Jaké zkušební stejnosměrné napětí a jaká minimální vyhovující hodnota izolačního odporu platí pro běžné obvody nn (230/400 V AC)?",
+          "answers": [
+            {
+              "text": "Zkušební napětí 500 V DC; minimální vyhovující izolační odpor 1,0 MΩ.",
+              "fraction": 1.0,
+              "feedback": "Správně. Pro obvody o jmenovitém napětí do 500 V (mimo SELV/PELV) se měří zkušebním napětím 500 V DC a minimální požadovaná hodnota je 1,0 MΩ."
+            },
+            {
+              "text": "Zkušební napětí 50 V AC; minimální izolační odpor 10 Ω.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Odpor 10 Ω znamená prakticky vodivou poruchu izolace a měření izolace se provádí stejnosměrným napětím."
+            },
+            {
+              "text": "Zkušební napětí 250 V DC; minimální izolační odpor 0,1 MΩ.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Napětí 250 V DC platí pro obvody SELV/PELV s požadovanou mezí alespoň 0,5 MΩ."
+            },
+            {
+              "text": "Zkušební napětí 5000 V DC; minimální izolační odpor 1000 MΩ.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Napětí 5000 V DC by poškodilo izolaci běžné domovní instalace nízkého napětí."
+            }
+          ]
+        },
+        {
+          "code": "REVIZE_MERENI-003",
+          "name": "Ochrana elektroniky a SPD při měření izolace",
+          "text": "Jak je třeba postupovat při měření izolačního odporu instalace obsahující přepěťové ochrany (SPD) a citlivou elektroniku?",
+          "answers": [
+            {
+              "text": "Měří se ve stavu bez napětí a přepěťové ochrany či citlivé elektronické spotřebiče se před měřením odpojí (nebo se měří L+N spojené proti PE dle postupu, aby nedošlo k průrazu či zkreslení).",
+              "fraction": 1.0,
+              "feedback": "Správně. Přepěťové ochrany nebo elektronické filtry mohou při napětí 500 V DC sepnout a snížit naměřenou hodnotu izolace nebo se poškodit."
+            },
+            {
+              "text": "Měří se pod plným síťovým napětím 230 V se zapnutými spotřebiči.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Měření izolačního odporu pod napětím je nepřípustné — hrozí zničení měřicího přístroje i ohrožení měřicího technika."
+            },
+            {
+              "text": "Měřič izolace se přepne na proud 20 A, aby propálil připojenou elektroniku.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Megaohmmetr pracuje s velmi malým omezeným proudem (řádově 1 mA) a poškození elektroniky je nežádoucí."
+            },
+            {
+              "text": "V instalacích s elektronikou se izolační odpor při revizích zásadně vůbec neověřuje.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Ověření izolačního odporu je základní revizní zkouškou každé elektroinstalace."
+            }
+          ]
+        },
+        {
+          "code": "REVIZE_MERENI-004",
+          "name": "Podmínka impedance poruchové smyčky Zs",
+          "text": "Který základní vztah musí být splněn při ověření poruchové ochrany samočinným odpojením od zdroje měřením impedance poruchové smyčky Zs v síti TN?",
+          "answers": [
+            {
+              "text": "Zs × Ia ≤ U0 (se započtením bezpečnostního součinitele na ohřátí vodičů a nejistotu měření).",
+              "fraction": 1.0,
+              "feedback": "Správně. Jmenovité fázové napětí U0 proti zemi musí při poruchové impedanci Zs vyvolat takový proud, aby převýšil vypínací proud Ia ochranného prvku v předepsaném čase."
+            },
+            {
+              "text": "Zs × Ia ≥ 10 × U0, aby smyčka brzdila zkratový proud.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Impedance poruchové smyčky musí být dostatečně MALÁ, aby protekl velký poruchový proud schopný včas vybavit jistič nebo pojistku."
+            },
+            {
+              "text": "Zs se měří výhradně ve stavu bez napětí běžným multimetrem na rozsahu megaohmů.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Impedance poruchové smyčky zahrnuje i impedanci transformátoru a přívodního vedení, proto se měří speciálním přístrojem pod napětím."
+            },
+            {
+              "text": "Impedance smyčky Zs musí být vždy přesně rovna 50 Ω.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Při Zs = 50 Ω by poruchový proud v síti 230 V činil jen 4,6 A, což by nevybavilo ani běžný jistič B10."
+            }
+          ]
+        },
+        {
+          "code": "REVIZE_MERENI-005",
+          "name": "Výpočet maximální přípustné impedance smyčky pro B16",
+          "text": "Jaká je teoretická maximální impedance poruchové smyčky Zs pro jistič B16 při U0 = 230 V (bez korekčního součinitele) a proč se v praxi při měření za studena vyžaduje nižší hodnota?",
+          "answers": [
+            {
+              "text": "Teoreticky 230 V / (5 × 16 A) = 2,875 Ω; v praxi je vyhovující hodnota nižší (cca kolem 1,9 Ω) kvůli rezervě na ohřátí vodičů při zkratu a nejistotě měřicího přístroje.",
+              "fraction": 1.0,
+              "feedback": "Správně. Elektromagnetická spoušť B16 spolehlivě vypne nejvýše při 5 × 16 = 80 A; redukcí cca na 2/3 hodnoty (2,875 × 2/3 ≈ 1,92 Ω) se zohlední růst odporu mědi s teplotou a chyba měření."
+            },
+            {
+              "text": "Teoreticky 230 V / 16 A = 14,37 Ω a žádná rezerva není potřeba.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Proud 16 A je jmenovitý proud In, při kterém jistič vůbec nevypne; pro okamžité vypnutí do 0,4 s je nutný proud Ia = 5 × In = 80 A."
+            },
+            {
+              "text": "Teoreticky 400 V / 16 A = 25 Ω; za studena smí být impedance až dvojnásobná (50 Ω).",
+              "fraction": 0.0,
+              "feedback": "Chybně. V jednofázové smyčce proti PE působí fázové napětí 230 V a s teplotou odpor vodiče roste, takže při měření za studena musí být naměřená impedance nižší, nikoli vyšší."
+            },
+            {
+              "text": "Pro jistič B16 musí být impedance smyčky alespoň 5,0 Ω, aby nevyrazil hlavní jistič.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Při impedanci 5,0 Ω by zkratový proud byl jen 46 A a elektromagnetická spoušť B16 by spolehlivě nezapůsobila."
+            }
+          ]
+        },
+        {
+          "code": "REVIZE_MERENI-006",
+          "name": "Měření spojitosti ochranných vodičů PE",
+          "text": "Jakým způsobem se při revizi ověřuje spojitost ochranných vodičů PE a vodičů ochranného pospojování?",
+          "answers": [
+            {
+              "text": "Měřením odporu ve stavu bez napětí zkušebním proudem alespoň 200 mA při napětí naprázdno 4 V až 24 V (s doporučeným přepólováním).",
+              "fraction": 1.0,
+              "feedback": "Správně. Proud nejméně 200 mA spolehlivě prověří přechodové odpory svorek a spojů (slabý proud multimetru by mohl přehlédnout zoxidovaný spoj)."
+            },
+            {
+              "text": "Pouhým pohledem na zelenou barvu izolace v rozváděči bez použití přístroje.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Prohlídka nenahradí měření spojitosti — vodič může být v trase přerušený nebo nedotažený ve svorce."
+            },
+            {
+              "text": "Připojením fázového vodiče přímo na svorku PE a měřením úbytku napětí.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Připojení fáze na PE by ohrozilo životy všech osob v objektu a vyvolalo zkrat."
+            },
+            {
+              "text": "Zkoušečkou na baterie s proudem 0,5 mA při napětí 1000 V.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Takové parametry neodpovídají požadavkům na měření spojitosti ochranného vodiče."
+            }
+          ]
+        },
+        {
+          "code": "REVIZE_MERENI-007",
+          "name": "Vyhodnocení proudového chrániče při revizi",
+          "text": "Které podmínky musí při revizním měření splnit běžný (nezpožděný) proudový chránič s IΔn = 30 mA?",
+          "answers": [
+            {
+              "text": "Při proudu 0,5 × IΔn (15 mA) nesmí vybavit, musí vybavit v rozmezí 0,5 až 1,0 × IΔn, při 1 × IΔn do 300 ms a při 5 × IΔn do 40 ms.",
+              "fraction": 1.0,
+              "feedback": "Správně. Chránič nesmí být přecitlivělý (nevypíná pod 0,5 × IΔn) a musí spolehlivě vypnout v normovaných časových limitech při nepřekročení dovoleného dotykového napětí."
+            },
+            {
+              "text": "Musí vybavit již při proudu 5 mA a při 1 × IΔn má na vypnutí čas až 5 sekund.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Vybavení pod 15 mA je nežádoucí (způsobovalo by plané výpadky) a čas 5 s při dotykovém proudu by byl smrtelně nebezpečný."
+            },
+            {
+              "text": "Při 1 × IΔn nemusí vybavit vůbec, postačí když vybaví při 10 × IΔn.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Chránič musí vybavit nejpozději při dosažení svého jmenovitého reziduálního proudu 1 × IΔn."
+            },
+            {
+              "text": "Vybavovací čas u chrániče se při revizi nikdy neměří, stačí zmáčknout tlačítko T.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Tlačítko T pouze kontroluje mechanickou funkci uživatelem, revizní technik musí změřit přesný čas i proud vybavení kalibrovaným přístrojem."
+            }
+          ]
+        },
+        {
+          "code": "REVIZE_MERENI-008",
+          "name": "Účel testovacího tlačítka T na chrániči",
+          "text": "Jaký je skutečný účel testovacího tlačítka „T“ na čelním panelu proudového chrániče?",
+          "answers": [
+            {
+              "text": "Slouží k pravidelné uživatelské kontrole mechanické pohyblivosti vypínacího mechanismu simulací umělého rozdílového proudu; nenahrazuje revizní měření.",
+              "fraction": 1.0,
+              "feedback": "Správně. Pravidelné stisknutí tlačítka T (dle pokynů výrobce, např. každých 6 měsíců) zabraňuje „zatuhnutí“ mechanismu, ale neověřuje skutečné vypínací časy ani meze proudu."
+            },
+            {
+              "text": "Slouží k dočasnému zablokování chrániče na dobu 24 hodin, aby nevypínal.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Stisknutí tlačítka T chránič naopak okamžitě vybaví (vypne obvod)."
+            },
+            {
+              "text": "Plně nahrazuje odbornou revizi přístrojem pro měření RCD.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Tlačítko T neměří hodnotu vybavovacího proudu ani čas v milisekundách a nekontroluje stav uzemnění za chráničem."
+            },
+            {
+              "text": "Slouží k resetování spálené pojistky uvnitř chrániče.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Proudový chránič neobsahuje tavnou pojistku, kterou by šlo tlačítkem resetovat."
+            }
+          ]
+        },
+        {
+          "code": "REVIZE_MERENI-009",
+          "name": "Měření zemního odporu RE",
+          "text": "Co je nutné provést před měřením odporu samostatného zemniče klasickou třívodičovou (potenciálovou) metodou pomocí měřicí a proudové sondy?",
+          "answers": [
+            {
+              "text": "Rozpojit zkušební svorku zemniče, aby byl měřen vlastní odpor zemniče bez vlivu paralelně připojených uzemnění a pospojování objektu.",
+              "fraction": 1.0,
+              "feedback": "Správně. Bez rozpojení zkušební svorky by přístroj měřil i paralelní cesty přes kovová potrubí či síť PEN, což by zkreslilo skutečný odpor místního zemniče."
+            },
+            {
+              "text": "Polít všechny zkušební sondy slanou vodou a zapojit je do živé zásuvky 230 V.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Sondy se nikam k síťovému napětí nepřipojují a polévání sond zkresluje reálné podmínky zemního odporu."
+            },
+            {
+              "text": "Zatlouct proudovou i napěťovou sondu těsně vedle sebe 10 cm od hlavního zemniče.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Sondy musí být umístěny mimo napěťové trychtýře zemniče (vzdálenosti obvykle min. 20 m a 40 m), aby nebylo měření zkreslené."
+            },
+            {
+              "text": "Zemní odpor se neměří, vždy se jen odhadne podle délky tyče zapsané na faktuře.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Skutečný zemní odpor závisí na měrném odporu půdy a kvalitě spojů, proto jej lze určit pouze měřením."
+            }
+          ]
+        },
+        {
+          "code": "REVIZE_MERENI-010",
+          "name": "Povinné náležitosti revizní zprávy",
+          "text": "Co nesmí chybět v závěru řádně vypracované revizní zprávy elektrického zařízení?",
+          "answers": [
+            {
+              "text": "Jednoznačný celkový posudek, zda je elektrické zařízení z hlediska bezpečnosti schopno provozu (případně za jakých podmínek), soupis závad, použité kalibrované přístroje, datum a podpis revizního technika s číslem oprávnění/osvědčení.",
+              "fraction": 1.0,
+              "feedback": "Správně. Revizní zpráva je právně závazný technický dokument, který musí obsahovat jasný závěr o bezpečnosti provozu a prokazatelnou identifikaci technika i přístrojů."
+            },
+            {
+              "text": "Pouze celková cena za opravu instalace bez naměřených hodnot a bez posudku.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Cena prací do revizní zprávy nepatří, naopak naměřené hodnoty a celkový posudek jsou povinné."
+            },
+            {
+              "text": "Seznam všech telefonních čísel nájemníků domu bez podpisu revizního technika.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Bez podpisu a identifikace revizního technika je zpráva neplatná."
+            },
+            {
+              "text": "Subjektivní odhad bezpečnosti bez použití jakýchkoli měřicích přístrojů.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Každá revize vyžaduje nejen prohlídku, ale i měření a zkoušky uvedenými kalibrovanými přístroji."
+            }
+          ]
+        },
+        {
+          "code": "REVIZE_MERENI-011",
+          "name": "Základní lhůta pravidelné revize v normálním prostředí",
+          "text": "Jaká je standardní maximální lhůta pravidelné revize elektrické instalace v normálním prostředí (např. zděné bytové či administrativní budovy bez zvláštních rizik)?",
+          "answers": [
+            {
+              "text": "5 let.",
+              "fraction": 1.0,
+              "feedback": "Správně. V normálních základních prostorech bez zvýšeného nebezpečí vnějších vlivů činí lhůta pravidelné revize elektroinstalace 5 let."
+            },
+            {
+              "text": "25 let.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Takto dlouhá lhůta by nezachytila stárnutí izolace, uvolňování svorek ani nepovolené zásahy do instalace."
+            },
+            {
+              "text": "1 měsíc.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Měsíční lhůta pro kompletní revizi pevných instalací se nepoužívá."
+            },
+            {
+              "text": "Pravidelné revize v normálním prostředí nejsou nikdy stanoveny.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Pravidelné revize jsou pro vyhrazená a provozovaná elektrická zařízení povinné (u soukromých bytů pak důrazně doporučené pro bezpečnost a pojištění)."
+            }
+          ]
+        },
+        {
+          "code": "REVIZE_MERENI-012",
+          "name": "Zkrácené lhůty revizí ve vlhkých a venkovních prostorech",
+          "text": "Jak se mění lhůty pravidelných revizí elektroinstalací v prostředích se zvýšeným nebezpečím (vlhké, mokré, venkovní, prašné prostory nebo staveniště)?",
+          "answers": [
+            {
+              "text": "Lhůty se výrazně zkracují — pro vlhké, mokré či venkovní provozy obvykle na 1 až 3 roky, pro prozatímní elektrická zařízení stavenišť na 6 měsíců.",
+              "fraction": 1.0,
+              "feedback": "Správně. Agresivní prostředí, vlhkost, mechanické namáhání a časté změny na staveništích zvyšují riziko poškození izolace a vyžadují častější kontroly."
+            },
+            {
+              "text": "Lhůty se prodlužují na 10 let, protože venkovní kabely jsou lépe chlazené.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Venkovní prostředí vystavuje instalaci UV záření, mrazu, vodě i mechanickému poškození, takže lhůta se zkracuje, nikoli prodlužuje."
+            },
+            {
+              "text": "Na staveništích se revize neprovádějí vůbec, protože jde o dočasné zařízení.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Právě prozatímní zařízení staveniště patří k nejrizikovějším a mají nejkratší lhůtu pravidelné revize (6 měsíců)."
+            },
+            {
+              "text": "Pro všechna prostředí bez ohledu na vnější vlivy platí jednotná lhůta 8 let.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Lhůty revizí se vždy stanovují podle druhu prostoru a působících vnějších vlivů."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "code": "VEDENI_PROVOZ",
+      "name": "Řízení činnosti, provoz elektrických zařízení a odpovědnost vedoucího elektrotechnika",
+      "questions": [
+        {
+          "code": "VEDENI_PROVOZ-001",
+          "name": "Osoba odpovědná za elektrické zařízení",
+          "text": "Jakou hlavní odpovědnost nese provozovatel (nebo jím písemně pověřená osoba odpovědná za elektrické zařízení)?",
+          "answers": [
+            {
+              "text": "Zajistit bezpečný technický stav zařízení po celou dobu provozu, dodržování lhůt revizí a kontrol, zpracování místních provozních předpisů a pověřování pouze odborně způsobilých osob.",
+              "fraction": 1.0,
+              "feedback": "Správně. Provozovatel odpovídá za bezpečnost provozu, organizaci údržby, revize i kontrolu kvalifikace pracovníků."
+            },
+            {
+              "text": "Osoba odpovědná za elektrické zařízení odpovídá pouze za včasné zaplacení faktury za spotřebovanou elektřinu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Jde o technickou a bezpečnostní odpovědnost za provoz vyhrazeného elektrického zařízení, nikoli jen o fakturaci."
+            },
+            {
+              "text": "Veškerou odpovědnost přebírá automaticky výrobce kabelů po dobu 30 let.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Výrobce odpovídá za výrobní vadu komponentu, ale za stav instalace a bezpečný provoz odpovídá provozovatel."
+            },
+            {
+              "text": "Provozovatel nemá žádné povinnosti, pokud v objektu svítí všechna světla.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Funkčnost osvětlení neznamená bezpečnost; řada nebezpečných závad (např. přerušený vodič PE) provoz spotřebičů na první pohled nezastaví."
+            }
+          ]
+        },
+        {
+          "code": "VEDENI_PROVOZ-002",
+          "name": "Platnost zkoušky odborné způsobilosti",
+          "text": "Jaká je maximální doba platnosti dokladu o složení zkoušky pro elektrotechnika, vedoucího elektrotechnika a revizního technika?",
+          "answers": [
+            {
+              "text": "3 roky od data úspěšného složení zkoušky.",
+              "fraction": 1.0,
+              "feedback": "Správně. Odborná způsobilost v elektrotechnice musí být pravidelně ověřována periodickým přezkoušením nejpozději každé 3 roky."
+            },
+            {
+              "text": "Zkouška platí doživotně ihned po vyučení bez nutnosti přezkoušení.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Normy i právní předpisy se vyvíjejí a znalosti bezpečnosti je nutné obnovovat každé 3 roky."
+            },
+            {
+              "text": "10 let pro všechny stupně kvalifikace.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Desetiletá platnost v české legislativě pro zkoušky odborné způsobilosti v elektrotechnice neexistuje."
+            },
+            {
+              "text": "6 měsíců od data vydání osvědčení.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Půlroční lhůta platí např. pro revize zařízení staveniště, nikoli pro platnost zkoušky elektrotechnika."
+            }
+          ]
+        },
+        {
+          "code": "VEDENI_PROVOZ-003",
+          "name": "Zkušební komise při přezkoušení elektrotechniků",
+          "text": "Jak musí být složena zkušební komise při zkoušce elektrotechnika a vedoucího elektrotechnika a jak se zkouška dokládá?",
+          "answers": [
+            {
+              "text": "Komise musí být minimálně tříčlenná s předsedou s odpovídající vyšší kvalifikací; o výsledku zkoušky se vyhotovuje písemný zápis a vydává doklad o složení zkoušky.",
+              "fraction": 1.0,
+              "feedback": "Správně. Tříčlenná zkušební komise a řádně vedený zápis o zkoušce garantují objektivitu a prokazatelnost splnění zákonných požadavků."
+            },
+            {
+              "text": "Zkoušku provádí jediný pracovník (např. účetní firmy) ústním pohovorem bez zápisu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Jednočlenné přezkoušení bez odborné komise a písemného zápisu je neplatné."
+            },
+            {
+              "text": "Komise má 2 členy bez elektrotechnického vzdělání a doklad stačí uložit jako neoficiální poznámku.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Komise musí mít nejméně 3 členy s příslušnou odbornou způsobilostí a doklad má stanovené náležitosti."
+            },
+            {
+              "text": "Zkouška se koná výhradně formou praktické výměny žárovky bez písemného záznamu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Zkouška ověřuje teoretické znalosti předpisů, norem, bezpečnosti práce i první pomoci a musí být písemně zdokumentována."
+            }
+          ]
+        },
+        {
+          "code": "VEDENI_PROVOZ-004",
+          "name": "Předpoklady pro kvalifikaci vedoucího elektrotechnika",
+          "text": "Které základní předpoklady musí splnit uchazeč o získání kvalifikace vedoucího elektrotechnika (pro rozsah E2A)?",
+          "answers": [
+            {
+              "text": "Ukončené odborné elektrotechnické vzdělání, splnění předepsané délky odborné praxe (delší než u elektrotechnika dle stupně vzdělání), zdravotní způsobilost a úspěšné složení zkoušky před komisí.",
+              "fraction": 1.0,
+              "feedback": "Správně. Vedoucí elektrotechnik nemůže být bez elektrotechnického vzdělání ani bez praxe; vyžaduje se doložitelná odborná praxe na zařízeních příslušného druhu a napětí."
+            },
+            {
+              "text": "Stačí jakékoli základní vzdělání a 14 dnů brigády v elektroprodejně.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Pro elektrotechnika i vedoucího elektrotechnika je podmínkou odborné elektrotechnické vzdělání a odpovídající praxe v oboru."
+            },
+            {
+              "text": "Kvalifikaci lze získat bez zkoušky pouhým jmenováním do funkce manažera provozu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Manažerská funkce bez odborného vzdělání, praxe a platné zkoušky před komisí nezakládá odbornou způsobilost vedoucího elektrotechnika."
+            },
+            {
+              "text": "Podmínkou je pouze vlastnictví řidičského průkazu skupiny B a školení práce ve výškách.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Tyto doklady nesouvisí s odbornou elektrotechnickou způsobilostí."
+            }
+          ]
+        },
+        {
+          "code": "VEDENI_PROVOZ-005",
+          "name": "Místní provozní bezpečnostní předpis (MPBP)",
+          "text": "Co stanovuje Místní provozní bezpečnostní předpis (MPBP) v provozu elektrických zařízení?",
+          "answers": [
+            {
+              "text": "Konkrétní pravidla bezpečné obsluhy, vypínání a zajištění pracoviště, odpovědné osoby, zakázané úkony, požární postup a vybavení OOPP pro dané pracoviště nebo složité zařízení.",
+              "fraction": 1.0,
+              "feedback": "Správně. MPBP převádí obecné požadavky předpisů a norem na konkrétní podmínky konkrétního provozu, rozvodny nebo technologie."
+            },
+            {
+              "text": "Jde o ceník reklamních služeb a otevírací dobu podnikové jídelny.",
+              "fraction": 0.0,
+              "feedback": "Chybně. MPBP je technicko-organizační bezpečnostní předpis pro provoz a obsluhu elektrických zařízení."
+            },
+            {
+              "text": "Jde o univerzální manuál k obsluze kávovaru v kuchyňce.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Pro běžné kancelářské spotřebiče stačí návod výrobce; MPBP se zpracovává pro provozy s elektrickými zařízeními vyžadujícími místní úpravu postupů."
+            },
+            {
+              "text": "MPBP zakazuje jakoukoli údržbu zařízení i v odpojeném stavu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Naopak přesně definuje, jak bezpečně údržbu, vypínání a opravy provádět."
+            }
+          ]
+        },
+        {
+          "code": "VEDENI_PROVOZ-006",
+          "name": "Rozdíl mezi kontrolou a revizí elektrického nářadí",
+          "text": "Jaký je rozdíl mezi „kontrolou“ a „revizí“ elektrického ručního nářadí a prodlužovacích přívodů?",
+          "answers": [
+            {
+              "text": "Kontrolu provádí uživatel prohlídkou a zkouškou chodu před každým použitím; revizi provádí pověřená odborně způsobilá osoba včetně měření (PE, izolace, unikající proud) v pravidelných lhůtách se zápisem.",
+              "fraction": 1.0,
+              "feedback": "Správně. Každodenní kontrola uživatelem odhalí zjevné mechanické poškození kabelu nebo krytu okamžitě; periodická revize s měřením zachytí i skryté vady."
+            },
+            {
+              "text": "Kontrolu provádí výhradně revizní technik jednou za 5 let a revizi provádí uživatel pohledem každé ráno.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Úlohy jsou přesně opačné: uživatel dělá kontrolu před použitím a odborná osoba provádí periodickou revizi s měřením."
+            },
+            {
+              "text": "U nářadí třídy II se revize ani kontrola nikdy neprovádějí, protože má plastový kryt.",
+              "fraction": 0.0,
+              "feedback": "Chybně. I nářadí třídy II podléhá pravidelným kontrolám a revizím (měří se izolační odpor a kontroluje se neporušenost přívodu a dvojité izolace)."
+            },
+            {
+              "text": "Kontrola znamená zaslání nářadí do výroby k výměně ložisek.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Výměna ložisek je servisní oprava, nikoli provozní kontrola bezpečnosti před použitím."
+            }
+          ]
+        },
+        {
+          "code": "VEDENI_PROVOZ-007",
+          "name": "Lhůty revizí ručního nářadí vs. kancelářských spotřebičů",
+          "text": "Jak se liší periodicita revizí přenosného ručního nářadí třídy ochrany I při častém používání v dílně či na stavbě oproti nepřemísťovanému kancelářskému spotřebiči třídy II?",
+          "answers": [
+            {
+              "text": "Ruční nářadí třídy I v náročném provozu má výrazně kratší lhůty revizí (měsíce, např. 3–6 měsíců podle skupiny užívání) než nepřemísťovaný kancelářský spotřebič třídy II (obvykle 24 měsíců).",
+              "fraction": 1.0,
+              "feedback": "Správně. Pohyblivé přívody ručního nářadí na stavbě a v dílně trpí ohyby, oděrem a vlhkostí, a při poruše třídy I hrozí přímý úraz při držení nářadí v ruce."
+            },
+            {
+              "text": "Kancelářský monitor se musí revidovat každý týden a stavební vrtačka jednou za 5 let.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Riziko mechanického poškození přívodu je nesrovnatelně vyšší u ručního nářadí v dílně a na stavbě."
+            },
+            {
+              "text": "Pro všechny spotřebiče bez rozdílu prostředí a třídy ochrany platí jednotná lhůta 10 let.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Lhůty se odstupňovávají podle prostředí (skupiny užívání A až E) a třídy ochrany / způsobu držení při práci."
+            },
+            {
+              "text": "Kancelářské spotřebiče se revidují jen před vyřazením do elektroodpadu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. I v kancelářských prostorách provozovatele podléhají spotřebiče pravidelným revizím a kontrolám v rámci BOZP."
+            }
+          ]
+        },
+        {
+          "code": "VEDENI_PROVOZ-008",
+          "name": "Dokumentace skutečného provedení (DSPS)",
+          "text": "Proč musí mít provozovatel k dispozici aktuální dokumentaci skutečného provedení elektrického zařízení?",
+          "answers": [
+            {
+              "text": "Protože umožňuje bezpečnou obsluhu, spolehlivé vypínání při pracích i haváriích, provádění pravidelných revizí a musí být aktualizována po každé úpravě instalace.",
+              "fraction": 1.0,
+              "feedback": "Správně. Práce podle zastaralého projektu, který neodpovídá skutečnému zapojení rozváděče či kabeláže, vede k vážným provozním chybám a úrazům."
+            },
+            {
+              "text": "Dokumentace slouží pouze pro kolaudaci budovy a ihned po nastěhování se smí skartovat.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Dokumentace musí být uchovávána a průběžně udržována po celou dobu životnosti elektrického zařízení."
+            },
+            {
+              "text": "Dokumentaci musí mít pouze jaderné elektrárny, běžná výrobní hala nebo firma ji nepotřebuje.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Povinnost uchovávat aktuální dokumentaci skutečného provedení platí obecně pro provozovaná elektrická zařízení."
+            },
+            {
+              "text": "Pokud dojde k výměně jističe nebo doplnění okruhu, v dokumentaci se to nesmí měnit.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Každá změna zapojení či jištění musí být do dokumentace skutečného provedení řádně zanesena."
+            }
+          ]
+        },
+        {
+          "code": "VEDENI_PROVOZ-009",
+          "name": "Postup provozovatele při závažné závadě v revizní zprávě",
+          "text": "Jak musí postupovat vedoucí elektrotechnik nebo provozovatel, pokud revizní zpráva odhalí závažnou závadu bezprostředně ohrožující bezpečnost osob?",
+          "answers": [
+            {
+              "text": "Bezodkladně odstavit dotčenou část zařízení z provozu, zajistit ji proti zapnutí a zajistit odborné odstranění závady s následným ověřením před znovuzapnutím.",
+              "fraction": 1.0,
+              "feedback": "Správně. Zařízení neschopné bezpečného provozu nesmí být dále provozováno; provozovatel nesmí čekat na další plánovanou odstávku."
+            },
+            {
+              "text": "Závadu založit do šanonu a vyčkat 5 let do příští pravidelné revize.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Vědomé provozování nebezpečného zařízení zakládá přímou odpovědnost provozovatele za případný úraz či požár."
+            },
+            {
+              "text": "Přepsat závěr revizní zprávy ručně na „vyhovuje“, aby prošla kontrola.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Pozměňování revizní zprávy je protiprávní a neřeší faktické ohrožení života."
+            },
+            {
+              "text": "Nechat zařízení v provozu a pouze k němu připsat na papír upozornění „pozor kope“.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Výstražný nápis nenahrazuje odstranění nebezpečné závady ani odstavení vadného zařízení."
+            }
+          ]
+        },
+        {
+          "code": "VEDENI_PROVOZ-010",
+          "name": "Organizace práce vedoucím elektrotechnikem",
+          "text": "Jaké jsou povinnosti vedoucího elektrotechnika (vedoucího práce) před předáním pracoviště pracovní četě?",
+          "answers": [
+            {
+              "text": "Ověřit splnění všech bezpečnostních opatření (vypnutí, zajištění, ověření beznapěťového stavu, uzemnění, vymezení), prokazatelně poučit pracovníky o rozsahu prací a okolních rizicích.",
+              "fraction": 1.0,
+              "feedback": "Správně. Jasné vymezení hranic pracoviště a poučení všech členů čety před zahájením montáže brání záměně polí v rozvodně nebo dotyku sousedního živého okruhu."
+            },
+            {
+              "text": "Poslat četu na stavbu bez instrukcí s tím, ať si každý pracovník sám najde, co má vypnout.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Nekordinované vypínání jednotlivými členy čety bez vedení vede k chaosu a smrtelným nehodám."
+            },
+            {
+              "text": "Předat pracoviště dříve, než se ověří beznapěťový stav, aby se ušetřil čas.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Pracoviště smí být předáno k práci až po dokončení všech bezpečnostních úkonů."
+            },
+            {
+              "text": "Při práci tří elektrotechniků nikdo neodpovídá za koordinaci, každý si určuje postup sám.",
+              "fraction": 0.0,
+              "feedback": "Chybně. U kolektivní práce musí být vždy jednoznačně určen vedoucí práce odpovědný za organizaci a bezpečnost."
+            }
+          ]
+        },
+        {
+          "code": "VEDENI_PROVOZ-011",
+          "name": "Evidence kvalifikace a poučení pracovníků",
+          "text": "Jakým způsobem musí zaměstnavatel prokazatelně evidovat odbornou způsobilost a poučení pracovníků pracujících na elektrických zařízeních?",
+          "answers": [
+            {
+              "text": "Uchovávat platné doklady o složení zkoušky (případně zápisy o poučení osob poučených), sledovat lhůty jejich platnosti (3 roky u zkoušek) a zajišťovat včasné přezkoušení.",
+              "fraction": 1.0,
+              "feedback": "Správně. Bez platného dokladu nebo s propadlou zkouškou nesmí pracovník samostatně vykonávat činnost odpovídající danému stupni kvalifikace."
+            },
+            {
+              "text": "Stačí ústní prohlášení pracovníka při nástupu, že elektřině rozumí.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Odborná způsobilost musí být doložena písemnými doklady (vzdělání, praxe, zápis/doklad o zkoušce)."
+            },
+            {
+              "text": "Evidence se vede pouze u pracovníků, kteří někdy způsobili úraz.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Preventivní evidence kvalifikace platí povinně pro všechny pracovníky provádějící činnosti na elektrických zařízeních."
+            },
+            {
+              "text": "Po uplynutí 3 let se doklad o zkoušce automaticky prodlužuje bez další zkoušky.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Po 3 letech doklad pozbývá platnosti a musí proběhnout nové přezkoušení."
+            }
+          ]
+        },
+        {
+          "code": "VEDENI_PROVOZ-012",
+          "name": "Poučení a opakování školení osoby poučené",
+          "text": "Kdy je nutné provést školení / poučení osoby poučené a jaká témata musí prokazatelně obsahovat?",
+          "answers": [
+            {
+              "text": "Při nástupu, před zahájením nových činností nebo při změně zařízení a v periodických lhůtách stanovených zaměstnavatelem (zpravidla 1–3 roky); obsahuje obsluhu konkrétního zařízení, možná rizika, zakázané úkony a první pomoc při úrazu proudem.",
+              "fraction": 1.0,
+              "feedback": "Správně. Zápis o poučení podepsaný školitelem a poučenou osobou jasně vymezuje, co přesně smí pracovník na daném zařízení dělat."
+            },
+            {
+              "text": "Poučení se provádí pouze jednou za 15 let a obsahuje jen historii vynálezu žárovky.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Poučení musí být praktické, konkrétní pro dané pracoviště a pravidelně opakované."
+            },
+            {
+              "text": "Osoba poučená se neškolí v první pomoci, protože při její práci nemůže dojít k úrazu.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Znalost první pomoci při úrazu elektrickým proudem je povinnou součástí každého poučení i zkoušky v elektrotechnice."
+            },
+            {
+              "text": "Poučení smí provést kdokoli z kolegů bez zápisu během přestávky na oběd.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Poučení provádí pověřený elektrotechnik nebo vedoucí elektrotechnik (dle rozsahu) a vyhotovuje se písemný zápis."
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "courses": [
+    {
+      "code": "AKAD-POUCENA",
+      "name": "Školení osob poučených v elektrotechnice",
+      "summary": "Vstupní i periodické online školení pro osoby poučené: působení proudu, sítě nn, barvy vodičů, třídy ochrany spotřebičů, rozsah dovolených činností, první pomoc a hašení pod napětím.",
+      "qualification_type": "pouceni",
+      "passing_grade_pct": 80,
+      "price_czk": 1490,
+      "enrol_key": "POLARITA-POUCENA-2026",
+      "modules": [
+        {
+          "code": "POUCENA-M01",
+          "name": "Základy elektrotechnické bezpečnosti a účinky proudu na lidské tělo",
+          "content_html": "<h3>1. Proč je elektrický proud nebezpečný a jak působí na lidský organismus</h3>\n<p>Elektrická energie je nepostradatelnou součástí každého pracoviště i domácnosti, ale při nesprávném zacházení nebo poruše izolace představuje smrtelné nebezpečí. Elektrický proud není vidět, není slyšet a nemá zápach — člověk jej vnímá až ve chvíli, kdy již prochází tělem. Pro bezpečnou práci osoby poučené je nezbytné pochopit základní fyzikální a fyziologické souvislosti.</p>\n\n<h4>Hlavní faktory rozhodující o závažnosti úrazu</h4>\n<ul>\n  <li><strong>Velikost a druh proudu:</strong> Střídavý proud síťové frekvence 50 Hz je pro lidské srdce přibližně třikrát až čtyřikrát nebezpečnější než hladký stejnosměrný proud stejné velikosti, protože snadno narušuje přirozený srdeční rytmus.</li>\n  <li><strong>Doba působení:</strong> Čím déle proud tělem protéká, tím rychleji klesá odpor kůže a roste pravděpodobnost fibrilace srdečních komor a hlubokých popálenin.</li>\n  <li><strong>Dráha proudu tělem:</strong> Nejkritičtější jsou dráhy procházející hrudníkem a srdcem (levá ruka – nohy, ruka – ruka, hlava – nohy).</li>\n  <li><strong>Stav pokožky a prostředí:</strong> Suchá kůže má vyšší přechodový odpor než kůže vlhká, zpocená nebo poraněná. Ve vlhkém prostředí, v koupelnách nebo na kovových konstrukcích klesá celkový odpor těla dramaticky.</li>\n</ul>\n\n<table>\n  <thead>\n    <tr><th>Velikost proudu (50 Hz AC)</th><th>Typický fyziologický účinek na dospělého člověka</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>0,5 – 1 mA</td><td>Práh vnímání — lehké mravenčení v prstech.</td></tr>\n    <tr><td>10 – 15 mA</td><td>Práh svalové křeče — postižený se nedokáže vlastní vůlí pustit vodiče.</td></tr>\n    <tr><td>30 – 50 mA</td><td>Silná křeč dýchacích svalů, při trvání nad 0,5 s vysoké riziko fibrilace srdečních komor.</td></tr>\n    <tr><td>nad 100 mA</td><td>Okamžité ohrožení života, zástava srdce a hluboké tepelné poškození tkání.</td></tr>\n  </tbody>\n</table>\n\n<h4>Bezpečné meze malého napětí</h4>\n<p>V běžném suchém prostředí jsou za bezpečné meze jmenovitého malého napětí považovány hodnoty <strong>do 50 V AC</strong> a <strong>do 120 V DC</strong> (bez zvlnění). V prostředích se zvýšeným nebezpečím (např. vlhké, těsné vodivé prostory) se bezpečná mez snižuje na <strong>25 V AC</strong> / <strong>60 V DC</strong>, a při ponoření těla dokonce na <strong>12 V AC</strong> / <strong>30 V DC</strong>.</p>\n<p><strong>Praktická zásada:</strong> Nikdy nepodceňujte napětí 230 V ze standardní zásuvky. V drtivé většině smrtelných pracovních i domácích úrazů sehrálo hlavní roli právě běžné síťové napětí 230 V AC v kombinaci s vlhkou podlahou nebo uzemněným potrubím.</p>"
+        },
+        {
+          "code": "POUCENA-M02",
+          "name": "Rozdělení sítí, barvy vodičů, třídy ochrany spotřebičů a krytí IP",
+          "content_html": "<h3>2. Orientace v elektrických sítích a značení prvků pro osobu poučenou</h3>\n<p>Osoba poučená musí spolehlivě rozpoznat základní barevné značení vodičů, třídy ochrany elektrických spotřebičů a stupně ochrany krytem (IP), aby dokázala při běžné obsluze včas odhalit nebezpečný stav a nikdy nezaměnila funkci vodiče nebo nevhodně nepoužila přístroj v nepříznivém prostředí.</p>\n\n<h4>Barevné značení vodičů v sítích střídavého proudu</h4>\n<ul>\n  <li><strong>Zelenožlutý vodič (PE nebo PEN):</strong> Výhradně ochranný vodič (PE) nebo sloučený ochranný a střední vodič (PEN). Tuto barevnou kombinaci je zakázáno použít k jakémukoli jinému účelu!</li>\n  <li><strong>Světle modrý vodič (N):</strong> Pracovní střední (nulový) vodič v sítích TN-S a TN-C-S za místem rozdělení.</li>\n  <li><strong>Hnědý, černý, šedý vodič (L1, L2, L3):</strong> Pracovní fázové vodiče pod plným síťovým napětím proti zemi.</li>\n</ul>\n\n<h4>Třídy ochrany elektrických spotřebičů a nářadí</h4>\n<table>\n  <thead>\n    <tr><th>Třída ochrany</th><th>Princip ochrany</th><th>Rozpoznávací znak a připojení</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Třída I</td><td>Základní izolace + připojení přístupných kovových částí na ochranný vodič PE.</td><td>Vidlice má vždy ochranný kontakt (dutinku pro kolík zásuvky) a třížilový kabel.</td></tr>\n    <tr><td>Třída II</td><td>Dvojitá nebo zesílená izolace bez ochranného vodiče PE.</td><td>Symbol dvou soustředných čtverců na štítku; plochá nebo obrysová vidlice bez ochranného kontaktu.</td></tr>\n    <tr><td>Třída III</td><td>Napájení bezpečným malým napětím SELV nebo PELV.</td><td>Symbol římské číslice III v kosočtverci (např. akumulátorové nářadí, bezpečné svítilny).</td></tr>\n  </tbody>\n</table>\n\n<h4>Stupeň ochrany krytem (kód IP)</h4>\n<p>Označení <strong>IP</strong> následují dvě číslice: první udává ochranu před vniknutím cizích pevných těles a dotykem nebezpečných částí (0 až 6), druhá ochranu před vniknutím vody (0 až 9). Například běžná kancelářská zásuvka nebo interiérový rozváděč mívá krytí <strong>IP20</strong> (chráněno před dotykem prstem, nechráněno před vodou). Do vlhkých či venkovních krytých prostor je nutné použít alespoň <strong>IP44</strong> (ochrana proti drátu/tělesům nad 1 mm a proti stříkající vodě ze všech směrů). Prachotěsné provedení odolné proti tryskající vodě nese označení <strong>IP65</strong>.</p>\n<p><strong>Praktická zásada:</strong> Před každým zapojením přenosného spotřebiče zkontrolujte pohledem neporušenost přívodní šňůry, vidlice i plastového krytu. Poškozený spotřebič s prasklým krytem nebo obnaženou izolací nikdy nezapínejte a ihned jej vyřaďte z používání.</p>"
+        },
+        {
+          "code": "POUCENA-M03",
+          "name": "Rozsah činnosti osoby poučené, bezpečná obsluha a zakázané úkony",
+          "content_html": "<h3>3. Co smí a co nesmí osoba poučená vykonávat na elektrických zařízeních</h3>\n<p>Kvalifikace <strong>osoba poučená</strong> neopravňuje k samostatným elektroinstalačním montážím ani ke složitým opravám, ale umožňuje bezpečně obsluhovat stanovená elektrická zařízení a provádět přesně vymezené jednoduché úkony podle písemného záznamu o poučení.</p>\n\n<h4>Povolené činnosti osoby poučené</h4>\n<ul>\n  <li><strong>Samostatná obsluha:</strong> Zapínání a vypínání jednoduchých elektrických zařízení malého a nízkého napětí (stroje, rozváděče s uzavřeným krytím, spínání jističů či vypínačů v běžném provedení).</li>\n  <li><strong>Úkony bez napětí v blízkosti krytých živých částí:</strong> Výměna světelných zdrojů (žárovek, zářivkových trubic) a šroubových nebo válcových pojistek příslušného provedení, pokud konstrukce zaručuje krytí před náhodným dotykem živých částí a pracovník byl pro tento úkon konkrétně poučen.</li>\n  <li><strong>Činnosti pod dozorem nebo dohledem:</strong> Pomocné práce na odpojených zařízeních pod vedením elektrotechnika nebo vedoucího elektrotechnika, který zajistil beznapěťový stav pracoviště.</li>\n  <li><strong>Prohlídka a kontrola nářadí před použitím:</strong> Vizuální kontrola přívodního kabelu, vidlice, vypínače a zkouška chodu elektrického ručního nářadí před zahájením práce.</li>\n</ul>\n\n<h4>Přísně zakázané činnosti</h4>\n<ul>\n  <li>Nikdy samostatně neotevírejte kryty rozváděčů s odkrytými živými částmi pod napětím a nevstupujte do prostor rozvoden bez oprávnění.</li>\n  <li>Nikdy neprovádějte opravy poškozených zásuvek, prodlužovacích šňůr ani vnitřní zapojování strojů na vlastní pěst.</li>\n  <li>Nikdy neobejděte bezpečnostní pojistky, koncové spínače krytů ani nepřemosťujte vypadávající jistič nebo proudový chránič.</li>\n  <li>Nikdy nepracujte s elektrickým nářadím na mokré podlaze, pokud není napájeno přes bezpečné malé napětí nebo přes funkční proudový chránič 30 mA v dobrém technickém stavu.</li>\n</ul>\n\n<table>\n  <thead>\n    <tr><th>Situace v provozu</th><th>Správná reakce osoby poučené</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Vypadne jistič nebo proudový chránič</td><td>Odpojit naposledy zapojený spotřebič; při opakovaném výpadku ihned zavolat elektrotechnika.</td></tr>\n    <tr><td>Jiskření ze zásuvky nebo zápach spáleniny</td><td>Pokud lze bezpečně, vypnout příslušný jistič v rozváděči, zásuvku nepoužívat a nahlásit závadu.</td></tr>\n    <tr><td>Spotřebič při dotyku „brní“ nebo „kope“</td><td>Okamžitě odpojit ze sítě, označit štítkem „Vadné – nezapínat“ a odevzdat k revizi/opravě.</td></tr>\n  </tbody>\n</table>\n<p><strong>Pravidlo odpovědnosti:</strong> Každé poučení je vázáno na konkrétní pracoviště a zařízení. Pokud jste převedeni na jiný stroj nebo technologii, vyžádejte si nové prokazatelné poučení.</p>"
+        },
+        {
+          "code": "POUCENA-M04",
+          "name": "První pomoc při úrazu elektrickým proudem a požární ochrana na EZ",
+          "content_html": "<h3>4. Zásady vyproštění, resuscitace a hašení elektrických zařízení</h3>\n<p>Při úrazu elektrickým proudem rozhodují o záchraně života první desítky sekund. Zachránce však musí v prvé řadě dbát na vlastní bezpečnost, protože zbrklý zásah bez přerušení obvodu vede často ke zranění nebo usmrcení dalších osob.</p>\n\n<h4>Krok 1: Vyproštění postiženého a zamezení dalšímu průchodu proudu</h4>\n<ul>\n  <li><strong>Nízké napětí (do 1000 V):</strong> Okamžitě vypněte hlavní vypínač, jistič nebo vytáhněte vidlici ze zásuvky. Nelze-li zdroj ihned vypnout, postavte se na suchou nevodivou podložku (suchá deska, guma) a odsuňte vodič nebo odtáhněte postiženého za suchý oděv pomocí suchého nevodivého předmětu (dřevěná tyč, plastové lano). Nikdy se nedotýkejte holé kůže zasaženého, dokud je pod napětím!</li>\n  <li><strong>Vysoké napětí (nad 1000 V):</strong> Nikdy se k postiženému ani ke spadlému vodiči nepřibližujte! Hrozí přeskok oblouku a smrtelné krokové napětí v okruhu přibližně 20 m. Zabraňte vstupu dalších osob, ihned volejte tísňovou linku <strong>155</strong> / <strong>112</strong> a provozovatele sítě k vypnutí a uzemnění. Z ohrožené zóny unikejte drobnými šouravými krůčky těsně u sebe nebo poskoky snožmo.</li>\n</ul>\n\n<h4>Krok 2: Kontrola vědomí, dýchání a zahájení KPR</h4>\n<ol>\n  <li>Oslovte postiženého a jemně jím zatřeste za ramena.</li>\n  <li>Reaguje-li, nechte jej v klidu, volejte záchrannou službu a sledujte jeho stav (po každém zásahu el. proudem je nutné lékařské vyšetření kvůli riziku opožděných srdečních arytmií).</li>\n  <li>Nereaguje-li, zakloňte mu hlavu, zvedněte bradu a nejvýše 10 sekund sledujte normální dýchání (ojedinělé lapavé nádechy nejsou normální dýchání!).</li>\n  <li>Volejte linku <strong>155</strong> (nebo <strong>112</strong>) — nikdy nezavěšujte jako první — a ihned zahajte KPR v poměru <strong>30 stlačení hrudníku ku 2 vdechům</strong> (frekvence 100–120/min, hloubka 5–6 cm uprostřed hrudní kosti).</li>\n  <li>Je-li dostupný přístroj <strong>AED</strong>, zapněte jej a řiďte se hlasovými pokyny. Při analýze a podání výboje se nesmí nikdo postiženého dotýkat.</li>\n</ol>\n\n<h4>Požární ochrana na elektrických zařízeních</h4>\n<table>\n  <thead>\n    <tr><th>Hasicí prostředek</th><th>Použití na zařízení pod napětím</th><th>Poznámka z praxe</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Sněhový přístroj (CO2)</td><td><strong>POVOLENO</strong> (dodržet min. odstup dle štítku)</td><td>Nezanechává zbytky; v malých prostorách hrozí udušení, držet jen za izolované držadlo (omrzliny).</td></tr>\n    <tr><td>Práškový přístroj</td><td><strong>POVOLENO</strong> (dodržet min. odstup dle štítku)</td><td>Velmi účinný, ale jemný prášek znečistí a poškodí citlivou elektroniku.</td></tr>\n    <tr><td>Vodní a pěnový přístroj</td><td><strong>PŘÍSNĚ ZAKÁZÁNO</strong></td><td>Voda a pěna vedou elektrický proud a způsobují smrtelný úraz hasící osoby.</td></tr>\n  </tbody>\n</table>"
+        }
+      ],
+      "quiz": {
+        "name": "Závěrečný test — Osoba poučená",
+        "categories": [
+          "BEZP",
+          "PRVNI_POMOC",
+          "PRACE_EZ"
+        ],
+        "question_count": 15,
+        "time_limit_minutes": 30,
+        "attempts_allowed": 3,
+        "passing_grade_pct": 80
+      },
+      "offline_quiz": null,
+      "certificate_title": "Osvědčení o školení a přezkoušení osoby poučené"
+    },
+    {
+      "code": "AKAD-E2A-ELEKTRO",
+      "name": "Příprava a přezkoušení: Elektrotechnik (E2A)",
+      "summary": "Komplexní příprava na zkoušku elektrotechnika pro zařízení do 1000 V AC / 1500 V DC (E2A): sítě TN/TT/IT, 5 zlatých pravidel práce bez napětí, jištění a rozváděče nn, základní měření a první pomoc.",
+      "qualification_type": "elektrotechnik",
+      "passing_grade_pct": 80,
+      "price_czk": 3900,
+      "enrol_key": "POLARITA-E2A-2026",
+      "modules": [
+        {
+          "code": "E2A-EL-M01",
+          "name": "Sítě TN-C, TN-S, TN-C-S, TT, IT a ochrana před úrazem elektrickým proudem",
+          "content_html": "<h3>1. Rozdělení distribučních sítí nn a ochranná opatření v praxi elektrotechnika</h3>\n<p>Bezpečný návrh, zapojení i opravy elektrických zařízení vyžadují dokonalou znalost chování jednotlivých typů uzemnění sítí nízkého napětí a správné kombinace základní, poruchové a doplňkové ochrany.</p>\n\n<h4>Přehled typů sítí nízkého napětí</h4>\n<table>\n  <thead>\n    <tr><th>Síť</th><th>Uzemnění zdroje a neživých částí</th><th>Hlavní znaky pro montáž a jištění</th></tr>\n  </thead>\n  <tbody>\n    <tr><td><strong>TN-C</strong></td><td>Zdroj uzemněn; neživé části připojeny na společný vodič PEN.</td><td>Zákaz použití proudového chrániče; PEN min. 10 mm² Cu (16 mm² Al); vodič PEN se nikdy samostatně nejistí ani nespíná.</td></tr>\n    <tr><td><strong>TN-S</strong></td><td>Zdroj uzemněn; oddělený ochranný vodič PE a střední vodič N v celé síti.</td><td>Standard pro nové instalace; plně umožňuje použití proudových chráničů (RCD).</td></tr>\n    <tr><td><strong>TN-C-S</strong></td><td>Přívod TN-C (PEN), rozdělení na PE a N v hlavním rozváděči.</td><td>PEN nejprve na uzemněnou svorkovnici PE a propojkou na N; za bodem rozdělení se PE a N nesmí nikdy znovu spojit.</td></tr>\n    <tr><td><strong>TT</strong></td><td>Zdroj uzemněn; neživé části na místní nezávislý zemnič.</td><td>Základním prvkem samočinného odpojení je proudový chránič (RCD), doba odpojení v koncových obvodech 230 V max. 0,2 s.</td></tr>\n    <tr><td><strong>IT</strong></td><td>Zdroj izolován od země; neživé části uzemněny.</td><td>První porucha nevypíná (signalizuje ji hlídač izolačního stavu IMD); vypíná až druhá porucha na jiném vodiči.</td></tr>\n  </tbody>\n</table>\n\n<h4>Základní, poruchová a doplňková ochrana</h4>\n<ul>\n  <li><strong>Základní ochrana</strong> (ochrana před dotykem živých částí): základní izolace vodičů a přístrojů, přepážky a kryty se stupněm ochrany minimálně IP2X / IPXXB (na snadno přístupných horních vodorovných plochách min. IP4X / IPXXD).</li>\n  <li><strong>Poruchová ochrana</strong> (ochrana před dotykem neživých částí při poruše): samočinné odpojení od zdroje (v koncových obvodech 230 V AC max. 0,4 s pro TN a 0,2 s pro TT; v distribučních obvodech max. 5 s pro TN a 1 s pro TT), případně použití zařízení třídy ochrany II (dvojitá/zesílená izolace) nebo elektrické oddělení.</li>\n  <li><strong>Doplňková ochrana:</strong> proudový chránič s IΔn ≤ 30 mA (povinný zejména pro zásuvky do 32 A přístupné laikům, mobilní venkovní zařízení a prostory se zvýšeným nebezpečím) a doplňkové ochranné pospojování v koupelnách a technologických prostorách.</li>\n</ul>\n<p><strong>Důležité upozornění:</strong> Proudový chránič 30 mA je nenahraditelným doplňkem bezpečnosti, ale nenahrazuje nadproudové jištění ani nechrání při dotyku mezi vodiči L a N současně. Obvody SELV nesmí být spojeny se zemí, zatímco obvody PELV uzemněny být mohou při zachování bezpečného oddělení od vyšších napětí.</p>"
+        },
+        {
+          "code": "E2A-EL-M02",
+          "name": "Práce bez napětí (5 zlatých pravidel), práce v blízkosti a pod napětím",
+          "content_html": "<h3>2. Bezpečné pracovní postupy při montáži, opravách a údržbě EZ</h3>\n<p>Základním pravidlem elektrotechnické praxe je provádět montáže, opravy a údržbu <strong>ve stavu bez napětí</strong>. Kdykoli je to technicky možné, musí být zařízení odpojeno a zabezpečeno v přesném pořadí pěti kroků.</p>\n\n<h4>Pět zlatých pravidel práce bez napětí (závazné pořadí)</h4>\n<ol>\n  <li><strong>Úplně vypnout:</strong> Odpojit elektrické zařízení ze všech možných směrů napájení. U objektů s fotovoltaikou, bateriovými úložišti nebo motorgenerátory je nutné vypnout také všechny záložní a paralelní zdroje a vybít výkonové kondenzátory.</li>\n  <li><strong>Zajistit proti opětovnému zapnutí:</strong> Mechanicky uzamknout vypínací prvek (visacím zámkem, blokovacím přípravkem), případně vyjmout pojistkové vložky a vyvěsit bezpečnostní tabulku „Nezapínej! Na zařízení se pracuje“.</li>\n  <li><strong>Ověřit beznapěťový stav:</strong> Na místě práce změřit dvoupólovou zkoušečkou napětí mezi všemi fázemi navzájem i proti PE/zemi. Správnost zkoušečky vždy ověřte na známém zdroji napětí bezprostředně před i po měření. Jednopólové doutnavky ani bezkontaktní pera nejsou pro toto ověření přípustné.</li>\n  <li><strong>Uzemnit a zkratovat:</strong> Vždy nejprve připojte zemnicí vodič k uzemnění a až poté pomocí izolační tyče postupně připojte zkratovací svorky na fázové vodiče (při snímání přesně obráceně).</li>\n  <li><strong>Vymezit pracoviště:</strong> Oddělit pracoviště od sousedních částí pod napětím izolačními kryty, zábranami či výstražnou páskou.</li>\n</ol>\n\n<h4>Práce v blízkosti živých částí a práce pod napětím (PPN)</h4>\n<ul>\n  <li><strong>Práce v blízkosti živých částí:</strong> Pokud nelze sousední pole vypnout, zakryjte odkryté živé části certifikovanými izolačními přepážkami nebo pracujte s dodržením bezpečné vzdálenosti pod odborným dozorem osoby s vyšší kvalifikací.</li>\n  <li><strong>Práce pod napětím (PPN) na nn:</strong> Je výjimečná a přípustná pouze za předpokladu schváleného technologického postupu, odpovídajícího školení pro PPN, používání certifikovaného izolovaného nářadí (zkoušeného do 1000 V), izolačních rukavic, ochranného obličejového štítu a za suchých povětrnostních podmínek.</li>\n</ul>\n\n<table>\n  <thead>\n    <tr><th>Režim vedení práce</th><th>Charakteristika a odpovědnost</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Práce pod dohledem</td><td>Dohled provádí občasnou kontrolu podle potřeby; za dodržení předpisů odpovídá každý pracovník sám.</td></tr>\n    <tr><td>Práce pod dozorem</td><td>Vedoucí osoba trvale sleduje pracoviště, nesmí dělat jinou práci a plně odpovídá za bezpečnost dozorovaných.</td></tr>\n  </tbody>\n</table>"
+        },
+        {
+          "code": "E2A-EL-M03",
+          "name": "Rozváděče nn, jisticí přístroje, selektivita, vodiče a proudové chrániče",
+          "content_html": "<h3>3. Praktické dimenzování jištění, vodičů, chráničů a přepěťových ochran</h3>\n<p>Chybně zvolený jistič, nevhodný typ proudového chrániče nebo nesprávně zapojené svorkovnice rozváděče jsou nejčastějšími příčinami závad při výchozích revizích i poruch v provozu.</p>\n\n<h4>Vypínací charakteristiky jističů a jejich použití</h4>\n<table>\n  <thead>\n    <tr><th>Charakteristika</th><th>Zkratová spoušť (okamžitá)</th><th>Typické použití v praxi</th></tr>\n  </thead>\n  <tbody>\n    <tr><td><strong>B</strong></td><td>3 – 5 × In</td><td>Bytové a kancelářské obvody (zásuvky, osvětlení, odporové spotřebiče).</td></tr>\n    <tr><td><strong>C</strong></td><td>5 – 10 × In</td><td>Obvody s vyššími zapínacími proudy (menší motory, kompresory, zdroje LED svítidel).</td></tr>\n    <tr><td><strong>D</strong></td><td>10 – 20 × In</td><td>Těžké rozběhy, transformátory, svářečky, výkonné indukční zátěže.</td></tr>\n  </tbody>\n</table>\n<p>Tepelná spoušť všech těchto charakteristik má shodné smluvní meze: při <strong>1,13 × In</strong> nesmí vypnout do 1 hodiny, při <strong>1,45 × In</strong> musí vypnout do 1 hodiny. Kromě toho kontrolujte zkratovou vypínací schopnost (např. 6 kA v bytech, 10 kA a více poblíž transformátorů) a <strong>selektivitu</strong> — při poruše má vypnout pouze jistič nejblíže poruše, nikoli hlavní jistič celého objektu.</p>\n\n<h4>Průřezy měděných vodičů a typy proudových chráničů</h4>\n<ul>\n  <li><strong>Průřezy Cu v běžných instalacích:</strong> 1,5 mm² Cu pro světelné obvody (jištění typicky 10 A); 2,5 mm² Cu pro běžné zásuvkové okruhy (jištění max. 16 A); 4 mm² a 6 mm² Cu pro výkonné spotřebiče a podružné rozváděče dle způsobu uložení a úbytku napětí.</li>\n  <li><strong>Proudový chránič AC:</strong> Pouze pro čistě střídavé sinusové reziduální proudy (dnes v moderních instalacích vytlačován).</li>\n  <li><strong>Proudový chránič A:</strong> Standard pro běžné instalace — reaguje i na pulzující stejnosměrné složky ze spínaných zdrojů a elektroniky.</li>\n  <li><strong>Proudový chránič F:</strong> Navíc pro jednofázové frekvenční měniče (tepelné čerpadlo, invertorové pračky, vyšší frekvence do 1 kHz).</li>\n  <li><strong>Proudový chránič B:</strong> Nutný pro třífázové frekvenční měniče, vybrané FVE střídače a wallboxy bez integrované detekce DC 6 mA, protože spolehlivě zachytí i hladký DC reziduální proud.</li>\n</ul>\n\n<h4>Přepěťové ochrany SPD a zapojení PEN</h4>\n<p>Přepěťové ochrany se odstupňují od vstupu budovy ke spotřebiči: <strong>T1</strong> (svodič bleskového proudu 10/350 µs) v hlavním rozváděči, <strong>T2</strong> (svodič spínacího a indukovaného přepětí 8/20 µs) v hlavním nebo podružném rozváděči a <strong>T3</strong> (jemná ochrana) u citlivých spotřebičů. V rozváděči se přívodní vodič PEN připojuje vždy nejprve na uzemněnou svorkovnici PE a odtud propojkou na izolovanou svorkovnici N.</p>"
+        },
+        {
+          "code": "E2A-EL-M04",
+          "name": "Základy měření při montážích a opravách elektrických instalací",
+          "content_html": "<h3>4. Kontrolní měření, která provádí elektrotechnik před předáním práce k revizi</h3>\n<p>Každý elektrotechnik musí ovládat základní kontrolní měření, aby po dokončení montáže nebo opravy ověřil správnost zapojení ještě před přizváním revizního technika a bezpečným zapnutím obvodu.</p>\n\n<h4>Čtyři klíčová měření v instalaci nízkého napětí</h4>\n<ol>\n  <li><strong>Spojitost ochranných vodičů PE a pospojování:</strong> Provádí se ve stavu <em>bez napětí</em> proudem minimálně 200 mA při napětí 4–24 V (se změnou polarity). Ověřuje se nízký přechodový odpor všech ochranných spojů až po nejvzdálenější zásuvky a kovové konstrukce.</li>\n  <li><strong>Izolační odpor (Riso):</strong> Provádí se ve stavu <em>bez napětí</em> po odpojení citlivé elektroniky a SPD. Běžné obvody 230/400 V AC se měří napětím <strong>500 V DC</strong> a naměřená hodnota musí dosáhnout minimálně <strong>1,0 MΩ</strong>. Obvody SELV/PELV se měří napětím <strong>250 V DC</strong> s minimální hodnotou <strong>0,5 MΩ</strong>.</li>\n  <li><strong>Impedance poruchové smyčky (Zs):</strong> Měří se <em>pod napětím</em> mezi fází a ochranným vodičem PE. Musí platit základní podmínka <strong>Zs × Ia ≤ U0</strong>. Pro jistič B16 (Ia = 5 × 16 = 80 A) při U0 = 230 V je teoretická mez 2,875 Ω; při měření za studena s rezervou na ohřátí vodičů a chybu přístroje (cca 2/3) nesmí naměřená impedance překročit přibližně <strong>1,9 Ω</strong>.</li>\n  <li><strong>Ověření proudových chráničů (RCD):</strong> Měří se vybavovací proud (nesmí vypnout při 0,5 × IΔn, musí vypnout do 1,0 × IΔn) a vybavovací čas (u obecného typu do 300 ms při 1 × IΔn a do 40 ms při 5 × IΔn). Tlačítko T na chrániči slouží jen pro uživatelský test mechaniky, nikoli pro odborné měření!</li>\n</ol>\n\n<table>\n  <thead>\n    <tr><th>Parametr měření</th><th>Stav obvodu</th><th>Požadovaný limit / podmínka</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Spojitost PE</td><td>Bez napětí</td><td>Zkušební proud ≥ 200 mA, plynule nízký odpor celého vedení PE</td></tr>\n    <tr><td>Izolační odpor (nn 230/400 V)</td><td>Bez napětí</td><td>Zkušební napětí 500 V DC, výsledek ≥ 1,0 MΩ</td></tr>\n    <tr><td>Izolační odpor (SELV/PELV)</td><td>Bez napětí</td><td>Zkušební napětí 250 V DC, výsledek ≥ 0,5 MΩ</td></tr>\n    <tr><td>Impedance smyčky Zs</td><td>Pod napětím</td><td>Zs × Ia ≤ U0 (se započtením korekce na teplotu a chybu měření)</td></tr>\n    <tr><td>Proudový chránič (IΔn = 30 mA)</td><td>Pod napětím</td><td>Nevybaví při 15 mA; vybaví ≤ 30 mA, čas ≤ 300 ms (1× IΔn) / ≤ 40 ms (5× IΔn)</td></tr>\n  </tbody>\n</table>"
+        },
+        {
+          "code": "E2A-EL-M05",
+          "name": "První pomoc u nn a vn, krokové napětí, KPR, AED a hašení pod napětím",
+          "content_html": "<h3>5. Zásah při úrazu elektrickým proudem a požáru v praxi elektrotechnika</h3>\n<p>Elektrotechnik se v terénu pohybuje nejen u rozváděčů nízkého napětí, ale může se setkat i se spadlým venkovním vedením vysokého napětí nebo s elektrickým obloukem při zkratu. Rychlá a správná reakce zachraňuje životy.</p>\n\n<h4>Zásah podle napěťové hladiny</h4>\n<ul>\n  <li><strong>Nízké napětí (do 1000 V):</strong> Bezodkladně vypněte jistič, hlavní vypínač nebo vytáhněte přívodní vidlici. Pokud nelze vypnout, oddělte postiženého od vodiče suchým nevodivým předmětem při vlastní izolaci od země.</li>\n  <li><strong>Vysoké napětí (nad 1000 V):</strong> Platí přísný zákaz přiblížení k postiženému i ke spadlému vodiči. V okruhu cca 20 m hrozí krokové napětí v půdě. Z této zóny se uniká drobnými šouravými krůčky těsně u sebe nebo poskoky snožmo. Okamžitě volejte <strong>155</strong> (112) a dispečink provozovatele sítě k vypnutí a uzemnění.</li>\n</ul>\n\n<h4>Neodkladná resuscitace, AED a popáleniny</h4>\n<ol>\n  <li><strong>Kontrola vědomí a dýchání:</strong> Oslovení, zatřesení za ramena, záklon hlavy a zvednutí brady — posouzení normálního dýchání maximálně 10 sekund (lapavé nádechy znamenají zástavu dechu).</li>\n  <li><strong>KPR:</strong> Poměr <strong>30 stlačení hrudníku : 2 vdechy</strong>, frekvence 100–120/min, hloubka 5–6 cm uprostřed hrudníku. Volající na tísňovou linku 155 / 112 nikdy nezavěšuje jako první.</li>\n  <li><strong>Defibrilátor AED:</strong> Elektrody na suchou kůži (pod pravou klíční kost a na levý bok pod podpaží). Při analýze a výboji se postiženého nikdo nesmí dotýkat.</li>\n  <li><strong>Elektrické popáleniny:</strong> I drobné vstupní rány skrývají hluboké poškození svalů a cév podél dráhy proudu. Popáleninu po vypnutí proudu chlaďte čistou chladnou vodou, nestrhávejte přiškvařený oděv a sterilně kryjte. Každý zasažený musí absolvovat lékařské vyšetření (EKG) kvůli riziku opožděných arytmií!</li>\n</ol>\n\n<h4>Hašení zařízení pod napětím</h4>\n<p>Přednostně zařízení odpojte od proudu. Nelze-li jej vypnout, použijte výhradně <strong>sněhový hasicí přístroj (CO2)</strong> nebo <strong>práškový hasicí přístroj</strong> z bezpečné vzdálenosti uvedené na štítku (u nn min. 1 m). <strong>Vodní a pěnové přístroje jsou pod napětím přísně zakázány.</strong> V malé uzavřené rozvodně po hašení CO2 okamžitě opusťte prostor a vyvětrejte kvůli vytěsnění kyslíku a držte proudnici pouze za izolovanou rukojeť.</p>"
+        }
+      ],
+      "quiz": {
+        "name": "Písemný test — Elektrotechnik (E2A)",
+        "categories": [
+          "BEZP",
+          "PRVNI_POMOC",
+          "PRACE_EZ",
+          "ROZVADECE",
+          "REVIZE_MERENI"
+        ],
+        "question_count": 25,
+        "time_limit_minutes": 45,
+        "attempts_allowed": 2,
+        "passing_grade_pct": 80
+      },
+      "offline_quiz": {
+        "name": "Prezenční test (arch A/B) — Elektrotechnik E2A",
+        "categories": [
+          "BEZP",
+          "PRACE_EZ",
+          "ROZVADECE",
+          "REVIZE_MERENI"
+        ],
+        "question_count": 20
+      },
+      "certificate_title": "Doklad o složení zkoušky — Elektrotechnik (E2A)"
+    },
+    {
+      "code": "AKAD-E2A-VEDOUCI",
+      "name": "Příprava a přezkoušení: Vedoucí elektrotechnik (E2A)",
+      "summary": "Odborná příprava ke zkoušce vedoucího elektrotechnika (E2A): řízení činnosti pracovní čety, dohled a dozor, příkaz B, odpovědnost za provoz, MPBP, dokumentace, rozváděče nn, revize a krizová připravenost.",
+      "qualification_type": "vedouci",
+      "passing_grade_pct": 80,
+      "price_czk": 4900,
+      "enrol_key": "POLARITA-VEDOUCI-2026",
+      "modules": [
+        {
+          "code": "E2A-VED-M01",
+          "name": "Právní rámec, předpoklady praxe, zkoušky před komisí a odpovědnost",
+          "content_html": "<h3>1. Role a odpovědnost vedoucího elektrotechnika v systému řízení bezpečnosti</h3>\n<p>Vedoucí elektrotechnik představuje klíčový článek mezi provozovatelem vyhrazeného elektrického zařízení a výkonnými pracovníky v terénu. Vedle hlubokých odborných znalostí nese odpovědnost za organizaci prací, metodické vedení čety a dodržování zákonných povinností.</p>\n\n<h4>Předpoklady pro získání a udržení kvalifikace</h4>\n<ul>\n  <li><strong>Odborné vzdělání a praxe:</strong> Podmínkou pro stupeň vedoucího elektrotechnika je ukončené elektrotechnické vzdělání, zdravotní způsobilost a doložitelná délka odborné praxe na elektrických zařízeních příslušného druhu a napěťové hladiny (např. E2A — zařízení do 1000 V AC / 1500 V DC v prostředí bez nebezpečí výbuchu). Délka požadované praxe je vyšší než u běžného elektrotechnika a odstupňuje se podle dosaženého vzdělání (vyučení, maturita, VŠ elektro).</li>\n  <li><strong>Zkouška před tříčlennou komisí:</strong> Zkouška se koná před nejméně tříčlennou zkušební komisí v čele s předsedou s vyšší nebo odpovídající kvalifikací. O zkoušce se sepisuje podrobný písemný zápis a vydává doklad o složení zkoušky.</li>\n  <li><strong>Platnost dokladu:</strong> Doklad o složení zkoušky elektrotechnika, vedoucího elektrotechnika i revizního technika má platnost maximálně <strong>3 roky</strong>. Propadnutí termínu znamená ztrátu oprávnění vykonávat činnost až do úspěšného přezkoušení.</li>\n</ul>\n\n<table>\n  <thead>\n    <tr><th>Úroveň kvalifikace</th><th>Hlavní oprávnění</th><th>Hranice oprávnění</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Osoba poučená</td><td>Obsluha jednoduchých zařízení, výměna pojistek/svítidel dle poučení.</td><td>Zákaz samostatné práce na odkrytých živých částech.</td></tr>\n    <tr><td>Elektrotechnik</td><td>Samostatné montáže, opravy a údržba bez napětí i v blízkosti živých částí.</td><td>Nesmí řídit složitou činnost vyžadující vedoucího elektrotechnika; neprovádí revize.</td></tr>\n    <tr><td>Vedoucí elektrotechnik</td><td>Veškeré činnosti elektrotechnika + řízení činnosti pracovníků a organizace pracoviště.</td><td>Neprovádí úřední revize bez samostatného osvědčení revizního technika.</td></tr>\n    <tr><td>Revizní technik</td><td>Výchozí, pravidelné a mimořádné revize vyhrazených EZ, vydávání revizních zpráv.</td><td>Musí složit samostatnou zkoušku před pověřeným orgánem (TIČR) a držet platné oprávnění.</td></tr>\n  </tbody>\n</table>\n<p><strong>Evidence u zaměstnavatele:</strong> Vedoucí elektrotechnik dohlíží, aby každý člen jeho týmu měl platný doklad o zkoušce nebo aktuální zápis o poučení (opakované poučení osob poučených obvykle každé 1–3 roky a vždy při změně technologie) a platnou lékařskou prohlídku.</p>"
+        },
+        {
+          "code": "E2A-VED-M02",
+          "name": "Organizace pracoviště, vedení pracovní čety, dohled, dozor a příkaz B",
+          "content_html": "<h3>2. Řízení kolektivní práce, předání pracoviště a práce na příkaz B</h3>\n<p>Nejvíce závažných pracovních úrazů v elektrotechnice nevzniká neznalostí Ohmova zákona, ale selháním komunikace a organizace při práci více osob na jednom pracovišti nebo v rozsáhlých rozvodnách.</p>\n\n<h4>Povinnosti vedoucího práce před zahájením činnosti</h4>\n<ol>\n  <li><strong>Vymezení úkolu a určení vedení:</strong> Při práci více pracovníků musí být vždy jednoznačně určen jeden vedoucí práce (vedoucí elektrotechnik).</li>\n  <li><strong>Zajištění pracoviště podle 5 zlatých pravidel:</strong> Kompletní vypnutí ze všech stran (včetně záložních zdrojů, FVE a baterií), mechanické uzamčení a označení tabulkou, dvoupólové ověření beznapěťového stavu (zkoušečka ověřena před i po měření), uzemnění a zkratování v předepsaném pořadí a vymezení pracoviště od sousedních živých polí.</li>\n  <li><strong>Prokazatelné poučení čety:</strong> Před vstupem na pracoviště seznámit všechny pracovníky s přesnými hranicemi bezpečné zóny, polohou sousedních živých částí a způsobem komunikace.</li>\n</ol>\n\n<h4>Dohled, dozor a příkaz B</h4>\n<ul>\n  <li><strong>Práce pod dohledem:</strong> Vedoucí osoba provádí občasnou kontrolu podle potřeby. Každý pracovník odpovídá za dodržování bezpečnosti sám.</li>\n  <li><strong>Práce pod dozorem:</strong> Osoba s vyšší kvalifikací (elektrotechnik / vedoucí elektrotechnik) trvale sleduje a řídí pracovníky na pracovišti, nesmí vykonávat jinou práci, která by ji rozptylovala, a nese plnou odpovědnost za bezpečnost dozorovaných.</li>\n  <li><strong>Příkaz B:</strong> Písemný dokument povinný zejména pro práce na zařízeních vysokého a velmi vysokého napětí (a na rizikových či složitých zařízeních nn podle místního provozního předpisu). Zaznamenává přesné vymezení pracoviště, vypínací a zajišťovací úkony, složení čety, přerušení práce i protokolární ukončení před obnovením napětí.</li>\n</ul>\n\n<p><strong>Zásada ukončení práce:</strong> Zapnutí zařízení po skončení opravy je dovoleno teprve poté, co všichni pracovníci opustili pracoviště, byla odstraněna všechna nářadí a dočasné zkratovací soupravy (odpojují se nejprve od fází, až naposledy od země) a vedoucí práce formálně potvrdil ukončení prací.</p>"
+        },
+        {
+          "code": "E2A-VED-M03",
+          "name": "Technická bezpečnost sítí, ochranná opatření, SELV/PELV a vnější vlivy",
+          "content_html": "<h3>3. Zajištění technické bezpečnosti instalací a posuzování vnějších vlivů</h3>\n<p>Vedoucí elektrotechnik odpovídá za to, že navrhovaná nebo upravovaná instalace odpovídá působícím vnějším vlivům v daném prostoru a že zvolený způsob ochrany před úrazem elektrickým proudem spolehlivě funguje po celou dobu životnosti.</p>\n\n<h4>Klíčové zásady jednotlivých napěťových sítí</h4>\n<ul>\n  <li><strong>TN-C a rozdělení na TN-C-S:</strong> Vodič PEN (min. 10 mm² Cu) se v hlavním rozváděči připojí nejprve na uzemněnou svorkovnici PE a odtud se propojí na izolovanou svorkovnici N. Za bodem rozdělení je přísně zakázáno PE a N znovu spojovat.</li>\n  <li><strong>TN-S:</strong> Oddělený zelenožlutý ochranný vodič PE a světle modrý střední vodič N umožňují bezproblémové nasazení proudových chráničů. Max. doba odpojení v koncových obvodech 230 V AC je 0,4 s (u distribučních obvodů 5 s).</li>\n  <li><strong>TT:</strong> Neživé části na místním zemniči bez spojení s uzemněním zdroje — pro včasné odpojení do 0,2 s (koncové obvody 230 V) je téměř vždy nutný proudový chránič.</li>\n  <li><strong>IT:</strong> Izolovaná soustava s hlídačem izolačního stavu (IMD) pro provozy nesnášející výpadek při první poruše.</li>\n</ul>\n\n<h4>Protokol o určení vnějších vlivů a krytí zařízení</h4>\n<table>\n  <thead>\n    <tr><th>Prostředí / vnější vliv</th><th>Technický dopad na instalaci</th><th>Doporučená lhůta pravidelné revize</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Normální suchý interiér</td><td>Standardní krytí IP20 uvnitř, horní vodorovné plochy rozváděčů min. IP4X.</td><td>5 let</td></tr>\n    <tr><td>Vlhké, mokré, venkovní kryté prostory</td><td>Krytí minimálně IP44, zvýšené použití RCD 30 mA nebo SELV/PELV.</td><td>1 až 3 roky</td></tr>\n    <tr><td>Prozatímní zařízení stavenišť</td><td>Odolné rozváděče, kabely s těžkou pryžovou izolací, povinné RCD ≤ 30 mA na zásuvkách.</td><td>6 měsíců</td></tr>\n  </tbody>\n</table>\n<p><strong>SELV vs. PELV a třídy ochrany:</strong> Obvod SELV je zcela izolován od země a nesmí se nikdy uzemnit; u PELV je uzemnění jedné strany nebo neživých částí dovoleno při zachování bezpečného oddělení. Spotřebiče třídy II (dvojitá izolace, symbol dvou soustředných čtverců) se nikdy nepřipojují na ochranný vodič PE.</p>"
+        },
+        {
+          "code": "E2A-VED-M04",
+          "name": "Návrh a posuzování rozváděčů nn, koordinace SPD, jištění a chráničů",
+          "content_html": "<h3>4. Kritéria kvality a bezpečnosti rozváděčů nízkého napětí</h3>\n<p>Při přebírání nových rozváděčů na stavbě i při řízení jejich úprav musí vedoucí elektrotechnik zkontrolovat nejen štítkové údaje a výrobní dokumentaci, ale také technickou logiku jištění, oteplení a koordinaci přepěťových ochran.</p>\n\n<h4>Kontrolní body rozváděče nn</h4>\n<ul>\n  <li><strong>Označení a dokumentace:</strong> Rozváděč musí nést čitelný výrobní štítek, jednoznačné označení všech přístrojů a vývodů a aktuální jednopólové i zapojovací schéma uvnitř nebo v dokumentaci skutečného provedení.</li>\n  <li><strong>Vypínací schopnost a selektivita:</strong> Jističe musí mít dostatečnou zkratovou vypínací schopnost (např. 6 kA nebo 10 kA podle impedance transformátoru a přívodu). Charakteristiky B (3–5× In), C (5–10× In) a D (10–20× In) musí odpovídat připojené zátěži a vytvářet selektivní soustavu s předřazeným hlavním jištěním.</li>\n  <li><strong>Tepelná ochrana proudových chráničů:</strong> Samostatný proudový chránič (RCCB) nemá vlastní nadproudovou spoušť. Součet proudů nebo předřazený jistič proto nesmí překročit jmenovitý proud In chrániče.</li>\n  <li><strong>Správný typ chrániče:</strong> Typ A pro běžné elektronické spotřebiče, typ F pro jednofázové frekvenční měniče (TČ, klimatizace) a typ B pro třífázové měniče a nabíjecí stanice elektromobilů s možností hladkých DC poruchových proudů.</li>\n</ul>\n\n<h4>Třístupňová přepěťová ochrana (SPD)</h4>\n<table>\n  <thead>\n    <tr><th>Stupeň SPD</th><th>Zkušební vlna</th><th>Umístění a funkce</th></tr>\n  </thead>\n  <tbody>\n    <tr><td><strong>Typ 1 (T1)</strong></td><td>10/350 µs</td><td>Hlavní rozváděč na vstupu budovy — svede část energie přímého či blízkého bleskového proudu.</td></tr>\n    <tr><td><strong>Typ 2 (T2)</strong></td><td>8/20 µs</td><td>Hlavní nebo podružný rozváděč — omezí spínací a zbytková přepětí.</td></tr>\n    <tr><td><strong>Typ 3 (T3)</strong></td><td>Kombinovaná</td><td>Těsně u citlivých koncových spotřebičů jako jemná koncová ochrana.</td></tr>\n  </tbody>\n</table>\n<p><strong>Krytí a bezpečnost obsluhy:</strong> Zkontrolujte neporušenost záslepek neobsazených modulových pozic, správné dotažení svorek momentovým šroubovákem a minimální krytí IP2X / IPXXB za dvířky rozváděče a IP4X na horní vodorovné ploše.</p>"
+        },
+        {
+          "code": "E2A-VED-M05",
+          "name": "Provozní předpisy MPBP, dokumentace skutečného provedení, revize a nářadí",
+          "content_html": "<h3>5. Řízení provozu, dokumentace, revizní agenda a elektrické nářadí</h3>\n<p>Provozovatel (zpravidla statutární orgán nebo jím písemně pověřená osoba odpovědná za elektrické zařízení) odpovídá za trvalou bezpečnost provozovaného zařízení. Vedoucí elektrotechnik je jeho klíčovým odborným garantem v každodenní praxi.</p>\n\n<h4>Základní pilíře bezpečného provozu</h4>\n<ul>\n  <li><strong>Místní provozní bezpečnostní předpis (MPBP):</strong> Vypracovává se pro konkrétní pracoviště, rozvodny nebo složité technologie. Jasně definuje odpovědné osoby, zakázané úkony, postupy vypínání a zajišťování pracoviště, havarijní vypínače, požární ochranu a povinné OOPP.</li>\n  <li><strong>Dokumentace skutečného provedení (DSPS):</strong> Schémata rozváděčů, plány uložení kabelů a protokoly o vnějších vlivech musí vždy odpovídat realitě. Po každé rekonstrukci nebo změně jištění zajistěte okamžitou aktualizaci dokumentace.</li>\n  <li><strong>Revize a odstranění závad:</strong> Rozlišujte výchozí revizi (nové/upravené zařízení před spuštěním), pravidelnou revizi (dle lhůt 6 měsíců až 5 let) a mimořádnou revizi (po úrazu, požáru, úderu blesku, záplavě). Pokud revizní zpráva odhalí závadu ohrožující bezpečnost, musí být vadná část bezodkladně odstavena z provozu, zajištěna proti zapnutí a opravena.</li>\n</ul>\n\n<h4>Kontroly a revize elektrického ručního nářadí a spotřebičů</h4>\n<table>\n  <thead>\n    <tr><th>Činnost</th><th>Kdo provádí</th><th>Co je obsahem a jak často</th></tr>\n  </thead>\n  <tbody>\n    <tr><td><strong>Kontrola</strong></td><td>Uživatel (pracovník)</td><td>Vizuální prohlídka krytu, kabelu, vidlice, vypínače a zkouška chodu vždy před každým použitím.</td></tr>\n    <tr><td><strong>Revize</strong></td><td>Revizní technik / pověřená osoba s měřením</td><td>Měření odporu PE (u třídy I), izolačního odporu a unikajícího proudu s písemným protokolem v periodických lhůtách dle skupiny užívání.</td></tr>\n  </tbody>\n</table>\n<p>Ruční nářadí třídy I na stavbách a v dílnách vyžaduje výrazně kratší lhůty revizí (měsíce) než nepřemísťované kancelářské spotřebiče třídy II (obvykle 24 měsíců). Vadné nářadí s poškozeným přívodem ihned vyřaďte a označte.</p>"
+        },
+        {
+          "code": "E2A-VED-M06",
+          "name": "Řízení mimořádných událostí, první pomoc u nn/vn a požární bezpečnost provozu",
+          "content_html": "<h3>6. Havarijní připravenost, první pomoc a řízení požárních rizik</h3>\n<p>Vedoucí elektrotechnik musí nejen sám perfektně ovládat zásady první pomoci a hašení elektrických zařízení, ale také zajistit, aby na každém pracovišti byla dostupná funkční lékárnička, platné havarijní kontakty a vyhovující hasicí přístroje.</p>\n\n<h4>Havarijní připravenost pracoviště</h4>\n<ul>\n  <li><strong>Vyproštění při úrazu nn vs. vn:</strong> U nízkého napětí okamžité vypnutí hlavního vypínače nebo bezpečné odtažení suchým izolantem při izolaci zachránce od země. U vysokého napětí (nad 1000 V) platí absolutní zákaz přiblížení až do vypnutí a uzemnění provozovatelem sítě; ze zóny krokového napětí (cca 20 m) se uniká drobnými šouravými krůčky nebo poskoky snožmo.</li>\n  <li><strong>KPR a AED:</strong> Po zjištění bezvědomí a absence normálního dýchání do 10 sekund (lapavé dechy jsou zástava!) volejte <strong>155</strong> / <strong>112</strong> (nezavěšovat jako první) a zahajte KPR v poměru <strong>30 : 2</strong> (frekvence 100–120/min, hloubka 5–6 cm). Co nejdříve použijte AED na suchý hrudník bez dotyku při analýze a výboji.</li>\n  <li><strong>Lékařské vyšetření a popáleniny:</strong> I po zdánlivě lehkém zásahu proudem, kdy je pracovník při vědomí a bez obtíží, je povinné lékařské vyšetření (EKG) pro vyloučení opožděných srdečních arytmií. Popáleniny po vypnutí proudu chladit čistou vodou, nestrhávat přiškvařený oděv a sterilně krýt.</li>\n</ul>\n\n<h4>Prevence požárů a zásah při hoření EZ</h4>\n<table>\n  <thead>\n    <tr><th>Oblast</th><th>Požadavek pro vedoucího elektrotechnika</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Rozvodny a rozváděče</td><td>Pravidelná kontrola termokamerou / dotahování spojů, zákaz ukládání hořlavých materiálů před rozváděči.</td></tr>\n    <tr><td>Hasicí přístroje na pracovišti</td><td>Zajistit dostupnost hasicích přístrojů CO2 nebo práškových; jednoznačně zakázat použití vody a pěny pod napětím.</td></tr>\n    <tr><td>Bezpečnost při použití CO2</td><td>Po hašení v uzavřené místnosti okamžitě opustit prostor a vyvětrat (riziko udušení); proudnici držet jen za izolovanou rukojeť.</td></tr>\n  </tbody>\n</table>\n<p><strong>Postup po nehodě:</strong> Po záchraně života a zajištění pracoviště proti dalšímu ohrožení zajistěte místo události v nezměněném stavu pro vyšetření příčin, sepište záznam o úrazu a objednejte mimořádnou revizi dotčeného zařízení před jeho znovuuvedením do provozu.</p>"
+        }
+      ],
+      "quiz": {
+        "name": "Písemný test — Vedoucí elektrotechnik (E2A)",
+        "categories": [
+          "BEZP",
+          "PRVNI_POMOC",
+          "PRACE_EZ",
+          "ROZVADECE",
+          "REVIZE_MERENI",
+          "VEDENI_PROVOZ"
+        ],
+        "question_count": 30,
+        "time_limit_minutes": 60,
+        "attempts_allowed": 2,
+        "passing_grade_pct": 80
+      },
+      "offline_quiz": {
+        "name": "Prezenční test (arch A/B) — Vedoucí elektrotechnik E2A",
+        "categories": [
+          "BEZP",
+          "PRACE_EZ",
+          "ROZVADECE",
+          "REVIZE_MERENI",
+          "VEDENI_PROVOZ"
+        ],
+        "question_count": 25
+      },
+      "certificate_title": "Doklad o složení zkoušky — Vedoucí elektrotechnik (E2A)"
+    },
+    {
+      "code": "AKAD-TRENAZER-RT",
+      "name": "Online trenažér ke zkoušce revizního technika (TIČR)",
+      "summary": "Intenzivní opakovací kurz a neomezený zkušební trenažér pro uchazeče o osvědčení revizního technika: metodika výchozích, pravidelných a mimořádných revizí, výpočty impedance smyčky Zs, testování RCD, měření izolace a provozní legislativa.",
+      "qualification_type": "trenazer",
+      "passing_grade_pct": 80,
+      "price_czk": 2490,
+      "enrol_key": "POLARITA-RT-2026",
+      "modules": [
+        {
+          "code": "RT-M01",
+          "name": "Metodika revizí (výchozí, pravidelná, mimořádná) a náležitosti revizní zprávy",
+          "content_html": "<h3>1. Systematika revizní činnosti a právní kvalita revizní zprávy</h3>\n<p>Příprava ke zkoušce revizního technika (TIČR) vyžaduje nejen rutinní zvládnutí měřicích postupů, ale především přesnou znalost rozlišení jednotlivých druhů revizí a bezchybné sestavení revizní zprávy, která obstojí při kontrole inspekčních orgánů i v soudním řízení.</p>\n\n<h4>Tři druhy revizí elektrických zařízení</h4>\n<ul>\n  <li><strong>Výchozí revize:</strong> Provádí se vždy u nově zřízeného elektrického zařízení nebo po jeho podstatné změně, rekonstrukci či rozšíření před uvedením do trvalého provozu. Podkladem je projektová dokumentace skutečného provedení, protokoly o vnějších vlivech a prohlášení o shodě použitých rozváděčů.</li>\n  <li><strong>Pravidelná (periodická) revize:</strong> Provádí se v předepsaných lhůtách podle druhu prostoru a vnějších vlivů za účelem ověření, že zařízení během provozu neztratilo svoji bezpečnost.</li>\n  <li><strong>Mimořádná revize:</strong> Provádí se po mimořádných událostech (úraz elektrickým proudem, požár, záplava, úder blesku), po závažném technologickém zásahu nebo na vyžádání orgánu dozoru.</li>\n</ul>\n\n<h4>Povinné náležitosti revizní zprávy</h4>\n<table>\n  <thead>\n    <tr><th>Část zprávy</th><th>Povinný obsah</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Identifikace</td><td>Objednavatel/provozovatel, přesná specifikace místa a vymezení revidovaného zařízení, druh revize.</td></tr>\n    <tr><td>Revizní technik</td><td>Jméno, příjmení, evidenční číslo platného osvědčení a oprávnění revizního technika, podpis.</td></tr>\n    <tr><td>Přístroje a podklady</td><td>Typ, výrobní číslo a číslo kalibračního listu všech použitých měřicích přístrojů; soupis předložené dokumentace.</td></tr>\n    <tr><td>Výsledky a závady</td><td>Konkrétní naměřené hodnoty (Riso, Zs, PE, RCD, RE) a přesný soupis zjištěných závad s odkazem na porušené požadavky.</td></tr>\n    <tr><td>Celkový posudek</td><td>Jednoznačné prohlášení, zda je elektrické zařízení <strong>schopno bezpečného provozu</strong> (ano / ne), datum vyhotovení a doporučená lhůta příští revize.</td></tr>\n  </tbody>\n</table>\n<p><strong>Pozor na častou chybu u zkoušek:</strong> Revizní zpráva nesmí mít nejednoznačný závěr typu „schopno s výhradou odstranění závady bez uvedení lhůty“. Bezpečnost ohrožující závada vylučuje kladný celkový posudek až do jejího odstranění a ověření.</p>"
+        },
+        {
+          "code": "RT-M02",
+          "name": "Měření izolačního odporu, spojitosti PE a zemního odporu v praxi",
+          "content_html": "<h3>2. Beznapěťová měření a měření zemního odporu pro revizní techniky</h3>\n<p>Správné pořadí revizních úkonů před připojením napětí je základem bezpečnosti samotného revizního technika: nejprve prohlídka, poté měření spojitosti ochranných vodičů, dále měření izolačního odporu a až po kladném výsledku připojení sítě a zkoušky pod napětím.</p>\n\n<h4>Měření spojitosti ochranných vodičů PE a pospojování</h4>\n<ul>\n  <li>Provádí se ve stavu <strong>bez napětí</strong> proudem nejméně <strong>200 mA</strong> při napětí naprázdno <strong>4 V až 24 V</strong> (DC nebo AC).</li>\n  <li>Doporučuje se měření v obou polaritách (při DC), aby se vyloučil vliv parazitních termoelektrických či galvanických napětí na svorkách.</li>\n  <li>Ověřují se všechny ochranné vodiče PE v zásuvkách, svítidlech třídy I, hlavním i doplňkovém ochranném pospojování.</li>\n</ul>\n\n<h4>Měření izolačního odporu (Riso)</h4>\n<table>\n  <thead>\n    <tr><th>Jmenovité napětí obvodu</th><th>Zkušební napětí DC</th><th>Minimální požadovaný izolační odpor</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Obvody SELV a PELV</td><td>250 V DC</td><td><strong>0,5 MΩ</strong></td></tr>\n    <tr><td>Obvody do 500 V AC (230/400 V)</td><td>500 V DC</td><td><strong>1,0 MΩ</strong></td></tr>\n    <tr><td>Obvody nad 500 V do 1000 V</td><td>1000 V DC</td><td><strong>1,0 MΩ</strong></td></tr>\n  </tbody>\n</table>\n<p>Před měřením izolace nezapomeňte odpojit přepěťové ochrany (SPD), elektronické stmívače, zdroje LED a citlivá zařízení (případně dle pravidel měřit propojené L+N vůči PE, pokud nelze prvky bezpečně odpojit bez zásahu do zařízení).</p>\n\n<h4>Měření zemního odporu (RE)</h4>\n<p>Při klasické třívodičové (potenciálové) metodě pomocí pomocné proudové a napěťové sondy je nutné před měřením <strong>rozpojit zkušební svorku zemniče</strong>, aby se neměřila paralelní síť ostatních uzemnění a kovových potrubí objektu. Pomocné sondy se zatloukají v dostatečné vzdálenosti mimo napěťové trychtýře zemniče (obvykle min. 20 m napěťová a 40 m proudová sonda).</p>"
+        },
+        {
+          "code": "RT-M03",
+          "name": "Výpočty a měření impedance poruchové smyčky Zs, jištění a selektivita",
+          "content_html": "<h3>3. Výpočty impedance poruchové smyčky Zs a vyhodnocení jištění</h3>\n<p>Jedním z hlavních pilířů písemné i ústní části zkoušky revizního technika je výpočet a posouzení podmínky samočinného odpojení od zdroje v sítích TN a TT.</p>\n\n<h4>Základní podmínka v síti TN</h4>\n<p>Pro každý chráněný obvod musí být splněna nerovnost: <strong>Zs × Ia ≤ U0</strong>, kde <strong>Zs</strong> je impedance poruchové smyčky (zdroj + fázový vodič + ochranný vodič PE/PEN), <strong>Ia</strong> je proud zajišťující samočinné odpojení ochranného prvku v požadované době (0,4 s pro koncové obvody 230 V AC, resp. 5 s pro distribuční obvody) a <strong>U0</strong> je jmenovité fázové napětí proti zemi (230 V).</p>\n\n<h4>Korekce na ohřátí vodičů a nejistotu měření</h4>\n<p>Měření se v praxi provádí při okolní teplotě (za studena, např. 20 °C). Při skutečném zkratu se však vodiče zahřejí a jejich odpor vzroste, navíc samotný měřicí přístroj má svoji pracovní nejistotu. Proto musí být reálně naměřená hodnota za studena nižší než teoretická mez (obvykle se teoretická hodnota Zs redukuje součinitelem cca <strong>2/3</strong>, tedy děleno 1,5).</p>\n\n<table>\n  <thead>\n    <tr><th>Jistič (230 V AC, 0,4 s)</th><th>Vypínací proud Ia</th><th>Teoretická mez U0 / Ia</th><th>Praktická max. měřená hodnota (cca 2/3)</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>B10 (10 A, max. 5× In)</td><td>50 A</td><td>4,60 Ω</td><td><strong>3,07 Ω</strong></td></tr>\n    <tr><td>B16 (16 A, max. 5× In)</td><td>80 A</td><td>2,88 Ω</td><td><strong>1,92 Ω</strong></td></tr>\n    <tr><td>C16 (16 A, max. 10× In)</td><td>160 A</td><td>1,44 Ω</td><td><strong>0,96 Ω</strong></td></tr>\n    <tr><td>B25 (25 A, max. 5× In)</td><td>125 A</td><td>1,84 Ω</td><td><strong>1,23 Ω</strong></td></tr>\n  </tbody>\n</table>\n\n<h4>Selektivita a vypínací schopnost</h4>\n<p>Při posuzování rozváděče kontroluje revizní technik také zkratovou odolnost a vypínací schopnost jističů (např. 6 kA nebo 10 kA podle vypočteného nebo naměřeného zkratového proudu Ik v místě rozváděče) a selektivitu mezi hlavním a podružným jištěním. Dále ověřuje správné přiřazení průřezů Cu vodičů a tepelnou ochranu samostatných proudových chráničů (In chrániče ≥ jistič předřazený nebo součet jističů za ním).</p>"
+        },
+        {
+          "code": "RT-M04",
+          "name": "Zkoušení proudových chráničů (AC, A, F, B), lhůty revizí a legislativa",
+          "content_html": "<h3>4. Revize proudových chráničů, lhůty revizí a legislativní požadavky</h3>\n<p>Revizní technik musí rozlišovat typy proudových chráničů podle charakteru reziduálního proudu, správně vyhodnotit jejich měřené parametry a stanovit odpovídající lhůtu příští pravidelné revize podle zjištěných vnějších vlivů.</p>\n\n<h4>Kritéria zkoušení proudových chráničů (RCD)</h4>\n<ul>\n  <li><strong>Zkušební tlačítko T:</strong> Slouží pouze pro pravidelnou funkční kontrolu uživatelem; při revizi nikdy nenahrazuje měření přístrojem.</li>\n  <li><strong>Vybavovací proud:</strong> Chránič nesmí vypnout při proudu <strong>0,5 × IΔn</strong> (např. 15 mA u 30mA chrániče) a musí spolehlivě vybavit v rozmezí <strong>0,5 × IΔn až 1,0 × IΔn</strong>.</li>\n  <li><strong>Vybavovací čas (obecný nezpožděný typ):</strong> Při proudu 1 × IΔn nejvýše <strong>300 ms</strong>; při proudu 5 × IΔn nejvýše <strong>40 ms</strong>. U selektivních chráničů typu S je vypnutí záměrně zpožděno (např. 130–500 ms při 1 × IΔn) pro dosažení selektivity s koncovými chrániči.</li>\n  <li><strong>Typy AC, A, F, B:</strong> Typ AC pouze střídavé proudy; typ A střídavé + pulzující DC; typ F navíc jednofázové frekvenční měniče do 1 kHz; typ B navíc hladké DC reziduální proudy (třífázové měniče, wallboxy bez DC 6 mA hlídače).</li>\n</ul>\n\n<h4>Přehled základních lhůt pravidelných revizí</h4>\n<table>\n  <thead>\n    <tr><th>Druh prostoru / zařízení</th><th>Lhůta pravidelné revize</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Normální prostory (obytné a administrativní budovy bez zvláštních vlivů)</td><td><strong>5 let</strong></td></tr>\n    <tr><td>Prostory se zvýšeným nebezpečím (vlhké, mokré, horké, venkovní, prašné)</td><td><strong>1 až 3 roky</strong> (dle intenzity vlivů)</td></tr>\n    <tr><td>Prozatímní elektrická zařízení na staveništích</td><td><strong>6 měsíců</strong></td></tr>\n    <tr><td>Elektrické ruční nářadí a přenosné spotřebiče</td><td>Podle skupiny užívání a třídy ochrany (3 až 24 měsíců)</td></tr>\n  </tbody>\n</table>\n<p><strong>Legislativní souvislosti provozu:</strong> Osoba odpovědná za elektrické zařízení zajišťuje vedení aktuální dokumentace skutečného provedení, vydání MPBP pro složité či rizikové provozy, platnou 3letou periodu přezkoušení elektrotechniků, vedoucích elektrotechniků i revizních techniků před 3člennou komisí a neodkladné odstavení zařízení při zjištění nebezpečné závady.</p>"
+        }
+      ],
+      "quiz": {
+        "name": "Cvičný zkušební trenažér RT (neomezené pokusy)",
+        "categories": [
+          "BEZP",
+          "PRACE_EZ",
+          "ROZVADECE",
+          "REVIZE_MERENI",
+          "VEDENI_PROVOZ"
+        ],
+        "question_count": 30,
+        "time_limit_minutes": 45,
+        "attempts_allowed": 0,
+        "passing_grade_pct": 80
+      },
+      "offline_quiz": null,
+      "certificate_title": "Potvrzení o absolvování přípravného trenažéru RT"
+    }
+  ]
+}
