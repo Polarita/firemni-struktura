@@ -5,7 +5,10 @@
   const list = document.getElementById("cmdk-results");
   const meta = document.getElementById("cmdk-meta");
   const trigger = document.getElementById("cmdk-open");
+  const closeBtn = document.getElementById("cmdk-close");
   if (!overlay || !input || !list) return;
+  overlay.style.display = "none";
+  overlay.hidden = true;
 
   const tailnet = overlay.dataset.tailnet || "";
   const apiBase = overlay.dataset.apiBase || "/api/hledat";
@@ -41,6 +44,7 @@
 
   function openPalette() {
     overlay.hidden = false;
+    overlay.style.display = "flex";
     input.focus();
     input.select();
     if (!input.value.trim()) {
@@ -51,8 +55,13 @@
   }
 
   function closePalette() {
+    overlay.style.display = "none";
     overlay.hidden = true;
     activeIdx = -1;
+  }
+
+  if (closeBtn) {
+    closeBtn.addEventListener("click", closePalette);
   }
 
   function renderItems() {

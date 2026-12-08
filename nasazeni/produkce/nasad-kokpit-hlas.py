@@ -35,8 +35,12 @@ def patch_muj_profil_py(src: str) -> str:
         )
         out = out.replace(anchor, addition, 1)
 
-    # 2. Vložení skriptu kokpit-hlas.js do HTML Kokpitu
-    if "kokpit-hlas.js" not in out:
+    # 2. Vložení skriptu kokpit-hlas.js do HTML Kokpitu + oprava skrytí #cmdk-overlay (display:none místo display:flex)
+    out = out.replace(
+        'hidden style="position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:9999;display:flex;align-items:flex-start;justify-content:center;padding-top:10vh"',
+        'hidden style="position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:9999;display:none;align-items:flex-start;justify-content:center;padding-top:10vh"',
+    )
+    if 'src="{p}/kokpit-hlas.js"' not in out:
         script_anchor = '<script src="{p}/kokpit-cmdk.js" defer></script>'
         if script_anchor not in out:
             raise RuntimeError("V polarita-muj-profil.py nebyl nalezen tag kokpit-cmdk.js.")
