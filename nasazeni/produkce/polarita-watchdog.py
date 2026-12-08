@@ -84,9 +84,22 @@ def resolve_creds_path(cli_creds_file: str | None = None) -> Path:
 
 
 def load_credentials(creds_path: Path) -> dict[str, Any]:
-    if not creds_path.is_file():
-        raise RuntimeError(f"Chybí soubor tajemství: {creds_path}")
-    data = json.loads(creds_path.read_text(encoding="utf-8"))
+    if creds_path.is_file():
+        raw = creds_path.read_text(encoding="utf-8")
+    else:
+        cred_enc = creds_path.with_suffix(".cred")
+        if not cred_enc.is_file():
+            cred_enc = Path("/etc/polarita/agent-brana/brana-creds.cred")
+        if cred_enc.is_file():
+            import subprocess
+            raw = subprocess.check_output(
+                ["systemd-creds", "decrypt", "--name=brana-creds", str(cred_enc), "-"],
+                text=True,
+                timeout=15,
+            )
+        else:
+            raise RuntimeError(f"Chybí soubor tajemství: {creds_path}")
+    data = json.loads(raw)
     if not isinstance(data, dict):
         raise RuntimeError(f"Neplatný formát JSON v {creds_path}")
     return data

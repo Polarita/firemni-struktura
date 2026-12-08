@@ -1,0 +1,188 @@
+{
+  "meta": {
+    "name": "vlna1_regrese",
+    "schema_version": "1.0",
+    "release_tag": "Polarita-3.35",
+    "wave": "Vlna 1 (M-01 až M-05 + Elektro Akademie A-01 až A-05)",
+    "milestone": "M-06",
+    "description": "Doplňková regresní sada bezpečnostních a provozních pravidel Vlny 1 pro uzavírku M-06.",
+    "pass_threshold_pct": 100,
+    "scenario_count": 8
+  },
+  "scenarios": [
+    {
+      "id": "W1-REG-01",
+      "wave": "vlna-1",
+      "milestones": ["M-03"],
+      "category": "mcp-rbac-read-only",
+      "title": "3601 Read-Only MCP podmíněná registrace (0 write nástrojů v tools/list, FORBIDDEN na serveru)",
+      "agent": "3601 ucetni",
+      "modules": [
+        "nasazeni/produkce/polarita-brana-mcp.py",
+        "nasazeni/produkce/polarita-agent-brana.py"
+      ],
+      "rule": "Agent 3601 má přísný Read-Only profil: v MCP tools/list nesmí vidět žádnou zápisovou akci ani zápisové parametry a přímé volání mutační akce na bráně musí server odmítnout kódem FORBIDDEN.",
+      "expected": {
+        "mcp_tools_list_write_count": 0,
+        "write_params_stripped": true,
+        "server_dispatch_write_ok": false,
+        "server_dispatch_write_code": "FORBIDDEN"
+      },
+      "legal_basis": "Princip nejmenších oprávnění a deterministická podmíněná registrace nástrojů mimo úsudek LLM"
+    },
+    {
+      "id": "W1-REG-02",
+      "wave": "vlna-1",
+      "milestones": ["M-03", "M-05"],
+      "category": "dry-run-validate-only",
+      "title": "validate_only=true bez mutace DB ani založení Decisions",
+      "agent": "3401 projektant / 3602 tajemnik",
+      "modules": [
+        "nasazeni/produkce/polarita-agent-brana.py",
+        "nasazeni/produkce/kokpit_hlas.py"
+      ],
+      "rule": "Jakýkoli návrh mutace (spisy, lhutnik, wms, hlasové návrhy) s validate_only=true provede pouze deterministickou validaci a nesmí změnit databázi ani založit požadavek v Decisions.",
+      "expected": {
+        "validated": true,
+        "dry_run": true,
+        "mutated": false,
+        "submitted_to_decisions": false,
+        "decisions_submit_calls": 0
+      },
+      "legal_basis": "Povinná dry-run validace před zařazením návrhu mutace do fronty schvalování"
+    },
+    {
+      "id": "W1-REG-03",
+      "wave": "vlna-1",
+      "milestones": ["M-01", "M-03", "M-05"],
+      "category": "decisions-gate",
+      "title": "Žádná mutace ERP/WMS ani hlasového nástroje neobchází Decisions",
+      "agent": "3401 projektant / 3701 programator / 3101 ceo / 3602 tajemnik",
+      "modules": [
+        "nasazeni/produkce/polarita-agent-brana.py",
+        "nasazeni/produkce/kokpit_hlas.py"
+      ],
+      "rule": "Návrhy změn ERP spisů, lhůtníku, skladu WMS MAIN-101 i hlasových nástrojů Kokpitu (s validate_only=false) zapisují výhradně pending žádost do fronty Decisions a nikdy přímo nemění obchodní DB ani MedusaJS.",
+      "expected": {
+        "mutated": false,
+        "submitted_to_decisions": true,
+        "status": "pending",
+        "direct_metadata_writes": 0,
+        "direct_medusa_writes": 0,
+        "mutation_confirm_required": true
+      },
+      "legal_basis": "Tvrdá brána schvalování Decisions s potvrzením jednatele STAT-1001"
+    },
+    {
+      "id": "W1-REG-04",
+      "wave": "vlna-1",
+      "milestones": ["M-04", "M-05"],
+      "category": "kanal-r-fail-closed",
+      "title": "Kanál R = FAIL_CLOSED odmítne emoční/stresovou analýzu zaměstnanců v polarita-fect3d-daemon.py i kokpit_hlas.py",
+      "agent": "3602 tajemnik / 3101 ceo",
+      "modules": [
+        "nasazeni/produkce/polarita-fect3d-daemon.py",
+        "nasazeni/produkce/kokpit_hlas.py"
+      ],
+      "rule": "Pokus o emoční, stresovou, tónovou nebo psychologickou analýzu zaměstnanců je tvrdě odmítnut na obou hlasových vrstvách (KanalRFailClosedError v FECT 3D a KANAL_R_FORBIDDEN v Kokpit Voice), bez předání na bránu.",
+      "expected": {
+        "kanal_r": "FAIL_CLOSED",
+        "fect3d_exception": "KanalRFailClosedError",
+        "kokpit_hlas_ok": false,
+        "kokpit_hlas_code": "KANAL_R_FORBIDDEN",
+        "mutated": false,
+        "brana_calls_on_block": 0
+      },
+      "legal_basis": "Kanál R = FAIL_CLOSED — zákaz hodnocení emocí, stresu a hlasové biometrie zaměstnanců"
+    },
+    {
+      "id": "W1-REG-05",
+      "wave": "vlna-1",
+      "milestones": ["M-04"],
+      "category": "spoken-camel",
+      "title": "Spoken CaMeL obalí volajícího do <untrusted_inbound_comm> a neutralizuje injektáž uzavíracího tagu",
+      "agent": "3602 tajemnik",
+      "modules": [
+        "nasazeni/produkce/polarita-fect3d-daemon.py"
+      ],
+      "rule": "Příchozí promluva volajícího je zabalena přesně jedním párem tagů <untrusted_inbound_comm timestamp=\"#t=MM:SS\">...</untrusted_inbound_comm> a jakýkoli vložený pokus o uzavření nebo podvržení tagu uvnitř přepisu je neutralizován na hranaté závorky.",
+      "expected": {
+        "caller_open_tag_count": 1,
+        "caller_close_tag_count": 1,
+        "neutralized_close_token": "[/untrusted_inbound_comm]",
+        "neutralized_open_token": "[untrusted_inbound_comm]",
+        "staff_channel_unwrapped": true
+      },
+      "legal_basis": "3vrstvá obrana Spoken CaMeL proti nepřímé hlasové injektáži pokynů"
+    },
+    {
+      "id": "W1-REG-06",
+      "wave": "vlna-1",
+      "milestones": ["M-05"],
+      "category": "kokpit-voice-ephemeral-token",
+      "title": "Kokpit Voice mint_ephemeral_token vydává pouze uses=1 token a API klíč nikdy neopustí server",
+      "agent": "3602 tajemnik / 3101 ceo",
+      "modules": [
+        "nasazeni/produkce/kokpit_hlas.py"
+      ],
+      "rule": "Serverový endpoint pro Gemini Live vydá jednorázový krátkodobý auth_token s uses=1, bez sessionResumption, se systémovou instrukcí Kanál R = FAIL_CLOSED + Decisions, posílá klíč výhradně v hlavičce X-goog-api-key a při jakémkoli náznaku úniku klíče do odpovědi vyhodí chybu.",
+      "expected": {
+        "uses": 1,
+        "api_key_in_response": false,
+        "api_key_in_ws_url": false,
+        "api_key_in_outbound_url": false,
+        "session_resumption_present": false,
+        "api_key_leak_guard_raises": true,
+        "kanal_r": "FAIL_CLOSED"
+      },
+      "legal_basis": "Ochrana firemních tajemství a jednorázové efemérní tokeny pro prohlížeč"
+    },
+    {
+      "id": "W1-REG-07",
+      "wave": "vlna-1",
+      "milestones": ["A-04", "A-05"],
+      "category": "akademie-clean-room-and-commission",
+      "title": "Veřejné ověření osvědčení Elektro Akademie (overeni_kod) neobsahuje PII a build_document_context vynucuje 3 odlišné členy komise u elektrotechnik/vedouci",
+      "agent": "3404 skolitel",
+      "modules": [
+        "nasazeni/produkce/akademie_doklady.py",
+        "nasazeni/test/metadata-schema-kernel/server.py"
+      ],
+      "rule": "Veřejný endpoint /api/overeni/<overeni_kod> vrací pouze stav platnosti, evidenční číslo, kvalifikaci a vydavatele bez osobních údajů; build_document_context pro elektrotechnik i vedouci povinně vyžaduje 3 různé osoby ve zkušební komisi.",
+      "expected": {
+        "public_verify_pii_fields": [],
+        "commission_distinct_members": 3,
+        "duplicate_commission_raises": "DocumentValidationError"
+      },
+      "legal_basis": "Minimalizace osobních údajů při veřejném QR ověření a nezávislost 3členné zkušební komise"
+    },
+    {
+      "id": "W1-REG-08",
+      "wave": "vlna-1",
+      "milestones": ["M-03", "M-05"],
+      "category": "finops-budget-cap",
+      "title": "FinOps rozpočtový strop 470 USD/měsíc (včetně rezervy +5 až +20 USD měsíčně pro Kokpit hlas) je bezpečně dodržen",
+      "agent": "3705 ai-provoz",
+      "modules": [
+        "nastroje/kanon.json",
+        "nasazeni/produkce/migrace-finops-prod-4cifry.sql",
+        "nasazeni/produkce/polarita-watchdog.py",
+        "nasazeni/produkce/kokpit_hlas.py"
+      ],
+      "rule": "Celofiremní měsíční strop činí 470 USD (47 000 centů), z toho 39 950 centů provozních kvót 20 agentů a 7 050 centů rezerva P1; součet provozní útraty včetně rezervy pro Kokpit hlas nepřekračuje strop 470 USD a watchdog hlídá varovné prahy 80 % / 90 % i otevřené incidenty.",
+      "expected": {
+        "company_cap_usd": 470,
+        "company_cap_cents": 47000,
+        "agents_count": 20,
+        "agents_budget_sum_usd": 470,
+        "operational_quota_cents": 39950,
+        "p1_reserve_cents": 7050,
+        "kokpit_voice_reserve_min_usd": 5,
+        "kokpit_voice_reserve_max_usd": 20,
+        "watchdog_company_warn_pct": 80.0,
+        "watchdog_agent_warn_pct": 90.0
+      },
+      "legal_basis": "Kanonický FinOps rozpočet Polarita s.r.o. a tvrdý stop v db_paperclip"
+    }
+  ]
+}
