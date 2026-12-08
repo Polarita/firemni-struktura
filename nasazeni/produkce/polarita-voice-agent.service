@@ -1,0 +1,45 @@
+[Unit]
+Description=Noční 24/7 telefonní recepční 3602 Polarita s.r.o. (AudioSocket M-10)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=polarita-voice
+Group=polarita-voice
+WorkingDirectory=/opt/polarita-voice-agent
+Environment=PYTHONUNBUFFERED=1
+Environment=POLARITA_VOICE_MODEL=gemini-4-live
+Environment=POLARITA_VOICE_REGION=europe-west4
+Environment=POLARITA_VOICE_HOST=0.0.0.0
+Environment=POLARITA_VOICE_PORT=9092
+Environment=POLARITA_VOICE_HEALTH_PORT=9093
+StateDirectory=polarita-voice-agent
+LogsDirectory=polarita-voice-agent
+ExecStart=/usr/bin/python3 /opt/polarita-voice-agent/polarita_voice_agent.py --host 0.0.0.0 --port 9092 --health-port 9093
+Restart=always
+RestartSec=3
+
+# Hardening pro izolovaný kontejner voice-agent
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/polarita-voice-agent /var/log/polarita-voice-agent
+
+[Install]
+WantedBy=multi-user.target
