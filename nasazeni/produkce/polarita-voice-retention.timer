@@ -1,0 +1,10 @@
+[Unit]
+Description=Denní retenční cyklus hlasových záznamů Polarita s.r.o. v 03:30 Europe/Prague (M-04)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 Europe/Prague
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

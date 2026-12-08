@@ -1,0 +1,20 @@
+[Unit]
+Description=Automatický démon FECT 3D pro přepis a třídění hovorů Polarita s.r.o. (M-04)
+After=network-online.target incus.service polarita-agent-brana.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Environment=INCUS_CONF=/tmp/incus-conf
+StateDirectory=polarita-fect3d
+ProtectSystem=strict
+NoNewPrivileges=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/polarita/data/voice-spool /srv/polarita/data/voice-transcripts /var/lib/polarita-fect3d /run/pol-agent-brana /srv/polarita/infra/metadata-test /var/lib/incus
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/polarita-portal/polarita-fect3d-daemon.py --watch --spool-dir /srv/polarita/data/voice-spool --out-dir /srv/polarita/data/voice-transcripts --poll-sec 5
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

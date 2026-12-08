@@ -1,0 +1,13 @@
+[Unit]
+Description=Retenční cyklus hlasových záznamů Polarita s.r.o. (90 dnů / LEGAL_HOLD, M-04)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+StateDirectory=polarita-voice-retention
+ProtectSystem=strict
+NoNewPrivileges=yes
+PrivateTmp=yes
+ReadWritePaths=/srv/polarita/data/voice-spool /srv/polarita/data/voice-transcripts /srv/polarita/data/voice-legal-archive /var/lib/polarita-voice-retention
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/polarita-portal/polarita-voice-retention.py --spool-dir /srv/polarita/data/voice-spool --transcripts-dir /srv/polarita/data/voice-transcripts --legal-archive-dir /srv/polarita/data/voice-legal-archive --retention-days 90
