@@ -1,0 +1,10 @@
+[Unit]
+Description=Denní hlídka expirace hesla ISDS w9bbdva v 06:45 Europe/Prague (M-09)
+
+[Timer]
+OnCalendar=*-*-* 06:45:00 Europe/Prague
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target
