@@ -1367,9 +1367,12 @@ def render_phone_directory_page(profile: dict[str, Any]) -> str:
     )
 
     quick_cards = [
+        ("+420 217 217 313", "Veřejná · Jednatel (1001)", "Odorik 796321 · odchozí výchozí / *1", True),
+        ("+420 217 217 314", "Veřejná · Recepce (1000)", "Odorik 796322 · odchozí *2 · noc 3602", True),
+        ("+420 217 217 315", "Veřejná · Servis (9900)", "Odorik 796323 · odchozí *3 · Odd. 14", True),
         ("1000", "Hlavní recepce firmy", "Zvoní 20 s na 1001 → záznamník 9999", True),
         ("1001", "Václav Šercl (jednatel)", "Přímá klapka STAT-1001", True),
-        ("9999", "Společný firemní záznamník", "Přímý diktát / vzkazy celé firmě", True),
+        ("9999", "Společný firemní záznamník", "Přímý diktát / vzkazy celé firmě", False),
         ("9000", "Echo test (zvuk)", "Ověření mikrofonu a sluchátka", False),
         ("9001", "Poslech vlastní schránky", "Vaše schránka + PIN#", False),
         ("9002", "Poslech záznamníku 9999", "Celofiremní záznamník + PIN#", False),

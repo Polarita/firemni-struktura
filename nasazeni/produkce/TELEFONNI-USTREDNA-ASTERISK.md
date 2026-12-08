@@ -1,7 +1,20 @@
 # Telefonní ústředna Polarita s.r.o. (Asterisk 22 — Ostrý interní provoz)
 
-> **Stav:** **LIVE — OSTRÝ INTERNÍ PROVOZ (Tailscale-only)** · nasazeno přes [zapni-asterisk.py](./zapni-asterisk.py) a samoobslužný portál [polarita-muj-profil.py](./polarita-muj-profil.py).
+> **Stav:** **LIVE — OSTRÝ INTERNÍ I VEŘEJNÝ PROVOZ (Tailscale + Odorik SIP Trunk)** · nasazeno přes [zapni-asterisk.py](./zapni-asterisk.py), [zapni-odorik-trunk.py](./zapni-odorik-trunk.py) a samoobslužný portál [polarita-muj-profil.py](./polarita-muj-profil.py).
 > **Jednotný 4místný číslovací plán:** Každé vnitřní číslo v ústředně je přísně **4místné (`1000–9999`)** a je 1:1 sjednoceno s firemním osobním číslem zaměstnanců i všech 20 `ai` kolegů (`3101`–`3801`).
+
+---
+
+## 0. Veřejná telefonní čísla Polarita s.r.o. (Praha `CZ-101` · Odorik SIP Trunk)
+
+| Veřejné telefonní číslo | Odorik linka | Název linky | Interní cíl v Asterisku | Směrování a odchozí volba |
+| :--- | :---: | :--- | :---: | :--- |
+| **`+420 217 217 313`** | `796321` | **Jednatel** | **`1001`** (`7011`) | Příchozí: stereo záznam → zvoní `1001` (25 s, štítek *Jednatel*) → schránka `1001`. Odchozí: výchozí CLIP nebo prefix **`*1` + číslo**. |
+| **`+420 217 217 314`** | `796322` | **Recepce** | **`1000`** (`3602`) | Příchozí: směruje na `1000` (ve dne `1001`, mimo prac. dobu noční `ai` recepční `3602` z `M-10`). Odchozí: prefix **`*2` + číslo**. |
+| **`+420 217 217 315`** | `796323` | **Servis** | **`9900`** / **`7014`** | Příchozí: stereo záznam → zvoní `1001` (25 s, štítek *Servis*) → schránka `9014` (připraveno pro 24/7 `P1` dispečink z `M-11`). Odchozí: prefix **`*3` + číslo**. |
+
+* **Odchozí volání z Linphone (`1001`):** libovolné 9místné české číslo (`XXXXXXXXX`) nebo mezinárodní (`+420...` / `00...`) odchází automaticky přes linku **Jednatel (`+420 217 217 313`)** se stereo záznamem; prefixy **`*1` / `*2` / `*3`** volí odchozí číslo.
+* **Bezpečnost SIP Trunku:** `asterisk-test` se registruje **výhradně odchozím spojením** na `sip.odorik.cz:6688` (oddělený transport `5062`, přísný egress whitelist v `/etc/polarita/zones.nft` a NAT `/etc/polarita/asterisk-odorik.nft`, **0 veřejných příchozích portů**). SIP hesla jsou uložena výhradně šifrovaně v `/etc/polarita/asterisk/odorik-creds.cred` (`systemd-creds`, `0600`).
 
 ---
 

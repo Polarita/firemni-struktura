@@ -288,19 +288,24 @@ def build_html(canon: dict) -> str:
 
 <div class="quick-grid">
   <div class="qcard accent">
-    <div class="qnum">1000</div>
-    <div class="qtitle">Hlavní recepce firmy</div>
-    <div class="qdesc">Zvoní 20 s na 1001 → záznamník 9999</div>
+    <div class="qnum">+420 217 217 313</div>
+    <div class="qtitle">Veřejná · Jednatel (1001)</div>
+    <div class="qdesc">Odorik 796321 · odchozí výchozí / *1</div>
   </div>
   <div class="qcard accent">
-    <div class="qnum">1001</div>
-    <div class="qtitle">Václav Šercl (jednatel)</div>
-    <div class="qdesc">Přímá klapka STAT-1001</div>
+    <div class="qnum">+420 217 217 314</div>
+    <div class="qtitle">Veřejná · Recepce (1000)</div>
+    <div class="qdesc">Odorik 796322 · odchozí *2 · noc 3602</div>
   </div>
   <div class="qcard accent">
-    <div class="qnum">9999</div>
-    <div class="qtitle">Společný firemní záznamník</div>
-    <div class="qdesc">Přímý diktát / vzkazy celé firmě</div>
+    <div class="qnum">+420 217 217 315</div>
+    <div class="qtitle">Veřejná · Servis (9900)</div>
+    <div class="qdesc">Odorik 796323 · odchozí *3 · Odd. 14</div>
+  </div>
+  <div class="qcard accent">
+    <div class="qnum">1000 / 1001</div>
+    <div class="qtitle">Recepce / Václav Šercl</div>
+    <div class="qdesc">Interní recepce → 1001 → 9999</div>
   </div>
   <div class="qcard">
     <div class="qnum">9000</div>
@@ -308,14 +313,9 @@ def build_html(canon: dict) -> str:
     <div class="qdesc">Ověření mikrofonu a sluchátka</div>
   </div>
   <div class="qcard">
-    <div class="qnum">9001</div>
-    <div class="qtitle">Poslech vlastní schránky</div>
-    <div class="qdesc">Hlasové zprávy vaší linky + PIN#</div>
-  </div>
-  <div class="qcard">
-    <div class="qnum">9002</div>
-    <div class="qtitle">Poslech záznamníku 9999</div>
-    <div class="qdesc">Vzkazy ze společného záznamníku + PIN#</div>
+    <div class="qnum">9001 / 9002</div>
+    <div class="qtitle">Hlasové schránky</div>
+    <div class="qdesc">9001 vlastní · 9002 společná 9999</div>
   </div>
   <div class="qcard">
     <div class="qnum">8000</div>
@@ -323,9 +323,9 @@ def build_html(canon: dict) -> str:
     <div class="qdesc">Konferenční místnost (až 25 osob)</div>
   </div>
   <div class="qcard">
-    <div class="qnum">3000</div>
-    <div class="qtitle">Obecná ai recepce</div>
-    <div class="qdesc">Přesměruje na 3602 ai Anna Sedláčková</div>
+    <div class="qnum">3000 / 3101</div>
+    <div class="qtitle">ai Recepce / ai CEO</div>
+    <div class="qdesc">3000 → 3602 · 3101 Marek Kovář</div>
   </div>
 </div>
 
@@ -376,7 +376,7 @@ def build_html(canon: dict) -> str:
     <tr>
       <td class="c-num"><code>1001</code></td>
       <td><strong>Václav Šercl</strong> <span class="tag-stat">STAT</span></td>
-      <td>Jednatel a odborný garant elektro (<code>vaclav.sercl@polarita.cz</code>)</td>
+      <td>Jednatel a odborný garant elektro (<code>vaclav.sercl@polarita.cz</code> · veřejná <code>+420 217 217 313</code>)</td>
       <td>11 · Vedení společnosti (<code>CZ-101</code>)</td>
     </tr>
     <tr>
@@ -427,7 +427,7 @@ def build_html(canon: dict) -> str:
 </div>
 
 <div class="info-box">
-  <strong>Bezpečnost a soukromí:</strong> Telefonní ústředna Polarita je dostupná výhradně uvnitř šifrované firemní sítě <strong>Tailscale</strong> (0 otevřených SIP/RTP portů do veřejného internetu). Vnější a recepční hovory na lince <code>1000</code> a diktáty na záznamnících jsou nahrávány dle provozního řádu Polarita s.r.o.; vnitřní hovory a hlas zaměstnance nikdy nepodléhají emoční analýze.
+  <strong>Bezpečnost a soukromí:</strong> Interní telefony se připojují výhradně uvnitř šifrované firemní sítě <strong>Tailscale</strong>; veřejná čísla (<code>+420 217 217 313</code> Jednatel, <code>+420 217 217 314</code> Recepce, <code>+420 217 217 315</code> Servis) běží přes odchozí SIP Trunk Odorik (<code>0</code> otevřených veřejných příchozích portů). Vnější a recepční hovory a diktáty jsou nahrávány dle provozního řádu Polarita s.r.o.; vnitřní hovory a hlas zaměstnance nikdy nepodléhají emoční analýze.
 </div>
 
 </body>
