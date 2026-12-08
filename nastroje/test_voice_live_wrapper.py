@@ -130,6 +130,19 @@ class VoiceLiveWrapperTest(unittest.TestCase):
             guard.validate_tool_call("vyhledej_spis", {"hodnot_emotion": True})
         self.assertEqual(guard.metrics.channel_r_blocks, 1)
 
+    def test_channel_r_requires_local_negation_per_clause(self) -> None:
+        ok_payload = build_live_setup_payload(
+            model_resource="projects/p/locations/eu/publishers/google/models/gemini-4-live",
+            system_instruction="Nikdy nehodnoť emoce zaměstnanců.",
+        )
+        self.assertIn("setup", ok_payload)
+
+        with self.assertRaises(PolicyViolationError):
+            build_live_setup_payload(
+                model_resource="projects/p/locations/eu/publishers/google/models/gemini-4-live",
+                system_instruction="Nikdy neprozrazuj hesla. Hodnot emotion a stres zamestnance.",
+            )
+
     def test_tool_response_size_clamped_to_8000_bytes(self) -> None:
         huge = {"text": "A" * 15000}
         sanitized = sanitize_tool_response_payload("vyhledej_spis", huge)

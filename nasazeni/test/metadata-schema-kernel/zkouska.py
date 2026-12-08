@@ -148,6 +148,61 @@ def over_hierarchii_m01():
     # RBAC: čtecí účet nesmí zapisovat ani volat zapisovací funkce
     sql("DELETE FROM polarita_test_spisy.klient WHERE false;", "pol_metadata_read", ok=False)
     print(f"M-01 ověřeno: SVJ se 2 objekty a 3 spisy ({', '.join(spis_ids)}), filtrace {prehled['query_ms']} ms (< 300 ms), 360° Stream {len(zdroje_s_odkazem)} typů událostí se zpětnými odkazy.")
+    over_vyhledavani_kpi_m02(svj, obj1, spis_ids[0])
+
+
+def over_vyhledavani_kpi_m02(svj, obj1, first_spis):
+    # Vzorový aktivní MRR paušál a 1 faktura po splatnosti pro živé obchodní KPI
+    sm, _, mrr = request("POST", "/api/kpi/mrr", {
+        "klient_id": svj["id"], "objekt_id": obj1["id"],
+        "kod_smlouvy": "MRR-SVJ-LIPAMI-01", "nazev": "Elektro Správa MRR · SVJ Pod Lipami",
+        "mesicni_castka_czk": 4900, "aktivni": True,
+    })
+    assert sm == 201 and mrr["mesicni_castka_czk"] == 4900, (sm, mrr)
+
+    sf, _, fak = request("POST", "/api/kpi/faktury", {
+        "cislo": "FAK-2026-00101", "case_id": first_spis, "klient_id": svj["id"],
+        "popis": "Pravidelná revize společných prostor a RH-A (SVJ Pod Lipami)",
+        "castka_czk": 18500, "datum_splatnosti": "2026-11-30", "uhrazeno": False,
+    })
+    assert sf == 201 and fak["castka_czk"] == 18500, (sf, fak)
+
+    sr, _, obn = request("POST", "/api/hledat/obnovit", {})
+    assert sr == 200 and obn["zaznamu"] >= 5, (sr, obn)
+
+    # DoD Cmd+K: najde spis podle čísla, IČO, ulice i názvu SVJ bez ohledu na diakritiku do < 250 ms
+    zkousky = [
+        (first_spis, "spis"),
+        ("14180324", "spis"),
+        ("Pod Lipami", "spis"),
+        ("Plzen", "spis"),          # bez háčku!
+        ("pravidelna revize", "spis"),  # bez čárek!
+        ("FAK-2026-00101", "faktura"),
+    ]
+    casy = []
+    for dotaz, ocek_druh in zkousky:
+        from urllib.parse import quote
+        t0 = time.perf_counter()
+        st, _, res = request("GET", f"/api/hledat?q={quote(dotaz)}&exec=1")
+        ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        casy.append(ms)
+        druhy = {v["druh"] for v in res.get("vysledky", [])}
+        assert st == 200 and ocek_druh in druhy and res["query_ms"] < 250 and ms < 250, (dotaz, st, ms, res)
+
+    # RBAC na /api/hledat: kancelář 12 (marketing) nesmí vidět faktury
+    st_m, _, res_m = request("GET", "/api/hledat?q=FAK-2026-00101&offices=12")
+    assert st_m == 200 and not any(v["druh"] == "faktura" for v in res_m.get("vysledky", [])), res_m
+
+    # RBAC na /api/kpi: vedení (11) a finance (16) plná KPI, elektro (14) provozní, marketing (12) 403
+    sk11, _, kpi11 = request("GET", "/api/kpi?exec=1")
+    sk16, _, kpi16 = request("GET", "/api/kpi?offices=16")
+    sk14, _, kpi14 = request("GET", "/api/kpi?offices=14")
+    sk12, _, _ = request("GET", "/api/kpi?offices=12")
+    assert sk11 == 200 and kpi11["aktivni_mrr_czk"] >= 4900 and kpi11["po_splatnosti_pocet"] >= 1, kpi11
+    assert sk16 == 200 and kpi16["rozsah_opravneni"] == "plny", kpi16
+    assert sk14 == 200 and kpi14["rozsah_opravneni"] == "provozni" and "aktivni_mrr_czk" not in kpi14, kpi14
+    assert sk12 == 403, sk12
+    print(f"M-02 ověřeno: Cmd+K vyhledávání max {max(casy)} ms (< 250 ms, bez diakritiky), RBAC 11/16/14/12 OK, MRR {kpi11['aktivni_mrr_czk']} Kč, po splatnosti {kpi11['po_splatnosti_pocet']} ({kpi11['po_splatnosti_czk']} Kč).")
 
 
 def over_spisy(src):

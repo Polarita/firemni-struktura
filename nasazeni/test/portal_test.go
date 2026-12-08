@@ -46,7 +46,7 @@ func TestSimultaneousLoginPage(t *testing.T) {
 	go func() { p.ServeHTTP(resp, second); close(ready) }()
 	select {
 	case <-ready:
-		if resp.Code != 200 || !strings.Contains(resp.Body.String(), "Přihlášení do testovacího prostředí") {
+		if resp.Code != 200 || !strings.Contains(resp.Body.String(), "Přihlášení do firemního systému") {
 			t.Fatal("Expected login page")
 		}
 	case <-time.After(3 * time.Second):

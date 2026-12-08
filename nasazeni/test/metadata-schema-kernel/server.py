@@ -15,6 +15,7 @@ import hierarchie
 import kniha
 import ocpp_cteni
 import sqlite3
+import vyhledavani_kpi
 import vykop_api
 from model import load, unique
 from spisy import casova_osa, najdi, prevzate_sanony, zaloz
@@ -87,6 +88,31 @@ class Handler(BaseHTTPRequestHandler):
                     'content="width=device-width,initial-scale=1"><title>Termíny zkoušek Akademie</title>'
                     '<main><a href="./">Lhůtník</a><h1>Termíny zkoušek Akademie</h1>' + listing + '</main></html>')
             self.reply(200, page.encode(), "text/html; charset=utf-8")
+            return
+        if self.command == "GET" and path == "/api/hledat":
+            is_exec = str(qs.get("exec", "")).lower() in ("1", "true", "yes")
+            lim = int(qs["limit"]) if qs.get("limit", "").isdigit() else 20
+            self.reply(200, vyhledavani_kpi.hledat(
+                data, qs.get("q", ""), offices_raw=qs.get("offices", ""), is_exec=is_exec, limit=lim
+            ))
+            return
+        if self.command == "POST" and path == "/api/hledat/obnovit":
+            self.reply(200, vyhledavani_kpi.obnovit_index(data))
+            return
+        if self.command == "POST" and path == "/api/hledat/vault":
+            self.reply(200, vyhledavani_kpi.synchronizovat_vault(data, self.request_body()))
+            return
+        if self.command == "GET" and path == "/api/kpi":
+            is_exec = str(qs.get("exec", "")).lower() in ("1", "true", "yes")
+            self.reply(200, vyhledavani_kpi.obchodni_kpi(
+                data, offices_raw=qs.get("offices", ""), is_exec=is_exec
+            ))
+            return
+        if self.command == "POST" and path == "/api/kpi/mrr":
+            self.reply(201, vyhledavani_kpi.vytvor_pausal_mrr(data, self.request_body()))
+            return
+        if self.command == "POST" and path == "/api/kpi/faktury":
+            self.reply(201, vyhledavani_kpi.vytvor_fakturu(data, self.request_body()))
             return
         if self.command == "GET" and path == "/api/klienti":
             self.reply(200, hierarchie.seznam_klientu(data))
@@ -290,4 +316,8 @@ if __name__ == "__main__":
     with Server(str(socket), Handler) as server:
         server.directory = directory
         server.data = data
+        try:
+            vyhledavani_kpi.hledat(data, "POL", is_exec=True, limit=1)
+        except Exception:
+            pass
         server.serve_forever()

@@ -9,21 +9,65 @@
  *      včetně reálného audio loopbacku (24 kHz -> 16 kHz HD Voice a 8 kHz PSTN simulace)
  *   4. Chování po tiché odpovědi nástroje (`ToolResponse` se `scheduling: "SILENT"` a `"WHEN_IDLE"`)
  *
- * Bezpečnost: Nikdy nezapisuje ani netiskne API klíč.
+ * Bezpečnost: Nikdy nezapisuje ani netiskne API klíč ani přístupový token.
  */
 
 import fs from "node:fs";
 import path from "node:path";
 
+const args = process.argv.slice(2);
+let BACKEND = "dev_api_paid";
+let OUT_FILE = "";
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === "--backend") {
+    if (!args[i + 1] || args[i + 1].startsWith("--")) {
+      console.error("ERROR: --backend requires a value (dev_api_paid | vertex_eu).");
+      process.exit(2);
+    }
+    BACKEND = args[++i];
+  } else if (arg.startsWith("--backend=")) {
+    BACKEND = arg.slice("--backend=".length);
+  } else if (!arg.startsWith("-") && !OUT_FILE) {
+    OUT_FILE = arg;
+  } else {
+    console.error(`ERROR: Unknown argument: ${arg}`);
+    process.exit(2);
+  }
+}
+if (!OUT_FILE) {
+  OUT_FILE = path.join(process.cwd(), "m00_live_probe_report.json");
+}
+if (BACKEND !== "dev_api_paid" && BACKEND !== "vertex_eu") {
+  console.error(`ERROR: Unsupported --backend '${BACKEND}'. Allowed: dev_api_paid, vertex_eu.`);
+  process.exit(2);
+}
+
 const API_KEY = process.env.GEMINI_API_KEY || "";
-const OUT_FILE = process.argv[2] || path.join(process.cwd(), "m00_live_probe_report.json");
+const VERTEX_PROJECT_ID = (process.env.VERTEX_PROJECT_ID || "").trim();
+const VERTEX_ACCESS_TOKEN = (process.env.VERTEX_ACCESS_TOKEN || "").trim();
+
 const BASE_HTTP = "https://generativelanguage.googleapis.com/v1beta";
 const BASE_WS =
   "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
+const VERTEX_EU_WS =
+  "wss://aiplatform.eu.rep.googleapis.com/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent";
 
-if (!API_KEY) {
+if (BACKEND === "vertex_eu") {
+  if (!VERTEX_PROJECT_ID || !VERTEX_ACCESS_TOKEN) {
+    console.error("ERROR: VERTEX_PROJECT_ID and VERTEX_ACCESS_TOKEN must be set for --backend vertex_eu.");
+    process.exit(2);
+  }
+} else if (!API_KEY) {
   console.error("ERROR: GEMINI_API_KEY is not set in environment.");
   process.exit(2);
+}
+
+function modelResource(shortModel) {
+  if (BACKEND === "vertex_eu") {
+    return `projects/${VERTEX_PROJECT_ID}/locations/eu/publishers/google/models/${shortModel}`;
+  }
+  return `models/${shortModel}`;
 }
 
 function normalizeCs(s) {
@@ -61,6 +105,13 @@ function simulatePstn8kTo16k(pcm24k) {
 }
 
 async function listLiveModels() {
+  if (BACKEND === "vertex_eu") {
+    return {
+      status: "skipped",
+      note: "Vertex ai EU uses explicit publisher model resources",
+      liveModels: [],
+    };
+  }
   const resp = await fetch(`${BASE_HTTP}/models?pageSize=200`, {
     headers: { "x-goog-api-key": API_KEY },
   });
@@ -92,7 +143,12 @@ function openLiveSession(setupPayload, timeoutMs = 15000) {
       return reject(new Error("ZDR VIOLATION: sessionResumption must not be set"));
     }
 
-    const ws = new WebSocket(`${BASE_WS}?key=${encodeURIComponent(API_KEY)}`);
+    const ws =
+      BACKEND === "vertex_eu"
+        ? new WebSocket(VERTEX_EU_WS, {
+            headers: { Authorization: `Bearer ${VERTEX_ACCESS_TOKEN}` },
+          })
+        : new WebSocket(`${BASE_WS}?key=${encodeURIComponent(API_KEY)}`);
     const timer = setTimeout(() => {
       try { ws.close(); } catch {}
       reject(new Error(`Timeout waiting for setupComplete (${timeoutMs}ms)`));
@@ -495,7 +551,11 @@ async function testTranslateModel(modelName) {
 async function main() {
   const report = {
     executedAtUtc: new Date().toISOString(),
-    endpointTested: "generativelanguage.googleapis.com (ai Studio API; Vertex ai EU requires GCP project + SA)",
+    backend: BACKEND,
+    endpointTested:
+      BACKEND === "vertex_eu"
+        ? `aiplatform.eu.rep.googleapis.com (Vertex ai EU, location=eu, project=${VERTEX_PROJECT_ID})`
+        : "generativelanguage.googleapis.com (ai Studio API fallback; Vertex ai EU via --backend vertex_eu)",
     zdrSessionResumptionDisabled: true,
     catalog: null,
     chosenLiveModel: null,
@@ -509,7 +569,7 @@ async function main() {
   report.catalog = await listLiveModels();
 
   // Prefer gemini-4-live; if not in catalog, try direct connect first anyway, then fallback
-  const candidateModels = ["models/gemini-4-live"];
+  const candidateModels = [modelResource("gemini-4-live")];
   for (const m of report.catalog.liveModels || []) {
     if (m.name && !candidateModels.includes(m.name) && /live|native-audio/i.test(m.name)) {
       candidateModels.push(m.name);
@@ -641,7 +701,7 @@ async function main() {
 
   // 7. Live Translate model check
   console.log("7) Testing gemini-4-live-translate...");
-  report.translateModelTest = await testTranslateModel("models/gemini-4-live-translate");
+  report.translateModelTest = await testTranslateModel(modelResource("gemini-4-live-translate"));
 
   fs.writeFileSync(OUT_FILE, JSON.stringify(report, null, 2), "utf8");
   console.log("DONE. Report saved to:", OUT_FILE);

@@ -1,4 +1,4 @@
-# Metodika rozšiřování společnosti Polarita s.r.o. (2026 · Verze 3.34)
+# Metodika rozšiřování společnosti Polarita s.r.o. (2026 · Verze 3.35)
 
 **Kompletní provozní návod, kontrolní checklisty, šablony a prompty pro regionální partnerskou síť `Certified Partner SUB` (`100 % realizace + trvalé % z MRR`), zřizování nových poboček (v ČR i v zahraničí vč. `cz-sk-registry-kernel`, SIP klapek `Asterisk / Linphone`, `Zulip` kanálů, `Elektro WMS`, `PHE / SCRAP-CU / ISPOP`, `DTM ČR`, `Mapy.cz` okruhů a `fleet-gps-bridge`), nových oddělení, nových ai zaměstnanců (vč. `metadata-schema-kernel`, `Zulip` bot identity, `Clean Room`, `mutation_confirm` a `Eval Suite`) a přijímání (vč. JMHZ před zahájením práce a pravidel pro sledování zaměstnanců) i ukončování živých lidí**
 
@@ -29,7 +29,7 @@ Počet číslic a první číslice na první pohled jednoznačně určují, o ja
 
 ## 2. Návod: Jak zřídit novou pobočku nebo provozovnu (`102`–`999`)
 
-Při založení společnosti spouštíme výchozí pobočku **`101` (`CZ-101` — Pobočka Praha · Centrála & Hlavní sídlo)** na adrese sídla společnosti `Na Folimance 2155/15, Vinohrady, 120 00 Praha 2`. Všech 6 doménových databází PostgreSQL 17, účetnictví UOL i spisy zakázek proto od prvního dne obsahují povinný atribut pobočky (`branch_id`, výchozí hodnota `101`) a kód právní jurisdikce (`jurisdiction_code`, výchozí hodnota `CZ`).
+Při založení společnosti spouštíme výchozí pobočku **`101` (`CZ-101` — Pobočka Praha · Centrála & Hlavní sídlo)** na adrese sídla společnosti `Na Folimance 2155/15, Vinohrady, 120 00 Praha 2`. Všech 6 doménových databází PostgreSQL 18.6, účetnictví UOL i spisy zakázek proto od prvního dne obsahují povinný atribut pobočky (`branch_id`, výchozí hodnota `101`) a kód právní jurisdikce (`jurisdiction_code`, výchozí hodnota `CZ`).
 
 Podle toho, kde novou pobočku otevíráte, postupujte podle jednoho ze **tří přesných scénářů (2A, 2B nebo 2C)**:
 
@@ -174,7 +174,7 @@ Nové oddělení zakládáme tehdy, když vzniká trvalá, odborně ucelená age
 5. **Založení izolovaných složek na serveru `polarita-hq` — až po schválení záměru a Charty jednatelem `1001` v `Decisions` (`3703 spravce-site` + `3704 klicnik`):**
    * Pracovní stůl: `/srv/polarita/workspace/<nazev-oddeleni>/`,
    * Znalostní sekce ve Vaultu (je-li potřeba): `/srv/polarita/vault/10-<Nazev>/`,
-   * Nastavení přístupových politik nejmenších oprávnění v **OpenBao** a případných rolí v PostgreSQL 17.
+   * Nastavení přístupových politik nejmenších oprávnění v **OpenBao** a případných rolí v PostgreSQL 18.6.
 6. **Vytvoření vedoucího ai zaměstnance nového oddělení (`3901`):**
    * Podle Kapitoly 4 se vytvoří a nanečisto otestuje první ai specialista oddělení s 4místným číslem **`3901`** (a případní další `3902`…).
 7. **Zapojení do celofiremního rytmu (`3101 ceo`, `3602 tajemnik`, `3601 ucetni`, `3705 ai-provoz`):**
@@ -353,7 +353,7 @@ Potřebujeme do Oddělení [ÚÚ] přijmout nového ai specialistu pro agendu: [
 
 ## 5. Návod: Jak přijmout a ukončit živého člověka (`1002+` — `EMP`, `BRI`, `SUB`)
 
-Každý fyzický živý člověk ve společnosti **Polarita s.r.o.** (ať pracuje v Praze `101`, v Brně `103` nebo na zahraniční pobočce `201+`) je kmenově evidován v **Oddělení `18` (`3801 personalista`)** v šifrované databázi **`db_hr_lide`** pod **jedinečným neměnným 4místným osobním číslem od `1001`** (`1001` je trvale Václav Šercl; noví fyzickí lidé dostávají `1002`, `1003`, `1004`…; externí právnické osoby a kanceláře 4místné osobní číslo nedostávají a nesou kód `ORG-*`, např. `ORG-UOL`).
+Každý fyzický živý člověk ve společnosti **Polarita s.r.o.** (ať pracuje v Praze `101`, v Brně `103` nebo na zahraniční pobočce `201+`) je kmenově evidován v **Oddělení `18` (`3801 personalista`)** v šifrované databázi **`db_hr_lide`** pod **jedinečným neměnným 4místným osobním číslem podle své kategorie** (`1001` je trvale Václav Šercl; kmenoví zaměstnanci na centrále `CZ-101` dostávají `1002`–`1099`, brigádníci `5001`–`5499`, externí partneři OSVČ `5501`–`5999`; externí právnické osoby a kanceláře 4místné osobní číslo nedostávají a nesou kód `ORG-*`, např. `ORG-UOL`).
 
 > **Železné pravidlo GDPR (`0` skenů OP, `0` osobních karet ve `Vaultu`) a evidence titulů při nástupu živého člověka (`1001+`):**
 > * **Zákaz skenů OP a zákaz osobních údajů ve `Vaultu`:** Nikdy a v žádné pobočce nepořizujeme ani neukládáme skeny či kopie občanských průkazů, pasů ani řidičských průkazů, a žádné vyplněné osobní karty ani osobní údaje živých osob nikdy neukládáme do Markdown souborů ve `/srv/polarita/vault/` (`09-Lide-a-BOZP` drží pouze neosobní metodiky a prázdné šablony; osobní data leží výhradně v šifrované `db_hr_lide` s přístupem `ai` přes `Clean Room`)! Totožnost ověří jednatel nebo pověřený vedoucí pobočky pohledem a do `db_hr_lide` zapíše pouze auditní záznam *„Totožnost ověřena dne DD.MM.RRRR, ověřil os. č. 1001“*.
@@ -383,9 +383,9 @@ Každý fyzický živý člověk ve společnosti **Polarita s.r.o.** (ať pracuj
 
 ---
 
-### 5.2 Krokový checklist B: Přijetí brigádníka na DPP nebo DPČ (`BRI-10XX`)
+### 5.2 Krokový checklist B: Přijetí brigádníka na DPP nebo DPČ (`BRI-50XX`)
 
-1. **Založení karty v `db_hr_lide` (`ZPŮSOBILÝ: NE`) a přidělení 4místného čísla (`10XX` · `BRI-10XX`) — návrh `3801 personalista` schválený přes `mutation_confirm` v `Decisions`.**
+1. **Založení karty v `db_hr_lide` (`ZPŮSOBILÝ: NE`) a přidělení 4místného čísla (`50XX` · `BRI-50XX`, řada `5001–5499`) — návrh `3801 personalista` schválený přes `mutation_confirm` v `Decisions`.**
 2. **Elektronická dohoda e-DPP / e-DPČ (`3801 personalista` + `3501 pravni-specialista` → schválení v `Decisions`):**
    * Nastavení tvrdého automatického stropu hodin a odměny: u **DPP** max. **300 h / rok** a rozhodná hranice pojistného **12 000 Kč / měsíc** (při režimu bez odvodů hlídá skript strop **11 999 Kč**!), u **DPČ** v průměru **nejvýše 1/2 stanovené týdenní pracovní doby, tj. `≤ 20,0 h / týden` včetně** za vyrovnávací období max. 52 týdnů (rozhodná částka pojistného `4 500 Kč`).
    * Sjednání způsobu doručování **písemného rozvrhu směn min. `3 dny` předem** v `portal-spolupracovniku` (nebo písemné dohody o kratší době seznámení uložené v `db_hr_lide`) a zapnutí výpočtu **dovolené u dohodářů**.
@@ -397,18 +397,18 @@ Každý fyzický živý člověk ve společnosti **Polarita s.r.o.** (ať pracuj
 
 ---
 
-### 5.3 Krokový checklist C: Zasmluvnění externího spolupracovníka na IČO / `Certified Partner SUB` (`SUB-10XX`)
+### 5.3 Krokový checklist C: Zasmluvnění externího spolupracovníka na IČO / `Certified Partner SUB` (`SUB-55XX`)
 
 > **Zrychlený nábor nejlepších absolventů z Elektro Akademie (`Certified Partner SUB`):**
 > Složil-li regionální elektrotechnik či revizní technik u naší komise zkoušku elektrotechnika nebo vedoucího elektrotechnika s výsledkem **≥ 90 %** (nebo trenažér revizního technika) a získal doporučení předsedy komise Václava Šercla (`1001`), jsou jeho kvalifikační doklady již ověřeny z `db_akademie` — stačí založit kartu (krok 1), doplnit kroky 2, 3 (vlastní podnikatelské Oprávnění TIČR s platností 10 let!), 4 a 5 níže, dokončit aktivaci v kroku 6 a získáváme certifikovaného partnera v daném regionu ČR.
 
-1. **Založení karty v `db_hr_lide` (`ZPŮSOBILÝ: NE`) a přidělení 4místného čísla (`10XX` · `SUB-10XX`) — návrh `3801 personalista` schválený přes `mutation_confirm` v `Decisions`.**
+1. **Založení karty v `db_hr_lide` (`ZPŮSOBILÝ: NE`) a přidělení 4místného čísla (`55XX` · `SUB-55XX`, řada `5501–5999`) — návrh `3801 personalista` schválený přes `mutation_confirm` v `Decisions`.**
 2. **Rejstříková a daňová lustrace IČO (`3601 ucetni` + `3501 pravni-specialista`):**
    * Ověření živnostenského oprávnění v ARES/RŽP (u řemeslné živnosti *Montáž, opravy, revize a zkoušky elektrických zařízení*), kontrola v **registru nespolehlivých plátců DPH (`ADIS`)** a ověření zveřejněného bankovního účtu (ochrana před ručením za DPH).
 3. **Kontrola zákonného Oprávnění TIČR (`10 let`) a odborných certifikátů (`3 / 5 let`) (`3502 normovac`):**
-   * **U OSVČ elektromontéra (kategorie `SUB` / `Certified Partner SUB`) a revizního technika (kategorie `SUB` vč. zastupujícího RT `SUB-1007` pro `Break-Glass`, který v zástupu jedná a podepisuje `QES` výhradně pod vlastním Osvědčením i vlastním podnikatelským Oprávněním TIČR):** povinné oddělené doložení **vlastního podnikatelského Oprávnění TIČR (platnost `10 let`)** + platného osobního dokladu **elektrotechnika / vedoucího elektrotechnika (`3 roky`)** či osobního **Osvědčení revizního technika (`5 let`)** (u zahraniční pobočky ekvivalent dle příslušného `Jurisdiction Pack`, např. TI SR + odpovídající stupeň způsobilosti na Slovensku nebo HWK/VEFK v Německu!). Bez vlastního podnikatelského Oprávnění TIČR systém OSVČ elektrikáře **nikdy neodemkne**!
+   * **U OSVČ elektromontéra (kategorie `SUB` / `Certified Partner SUB`) a revizního technika (kategorie `SUB` vč. zastupujícího RT `SUB-5502` pro `Break-Glass`, který v zástupu jedná a podepisuje `QES` výhradně pod vlastním Osvědčením i vlastním podnikatelským Oprávněním TIČR):** povinné oddělené doložení **vlastního podnikatelského Oprávnění TIČR (platnost `10 let`)** + platného osobního dokladu **elektrotechnika / vedoucího elektrotechnika (`3 roky`)** či osobního **Osvědčení revizního technika (`5 let`)** (u zahraniční pobočky ekvivalent dle příslušného `Jurisdiction Pack`, např. TI SR + odpovídající stupeň způsobilosti na Slovensku nebo HWK/VEFK v Německu!). Bez vlastního podnikatelského Oprávnění TIČR systém OSVČ elektrikáře **nikdy neodemkne**!
    * **U OSVČ ucpávkáře (kategorie `SUB`):** platný certifikát výrobce protipožárního systému (`EI` — Hilti / Promat / Dunamenti).
-   * **U autorizovaného inženýra (kategorie `SUB`, např. `SUB-1009`):** ověření v seznamu ČKAIT (`IE02` / `TE03`).
+   * **U autorizovaného inženýra (kategorie `SUB`, např. `SUB-5504`):** ověření v seznamu ČKAIT (`IE02` / `TE03`).
 4. **Kontrola pojištění odpovědnosti (`3801 personalista`):**
    * Platná pojistná smlouva profesní/provozní odpovědnosti s limitem **min. 5 000 000 Kč** (včetně dokladu o zaplacení pojistného a územního rozsahu).
 5. **Rámcová Smlouva o dílo podle všech 7 pravidel proti švarcsystému + předání rizik BOZP (`3501 pravni-specialista` → schválení v `Decisions`):**
@@ -425,20 +425,20 @@ Při odchodu zaměstnance, skončení brigády nebo ukončení spolupráce s OSV
 3. **Výstupní list — QR odpípnutí, inventura pojízdného skladu `VAN-*` a fyzické vrácení majetku pobočce (`3801 personalista` + `3301 eshop` + vedoucí pobočky):** Fyzické převzetí a sken QR štítků všech svěřených kalibrovaných měřicích přístrojů, firemního nářadí a OOPP (odpovědnost za ztrátu svěřených věcí), služebních vozidel dle Dohody o svěření vozu (vč. výstupní fotodokumentace karoserie, vrácení palivové karty/EV čipu a uzavření knihy jízd v `fleet-gps-bridge`), mimořádná QR inventura předávaného pojízdného skladu **`VAN-101-xx`** podle dohody o odpovědnosti za svěřené hodnoty a klíčů (potvrzeno podpisem).
 4. **Právní ukončení a výstupní dokumenty (`3501 pravni-specialista` + `3801 personalista` → `Decisions`):** Dohoda o rozvázání PP / výpověď / ukončení DPP, vystavení *Potvrzení o zaměstnání (zápočtového listu)*.
 5. **Zákonné odhlášení v ČSSZ / JMHZ do 8 dnů a konečné zúčtování v `ORG-UOL` (`3801 personalista` → `3601 ucetni` / `ORG-UOL`):** Zahrnutí zbývající mzdy, proplacení nevyčerpané dovolené (i u DPP/DPČ!) a odeslání odhlášky do 8 kalendářních dnů od skončení.
-6. **Zákonná archivace a GDPR výmaz přebytečných dat:** Mzdové listy a důchodové podklady se archivují po zákonnou dobu (30/45 let podle předpisů o sociálním zabezpečení), zatímco provozní přístupy a nepotřebná kontaktní data se po uplynutí archivační lhůty bezpečně vymažou; osobní číslo `10XX` zůstává v rejstříku historicky uzamčeno a **nikdy se nepřiděluje jiné osobě**.
+6. **Zákonná archivace a GDPR výmaz přebytečných dat:** Mzdové listy a důchodové podklady se archivují po zákonnou dobu (30/45 let podle předpisů o sociálním zabezpečení), zatímco provozní přístupy a nepotřebná kontaktní data se po uplynutí archivační lhůty bezpečně vymažou; osobní číslo `[10XX/5XXX]` zůstává v rejstříku historicky uzamčeno a **nikdy se nepřiděluje jiné osobě**.
 
 ---
 
 ### Šablona D: Struktura osobní evidenční karty živého člověka (ukládána výhradně v šifrované `db_hr_lide` — ve `/srv/polarita/vault/09-Lide-a-BOZP/` leží pouze prázdná neosobní šablona, `0` vyplněných osobních karet!)
 
 ```markdown
-# Osobní a kvalifikační karta č. [10XX]: `[STAT/EMP/BRI/SUB-10XX]` — [Jméno a příjmení / Obchodní firma OSVČ]
+# Osobní a kvalifikační karta č. [10XX/5XXX]: `[STAT/EMP/BRI/SUB-XXXX]` — [Jméno a příjmení / Obchodní firma OSVČ]
 
 > **GDPR A CLEAN ROOM UPOZORNĚNÍ:** Vyplněné osobní karty se NIKDY neukládají jako soubory do `/srv/polarita/vault/` — jsou vedeny výhradně jako záznamy v šifrované databázi `db_hr_lide` (přístupné pro `ai` výhradně přes maskované pohledy `Clean Room`)! Nikdy nepořizujte ani neukládejte skeny občanských průkazů, pasů ani řidičských průkazů!
 
 | Blok | Evidovaná položka | Hodnota / Stav | Expirace / Limit |
 | :--- | :--- | :--- | :---: |
-| **1. Identita & Pobočka** | Neměnné osobní číslo (4 cifry, fyzická osoba) a typ | **`[10XX]`** · Typ: `člověk` · Režim: `[EMP/BRI/SUB-10XX]` | Trvalé (neměnné) |
+| **1. Identita & Pobočka** | Neměnné osobní číslo (4 cifry, fyzická osoba) a typ | **`[10XX/5XXX]`** · Typ: `člověk` · Režim: `[EMP-10XX/BRI-50XX/SUB-55XX]` | Trvalé (neměnné) |
 | | Titul před jménem (`titul_pred` dle platné normy pro úpravu dokumentů) | `[— / Bc. / Ing. / Mgr. / doc. / prof. — pouze dle diplomu!]` | — |
 | | Jméno (`jmeno`) | **`[Jméno]`** | — |
 | | Příjmení (`prijmeni`) / Obchodní firma OSVČ | **`[Příjmení]`** *(u OSVČ + IČO)* | — |
@@ -481,8 +481,8 @@ Při odchodu zaměstnance, skončení brigády nebo ukončení spolupráce s OSV
 
 3. **Ukončení spolupráce s pracovníkem nebo OSVČ (`Offboarding SOP`):**
    ```text
-   Ke dni [DD.MM.RRRR] ukončujeme spolupráci s osobou č. [10XX] ([EMP / BRI / SUB]).
+   Ke dni [DD.MM.RRRR] ukončujeme spolupráci s osobou č. [10XX/5XXX] ([EMP / BRI / SUB]).
    1. Navrhni ke schválení přes mutation_confirm v Decisions zápis data ukončení do db_hr_lide a přepnutí semaforu na ZPŮSOBILÝ: NE — UKONČENO a vydej pokyn agentovi klicnik k zablokování všech přístupů v Keycloak OIDC SSO, Zulipu, Asterisku, Stalwart Mail, Chatwoot Platform API a portal-spolupracovniku do 15 minut ke dni skončení.
    2. Vygeneruj Výstupní list s kompletním soupisem svěřených QR evidovaných měřidel, nářadí a OOPP (odpovědnost za ztrátu svěřených věcí), pojízdného skladu VAN-* (dohoda o odpovědnosti za svěřené hodnoty), služebních vozidel dle Dohody o svěření vozu a klíčů k fyzickému předání a QR odpípnutí vedoucímu pobočky.
-   3. Spolu s pravni-specialista připrav ukončovací dokumentaci a zápočtový list ke schválení do Decisions a spolu s ucetni zajisti 8denní odhlášení v registru ČSSZ / JMHZ a konečné mzdové vypořádání (vč. nevyčerpané dovolené) v ORG-UOL. Trvalé uzamčení osobního čísla [10XX] proti opětovnému přidělení navrhni ke schválení přes mutation_confirm v Decisions.
+   3. Spolu s pravni-specialista připrav ukončovací dokumentaci a zápočtový list ke schválení do Decisions a spolu s ucetni zajisti 8denní odhlášení v registru ČSSZ / JMHZ a konečné mzdové vypořádání (vč. nevyčerpané dovolené) v ORG-UOL. Trvalé uzamčení osobního čísla [10XX/5XXX] proti opětovnému přidělení navrhni ke schválení přes mutation_confirm v Decisions.
    ```

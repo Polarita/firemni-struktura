@@ -126,12 +126,20 @@ def build_live_setup_payload(
             "SessionResumptionConfig je zakázáno: uchovává audio a stav relace u dodavatele až 24 h."
         )
 
-    lower_instr = normalize_text(system_instruction)
-    for term in FORBIDDEN_EMOTION_TERMS:
-        if term in lower_instr and "zakaz" not in lower_instr and "nikdy" not in lower_instr:
-            raise PolicyViolationError(
-                f"Kanál R = FAIL_CLOSED: instrukce nesmí vyžadovat emoční/biometrickou analýzu (`{term}`)."
-            )
+    negations = ("zakaz", "nikdy", "nesmi", "bez ", "neanalyzuj", "nehodnot")
+    raw_instr = "".join(
+        ch for ch in unicodedata.normalize("NFKD", system_instruction or "") if not unicodedata.combining(ch)
+    ).lower()
+    for raw_clause in re.split(r"[.!?\n;]+", raw_instr):
+        clause = normalize_text(raw_clause)
+        if not clause:
+            continue
+        for term in FORBIDDEN_EMOTION_TERMS:
+            if term in clause or term in raw_clause:
+                if not any(neg in clause for neg in negations):
+                    raise PolicyViolationError(
+                        f"Kanál R = FAIL_CLOSED: instrukce nesmí vyžadovat emoční/biometrickou analýzu (`{term}`)."
+                    )
 
     setup: dict[str, Any] = {
         "model": model_resource,

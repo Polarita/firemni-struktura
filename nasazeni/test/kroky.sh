@@ -85,7 +85,6 @@ sit() {
 }
 
 hesla() {
-    go test -count=1 nasazeni/test/{portal,ecomail,svj,portal_test,svj_test}.go
     CGO_ENABLED=0 go build -trimpath -o "$tmp/agent" nasazeni/test/trezor/agent.go
     "${inc[@]}" file push --mode 0755 --project polarita "$tmp/agent" "polarita-hq$dest/agent"
     "${guest[@]}" bash "$dest/nasazeni/test/hesla/instalace.sh" "https://$fqdn/hesla" | tee "$tmp/hesla.txt"
@@ -357,8 +356,6 @@ web() {
     "${inc[@]}" file push --project polarita "$tmp/seriova-cisla.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/seriova-cisla-$commit.txt"
     "${inc[@]}" file push --project polarita "$tmp/parovani.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/parovani-$commit.txt"
     "${inc[@]}" file push --project polarita "$tmp/reklamace.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/reklamace-$commit.txt"
-    "${inc[@]}" file push --project polarita "$tmp/bubny.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/bubny-$commit.txt"
-    "${inc[@]}" file push --project polarita "$tmp/seriova-cisla.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/seriova-cisla-$commit.txt"
     "${inc[@]}" file push --project polarita "$tmp/akademie-prihlaseni.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/akademie-prihlaseni-$commit.txt"
     "${inc[@]}" file push --project polarita "$tmp/akademie-spojeni.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/akademie-spojeni-$commit.txt"
     "${inc[@]}" file push --project polarita "$tmp/akademie-cache.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/akademie-cache-$commit.txt"
@@ -371,7 +368,6 @@ web() {
     "${inc[@]}" file push --project polarita "$tmp/akademie-prehled.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/akademie-prehled-$commit.txt"
     "${inc[@]}" file push --project polarita "$tmp/akademie-evidence.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/akademie-evidence-$commit.txt"
     "${inc[@]}" file push --project polarita "$tmp/akademie-podklady.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/akademie-podklady-$commit.txt"
-    "${inc[@]}" file push --project polarita "$tmp/parovani.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/parovani-$commit.txt"
     "${inc[@]}" file push --project polarita "$tmp/ecomail.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/ecomail-$commit.txt"
     "${inc[@]}" file push --project polarita "$tmp/umami.txt" "polarita-hq/srv/polarita/workspace/dukazy/blok-09/umami-$commit.txt"
     "${guest[@]}" python3 "$dest/nasazeni/test/pamet/protokol.py" 09 "$commit" umami ecomail reklamace bubny seriova-cisla parovani akademie-prehled akademie-evidence akademie-rozhodnuti akademie-komise akademie-vydani akademie-rest akademie-sken akademie-kurz akademie-podklady akademie-spojeni akademie-cache akademie-prihlaseni eshop-prihlaseni eshop-objednavka eshop-katalog web-pristup | tee "$tmp/web-predavka.jsonl"

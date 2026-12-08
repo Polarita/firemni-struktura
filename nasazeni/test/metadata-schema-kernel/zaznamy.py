@@ -1,13 +1,21 @@
 """Ověřená data a atomický zápis s verzí v PostgreSQL přes místní peer účet."""
 import glob
 import json
+import os
+import pwd
+import re
+import socket
+import struct
 import subprocess
+import threading
 from uuid import UUID
 
 from model import table
 
 _PSQL_CANDIDATES = sorted(glob.glob("/usr/lib/postgresql/*/bin/psql"), reverse=True)
 PSQL_BIN = _PSQL_CANDIDATES[0] if _PSQL_CANDIDATES else "psql"
+PG_UNIX_SOCK = "/var/run/postgresql/.s.PGSQL.5432"
+_VAR_RE = re.compile(r":'([A-Za-z_][A-Za-z0-9_]*)'")
 
 
 class Problem(Exception):
@@ -46,8 +54,120 @@ def values(data, body):
     return json.dumps(body, ensure_ascii=False)
 
 
+def _substitute_psql_vars(sql: str, bindings: dict[str, str]) -> str:
+    def repl(match):
+        name = match.group(1)
+        if name not in bindings:
+            return match.group(0)
+        val = str(bindings[name])
+        if "\x00" in val:
+            raise ValueError("Nulový bajt v hodnotě parametru")
+        return "'" + val.replace("'", "''") + "'"
+    return _VAR_RE.sub(repl, sql)
+
+
+class _PgLocalClient:
+    """Persistentní lokální PostgreSQL v3 klient přes Unix socket (peer auth, bez fork psql)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._db: str | None = None
+
+    def _close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+            self._db = None
+
+    def _recv_exact(self, n: int) -> bytes:
+        assert self._sock is not None
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self._sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("PostgreSQL spojení bylo ukončeno")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_msg(self) -> tuple[bytes, bytes]:
+        mtype = self._recv_exact(1)
+        (length,) = struct.unpack("!I", self._recv_exact(4))
+        payload = self._recv_exact(length - 4)
+        return mtype, payload
+
+    def _connect(self, database: str) -> None:
+        self._close()
+        user = pwd.getpwuid(os.geteuid()).pw_name
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(30.0)
+        s.connect(PG_UNIX_SOCK)
+        params = f"user\x00{user}\x00database\x00{database}\x00client_encoding\x00UTF8\x00\x00".encode("utf-8")
+        startup = struct.pack("!II", 8 + len(params), 196608) + params
+        s.sendall(startup)
+        self._sock = s
+        self._db = database
+        while True:
+            mtype, payload = self._read_msg()
+            if mtype == b"R":
+                (auth_code,) = struct.unpack("!I", payload[:4])
+                if auth_code != 0:
+                    self._close()
+                    raise RuntimeError("Neočekávaná autentizace PostgreSQL")
+            elif mtype == b"E":
+                self._close()
+                raise RuntimeError("Chyba připojení k PostgreSQL")
+            elif mtype == b"Z":
+                return
+
+    def query_scalar(self, database: str, sql: str) -> str:
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    if self._sock is None or self._db != database:
+                        self._connect(database)
+                    assert self._sock is not None
+                    qbytes = sql.encode("utf-8") + b"\x00"
+                    self._sock.sendall(b"Q" + struct.pack("!I", 4 + len(qbytes)) + qbytes)
+                    rows: list[str] = []
+                    err: str | None = None
+                    while True:
+                        mtype, payload = self._read_msg()
+                        if mtype == b"D":
+                            (ncols,) = struct.unpack("!H", payload[:2])
+                            pos = 2
+                            if ncols >= 1:
+                                (col_len,) = struct.unpack("!i", payload[pos:pos + 4])
+                                pos += 4
+                                if col_len >= 0:
+                                    rows.append(payload[pos:pos + col_len].decode("utf-8"))
+                        elif mtype == b"E":
+                            err = payload.decode("utf-8", errors="replace")
+                        elif mtype == b"Z":
+                            break
+                    if err is not None:
+                        raise RuntimeError("Databázový příkaz selhal")
+                    return "\n".join(rows)
+                except (OSError, ConnectionError):
+                    self._close()
+                    if attempt == 1:
+                        raise
+            raise RuntimeError("Databázový příkaz selhal")
+
+
+_PG_CLIENT = _PgLocalClient()
+
+
 def query(data, sql, **bindings):
-    # Data putují citovanými proměnnými psql. SQL obsahuje jen generované identifikátory.
+    # Rychlá cesta přes persistentní Unix socket (peer auth, ~2-10 ms); při nedostupnosti fallback na psql.
+    if os.path.exists(PG_UNIX_SOCK):
+        rendered = _substitute_psql_vars(sql, bindings)
+        out = _PG_CLIENT.query_scalar(data["database"], rendered)
+        return json.loads(out) if out.strip() else None
+
     cmd = [PSQL_BIN, "-XqAtw", "-v", "ON_ERROR_STOP=1", "-d", data["database"]]
     for key, value in bindings.items():
         cmd.extend(["-v", key + "=" + value])

@@ -1,4 +1,4 @@
-# Master plán rozvoje ERP, informačního systému a hlasové komunikace (`Verze 3.34`) · Polarita s.r.o.
+# Master plán rozvoje ERP, informačního systému a hlasové komunikace (`Verze 3.35`) · Polarita s.r.o.
 
 > **Účel dokumentu:** Jednotný realizační plán rozvoje **Polarita s.r.o.** (`IČO 14180324`, `DIČ CZ14180324`, centrála `CZ-101`, sklad `MAIN-101`, `ISDS w9bbdva`), který spojuje dva ucelené technické výzkumy z prosince 2026 do **jednoho postupného harmonogramu krok za krokem (`M-00` až `M-24`)**:
 >
@@ -9,6 +9,7 @@
 >
 > * **Žádný nákup uzavřeného SaaS ERP** (`0 Kč` za licence serverového softwaru; 100% suverenita nad `Incus + OpenTofu + OpenZFS + PostgreSQL + OpenBao + Keycloak SSO`).
 > * **Žádné navýšení počtu `ai` zaměstnanců (`20`: `3101`–`3801`) ani FinOps stropu (`470 USD / měsíc`).**
+> * **Hranice cloud vs. `sandbox_airgap` pro hlas:** Přepisy telefonátů, školení a porad (`M-04`, `M-22`) zůstávají **`100 %` lokální v `sandbox_airgap` (`0 B` do cloudu)**; výjimkou pro řízený cloud (`Vertex ai EU`, `ZDR` bez `SessionResumptionConfig`, `DPA`) je výhradně živý real-time konverzační hlas (`M-05`, `M-10`, `M-11`).
 > * **Žádné obejití `Decisions` (`mutation_confirm`):** každá závazná mutace, platba, odeslání dokumentu zákazníkovi či změna oprávnění zůstává vynucena serverově v hostové bráně `polarita-agent-brana` a schvalovací frontě `Paperclip`.
 > * **Právní a normová báze:** Veškeré konkrétní právní předpisy, lhůty a technické normy se řídí pravidly v [`06-REGISTR-OVERENI-PRAVA-A-NOREM.md`](./06-REGISTR-OVERENI-PRAVA-A-NOREM.md) a ověřují se v provozní právní a normové bázi ve `Vaultu`.
 
@@ -70,7 +71,7 @@
 
 ### 1.3 Přímá mapa přínosu pro 8 klíčových provozních otázek
 
-| Provozní oblast | Stav na začátku (`Verze 3.34`) | Cílový stav po realizaci Master plánu (`M-00` až `M-24`) | Které kroky to dodají |
+| Provozní oblast | Stav na začátku (`Verze 3.35`) | Cílový stav po realizaci Master plánu (`M-00` až `M-24`) | Které kroky to dodají |
 | :--- | :--- | :--- | :--- |
 | **Živá řeč v telefonní ústředně** | Klapky `3101–3801` jsou jen záznamníky (`VoiceMail`). | Noční 24/7 recepční `3602` (`Anna Sedláčková`) přes `Asterisk AudioSocket` + `Vertex ai EU` `gemini-4-live` + tlumočení `CZ ↔ EN/DE/PL/UK`. | `M-00`, `M-10`, `M-11` |
 | **Noční havárie a pohotovost** | Bez veřejného SIP Trunku; linka `9900` jen v tabulce. | Deterministický dispečink `P1` (`112/150` při ohrožení života + `attended_transfer` s DTMF `1`/`2` na pohotovostního RT; ostatní na `07:00` pro `3405`). | `M-10`, `M-11`, `M-12` |
@@ -341,10 +342,12 @@ Každý krok má jednoznačný **kód**, **vlastníka (`ai` + schvalovatel `1001
 | :--- | :--- | :--- | :--- |
 | **ERP a IS moduly (`M-01`, `M-02`, `M-07`–`M-09`, `M-13`–`M-16`, `M-19`–`M-23`)** | `0 Kč` za licence SW (vlastní vývoj + open-source) | `0 USD` na licencích (běží na `polarita-hq`) | Zcela bez navýšení stropu. |
 | **Přepisy hovorů `Parakeet-TDT-0.6B-v3` (`M-04`)** | `0 Kč` | `0 USD` (`100 %` lokálně v `sandbox_airgap`) | `0 USD` čerpání z FinOps stropu. |
-| **Živá `ai` sekretářka & Video v Kokpitu (`M-05`)** | `0 Kč` | `5–20 USD / měsíc` (`~120–480 Kč`) | Uvnitř stávajících kvót `3602` / `3101`. |
-| **Noční 24/7 telefonní recepční & tlumočení (`M-10`, `M-11`)** | `0 Kč` za SW + sjednání českého SIP Trunku | `15–45 USD / měsíc` (`~360–1 080 Kč`) + běžný tarif SIP Trunku | Uvnitř rezervy `470 USD / měsíc`. |
+| **Živá `ai` sekretářka & Video v Kokpitu (`M-05`)** | `0 Kč` | `5–20 USD / měsíc` (`~120–480 Kč`) | Uvnitř stávajících kvót `3602` / `3101` (příp. sdílené rezervy). |
+| **Noční 24/7 telefonní brána `voice-agent` & tlumočení (`M-10`, `M-11`)** | `0 Kč` za SW + sjednání českého SIP Trunku | `15–45 USD / měsíc` (`~360–1 080 Kč`) + běžný tarif SIP Trunku | Čerpáno jako sdílená infrastrukturní služba z **celofiremní FinOps rezervy (`70,50 USD` uvnitř stropu `470 USD / měsíc`)**, nikoli z osobní 85% textové kvóty `3602` (`12,75 USD / měsíc`). |
 | **Školicí středisko `Moodle` + `Scriberr` (`M-22`)** | `~20–30 tis. Kč` jednorázově (mikrofony učebny + volitelný lokální GPU worker pro rychlé celodenní přepisy) | `0–10 USD / měsíc` (příp. volitelný web průvodce `M-17`) | Bezpečně pod stropem `470 USD / měsíc`. |
 | **Celkem nový provoz `ai` + hlasu** | **`~20–30 tis. Kč` (jen HW učebny v `M-22`)** | **`20–75 USD / měsíc` (`~480–1 800 Kč`)** | **Plně v rámci platného stropu `470 USD / měsíc`** (úspora statisíců Kč oproti zakázkovému SaaS). |
+
+> **FinOps vymezení pro `voice-agent` (`M-10`, `M-11`):** Noční telefonní brána `voice-agent` (`15–45 USD / měsíc`) se čerpá jako sdílená infrastrukturní služba z **celofiremní FinOps rezervy (`70,50 USD` uvnitř stropu `470 USD / měsíc`)**, nikoli z osobní 85% textové kvóty `3602` (`12,75 USD / měsíc`).
 
 ---
 

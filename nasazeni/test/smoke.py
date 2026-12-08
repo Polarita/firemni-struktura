@@ -49,13 +49,13 @@ def check(path, data, status, final_path, needle):
         raise SystemExit(74) from None
 
 
-check("/prehled", None, 200, "/", "Přihlášení do testovacího prostředí")
+check("/prehled", None, 200, "/", "Přihlášení do firemního systému")
 if "--dohled" in sys.argv:
-    check("/dohled", None, 200, "/", "Přihlášení do testovacího prostředí")
-check("/konfigurator", None, 200, "/", "Přihlášení do testovacího prostředí")
+    check("/dohled", None, 200, "/", "Přihlášení do firemního systému")
+check("/konfigurator", None, 200, "/", "Přihlášení do firemního systému")
 check("/prihlasit", {"username": "spravce", "password": "neplatne"}, 401, "/prihlasit", "nesouhlasí")
-check("/prihlasit", {"username": "spravce", "password": secret}, 200, "/prehled", "Jste přihlášeni")
-overview = check("/prehled", None, 200, "/prehled", "Jste přihlášeni")
+check("/prihlasit", {"username": "spravce", "password": secret}, 200, "/prehled", "Přihlášen správce systému")
+overview = check("/prehled", None, 200, "/prehled", "Přihlášen správce systému")
 for flag, suffix in (("--paperclip", ":8445/"), ("--zulip", ":8444/"), ("--akademie", ":8451/my/")):
     if flag in sys.argv:
         expected = origin + suffix
@@ -78,17 +78,17 @@ if "--termin-akademie" in sys.argv:
         raise SystemExit("Termín potvrzené zkoušky se v Lhůtníku nezobrazil.")
 if "--decisions" in sys.argv:
     match = re.search(re.escape('href="' + origin + ':8445/') + r'[A-Z][A-Z0-9]{0,15}/approvals/' +
-                      r'([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})">Vyzkoušet rozhodnutí ve vzorovém spisu</a>', overview)
+                      r'([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})">Fronta schvalování Decisions</a>', overview)
     if not match:
         raise SystemExit("V přehledu správce chybí odkaz na vzorové rozhodnutí v Paperclipu")
     print("Přihlášený správce má v přehledu přímý odkaz na vzorový spis Decisions.")
 check("/konfigurator", None, 200, "/konfigurator", "Konfigurátor paušálu")
 if "--dohled" in sys.argv:
     check("/dohled", None, 200, "/dohled", "Checkmk · polarita-hq")
-check("/odhlasit", {}, 200, "/", "Přihlášení do testovacího prostředí")
-check("/prehled", None, 200, "/", "Přihlášení do testovacího prostředí")
+check("/odhlasit", {}, 200, "/", "Přihlášení do firemního systému")
+check("/prehled", None, 200, "/", "Přihlášení do firemního systému")
 if "--protokol-komise" in sys.argv:
-    check(document[1], None, 200, "/", "Přihlášení do testovacího prostředí")
+    check(document[1], None, 200, "/", "Přihlášení do firemního systému")
 
 if "--termin-akademie" in sys.argv:
-    check("/lhutnik-test/zkousky", None, 200, "/", "Přihlášení do testovacího prostředí")
+    check("/lhutnik-test/zkousky", None, 200, "/", "Přihlášení do firemního systému")

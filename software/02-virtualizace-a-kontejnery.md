@@ -1,4 +1,4 @@
-# 02 — Virtualizace, kontejnerizace a izolace zón (Bez Dockeru na hostiteli) · Verze 3.34
+# 02 — Virtualizace, kontejnerizace a izolace zón (Bez Dockeru na hostiteli) · Verze 3.35
 
 Tento dokument stanovuje jednotnou virtualizační a kontejnerovou platformu na centrálním serveru `polarita-hq` (`Ubuntu Server — latest LTS`) pro provoz všech aplikací, databází, komunikační ústředny, bez-síťové karantény i testů obnovy společnosti **Polarita s.r.o.** Instalační příkazy, profily, čtyři zóny a OpenTofu v této vrstvě patří do vnitřního Incusu ve VM `polarita-hq`. Vnější Incus poskytuje firemní VM a její disk v poolu `zrcadlo`.
 
@@ -8,7 +8,7 @@ Instalátor TEST ukládá ověřený balík poskytovatele Incus do `/srv/polarit
 
 ## 1. Seznam vybraného softwaru
 
-| Komponenta | Vybraný software | Kanál / Zdroj | Role a použití v Polarita s.r.o. (Verze 3.34) | Odpovědný `ai` / garant |
+| Komponenta | Vybraný software | Kanál / Zdroj | Role a použití v Polarita s.r.o. (Verze 3.35) | Odpovědný `ai` / garant |
 | :--- | :--- | :--- | :--- | :--- |
 | **Jednotný správce virtuálních strojů a kontejnerů** | **Incus** | `latest` *(oficiální podepsaný stabilní repozitář Zabbly)* | Spouští pod jedním nástrojem plné virtuální stroje (`KVM`), lehké systémové kontejnery (`LXC`) i hotové aplikační obrazy (`OCI` přímo z Docker Hubu / GHCR) — zcela bez nutnosti instalovat Docker na hostitele. | `3703` `spravce-site` *(kontrola `3704` `klicnik`)* |
 | **Hardwarová virtualizace plných VM** | **QEMU / KVM** *(s UEFI OVMF)* | `latest` *(ovládáno přímo přes `Incus`)* | Hardwarově oddělené virtuální stroje pro bez-síťový sandbox (`sandbox_airgap` — výkresy, přílohy `.zfo`, hlasové zprávy a přílohy z `Chatwoot CE / Stalwart Mail` i 48h převzetí šanonů `N7`), čtvrtletní *Full DR Drill* obnovy záloh a případnou izolovanou Windows VM pro oborový elektro software. | `3703` `spravce-site` |
@@ -28,7 +28,7 @@ Instalátor TEST ukládá ověřený balík poskytovatele Incus do `/srv/polarit
      2. `app_internal` — kompletní aplikační, storefrontová a komunikační vrstva webů (`polarita.cz`, storefront `polarita.eu`), e-shopu `MedusaJS`, Akademie `Moodle`, `portal-spolupracovniku`, `Keycloak`, `SilverBullet`, `Gitea`, ústředny `Asterisk`, `Zulip`, `Chatwoot CE`, `Stalwart Mail` jádra, `comm-gateway` a `ai` orchestrátoru `Paperclip`,
      3. `data_vault` — izolovaná databázová a trezorová komora **bez přístupu do internetu** (`PostgreSQL + PgBouncer`, `Valkey`, `Garage`, `OpenBao`, `Vaultwarden`),
      4. `sandbox_airgap` — zcela odpojené prostředí **bez síťového rozhraní (`eth0` přepsáno na `type = "none"`, tj. `eth0 none` v profilu Incus)** pro bezpečné čtení nedůvěryhodných cizích souborů a hlasových zpráv jediným tokem karanténa `/srv/polarita/workspace/karantena` → předávací spool `/srv/polarita/data/airgap-spool` → zpracování → výstup spoolu (`WhisperX` s `HF_HUB_OFFLINE=1`, `Silero VAD + librosa`, `ClamAV + Dangerzone` / `Poppler + QPDF`).
-   * **Rozpočet RAM a CPU limitů v OpenTofu (`MVP 64 GB` vs. `Plný 128 GB + GPU`):** V profilu `MVP` je součet limitů instancí nejvýše `52 GB` a hostitel (`OS + OpenZFS zfs_arc_max + Incus`) nejvýše `12 GB` — závazné výchozí hodnoty po instancích uvádí tabulka limitů níže (`dmz_edge` `2 GB`, `data_vault` `14 GB`, `app_internal` `27,5 GB`, `sandbox_airgap` `8 GB`); součet `limits.cpu` se drží na počtu jader hostitele. V `MVP` neběží Windows VM, GPU ani plný `WhisperX` (jen dávkově v noci na CPU). V Plném 128 GB profilu lze limity úměrně zvýšit (hostitel a `ARC` `~20–24 GB`, dedikovaná GPU pro `WhisperX`, volitelná VM `32+ GB`). Každou instanci uzamyká `limits.memory`, `limits.cpu` a `limits.processes`.
+   * **Rozpočet RAM a CPU limitů v OpenTofu (`MVP 64 GB` vs. `Plný 128 GB + GPU`):** V profilu `MVP` je součet limitů instancí nejvýše `52 GB` a hostitel (`OS + OpenZFS zfs_arc_max + Incus`) nejvýše `12 GB` — závazné výchozí hodnoty po instancích uvádí tabulka limitů níže (`dmz_edge` `2,25 GB`, `data_vault` `14 GB`, `app_internal` `27,25 GB`, `sandbox_airgap` `8 GB`); součet `limits.cpu` se drží na počtu jader hostitele. V `MVP` neběží Windows VM, GPU ani plný `WhisperX` (jen dávkově v noci na CPU). V Plném 128 GB profilu lze limity úměrně zvýšit (hostitel a `ARC` `~20–24 GB`, dedikovaná GPU pro `WhisperX`, volitelná VM `32+ GB`). Každou instanci uzamyká `limits.memory`, `limits.cpu` a `limits.processes`.
 3. **Nulová síťová expozice řídicího rozhraní:**
    * `Incus` naslouchá výhradně na lokálním Unix socketu hostitele (žádné otevřené TCP API ani webové rozhraní do sítě). `ai` správce sítě jej ovládá lokálně přes `OpenTofu (latest)` a CLI `incus` se striktním auditem.
 4. **Pravidlo krajní výjimky pro složité cizí balíky:**
@@ -76,7 +76,7 @@ Hodnoty jsou výchozí a doladí se při přejímce; součet limitů instancí j
 | `sandbox_airgap` | karanténa `ClamAV` + čtení CAD/PDF | `2 GB` | `Blok 4` |
 | `sandbox_airgap` | KVM VM `Dangerzone` | `2 GB` | `Blok 4` |
 | `sandbox_airgap` | noční dávka `WhisperX` + `Silero VAD + librosa` | `4 GB` | `Blok 11` |
-| **Součet instancí** | `dmz_edge` `2 GB` + `data_vault` `14 GB` + `app_internal` `27,5 GB` + `sandbox_airgap` `8 GB` | **`51,5 GB`** | — |
+| **Součet instancí** | `dmz_edge` `2,25 GB` + `data_vault` `14 GB` + `app_internal` `27,25 GB` + `sandbox_airgap` `8 GB` | **`51,5 GB`** | — |
 | **Hostitel** | `Ubuntu Server` + `OpenZFS ARC` (`zfs_arc_max`) + `Incus` | **nejvýše `12 GB`** | `Blok 1` |
 
 ### Matice povolených toků mezi zónami (zdroj → cíl → port)
