@@ -519,7 +519,7 @@ class BranaEngine:
     def handle_moodle(self, action: str, args: dict, pid: str, office: str):
         token = self.creds["moodle_token"]
         url = "http://127.0.0.1:18461/webservice/rest/server.php"
-        hdrs = {"Host": f"{self.tailnet_host}:8451"}
+        hdrs = {"Host": self.creds.get("moodle_host") or "akademie.polarita.cz"}
 
         def ws(fn: str, extra: dict | None = None):
             form = {"wstoken": token, "wsfunction": fn, "moodlewsrestformat": "json"}

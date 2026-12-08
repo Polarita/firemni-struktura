@@ -28,6 +28,7 @@ TUNNEL_CRED_PATH = TUNNEL_CRED_DIR / "tunnel-token.cred"
 TUNNEL_NAME = "polarita-public"
 WEB_HOSTS = ("polarita.cz", "www.polarita.cz", "novy.polarita.cz")
 SHOP_HOSTS = ("polarita.eu", "www.polarita.eu", "shop.polarita.eu")
+AKADEMIE_HOSTS = ("akademie.polarita.cz",)
 
 
 def load_cf_token() -> str:
@@ -82,13 +83,14 @@ def ensure_tunnel(tok: str, account_id: str) -> tuple[str, str]:
 
 
 def configure_tunnel_ingress(tok: str, account_id: str, tunnel_id: str) -> None:
-    ingress = [{"hostname": h, "service": "http://127.0.0.1:18184"} for h in (*WEB_HOSTS, *SHOP_HOSTS)]
+    all_hosts = (*WEB_HOSTS, *SHOP_HOSTS, *AKADEMIE_HOSTS)
+    ingress = [{"hostname": h, "service": "http://127.0.0.1:18184"} for h in all_hosts]
     ingress.append({"service": "http_status:404"})
     cfg = {"config": {"ingress": ingress}}
     res = cf_api(tok, "PUT", f"/accounts/{account_id}/cfd_tunnel/{tunnel_id}/configurations", cfg)
     if not res.get("success"):
         raise RuntimeError(f"Chyba konfigurace ingress tunelu: {res}")
-    print(f"[cf-tunnel] Ingress nastaven pro {', '.join((*WEB_HOSTS, *SHOP_HOSTS))}", flush=True)
+    print(f"[cf-tunnel] Ingress nastaven pro {', '.join(all_hosts)}", flush=True)
 
 
 def upsert_proxied_cname(tok: str, zone_id: str, hostname: str, target: str) -> None:
@@ -164,6 +166,17 @@ def sync_web_and_caddy() -> None:
         caddy_new = caddy_new.replace("@pub_shop host shop.polarita.eu", f"@pub_shop host {shop_hosts_str}")
         # Na ostrých doménách umožníme indexaci vyhledávačům (odstranění X-Robots-Tag noindex v @pub_web/@pub_shop)
         caddy_new = caddy_new.replace('\t\t\theader X-Robots-Tag "noindex, nofollow"\n', "")
+        # Publikuj veřejnou Akademii Polarita (akademie.polarita.cz) a přesměruj starý Tailnet port :8451
+        old_ak = "@akademie header_regexp Host ^[a-z0-9.-]+[.]ts[.]net:8451$"
+        new_ak = (
+            "@akademie_legacy header_regexp Host ^[a-z0-9.-]+[.]ts[.]net:8451$\n"
+            "\t\thandle @akademie_legacy {\n"
+            "\t\t\tredir https://akademie.polarita.cz{uri} 302\n"
+            "\t\t}\n"
+            "\t\t@akademie host akademie.polarita.cz"
+        )
+        if old_ak in caddy_new:
+            caddy_new = caddy_new.replace(old_ak, new_ak, 1)
     else:
         anchor = "\troute {\n"
         if anchor not in caddy_raw:
@@ -279,6 +292,8 @@ def main() -> int:
     configure_tunnel_ingress(tok, account_id, tunnel_id)
     target = f"{tunnel_id}.cfargotunnel.com"
     for h in WEB_HOSTS:
+        upsert_proxied_cname(tok, zones["polarita.cz"]["id"], h, target)
+    for h in AKADEMIE_HOSTS:
         upsert_proxied_cname(tok, zones["polarita.cz"]["id"], h, target)
     for h in SHOP_HOSTS:
         upsert_proxied_cname(tok, zones["polarita.eu"]["id"], h, target)
