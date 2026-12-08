@@ -86,7 +86,7 @@ APP_READ_ACTIONS: dict[str, tuple[str, ...]] = {
     "gitea": ("list_repos", "list_issues"),
     "rutiny": ("list_routines", "list_recent_runs", "audit_overview"),
     "spisy": ("search_ids", "get_detail", "list_clients"),
-    "lhutnik": ("search_deadlines", "get_kpi"),
+    "lhutnik": ("search_deadlines", "get_kpi", "list_exams"),
     "wms": ("search_stock_ids", "get_stock_detail", "list_warehouses"),
 }
 
@@ -1335,6 +1335,13 @@ class BranaEngine:
                 )
             if status >= 400:
                 raise RuntimeError(f"/api/kpi vrátilo HTTP {status}.")
+            return data
+
+        if action == "list_exams":
+            # GDPR Clean Room přehled zkoušek a platností (bez osobních údajů)
+            status, data = self._metadata_get("/api/zkousky")
+            if status >= 400:
+                raise RuntimeError(f"/api/zkousky vrátilo HTTP {status}.")
             return data
 
         if action == "propose_deadline_alert":

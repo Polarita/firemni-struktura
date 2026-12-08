@@ -1,0 +1,1304 @@
+#!/usr/bin/env python3
+"""Compliance Bridge pro Elektro Akademii Polarita (krok A-05).
+
+Čistý Python 3 (pouze standardní knihovna), běží na hostiteli `polarita-hq`
+mimo jazykové modely. Propojuje Moodle, Typst v `reditelstvi-test`,
+Paperclip `Decisions` (`public.brana_submit_decision`), Lhůtník `/zkousky`
+v `db_erp_lhutnik`, 360° Stream + `Cmd+K` index v `metadata-schema-kernel`
+a hlídku expirací do Zulipu `#14-elektro-a-zakazky`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime, timezone
+import hashlib
+import hmac
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from zoneinfo import ZoneInfo
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import akademie_doklady  # noqa: E402
+
+PRAGUE_TZ = ZoneInfo("Europe/Prague")
+DEFAULT_CREDS_PATH = Path("/etc/polarita/agent-brana/brana-creds")
+DEFAULT_BRANA_SOCK = Path(os.environ.get("POLARITA_BRANA_SOCK", "/run/pol-agent-brana/brana.sock"))
+DEFAULT_METADATA_SOCK = Path(os.environ.get("POLARITA_METADATA_SOCK", "/srv/polarita/infra/metadata-test/api.sock"))
+DEFAULT_COMPANY_ID = os.environ.get("POLARITA_COMPANY_ID", "13f88077-751a-43e1-9b84-3f49b02242a3")
+DEFAULT_OUTPUT_ROOT = Path(os.environ.get("POLARITA_AKADEMIE_OUTPUT_DIR", "/var/lib/polarita-akademie/doklady"))
+DEFAULT_POSTGRES_VM = os.environ.get("POLARITA_POSTGRES_VM", "postgres-test")
+DEFAULT_TYPST_VM = os.environ.get("POLARITA_TYPST_VM", "reditelstvi-test")
+DEFAULT_TYPST_BIN = os.environ.get("POLARITA_REMOTE_TYPST_BIN", "/usr/local/bin/polarita-typst")
+ZULIP_BASE_URL = "http://127.0.0.1:18465/api/v1"
+ZULIP_STREAM = "14-elektro-a-zakazky"
+ZULIP_TOPIC = "akademie-lhutnik"
+BRIDGE_AGENT_PID = "3404"
+BRIDGE_OFFICE = "14"
+PASSING_SCORE_PCT = 80.0
+
+COURSE_CONFIG: dict[str, dict[str, str]] = {
+    "AKAD-POUCENA": {
+        "druh": "pouceni",
+        "kurz": "Elektro Akademie Polarita — Osoba poučená",
+    },
+    "AKAD-E2A-ELEKTRO": {
+        "druh": "elektrotechnik",
+        "kurz": "Elektro Akademie Polarita — Elektrotechnik (E2A)",
+    },
+    "AKAD-E2A-VEDOUCI": {
+        "druh": "vedouci",
+        "kurz": "Elektro Akademie Polarita — Vedoucí elektrotechnik (E2A)",
+    },
+}
+
+DEFAULT_PREDS = "Václav Šercl (1001)"
+DEFAULT_CLEN_1 = "Martin Pokorný (3404)"
+DEFAULT_CLEN_2 = "Lukáš Král (3403)"
+DEFAULT_SKOLITEL = "Martin Pokorný (3404)"
+
+DEFAULT_USTNI_OKRUHY: list[str] = [
+    "Právní předpisy a organizace bezpečné práce na elektrických zařízeních",
+    "Ochrana před úrazem elektrickým proudem a zajištění pracoviště",
+    "Technická opatření, měření a poskytování první pomoci při úrazu elektřinou",
+]
+
+SPIS_RE = re.compile(r"^POL-[0-9]{4}-[0-9]{5}$")
+CERT_NO_RE = re.compile(r"^[A-Z0-9][A-Z0-9._-]{2,63}$")
+PARTICIPANT_CODE_RE = re.compile(r"^[A-Za-z0-9._:/-]{2,64}$")
+
+REMINDER_HORIZONS: tuple[tuple[str, str, str], ...] = (
+    ("T+1", "pripominka_exp_at", "expirovano"),
+    ("T-7", "pripominka_7_at", "t7"),
+    ("T-30", "pripominka_30_at", "t30"),
+    ("T-90", "pripominka_90_at", "t90"),
+)
+ALLOWED_REMINDER_COLUMNS = frozenset(col for _, col, _ in REMINDER_HORIZONS)
+
+
+def prague_today() -> date:
+    return datetime.now(PRAGUE_TZ).date()
+
+
+def _parse_date(value: date | datetime | str | None, field_name: str = "date") -> date:
+    if value is None:
+        return prague_today()
+    return akademie_doklady.parse_iso_date(value, field_name)
+
+
+def resolve_creds_path(cli_creds_file: str | None = None) -> Path:
+    if cli_creds_file:
+        return Path(cli_creds_file)
+    env_creds = os.environ.get("POLARITA_BRANA_CREDS") or os.environ.get("POLARITA_WATCHDOG_CREDS")
+    if env_creds:
+        return Path(env_creds)
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if cred_dir:
+        return Path(cred_dir) / "brana-creds"
+    return DEFAULT_CREDS_PATH
+
+
+def load_credentials(creds_path: Path) -> dict[str, Any]:
+    if creds_path.is_file():
+        raw = creds_path.read_text(encoding="utf-8")
+    else:
+        cred_enc = creds_path.with_suffix(".cred")
+        if not cred_enc.is_file():
+            cred_enc = Path("/etc/polarita/agent-brana/brana-creds.cred")
+        if cred_enc.is_file():
+            raw = subprocess.check_output(
+                ["systemd-creds", "decrypt", "--name=brana-creds", str(cred_enc), "-"],
+                text=True,
+                timeout=15,
+            )
+        else:
+            raise RuntimeError(f"Chybí soubor tajemství: {creds_path}")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Neplatný formát JSON v {creds_path}")
+    return data
+
+
+def _sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def pg_query_scalar(
+    host: str,
+    port: int,
+    db: str,
+    user: str,
+    password: str,
+    sql: str,
+    timeout: float = 10.0,
+) -> str | None:
+    """Minimální pure-Python TLS + SCRAM-SHA-256 dotaz do PostgreSQL (0 externích závislostí)."""
+    raw_sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        raw_sock.sendall(struct.pack("!II", 8, 80877103))
+        if raw_sock.recv(1) != b"S":
+            raise RuntimeError("PostgreSQL odmítl TLS spojení.")
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+    except Exception:
+        raw_sock.close()
+        raise
+
+    def recv_exact(n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("PostgreSQL ukončil spojení.")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def read_msg() -> tuple[bytes, bytes]:
+        mtype = recv_exact(1)
+        (mlen,) = struct.unpack("!I", recv_exact(4))
+        return mtype, recv_exact(mlen - 4)
+
+    def send_msg(mtype: bytes, payload: bytes) -> None:
+        sock.sendall(mtype + struct.pack("!I", len(payload) + 4) + payload)
+
+    try:
+        startup = struct.pack("!I", 196608) + f"user\x00{user}\x00database\x00{db}\x00\x00".encode("utf-8")
+        sock.sendall(struct.pack("!I", len(startup) + 4) + startup)
+
+        client_nonce = base64.b64encode(os.urandom(18)).decode("ascii")
+        client_first_bare = f"n={user},r={client_nonce}"
+
+        while True:
+            mtype, body = read_msg()
+            if mtype == b"R":
+                (auth_type,) = struct.unpack("!I", body[:4])
+                if auth_type == 0:
+                    continue
+                if auth_type == 10:
+                    client_first = f"n,,{client_first_bare}".encode("utf-8")
+                    payload = b"SCRAM-SHA-256\x00" + struct.pack("!I", len(client_first)) + client_first
+                    send_msg(b"p", payload)
+                elif auth_type == 11:
+                    server_first = body[4:].decode("utf-8")
+                    parts = dict(item.split("=", 1) for item in server_first.split(",") if "=" in item)
+                    salted = hashlib.pbkdf2_hmac(
+                        "sha256",
+                        password.encode("utf-8"),
+                        base64.b64decode(parts["s"]),
+                        int(parts["i"]),
+                    )
+                    client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+                    stored_key = hashlib.sha256(client_key).digest()
+                    cf_wo_proof = f"c=biws,r={parts['r']}"
+                    auth_msg = f"{client_first_bare},{server_first},{cf_wo_proof}".encode("utf-8")
+                    client_sig = hmac.new(stored_key, auth_msg, hashlib.sha256).digest()
+                    proof = bytes(a ^ b for a, b in zip(client_key, client_sig))
+                    send_msg(b"p", f"{cf_wo_proof},p={base64.b64encode(proof).decode('ascii')}".encode("utf-8"))
+                elif auth_type == 12:
+                    continue
+                else:
+                    raise RuntimeError(f"Nepodporovaný PG auth typ: {auth_type}")
+            elif mtype == b"Z":
+                break
+            elif mtype == b"E":
+                raise RuntimeError(f"PG chyba při přihlášení: {body.decode('utf-8', errors='replace')}")
+
+        send_msg(b"Q", sql.encode("utf-8") + b"\x00")
+        result: str | None = None
+        while True:
+            mtype, body = read_msg()
+            if mtype == b"D" and result is None:
+                (ncols,) = struct.unpack("!H", body[:2])
+                if ncols >= 1:
+                    (col_len,) = struct.unpack("!i", body[2:6])
+                    if col_len >= 0:
+                        result = body[6 : 6 + col_len].decode("utf-8")
+            elif mtype == b"Z":
+                break
+            elif mtype == b"E":
+                raise RuntimeError(f"PG chyba dotazu: {body.decode('utf-8', errors='replace')}")
+        send_msg(b"X", b"")
+        return result
+    finally:
+        sock.close()
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path: str, timeout: float = 15.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self) -> None:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._sock_path)
+        self.sock = s
+
+
+def unix_http_json(
+    sock_path: Path | str,
+    path: str,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    timeout: float = 15.0,
+) -> tuple[int, Any]:
+    conn = _UnixHTTPConnection(str(sock_path), timeout=timeout)
+    hdrs = {"Accept": "application/json", "Host": "localhost"}
+    raw_body = None
+    if body is not None:
+        raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    try:
+        conn.request(method, path, body=raw_body, headers=hdrs)
+        resp = conn.getresponse()
+        text = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(text) if text.strip() else {}
+        return resp.status, parsed
+    finally:
+        conn.close()
+
+
+def call_brana(
+    app: str,
+    action: str,
+    args: dict[str, Any] | None = None,
+    *,
+    agent_id: str = BRIDGE_AGENT_PID,
+    sock_path: Path | str = DEFAULT_BRANA_SOCK,
+    timeout: float = 35.0,
+) -> Any:
+    payload = {
+        "app": app,
+        "action": action,
+        "args": args or {},
+        "agent_id": agent_id,
+    }
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(str(sock_path))
+        s.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            buf = s.recv(65536)
+            if not buf:
+                break
+            chunks.append(buf)
+            if b"\n" in buf:
+                break
+    raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    if not raw:
+        raise RuntimeError(f"Prázdná odpověď z brana.sock pro {app}.{action}.")
+    resp = json.loads(raw)
+    if not isinstance(resp, dict) or not resp.get("ok"):
+        err = resp.get("error") if isinstance(resp, dict) else raw
+        raise RuntimeError(f"Volání brana.sock {app}.{action} selhalo: {err}")
+    return resp.get("data")
+
+
+def select_zulip_bot(creds: Mapping[str, Any]) -> tuple[str, dict[str, str]]:
+    bots = creds.get("zulip_bots")
+    if not isinstance(bots, Mapping):
+        raise RuntimeError("V brana-creds chybí sekce zulip_bots.")
+    for pid in (BRIDGE_AGENT_PID, "3701", "3705", "3101"):
+        bot = bots.get(pid)
+        if isinstance(bot, Mapping) and bot.get("email") and bot.get("api_key"):
+            return pid, {"email": str(bot["email"]), "api_key": str(bot["api_key"])}
+    raise RuntimeError("V zulip_bots chybí bot 3404, 3701, 3705 i 3101.")
+
+
+def send_zulip_direct(
+    creds: Mapping[str, Any],
+    content: str,
+    *,
+    stream: str = ZULIP_STREAM,
+    topic: str = ZULIP_TOPIC,
+    timeout: int = 15,
+) -> dict[str, Any]:
+    bot_pid, bot = select_zulip_bot(creds)
+    tailnet_host = str(creds.get("tailnet_host") or os.environ.get("POLARITA_TAILNET_HOST") or "localhost")
+    auth = base64.b64encode(f"{bot['email']}:{bot['api_key']}".encode("utf-8")).decode("ascii")
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Host": f"{tailnet_host}:8444",
+        "Authorization": f"Basic {auth}",
+        "X-Forwarded-Proto": "https",
+    }
+    form_bytes = urllib.parse.urlencode(
+        {"type": "stream", "to": stream, "topic": topic, "content": content[:4000]}
+    ).encode("utf-8")
+    req = urllib.request.Request(f"{ZULIP_BASE_URL}/messages", data=form_bytes, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        text = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(text) if text.strip() else {}
+    return {"transport": "brana-creds", "bot_pid": bot_pid, "stream": stream, "topic": topic, "response": parsed}
+
+
+def send_zulip_summary(
+    content: str,
+    *,
+    brana_sock: Path | str = DEFAULT_BRANA_SOCK,
+    creds_file: str | None = None,
+    stream: str = ZULIP_STREAM,
+    topic: str = ZULIP_TOPIC,
+) -> dict[str, Any]:
+    sock_p = Path(brana_sock)
+    if sock_p.exists():
+        try:
+            res = call_brana(
+                "zulip",
+                "send_message",
+                {"stream": stream, "topic": topic, "content": content[:4000]},
+                agent_id=BRIDGE_AGENT_PID,
+                sock_path=sock_p,
+            )
+            return {"transport": "brana.sock", "bot_pid": BRIDGE_AGENT_PID, "stream": stream, "topic": topic, "response": res}
+        except Exception:
+            creds = load_credentials(resolve_creds_path(creds_file))
+            return send_zulip_direct(creds, content, stream=stream, topic=topic)
+    creds = load_credentials(resolve_creds_path(creds_file))
+    return send_zulip_direct(creds, content, stream=stream, topic=topic)
+
+
+def run_psql_in_postgres(sql: str, *, db: str = "db_erp_lhutnik", vm: str = DEFAULT_POSTGRES_VM) -> str:
+    cmd = [
+        "incus",
+        "exec",
+        "-T",
+        vm,
+        "--",
+        "su",
+        "-",
+        "postgres",
+        "-c",
+        f"psql -XqAt -v ON_ERROR_STOP=1 -d {db}",
+    ]
+    done = subprocess.run(cmd, input=sql, capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or "").strip()
+        raise RuntimeError(f"Dotaz do PostgreSQL ({vm}/{db}) selhal: {detail}")
+    return done.stdout.strip()
+
+
+def fetch_lhutnik_overview(vm: str = DEFAULT_POSTGRES_VM) -> list[dict[str, Any]]:
+    sql = (
+        "SELECT coalesce(json_agg(row_to_json(t)), '[]'::json)::text FROM ("
+        "  SELECT protokol, rozhodnuti, spis, druh, ucastnik_kod, cislo_osvedceni, "
+        "         overeni_kod, kurz_kod, skore_pct, stav, provedeno, platnost_do, "
+        "         zbyva_dnu, semafor, pripominka_90_at, pripominka_30_at, "
+        "         pripominka_7_at, pripominka_exp_at "
+        "  FROM polarita_test_lhutnik.prehled_zkousek "
+        "  ORDER BY platnost_do ASC, spis ASC"
+        ") t;"
+    )
+    raw = run_psql_in_postgres(sql, db="db_erp_lhutnik", vm=vm)
+    if not raw:
+        return []
+    parsed = json.loads(raw)
+    return parsed if isinstance(parsed, list) else []
+
+
+def _horizon_for_days(days_left: int) -> tuple[str, str, str] | None:
+    if days_left < 0:
+        return ("T+1", "pripominka_exp_at", "expirovano")
+    if days_left <= 7:
+        return ("T-7", "pripominka_7_at", "t7")
+    if days_left <= 30:
+        return ("T-30", "pripominka_30_at", "t30")
+    if days_left <= 90:
+        return ("T-90", "pripominka_90_at", "t90")
+    return None
+
+
+def evaluate_reminders(
+    rows: Sequence[Mapping[str, Any]],
+    today: date | datetime | str | None = None,
+) -> dict[str, Any]:
+    """Deterministicky vyhodnotí připomínky expirace T-90, T-30, T-7 a T+1 bez PII."""
+    ref_date = _parse_date(today, "today")
+    reminders: list[dict[str, Any]] = []
+    counts: dict[str, int] = {"T-90": 0, "T-30": 0, "T-7": 0, "T+1": 0}
+
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        stav = str(row.get("stav") or "platne").strip().lower()
+        if stav == "zneplatneno":
+            continue
+
+        platnost_raw = row.get("platnost_do")
+        if platnost_raw not in (None, ""):
+            expiry_date = akademie_doklady.parse_iso_date(platnost_raw, "platnost_do")
+            days_left = (expiry_date - ref_date).days
+            platnost_iso = expiry_date.isoformat()
+        elif row.get("zbyva_dnu") is not None:
+            days_left = int(row["zbyva_dnu"])
+            platnost_iso = None
+        else:
+            continue
+
+        horizon_info = _horizon_for_days(days_left)
+        if horizon_info is None:
+            continue
+        horizont, col_name, semafor = horizon_info
+
+        already_sent = row.get(col_name)
+        if already_sent not in (None, ""):
+            continue
+
+        counts[horizont] += 1
+        reminders.append(
+            {
+                "protokol": str(row.get("protokol") or ""),
+                "spis": str(row.get("spis") or ""),
+                "druh": str(row.get("druh") or ""),
+                "ucastnik_kod": str(row.get("ucastnik_kod") or ""),
+                "cislo_osvedceni": row.get("cislo_osvedceni"),
+                "overeni_kod": row.get("overeni_kod"),
+                "kurz_kod": str(row.get("kurz_kod") or ""),
+                "stav": stav,
+                "platnost_do": platnost_iso,
+                "zbyva_dnu": days_left,
+                "horizont": horizont,
+                "semafor": semafor,
+                "timestamp_col": col_name,
+            }
+        )
+
+    horizon_order = {"T+1": 0, "T-7": 1, "T-30": 2, "T-90": 3}
+    reminders.sort(key=lambda r: (horizon_order.get(r["horizont"], 9), r["zbyva_dnu"], r["spis"]))
+
+    return {
+        "today": ref_date.isoformat(),
+        "checked_rows": len(rows),
+        "reminders_count": len(reminders),
+        "counts_by_horizon": counts,
+        "reminders": reminders,
+    }
+
+
+def format_reminders_zulip(eval_result: Mapping[str, Any]) -> str:
+    reminders = eval_result.get("reminders") or []
+    counts = eval_result.get("counts_by_horizon") or {}
+    lines = [
+        f"**[AKADEMIE LHŮTNÍK]** Připomínky expirace k `{eval_result['today']}` "
+        f"(celkem {len(reminders)}: T+1={counts.get('T+1', 0)}, T-7={counts.get('T-7', 0)}, "
+        f"T-30={counts.get('T-30', 0)}, T-90={counts.get('T-90', 0)}):"
+    ]
+    for item in reminders[:30]:
+        doc_no = item.get("cislo_osvedceni") or item.get("overeni_kod") or "bez čísla"
+        code_part = f", kód `{item['overeni_kod']}`" if item.get("overeni_kod") else ""
+        part_code = item.get("ucastnik_kod") or "-"
+        lines.append(
+            f"- **[{item['horizont']}]** spis `{item['spis']}` · `{doc_no}` ({item['druh']}, "
+            f"účastník `{part_code}`{code_part}) — platnost do `{item['platnost_do']}` "
+            f"(`{item['zbyva_dnu']} d`)"
+        )
+    if len(reminders) > 30:
+        lines.append(f"- … a dalších {len(reminders) - 30} záznamů v `/zkousky`.")
+    return "\n".join(lines)
+
+
+def mark_reminders_sent_in_db(reminders: Sequence[Mapping[str, Any]], vm: str = DEFAULT_POSTGRES_VM) -> int:
+    by_col: dict[str, list[str]] = {}
+    for item in reminders:
+        col = str(item.get("timestamp_col") or "")
+        if col not in ALLOWED_REMINDER_COLUMNS:
+            raise ValueError(f"Nepovolený sloupec připomínky: {col!r}")
+        spis = str(item.get("spis") or "").strip()
+        protokol = str(item.get("protokol") or "").strip()
+        key = protokol or spis
+        if key:
+            by_col.setdefault(col, []).append(key)
+
+    if not by_col:
+        return 0
+
+    statements: list[str] = ["BEGIN;"]
+    for col, keys in by_col.items():
+        # Bezpečné předání přes base64 JSON tabulku, názvy sloupců jsou ověřeny whitelistovou množinou.
+        is_uuid_list = all(bool(re.fullmatch(r"[0-9a-fA-F-]{36}", k)) for k in keys)
+        encoded = base64.b64encode(json.dumps(keys, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        if is_uuid_list:
+            statements.append(
+                f"UPDATE polarita_test_lhutnik.zkousky "
+                f"SET {col} = coalesce({col}, now()) "
+                f"WHERE protokol IN ("
+                f"  SELECT jsonb_array_elements_text(convert_from(decode('{encoded}', 'base64'), 'UTF8')::jsonb)::uuid"
+                f");"
+            )
+        else:
+            statements.append(
+                f"UPDATE polarita_test_lhutnik.zkousky "
+                f"SET {col} = coalesce({col}, now()) "
+                f"WHERE spis IN ("
+                f"  SELECT jsonb_array_elements_text(convert_from(decode('{encoded}', 'base64'), 'UTF8')::jsonb)"
+                f");"
+            )
+    statements.append("COMMIT;")
+    run_psql_in_postgres("\n".join(statements) + "\n", db="db_erp_lhutnik", vm=vm)
+    return sum(len(v) for v in by_col.values())
+
+
+def handle_check_reminders(args: argparse.Namespace) -> dict[str, Any]:
+    if args.input_json:
+        raw = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
+        if isinstance(raw, dict) and isinstance(raw.get("rows"), list):
+            rows = raw["rows"]
+        elif isinstance(raw, list):
+            rows = raw
+        else:
+            raise ValueError("Soubor --input-json musí obsahovat JSON pole řádků nebo objekt s klíčem 'rows'.")
+        source = "input-json"
+    else:
+        rows = fetch_lhutnik_overview(vm=args.postgres_vm)
+        source = "postgres"
+
+    eval_res = evaluate_reminders(rows, today=args.today)
+    reminders = eval_res["reminders"]
+    message_preview = format_reminders_zulip(eval_res) if reminders else ""
+
+    zulip_res: dict[str, Any] | None = None
+    marked_in_db = 0
+    if not args.dry_run and reminders:
+        zulip_res = send_zulip_summary(
+            message_preview,
+            brana_sock=args.brana_sock,
+            creds_file=args.creds_file,
+        )
+        if not args.input_json:
+            marked_in_db = mark_reminders_sent_in_db(reminders, vm=args.postgres_vm)
+
+    return {
+        "command": "check-reminders",
+        "status": "ok",
+        "dry_run": bool(args.dry_run),
+        "source": source,
+        "today": eval_res["today"],
+        "checked_rows": eval_res["checked_rows"],
+        "reminders_count": eval_res["reminders_count"],
+        "would_send_count": eval_res["reminders_count"],
+        "counts_by_horizon": eval_res["counts_by_horizon"],
+        "reminders": reminders,
+        "zulip_sent": zulip_res is not None,
+        "zulip_result": zulip_res,
+        "zulip_message_preview": message_preview,
+        "marked_in_db_count": marked_in_db,
+    }
+
+
+def render_typst_in_reditelstvi(
+    template_name: str,
+    context: Mapping[str, Any],
+    output_pdf: Path,
+    *,
+    vm: str = DEFAULT_TYPST_VM,
+    remote_typst_bin: str = DEFAULT_TYPST_BIN,
+) -> tuple[Path, str]:
+    template_path = akademie_doklady.resolve_template_path(template_name)
+    template_bytes = template_path.read_bytes()
+    json_payload = json.dumps(context, ensure_ascii=False, sort_keys=True)
+
+    cmd = [
+        "incus",
+        "exec",
+        "-T",
+        "--user",
+        "65534",
+        "--group",
+        "65534",
+        vm,
+        "--",
+        remote_typst_bin,
+        "compile",
+        "--ignore-system-fonts",
+        "--creation-timestamp",
+        "0",
+        "--input",
+        f"data={json_payload}",
+        "-",
+        "-",
+    ]
+    done = subprocess.run(cmd, input=template_bytes, capture_output=True, timeout=120)
+    if done.returncode != 0:
+        detail = done.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Sazba polarita-typst v {vm} selhala ({template_path.name}): {detail}")
+    pdf_bytes = done.stdout
+    if not pdf_bytes.startswith(b"%PDF-") or b"%%EOF" not in pdf_bytes[-2048:]:
+        raise RuntimeError(f"Neplatný PDF výstup z {vm} pro {template_path.name}.")
+
+    out_path = output_pdf.resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_tmp = out_path.parent / f".{out_path.name}.{os.getpid()}.tmp"
+    try:
+        atomic_tmp.write_bytes(pdf_bytes)
+        os.replace(atomic_tmp, out_path)
+    finally:
+        atomic_tmp.unlink(missing_ok=True)
+
+    digest = hashlib.sha256(pdf_bytes).hexdigest()
+    return out_path, digest
+
+
+def submit_certificate_decision(
+    creds: Mapping[str, Any],
+    *,
+    course: str,
+    druh: str,
+    spis: str,
+    cislo_osvedceni: str,
+    overeni_kod: str,
+    overeni_url: str,
+    ucastnik_kod: str,
+    provedeno: str,
+    platnost_do: str,
+    skore_pct: float | int,
+    sha256_map: Mapping[str, str],
+) -> str:
+    host = creds.get("pg_ro_host")
+    pw = creds.get("pg_ro_password")
+    if not host or not pw:
+        raise RuntimeError("Chybí konfigurace PG připojení (pg_ro_host / pg_ro_password) pro Decisions.")
+
+    agents_by_uuid = creds.get("agents_by_uuid") or {}
+    uuids_by_pid = {str(pid): str(uid) for uid, pid in agents_by_uuid.items()}
+    agent_uuid = uuids_by_pid.get(BRIDGE_AGENT_PID)
+    port = int(creds.get("pg_ro_port", 5432))
+    db = str(creds.get("pg_ro_db", "db_paperclip"))
+    user = str(creds.get("pg_ro_user", "brana_ro"))
+    company_id = str(creds.get("company_id") or DEFAULT_COMPANY_ID)
+
+    if not agent_uuid:
+        agent_uuid = pg_query_scalar(
+            host=str(host),
+            port=port,
+            db=db,
+            user=user,
+            password=str(pw),
+            sql=f"SELECT id::text FROM agents WHERE metadata->>'polaritaId' = {_sql_literal(BRIDGE_AGENT_PID)} LIMIT 1;",
+            timeout=10.0,
+        )
+    if not agent_uuid:
+        raise RuntimeError(f"Chybí UUID agenta {BRIDGE_AGENT_PID} pro založení Decisions.")
+
+    title = f"Akademie {spis} · Kvalifikace {cislo_osvedceni} ({ucastnik_kod}) — čeká QES podpis 1001"
+    summary = (
+        f"Úspěšné absolvování kurzu {course} ({druh}, skóre {skore_pct} %, platnost do {platnost_do}, "
+        f"ověřovací kód {overeni_kod}) účastníkem {ucastnik_kod} pod spisem {spis}. "
+        f"Vyžaduje QES podpis jednatele 1001 před finálním vydáním osvědčení."
+    )
+    proposal = {
+        "action": "request_board_approval",
+        "target": "akademie_osvedceni",
+        "requires_qes": True,
+        "qes_signer_pid": "1001",
+        "course": course,
+        "druh": druh,
+        "spis": spis,
+        "cislo_osvedceni": cislo_osvedceni,
+        "overeni_kod": overeni_kod,
+        "overeni_url": overeni_url,
+        "ucastnik_kod": ucastnik_kod,
+        "provedeno": provedeno,
+        "platnost_do": platnost_do,
+        "skore_pct": skore_pct,
+        "pdf_sha256": dict(sha256_map),
+    }
+    payload = {
+        "title": title[:220],
+        "summary": summary[:2000],
+        "source": "polarita-akademie-bridge",
+        "requestedByPid": BRIDGE_AGENT_PID,
+        "requestedByOffice": BRIDGE_OFFICE,
+        "mutationConfirm": True,
+        "proposal": proposal,
+    }
+    payload_json = json.dumps(payload, ensure_ascii=False)
+    sql = (
+        "SELECT public.brana_submit_decision("
+        f"{_sql_literal(company_id)}::uuid, "
+        f"{_sql_literal(agent_uuid.strip())}::uuid, "
+        f"{_sql_literal(payload_json)}::jsonb"
+        ")::text;"
+    )
+    approval_id = pg_query_scalar(
+        host=str(host),
+        port=port,
+        db=db,
+        user=user,
+        password=str(pw),
+        sql=sql,
+        timeout=10.0,
+    )
+    if not approval_id or not approval_id.strip():
+        raise RuntimeError("Funkce public.brana_submit_decision nevrátila ID žádosti.")
+    return approval_id.strip()
+
+
+def record_in_lhutnik_db(
+    *,
+    spis: str,
+    druh: str,
+    ucastnik_kod: str,
+    cislo_osvedceni: str,
+    overeni_kod: str,
+    kurz_kod: str,
+    skore_pct: float | int,
+    stav: str,
+    provedeno: str,
+    platnost_do: str,
+    approval_id: str | None = None,
+    vm: str = DEFAULT_POSTGRES_VM,
+) -> dict[str, Any]:
+    protokol_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"polarita:akademie:protokol:{spis}:{cislo_osvedceni}:{provedeno}"))
+    if approval_id:
+        rozhodnuti_uuid = str(uuid.UUID(approval_id))
+    else:
+        rozhodnuti_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"polarita:akademie:rozhodnuti:{spis}:{cislo_osvedceni}:{provedeno}"))
+
+    row_payload = {
+        "protokol": protokol_uuid,
+        "rozhodnuti": rozhodnuti_uuid,
+        "spis": spis,
+        "druh": druh,
+        "ucastnik_kod": ucastnik_kod,
+        "cislo_osvedceni": cislo_osvedceni,
+        "overeni_kod": overeni_kod,
+        "kurz_kod": kurz_kod,
+        "skore_pct": float(skore_pct),
+        "stav": stav,
+        "provedeno": provedeno,
+        "platnost_do": platnost_do,
+    }
+    encoded = base64.b64encode(json.dumps(row_payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    sql = (
+        "BEGIN;\n"
+        f"CREATE TEMP TABLE vstup ON COMMIT DROP AS "
+        f"SELECT convert_from(decode('{encoded}', 'base64'), 'UTF8')::jsonb AS j;\n"
+        "INSERT INTO polarita_test_lhutnik.zkousky ("
+        "    protokol, rozhodnuti, spis, druh, ucastnik_kod, cislo_osvedceni, "
+        "    overeni_kod, kurz_kod, skore_pct, stav, provedeno, platnost_do"
+        ") SELECT "
+        "    (j->>'protokol')::uuid, (j->>'rozhodnuti')::uuid, j->>'spis', j->>'druh', "
+        "    j->>'ucastnik_kod', j->>'cislo_osvedceni', j->>'overeni_kod', j->>'kurz_kod', "
+        "    (j->>'skore_pct')::numeric(5,2), j->>'stav', (j->>'provedeno')::date, (j->>'platnost_do')::date "
+        "FROM vstup "
+        "ON CONFLICT (spis) DO UPDATE SET "
+        "    rozhodnuti = EXCLUDED.rozhodnuti, "
+        "    druh = EXCLUDED.druh, "
+        "    ucastnik_kod = EXCLUDED.ucastnik_kod, "
+        "    cislo_osvedceni = EXCLUDED.cislo_osvedceni, "
+        "    overeni_kod = EXCLUDED.overeni_kod, "
+        "    kurz_kod = EXCLUDED.kurz_kod, "
+        "    skore_pct = EXCLUDED.skore_pct, "
+        "    stav = EXCLUDED.stav, "
+        "    provedeno = EXCLUDED.provedeno, "
+        "    platnost_do = EXCLUDED.platnost_do;\n"
+        "SELECT json_build_object('protokol', z.protokol, 'spis', z.spis, 'stav', z.stav, "
+        "'overeni_kod', z.overeni_kod, 'platnost_do', z.platnost_do)::text "
+        "FROM polarita_test_lhutnik.zkousky z, vstup WHERE z.spis = j->>'spis';\n"
+        "COMMIT;\n"
+    )
+    out = run_psql_in_postgres(sql, db="db_erp_lhutnik", vm=vm)
+    return json.loads(out) if out else {}
+
+
+def record_stream_and_refresh_index(
+    *,
+    metadata_sock: Path | str,
+    spis: str,
+    course: str,
+    druh: str,
+    cislo_osvedceni: str,
+    overeni_kod: str,
+    overeni_url: str,
+    ucastnik_kod: str,
+    provedeno: str,
+    platnost_do: str,
+    skore_pct: float | int,
+    stav: str,
+    approval_id: str | None,
+    sha256_map: Mapping[str, str],
+) -> tuple[Any, Any]:
+    stream_body = {
+        "zdroj": "lhutnik",
+        "titulek": f"Akademie {cislo_osvedceni} ({druh}) · kód {overeni_kod}",
+        "popis": (
+            f"Účastník {ucastnik_kod}, kurz {course}, skóre {skore_pct} %, "
+            f"platnost do {platnost_do}, stav: {stav}."
+            + (f" Decisions ID: {approval_id}." if approval_id else "")
+        ),
+        "autor": "polarita-akademie-bridge",
+        "odkaz_url": overeni_url,
+        "externi_id": f"akademie:{spis}:{overeni_kod}",
+        "meta": {
+            "course": course,
+            "druh": druh,
+            "cislo_osvedceni": cislo_osvedceni,
+            "overeni_kod": overeni_kod,
+            "ucastnik_kod": ucastnik_kod,
+            "provedeno": provedeno,
+            "platnost_do": platnost_do,
+            "skore_pct": skore_pct,
+            "stav": stav,
+            "approval_id": approval_id,
+            "pdf_sha256": dict(sha256_map),
+        },
+    }
+    st_code, st_resp = unix_http_json(
+        metadata_sock,
+        f"/api/spisy/{urllib.parse.quote(spis, safe='')}/stream",
+        method="POST",
+        body=stream_body,
+        timeout=15.0,
+    )
+    if st_code >= 400:
+        raise RuntimeError(f"Zápis do 360° Streamu ({spis}) selhal s HTTP {st_code}: {st_resp}")
+
+    idx_code, idx_resp = unix_http_json(
+        metadata_sock,
+        "/api/hledat/obnovit",
+        method="POST",
+        body={},
+        timeout=30.0,
+    )
+    if idx_code >= 400:
+        raise RuntimeError(f"Obnova Cmd+K indexu selhala s HTTP {idx_code}: {idx_resp}")
+    return st_resp, idx_resp
+
+
+def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
+    course = args.course.strip().upper()
+    if course not in COURSE_CONFIG:
+        raise ValueError(f"Neznámý kurz: {course!r}.")
+    cfg = COURSE_CONFIG[course]
+    druh = cfg["druh"]
+
+    spis = args.spis.strip().upper()
+    if not SPIS_RE.fullmatch(spis):
+        raise ValueError(f"Neplatný formát spisu '{spis}' (očekáváno POL-RRRR-NNNNN).")
+
+    cislo_osvedceni = args.cislo_osvedceni.strip()
+    if not CERT_NO_RE.fullmatch(cislo_osvedceni):
+        raise ValueError(f"Neplatné číslo osvědčení/zápisu '{cislo_osvedceni}'.")
+
+    ucastnik_kod = args.ucastnik_kod.strip()
+    if not PARTICIPANT_CODE_RE.fullmatch(ucastnik_kod):
+        raise ValueError(f"Neplatný pseudokód účastníka '{ucastnik_kod}'.")
+
+    jmeno = args.jmeno.strip()
+    prijmeni = args.prijmeni.strip()
+    if not jmeno or not prijmeni:
+        raise ValueError("Jméno a příjmení nesmí být prázdné.")
+
+    exam_date = akademie_doklady.parse_iso_date(args.provedeno, "provedeno")
+    provedeno_iso = exam_date.isoformat()
+
+    try:
+        raw_score = float(args.skore_pct)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Neplatné skóre '{args.skore_pct}'.") from exc
+    if raw_score < 0.0 or raw_score > 100.0:
+        raise ValueError(f"Skóre musí být v rozsahu 0 až 100 % (zjištěno {raw_score}).")
+    if raw_score < PASSING_SCORE_PCT:
+        raise ValueError(f"Účastník nedosáhl minimální hranice {PASSING_SCORE_PCT:.0f} % (zjištěno {raw_score} %).")
+
+    out_dir = Path(args.output_dir) if args.output_dir else (DEFAULT_OUTPUT_ROOT / spis / cislo_osvedceni)
+    qr_svg_path = out_dir / "qr_code.svg" if not args.dry_run else None
+
+    base_payload: dict[str, Any] = {
+        "druh": druh,
+        "spis": spis,
+        "cislo_osvedceni": cislo_osvedceni,
+        "jmeno": jmeno,
+        "prijmeni": prijmeni,
+        "ucastnik_kod": ucastnik_kod,
+        "provedeno": provedeno_iso,
+        "skore_pct": raw_score,
+        "kurz": cfg["kurz"],
+    }
+    if args.platnost_do:
+        base_payload["platnost_do"] = args.platnost_do
+    if args.misto_zkousky:
+        base_payload["misto_zkousky"] = args.misto_zkousky
+    if args.datum_narozeni:
+        base_payload["datum_narozeni"] = args.datum_narozeni
+
+    contexts_to_render: list[tuple[str, str, str, dict[str, Any]]] = []
+    if druh in ("elektrotechnik", "vedouci"):
+        predseda = (args.predseda or DEFAULT_PREDS).strip()
+        clen_1 = (args.clen_1 or DEFAULT_CLEN_1).strip()
+        clen_2 = (args.clen_2 or DEFAULT_CLEN_2).strip()
+
+        osv_payload = {
+            **base_payload,
+            "predseda": predseda,
+            "clen_1": clen_1,
+            "clen_2": clen_2,
+            "ustni_vysledek": "Prospěl",
+        }
+        osv_ctx = akademie_doklady.build_document_context(
+            osv_payload,
+            template_kind="osvedceni",
+            qr_svg_path=qr_svg_path,
+        )
+
+        prot_payload = {
+            **base_payload,
+            "cislo_protokolu": f"PROT-{cislo_osvedceni}",
+            "predseda": predseda,
+            "clen_1": clen_1,
+            "clen_2": clen_2,
+            "predpoklad_vzdelani": True,
+            "predpoklad_praxe": True,
+            "predpoklad_zdravotni": True,
+            "ustni_okruhy": DEFAULT_USTNI_OKRUHY,
+            "ustni_hodnoceni": "Prospěl",
+            "celkovy_vyrok": "PROSPĚL",
+        }
+        prot_ctx = akademie_doklady.build_document_context(
+            prot_payload,
+            template_kind="protokol",
+        )
+        primary_ctx = osv_ctx
+        contexts_to_render.append(("osvedceni", "osvedceni_zpusobilost.typ", "osvedceni.pdf", osv_ctx))
+        contexts_to_render.append(("protokol_komise", "protokol_komise.typ", "protokol_komise.pdf", prot_ctx))
+    else:
+        skolitel = (args.skolitel or DEFAULT_SKOLITEL).strip()
+        zapis_payload = {
+            **base_payload,
+            "cislo_zapisu": cislo_osvedceni,
+            "skolitel": skolitel,
+            "celkovy_vyrok": "PROSPĚL",
+        }
+        zapis_ctx = akademie_doklady.build_document_context(
+            zapis_payload,
+            template_kind="zapis",
+            qr_svg_path=qr_svg_path,
+        )
+        primary_ctx = zapis_ctx
+        contexts_to_render.append(("zapis_pouceni", "zapis_pouceni.typ", "zapis_pouceni.pdf", zapis_ctx))
+
+    pdf_paths: dict[str, str] = {}
+    sha256_map: dict[str, str] = {}
+    planned_pdfs = {key: str((out_dir / filename).resolve()) for key, _, filename, _ in contexts_to_render}
+
+    if not args.dry_run:
+        for key, tpl_name, filename, ctx in contexts_to_render:
+            rendered_path, digest = render_typst_in_reditelstvi(
+                tpl_name,
+                ctx,
+                out_dir / filename,
+                vm=args.typst_vm,
+                remote_typst_bin=args.remote_typst_bin,
+            )
+            pdf_paths[key] = str(rendered_path)
+            sha256_map[key] = digest
+
+    stav = "ceka_decisions" if args.submit_decisions else "platne"
+    approval_id: str | None = None
+    if args.submit_decisions and not args.dry_run:
+        creds = load_credentials(resolve_creds_path(args.creds_file))
+        approval_id = submit_certificate_decision(
+            creds,
+            course=course,
+            druh=druh,
+            spis=spis,
+            cislo_osvedceni=cislo_osvedceni,
+            overeni_kod=primary_ctx["overeni_kod"],
+            overeni_url=primary_ctx["overeni_url"],
+            ucastnik_kod=ucastnik_kod,
+            provedeno=primary_ctx["provedeno"],
+            platnost_do=primary_ctx["platnost_do"],
+            skore_pct=primary_ctx["skore_pct"],
+            sha256_map=sha256_map,
+        )
+
+    lhutnik_recorded = False
+    stream_recorded = False
+    search_index_refreshed = False
+    lhutnik_row: dict[str, Any] | None = None
+
+    if args.record_lhutnik and not args.dry_run:
+        lhutnik_row = record_in_lhutnik_db(
+            spis=spis,
+            druh=druh,
+            ucastnik_kod=ucastnik_kod,
+            cislo_osvedceni=cislo_osvedceni,
+            overeni_kod=primary_ctx["overeni_kod"],
+            kurz_kod=course,
+            skore_pct=primary_ctx["skore_pct"],
+            stav=stav,
+            provedeno=primary_ctx["provedeno"],
+            platnost_do=primary_ctx["platnost_do"],
+            approval_id=approval_id,
+            vm=args.postgres_vm,
+        )
+        lhutnik_recorded = True
+        record_stream_and_refresh_index(
+            metadata_sock=args.metadata_sock,
+            spis=spis,
+            course=course,
+            druh=druh,
+            cislo_osvedceni=cislo_osvedceni,
+            overeni_kod=primary_ctx["overeni_kod"],
+            overeni_url=primary_ctx["overeni_url"],
+            ucastnik_kod=ucastnik_kod,
+            provedeno=primary_ctx["provedeno"],
+            platnost_do=primary_ctx["platnost_do"],
+            skore_pct=primary_ctx["skore_pct"],
+            stav=stav,
+            approval_id=approval_id,
+            sha256_map=sha256_map,
+        )
+        stream_recorded = True
+        search_index_refreshed = True
+
+    return {
+        "command": "propose-certificate",
+        "status": "ok",
+        "dry_run": bool(args.dry_run),
+        "course": course,
+        "druh": druh,
+        "spis": spis,
+        "cislo_osvedceni": cislo_osvedceni,
+        "ucastnik_kod": ucastnik_kod,
+        "provedeno": primary_ctx["provedeno"],
+        "platnost_do": primary_ctx["platnost_do"],
+        "skore_pct": primary_ctx["skore_pct"],
+        "stav": stav,
+        "overeni_kod": primary_ctx["overeni_kod"],
+        "overeni_url": primary_ctx["overeni_url"],
+        "qr_svg_path": str(qr_svg_path.resolve()) if qr_svg_path else None,
+        "planned_pdfs": planned_pdfs,
+        "pdf_paths": pdf_paths,
+        "sha256": sha256_map,
+        "approval_id": approval_id,
+        "lhutnik_recorded": lhutnik_recorded,
+        "lhutnik_row": lhutnik_row,
+        "stream_recorded": stream_recorded,
+        "search_index_refreshed": search_index_refreshed,
+    }
+
+
+def _extract_user_score_pct(usergrade: Mapping[str, Any]) -> float | None:
+    items = usergrade.get("gradeitems") or []
+    if not isinstance(items, list):
+        return None
+
+    def item_pct(item: Mapping[str, Any]) -> float | None:
+        raw = item.get("graderaw")
+        gmin = item.get("grademin", 0.0)
+        gmax = item.get("grademax", 100.0)
+        if raw is not None and gmax is not None and gmin is not None:
+            try:
+                span = float(gmax) - float(gmin)
+                if span > 0:
+                    return round(((float(raw) - float(gmin)) / span) * 100.0, 2)
+            except (TypeError, ValueError):
+                pass
+        formatted = str(item.get("percentageformatted") or "").strip()
+        m = re.search(r"([0-9]+(?:[.,][0-9]+)?)\s*%", formatted)
+        if m:
+            return round(float(m.group(1).replace(",", ".")), 2)
+        return None
+
+    for item in items:
+        if isinstance(item, Mapping) and item.get("itemtype") == "course":
+            pct = item_pct(item)
+            if pct is not None:
+                return pct
+
+    quiz_scores = [
+        pct
+        for item in items
+        if isinstance(item, Mapping)
+        and (pct := item_pct(item)) is not None
+    ]
+    return max(quiz_scores) if quiz_scores else None
+
+
+def filter_passing_moodle_users(
+    enrolled_users: Sequence[Mapping[str, Any]],
+    grades_payload: Mapping[str, Any],
+    *,
+    min_score_pct: float = PASSING_SCORE_PCT,
+) -> list[dict[str, Any]]:
+    users_by_id: dict[int, Mapping[str, Any]] = {}
+    for u in enrolled_users:
+        if isinstance(u, Mapping) and u.get("id") is not None:
+            users_by_id[int(u["id"])] = u
+
+    usergrades = grades_payload.get("usergrades") if isinstance(grades_payload, Mapping) else []
+    if not isinstance(usergrades, list):
+        usergrades = []
+
+    passing: list[dict[str, Any]] = []
+    for ug in usergrades:
+        if not isinstance(ug, Mapping) or ug.get("userid") is None:
+            continue
+        uid = int(ug["userid"])
+        score = _extract_user_score_pct(ug)
+        if score is None or score < min_score_pct:
+            continue
+        user_meta = users_by_id.get(uid, {})
+        roles = [str(r) for r in (user_meta.get("roles") or [])]
+        if roles and "student" not in roles and any(r in {"editingteacher", "teacher", "manager"} for r in roles):
+            continue
+        passing.append(
+            {
+                "user_id": uid,
+                "fullname": user_meta.get("fullname") or ug.get("userfullname") or "",
+                "email": user_meta.get("email") or "",
+                "score_pct": score,
+                "roles": roles,
+                "lastaccess": user_meta.get("lastaccess"),
+            }
+        )
+    passing.sort(key=lambda r: (-float(r["score_pct"]), str(r["fullname"]), int(r["user_id"])))
+    return passing
+
+
+def handle_list_passing_moodle(args: argparse.Namespace) -> dict[str, Any]:
+    target_shortname = args.course.strip()
+    courses = call_brana(
+        "moodle",
+        "list_courses",
+        {},
+        agent_id=BRIDGE_AGENT_PID,
+        sock_path=args.brana_sock,
+    )
+    if not isinstance(courses, list):
+        raise RuntimeError(f"Neočekávaná odpověď moodle.list_courses: {courses!r}")
+
+    matched = next(
+        (c for c in courses if isinstance(c, Mapping) and str(c.get("shortname") or "").strip() == target_shortname),
+        None,
+    )
+    if matched is None:
+        raise ValueError(f"Kurz '{target_shortname}' nebyl v Moodle nalezen.")
+
+    course_id = int(matched["id"])
+    enrolled = call_brana(
+        "moodle",
+        "list_enrolled_users",
+        {"course_id": course_id},
+        agent_id=BRIDGE_AGENT_PID,
+        sock_path=args.brana_sock,
+    )
+    grades = call_brana(
+        "moodle",
+        "get_grades",
+        {"course_id": course_id},
+        agent_id=BRIDGE_AGENT_PID,
+        sock_path=args.brana_sock,
+    )
+    passing = filter_passing_moodle_users(
+        enrolled if isinstance(enrolled, list) else [],
+        grades if isinstance(grades, Mapping) else {},
+        min_score_pct=float(args.min_score),
+    )
+    return {
+        "command": "list-passing-moodle",
+        "status": "ok",
+        "course": {
+            "id": course_id,
+            "shortname": matched.get("shortname"),
+            "fullname": matched.get("fullname"),
+        },
+        "min_score_pct": float(args.min_score),
+        "enrolled_count": len(enrolled) if isinstance(enrolled, list) else 0,
+        "passing_count": len(passing),
+        "passing_users": passing,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Compliance Bridge pro Elektro Akademii Polarita (krok A-05)."
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_rem = sub.add_parser("check-reminders", help="Vyhodnotí připomínky expirace 90/30/7/T+1 a odešle do Zulipu.")
+    p_rem.add_argument("--dry-run", action="store_true", help="Jen vytiskne JSON report bez Zulipu a zápisu do DB.")
+    p_rem.add_argument("--input-json", help="Volitelný JSON soubor místo čtení z PostgreSQL (pro testy).")
+    p_rem.add_argument("--today", help="Volitelné referenční datum YYYY-MM-DD (pro deterministické testy).")
+    p_rem.add_argument("--postgres-vm", default=DEFAULT_POSTGRES_VM)
+    p_rem.add_argument("--brana-sock", default=str(DEFAULT_BRANA_SOCK))
+    p_rem.add_argument("--creds-file", default=None)
+
+    p_prop = sub.add_parser("propose-certificate", help="Sestaví doklady PDF, založí Decisions a propíše Lhůtník/Stream.")
+    p_prop.add_argument("--course", required=True, choices=sorted(COURSE_CONFIG.keys()))
+    p_prop.add_argument("--spis", required=True, help="Kanonické číslo spisu POL-RRRR-NNNNN.")
+    p_prop.add_argument("--cislo-osvedceni", required=True, help="Evidenční číslo osvědčení/zápisu (např. AKAD-2026-00001).")
+    p_prop.add_argument("--jmeno", required=True)
+    p_prop.add_argument("--prijmeni", required=True)
+    p_prop.add_argument("--ucastnik-kod", required=True, help="Pseudonymní kód účastníka (GDPR-safe).")
+    p_prop.add_argument("--provedeno", required=True, help="Datum zkoušky/poučení YYYY-MM-DD.")
+    p_prop.add_argument("--skore-pct", required=True, type=float, help="Procentuální výsledek testu (0-100, min. 80).")
+    p_prop.add_argument("--predseda", default=None)
+    p_prop.add_argument("--clen-1", default=None)
+    p_prop.add_argument("--clen-2", default=None)
+    p_prop.add_argument("--skolitel", default=None)
+    p_prop.add_argument("--platnost-do", default=None, help="Volitelné datum platnosti YYYY-MM-DD.")
+    p_prop.add_argument("--misto-zkousky", default=None)
+    p_prop.add_argument("--datum-narozeni", default=None)
+    p_prop.add_argument("--output-dir", default=None)
+    p_prop.add_argument("--submit-decisions", action="store_true", help="Založí pending žádost v Paperclip Decisions.")
+    p_prop.add_argument("--record-lhutnik", action="store_true", help="Zapíše do /zkousky, 360° Streamu a obnoví Cmd+K.")
+    p_prop.add_argument("--dry-run", action="store_true", help="Ověří vstupy a kódy bez PDF sazby, Decisions a zápisu do DB.")
+    p_prop.add_argument("--postgres-vm", default=DEFAULT_POSTGRES_VM)
+    p_prop.add_argument("--typst-vm", default=DEFAULT_TYPST_VM)
+    p_prop.add_argument("--remote-typst-bin", default=DEFAULT_TYPST_BIN)
+    p_prop.add_argument("--metadata-sock", default=str(DEFAULT_METADATA_SOCK))
+    p_prop.add_argument("--creds-file", default=None)
+
+    p_moodle = sub.add_parser("list-passing-moodle", help="Vypíše absolventy kurzu v Moodle se skóre >= 80 %%.")
+    p_moodle.add_argument("--course", required=True, help="Shortname kurzu v Moodle.")
+    p_moodle.add_argument("--min-score", type=float, default=PASSING_SCORE_PCT)
+    p_moodle.add_argument("--brana-sock", default=str(DEFAULT_BRANA_SOCK))
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.subcommand == "check-reminders":
+        report = handle_check_reminders(args)
+    elif args.subcommand == "propose-certificate":
+        report = handle_propose_certificate(args)
+    elif args.subcommand == "list-passing-moodle":
+        report = handle_list_passing_moodle(args)
+    else:
+        raise ValueError(f"Neznámý podpříkaz: {args.subcommand}")
+
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"status": "error", "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False), file=sys.stderr)
+        sys.exit(1)

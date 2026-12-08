@@ -78,15 +78,146 @@ class Handler(BaseHTTPRequestHandler):
             filename, mime = static[path]
             self.reply(200, (self.server.directory / filename).read_bytes(), mime)
             return
+        if self.command == "GET" and path == "/api/zkousky":
+            rows = query(data, """SELECT coalesce(json_agg(r ORDER BY platnost_do, spis),'[]') FROM
+                (SELECT protokol, spis, druh, ucastnik_kod, cislo_osvedceni, overeni_kod, kurz_kod,
+                        skore_pct, provedeno, platnost_do, stav, zbyva_dnu, semafor
+                 FROM polarita_test_lhutnik.prehled_zkousek) r;""")
+            self.reply(200, {"zkousky": rows, "pocet": len(rows)})
+            return
         if self.command == "GET" and path == "/zkousky":
-            dates = query(data, """SELECT coalesce(json_agg(r ORDER BY platnost_do,spis),'[]') FROM
-                (SELECT spis,platnost_do FROM polarita_test_lhutnik.zkousky) r;""")
-            lines = "".join(f'<li>{escape(row["spis"])} · <time datetime="{row["platnost_do"]}">'
-                            f'{row["platnost_do"][8:]}.{row["platnost_do"][5:7]}.{row["platnost_do"][:4]}</time></li>' for row in dates)
-            listing = "<ul>" + lines + "</ul>" if dates else "<p>Dosud nebyla potvrzena žádná zkouška.</p>"
-            page = ('<!doctype html><html lang="cs"><meta charset="utf-8"><meta name="viewport" '
-                    'content="width=device-width,initial-scale=1"><title>Termíny zkoušek Akademie</title>'
-                    '<main><a href="./">Lhůtník</a><h1>Termíny zkoušek Akademie</h1>' + listing + '</main></html>')
+            rows = query(data, """SELECT coalesce(json_agg(r ORDER BY platnost_do, spis),'[]') FROM
+                (SELECT spis, druh, ucastnik_kod, cislo_osvedceni, overeni_kod, kurz_kod,
+                        skore_pct, provedeno, platnost_do, stav, zbyva_dnu, semafor
+                 FROM polarita_test_lhutnik.prehled_zkousek) r;""")
+            badge_css = {
+                "ok": "background:#e6f4ea;color:#137333",
+                "t90": "background:#e8f0fe;color:#1967d2",
+                "t30": "background:#fef7e0;color:#b06000",
+                "t7": "background:#fce8e6;color:#c5221f;font-weight:700",
+                "expirovano": "background:#b31412;color:#fff;font-weight:700",
+            }
+            badge_lbl = {
+                "ok": "PLATNÉ",
+                "t90": "≤ 90 dnů",
+                "t30": "≤ 30 dnů",
+                "t7": "≤ 7 dnů",
+                "expirovano": "EXPIROVÁNO",
+            }
+            trs = []
+            for row in rows:
+                sem = str(row.get("semafor") or "ok")
+                cislo = escape(str(row.get("cislo_osvedceni") or row["spis"]))
+                spis_val = escape(str(row["spis"]))
+                druh_val = escape(str(row.get("druh") or "elektrotechnik"))
+                kod_ov = str(row.get("overeni_kod") or "")
+                ov_cell = (
+                    f'<a href="https://akademie.polarita.cz/overeni?code={escape(kod_ov)}" target="_blank" rel="noopener">{escape(kod_ov)}</a>'
+                    if kod_ov else "—"
+                )
+                pd = str(row["platnost_do"])
+                pd_cz = f'{pd[8:]}.{pd[5:7]}.{pd[:4]}'
+                zbyva = row.get("zbyva_dnu")
+                zbyva_txt = f"{zbyva} d" if zbyva is not None else "—"
+                trs.append(
+                    f'<tr><td><strong>{cislo}</strong></td>'
+                    f'<td><a href="/spisy?spis={spis_val}">{spis_val}</a></td>'
+                    f'<td>{druh_val}</td>'
+                    f'<td>{escape(str(row.get("ucastnik_kod") or "—"))}</td>'
+                    f'<td><time datetime="{pd}">{pd_cz}</time> ({zbyva_txt})</td>'
+                    f'<td><span style="padding:2px 8px;border-radius:10px;font-size:12px;{badge_css.get(sem, "")}">{badge_lbl.get(sem, sem)}</span></td>'
+                    f'<td>{ov_cell}</td></tr>'
+                )
+            body_html = (
+                '<table style="width:100%;border-collapse:collapse;font-size:14px">'
+                '<thead><tr style="text-align:left;border-bottom:2px solid #d0d7de">'
+                '<th>Osvědčení</th><th>Spis</th><th>Druh</th><th>Kód účastníka</th><th>Platnost do</th><th>Stav</th><th>QR ověření</th>'
+                '</tr></thead><tbody>' + "".join(trs) + '</tbody></table>'
+                if trs else "<p>Dosud nebyla potvrzena žádná zkouška.</p>"
+            )
+            page = (
+                '<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" '
+                'content="width=device-width,initial-scale=1"><title>Termíny zkoušek Elektro Akademie Polarita</title>'
+                '<style>body{font-family:system-ui,sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;color:#1f2328}'
+                'td,th{padding:8px 10px;border-bottom:1px solid #eaeef2}a{color:#0969da;text-decoration:none}</style></head>'
+                '<body><main><p><a href="./">← Lhůtník</a> · <a href="/spisy">Spisy</a></p>'
+                '<h1>Termíny zkoušek a osvědčení Elektro Akademie Polarita</h1>'
+                '<p style="color:#57606a">Přehled 3leté platnosti zkoušek bez osobních údajů (GDPR Clean Room). Hlídání expirací: 90 / 30 / 7 dnů předem.</p>'
+                + body_html + '</main></body></html>'
+            )
+            self.reply(200, page.encode(), "text/html; charset=utf-8")
+            return
+        if self.command == "GET" and path.startswith("/api/overeni/"):
+            code = path.removeprefix("/api/overeni/").strip().upper()
+            if not re.fullmatch(r"POL-AK-[A-Z0-9-]{6,32}", code):
+                self.reply(400, {"nalezeno": False, "platne": False, "error": "Neplatný formát ověřovacího kódu (očekáváno POL-AK-...)."})
+                return
+            row = query(data, """SELECT to_jsonb(r) FROM (
+                SELECT cislo_osvedceni, druh, kurz_kod, provedeno, platnost_do, stav, zbyva_dnu, semafor, overeni_kod
+                FROM polarita_test_lhutnik.prehled_zkousek
+                WHERE overeni_kod = :'code'
+                LIMIT 1
+            ) r;""", code=code)
+            if not row:
+                self.reply(404, {"nalezeno": False, "platne": False, "overeni_kod": code, "vydavatel": "Polarita s.r.o. (IČO 14180324)"})
+                return
+            is_valid = (row.get("stav") == "platne") and ((row.get("zbyva_dnu") or -1) >= 0)
+            row["nalezeno"] = True
+            row["platne"] = is_valid
+            row["vydavatel"] = "Polarita s.r.o. (IČO 14180324)"
+            self.reply(200, row)
+            return
+        if self.command == "GET" and path == "/overeni":
+            code = str(qs.get("code") or "").strip().upper()
+            card_html = ""
+            if code:
+                if not re.fullmatch(r"POL-AK-[A-Z0-9-]{6,32}", code):
+                    card_html = '<div style="padding:16px;border-radius:8px;background:#fce8e6;color:#c5221f"><strong>Neplatný formát ověřovacího kódu.</strong> Zadejte kód ve tvaru <code>POL-AK-XXXX-XXXX-XXXX</code>.</div>'
+                else:
+                    row = query(data, """SELECT to_jsonb(r) FROM (
+                        SELECT cislo_osvedceni, druh, kurz_kod, provedeno, platnost_do, stav, zbyva_dnu, overeni_kod
+                        FROM polarita_test_lhutnik.prehled_zkousek
+                        WHERE overeni_kod = :'code'
+                        LIMIT 1
+                    ) r;""", code=code)
+                    if not row:
+                        card_html = f'<div style="padding:16px;border-radius:8px;background:#fce8e6;color:#c5221f"><strong>Osvědčení s kódem {escape(code)} nebylo nalezeno.</strong></div>'
+                    else:
+                        is_valid = (row.get("stav") == "platne") and ((row.get("zbyva_dnu") or -1) >= 0)
+                        druh_map = {
+                            "pouceni": "Osoba poučená v elektrotechnice",
+                            "elektrotechnik": "Elektrotechnik (E2A)",
+                            "vedouci": "Vedoucí elektrotechnik (E2A)",
+                        }
+                        bg, fg, title = ("#e6f4ea", "#137333", "PLATNÉ OSVĚDČENÍ") if is_valid else ("#fce8e6", "#c5221f", "NEPLATNÉ / EXPIROVANÉ OSVĚDČENÍ")
+                        pd = str(row["platnost_do"])
+                        pr = str(row["provedeno"])
+                        card_html = (
+                            f'<div style="padding:20px;border-radius:10px;background:{bg};color:{fg};border:1px solid {fg}">'
+                            f'<h2 style="margin:0 0 10px">{title}</h2>'
+                            f'<p style="margin:4px 0"><strong>Evidenční číslo:</strong> {escape(str(row.get("cislo_osvedceni") or "—"))}</p>'
+                            f'<p style="margin:4px 0"><strong>Kvalifikace:</strong> {escape(druh_map.get(str(row.get("druh")), str(row.get("druh"))))}</p>'
+                            f'<p style="margin:4px 0"><strong>Datum zkoušky:</strong> {pr[8:]}.{pr[5:7]}.{pr[:4]}</p>'
+                            f'<p style="margin:4px 0"><strong>Platnost do:</strong> {pd[8:]}.{pd[5:7]}.{pd[:4]}</p>'
+                            f'<p style="margin:4px 0"><strong>Vydavatel:</strong> Polarita s.r.o. (IČO 14180324)</p>'
+                            f'<p style="margin:8px 0 0;font-size:12px;opacity:.85">Veřejné ověření dle zásad GDPR neuvádí osobní údaje držitele.</p>'
+                            f'</div>'
+                        )
+            page = (
+                '<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" '
+                'content="width=device-width,initial-scale=1"><title>Ověření osvědčení | Elektro Akademie Polarita</title>'
+                '<style>body{font-family:system-ui,sans-serif;max-width:680px;margin:32px auto;padding:0 16px;color:#1f2328}'
+                'input{padding:10px 12px;font-size:16px;width:70%;border:1px solid #d0d7de;border-radius:6px}'
+                'button{padding:10px 18px;font-size:16px;background:#0969da;color:#fff;border:0;border-radius:6px;cursor:pointer}</style></head>'
+                '<body><main><h1>Ověření platnosti osvědčení</h1>'
+                '<p>Elektro Akademie Polarita · <strong>Polarita s.r.o.</strong> (IČO 14180324)</p>'
+                '<form method="get" action="/overeni" style="margin:20px 0;display:flex;gap:8px">'
+                f'<input name="code" value="{escape(code)}" placeholder="POL-AK-XXXX-XXXX-XXXX" required>'
+                '<button type="submit">Ověřit</button></form>'
+                + card_html +
+                '<p style="margin-top:24px"><a href="https://akademie.polarita.cz/">← Zpět na Elektro Akademii Polarita</a></p>'
+                '</main></body></html>'
+            )
             self.reply(200, page.encode(), "text/html; charset=utf-8")
             return
         if self.command == "GET" and path == "/api/hledat":

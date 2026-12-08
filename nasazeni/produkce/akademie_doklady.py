@@ -1,0 +1,890 @@
+#!/usr/bin/env python3
+"""Generátor PDF dokladů a validátor podkladů pro Elektro Akademii Polarita (krok A-04).
+
+Čistý Python 3 (pouze standardní knihovna):
+- deterministické ověření povinných polí pro ``elektrotechnik``, ``vedouci`` a ``pouceni``,
+- generování ověřovacího kódu ``POL-AK-...`` a jeho kontrola,
+- tvorba čistého SVG QR kódu (``qrencode``, pokud je k dispozici, jinak vestavěný QR kodér v čistém Pythonu),
+- předání kontextu přes JSON soubor / ``--input`` nástroji ``polarita-typst`` nebo ``typst``.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+TEMPLATES_DIR = Path(__file__).resolve().parent / "akademie-sablony"
+
+TEMPLATE_ALIASES: dict[str, str] = {
+    "osvedceni": "osvedceni_zpusobilost.typ",
+    "osvedceni_zpusobilost": "osvedceni_zpusobilost.typ",
+    "osvedceni_zpusobilost.typ": "osvedceni_zpusobilost.typ",
+    "protokol": "protokol_komise.typ",
+    "protokol_komise": "protokol_komise.typ",
+    "protokol_komise.typ": "protokol_komise.typ",
+    "zapis": "zapis_pouceni.typ",
+    "zapis_pouceni": "zapis_pouceni.typ",
+    "zapis_pouceni.typ": "zapis_pouceni.typ",
+}
+
+TEMPLATE_KIND_BY_FILE: dict[str, str] = {
+    "osvedceni_zpusobilost.typ": "osvedceni",
+    "protokol_komise.typ": "protokol",
+    "zapis_pouceni.typ": "zapis",
+}
+
+DRUH_CONFIG: dict[str, dict[str, str]] = {
+    "elektrotechnik": {
+        "nazev": "Elektrotechnik (E2A)",
+        "vychozi_rozsah": "do 1000 V AC / 1500 V DC v objektech třídy A",
+    },
+    "vedouci": {
+        "nazev": "Vedoucí elektrotechnik (E2A)",
+        "vychozi_rozsah": "do 1000 V AC / 1500 V DC v objektech třídy A",
+    },
+    "pouceni": {
+        "nazev": "Osoba poučená",
+        "vychozi_rozsah": "obsluha jednoduchých elektrických zařízení nízkého napětí v rozsahu poučení",
+    },
+}
+
+DEFAULT_CHAIRPERSON = "Václav Šercl (1001)"
+DEFAULT_VERIFY_BASE_URL = "https://akademie.polarita.cz/overeni"
+# Abeceda bez písmen I, L, O, U pro jednoznačné ruční čtení ověřovacích kódů.
+CROCKFORD_B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+VERDICT_VALUES = {"PROSPĚL", "NEPROSPĚL"}
+
+# Parametry QR kódu pro úroveň opravy chyb M (verze 1 až 10):
+# (velikost_strany, [(počet_bloků, datových_bajtů_v_bloku), ...], ec_bajtů_na_blok, zbytkové_bity, souřadnice_zarovnání)
+_QR_SPEC_M: list[tuple[int, list[tuple[int, int]], int, int, list[int]]] = [
+    (21, [(1, 16)], 10, 0, []),
+    (25, [(1, 28)], 16, 7, [6, 18]),
+    (29, [(1, 44)], 26, 7, [6, 22]),
+    (33, [(2, 32)], 18, 7, [6, 26]),
+    (37, [(2, 43)], 24, 7, [6, 30]),
+    (41, [(4, 27)], 16, 7, [6, 34]),
+    (45, [(4, 31)], 18, 0, [6, 22, 38]),
+    (49, [(2, 38), (2, 39)], 22, 0, [6, 24, 42]),
+    (53, [(3, 36), (2, 37)], 22, 0, [6, 26, 46]),
+    (57, [(4, 43), (1, 44)], 26, 0, [6, 28, 50]),
+]
+
+
+class DocumentValidationError(ValueError):
+    """Chyba deterministického ověření podkladů dokladu Akademie."""
+
+
+def _require_non_empty_str(data: Mapping[str, Any], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise DocumentValidationError(f"Chybí povinné textové pole '{key}'.")
+    return value.strip()
+
+
+def _optional_str(data: Mapping[str, Any], key: str) -> str | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def parse_iso_date(value: Any, field_name: str) -> date:
+    """Převede řetězec YYYY-MM-DD (nebo ISO datetime) na datum."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        raise DocumentValidationError(f"Pole '{field_name}' musí obsahovat platné datum YYYY-MM-DD.")
+    raw = value.strip().split("T", 1)[0]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        raise DocumentValidationError(f"Pole '{field_name}' nemá formát YYYY-MM-DD: {value!r}.")
+    try:
+        return date.fromisoformat(raw)
+    except ValueError as err:
+        raise DocumentValidationError(f"Neplatné datum v poli '{field_name}': {value!r}.") from err
+
+
+def add_three_years(exam_date: date) -> date:
+    """Přičte přesně 3 roky se zachováním konce února pro přestupný den."""
+    try:
+        return exam_date.replace(year=exam_date.year + 3)
+    except ValueError:
+        return exam_date.replace(year=exam_date.year + 3, day=28)
+
+
+def generate_verification_code(cislo_osvedceni: str, provedeno: str) -> str:
+    """Vytvoří deterministický alfanumerický ověřovací kód tvaru POL-AK-XXXX-XXXX-XXXX."""
+    doc_no = str(cislo_osvedceni).strip()
+    if not doc_no:
+        raise DocumentValidationError("Nelze vytvořit ověřovací kód bez čísla dokladu.")
+    exam_day = parse_iso_date(provedeno, "provedeno").isoformat()
+    digest = hashlib.sha256(f"{doc_no}|{exam_day}".encode("utf-8")).digest()
+    number = int.from_bytes(digest[:8], "big")
+    chars = []
+    for _ in range(12):
+        chars.append(CROCKFORD_B32[number & 0x1F])
+        number >>= 5
+    token = "".join(reversed(chars))
+    return f"POL-AK-{token[0:4]}-{token[4:8]}-{token[8:12]}"
+
+
+def verify_verification_code(cislo_osvedceni: str, provedeno: str, code: str) -> bool:
+    """Ověří, zda zadaný ověřovací kód odpovídá deterministickému výpočtu."""
+    expected = generate_verification_code(cislo_osvedceni, provedeno)
+    return hmac.compare_digest(expected, str(code).strip().upper())
+
+
+def _normalize_person_identity(label: str) -> str:
+    """Normalizuje jméno člena komise pro kontrolu jedinečnosti."""
+    collapsed = re.sub(r"\s+", " ", label.strip().casefold())
+    without_badge = re.sub(r"\s*\([^)]*\)\s*$", "", collapsed).strip()
+    return without_badge or collapsed
+
+
+def _extract_commission(payload: Mapping[str, Any]) -> tuple[str, str, str]:
+    raw_list = payload.get("komise")
+    if raw_list is not None:
+        if not isinstance(raw_list, Sequence) or isinstance(raw_list, (str, bytes)) or len(raw_list) != 3:
+            raise DocumentValidationError("Pole 'komise' musí obsahovat přesně 3 odlišné členy.")
+        predseda = str(raw_list[0]).strip()
+        clen_1 = str(raw_list[1]).strip()
+        clen_2 = str(raw_list[2]).strip()
+    else:
+        predseda = _optional_str(payload, "predseda") or DEFAULT_CHAIRPERSON
+        clen_1 = _optional_str(payload, "clen_1") or ""
+        clen_2 = _optional_str(payload, "clen_2") or ""
+    members = [predseda, clen_1, clen_2]
+    if any(not m for m in members):
+        raise DocumentValidationError(
+            "Pro stupeň elektrotechnik/vedouci musí být uvedeni všichni 3 členové komise (predseda, clen_1, clen_2)."
+        )
+    identities = [_normalize_person_identity(m) for m in members]
+    if len(set(identities)) != 3:
+        raise DocumentValidationError("Všichni 3 členové zkušební komise musí být odlišné osoby.")
+    return predseda, clen_1, clen_2
+
+
+def _parse_bool_flag(value: Any, field_name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = value.strip().upper()
+        if norm in {"ANO", "YES", "TRUE", "1"}:
+            return True
+        if norm in {"NE", "NO", "FALSE", "0"}:
+            return False
+    raise DocumentValidationError(f"Předpoklad '{field_name}' musí být zadán jako ANO/NE nebo bool.")
+
+
+def _parse_score_pct(value: Any) -> float | int:
+    if isinstance(value, bool) or value is None:
+        raise DocumentValidationError("Chybí platný výsledek testu 'skore_pct'.")
+    try:
+        score = float(value)
+    except (TypeError, ValueError) as err:
+        raise DocumentValidationError(f"Neplatná hodnota 'skore_pct': {value!r}.") from err
+    if score < 0 or score > 100:
+        raise DocumentValidationError(f"Hodnota 'skore_pct' musí být v rozsahu 0 až 100 (zjištěno {score}).")
+    return int(score) if score.is_integer() else round(score, 2)
+
+
+# --- Čistý QR kodér v Pythonu 3 stdlib (GF(256), úroveň M, verze 1..10) -----------------------
+
+def _gf_tables() -> tuple[list[int], list[int]]:
+    exp = [0] * 512
+    log = [0] * 256
+    x = 1
+    for i in range(255):
+        exp[i] = x
+        log[x] = i
+        x <<= 1
+        if x & 0x100:
+            x ^= 0x11D
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+    return exp, log
+
+
+_GF_EXP, _GF_LOG = _gf_tables()
+
+
+def _gf_mul(a: int, b: int) -> int:
+    return 0 if a == 0 or b == 0 else _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
+
+
+def _rs_generator(ec_count: int) -> list[int]:
+    poly = [1]
+    for i in range(ec_count):
+        factor = [1, _GF_EXP[i]]
+        nxt = [0] * (len(poly) + 1)
+        for p_idx, p_val in enumerate(poly):
+            for f_idx, f_val in enumerate(factor):
+                nxt[p_idx + f_idx] ^= _gf_mul(p_val, f_val)
+        poly = nxt
+    return poly
+
+
+def _rs_encode(data: list[int], ec_count: int) -> list[int]:
+    gen = _rs_generator(ec_count)
+    res = list(data) + [0] * ec_count
+    for i in range(len(data)):
+        coef = res[i]
+        if coef != 0:
+            for j in range(1, len(gen)):
+                res[i + j] ^= _gf_mul(gen[j], coef)
+    return res[len(data):]
+
+
+def _bch_format_bits(mask: int) -> int:
+    # Úroveň M má 2bitový indikátor 0b00.
+    data = mask & 0x07
+    val = data << 10
+    for i in range(14, 9, -1):
+        if val & (1 << i):
+            val ^= 0x537 << (i - 10)
+    return ((data << 10) | val) ^ 0x5412
+
+
+def _bch_version_bits(version: int) -> int:
+    val = version << 12
+    for i in range(17, 11, -1):
+        if val & (1 << i):
+            val ^= 0x1F25 << (i - 12)
+    return (version << 12) | val
+
+
+def _encode_qr_matrix(payload: str) -> list[list[bool]]:
+    raw = payload.encode("utf-8")
+    selected: tuple[int, int, list[tuple[int, int]], int, int, list[int]] | None = None
+    for idx, spec in enumerate(_QR_SPEC_M, start=1):
+        size, blocks, ec_len, rem_bits, align = spec
+        data_cap = sum(cnt * k for cnt, k in blocks)
+        header_bits = 4 + (8 if idx < 10 else 16)
+        if header_bits + len(raw) * 8 <= data_cap * 8:
+            selected = (idx, size, blocks, ec_len, rem_bits, align)
+            break
+    if selected is None:
+        raise ValueError("Text pro QR kód překračuje kapacitu verze 10 (EC M).")
+
+    version, size, blocks, ec_len, rem_bits, align = selected
+    data_cap = sum(cnt * k for cnt, k in blocks)
+
+    bits: list[int] = []
+
+    def push_bits(val: int, length: int) -> None:
+        for shift in range(length - 1, -1, -1):
+            bits.append((val >> shift) & 1)
+
+    push_bits(0b0100, 4)  # Byte mode
+    push_bits(len(raw), 8 if version < 10 else 16)
+    for byte in raw:
+        push_bits(byte, 8)
+    for _ in range(min(4, data_cap * 8 - len(bits))):
+        bits.append(0)
+    while len(bits) % 8 != 0:
+        bits.append(0)
+
+    codewords = [sum(bits[i + b] << (7 - b) for b in range(8)) for i in range(0, len(bits), 8)]
+    pad_bytes = (0xEC, 0x11)
+    while len(codewords) < data_cap:
+        codewords.append(pad_bytes[(len(codewords) - len(bits) // 8) % 2])
+
+    data_blocks: list[list[int]] = []
+    ec_blocks: list[list[int]] = []
+    offset = 0
+    for count, block_len in blocks:
+        for _ in range(count):
+            blk = codewords[offset:offset + block_len]
+            offset += block_len
+            data_blocks.append(blk)
+            ec_blocks.append(_rs_encode(blk, ec_len))
+
+    stream_bits: list[int] = []
+    for col in range(max(len(b) for b in data_blocks)):
+        for blk in data_blocks:
+            if col < len(blk):
+                for s in range(7, -1, -1):
+                    stream_bits.append((blk[col] >> s) & 1)
+    for col in range(ec_len):
+        for blk in ec_blocks:
+            for s in range(7, -1, -1):
+                stream_bits.append((blk[col] >> s) & 1)
+    stream_bits.extend([0] * rem_bits)
+
+    grid: list[list[bool | None]] = [[None] * size for _ in range(size)]
+    reserved: list[list[bool]] = [[False] * size for _ in range(size)]
+
+    def set_func(r: int, c: int, dark: bool) -> None:
+        grid[r][c] = dark
+        reserved[r][c] = True
+
+    def place_finder(top: int, left: int) -> None:
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = top + dr, left + dc
+                if 0 <= r < size and 0 <= c < size:
+                    in_outer = 0 <= dr <= 6 and 0 <= dc <= 6
+                    dark = in_outer and (
+                        dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4)
+                    )
+                    set_func(r, c, dark)
+
+    place_finder(0, 0)
+    place_finder(0, size - 7)
+    place_finder(size - 7, 0)
+
+    for ar in align:
+        for ac in align:
+            if (ar == 6 and ac == 6) or (ar == 6 and ac == size - 7) or (ar == size - 7 and ac == 6):
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    dark = max(abs(dr), abs(dc)) != 1
+                    set_func(ar + dr, ac + dc, dark)
+
+    for i in range(8, size - 8):
+        set_func(6, i, i % 2 == 0)
+        set_func(i, 6, i % 2 == 0)
+    set_func(size - 8, 8, True)
+
+    for i in range(9):
+        if i != 6:
+            reserved[8][i] = True
+            reserved[i][8] = True
+    for i in range(8):
+        reserved[8][size - 1 - i] = True
+        reserved[size - 1 - i][8] = True
+
+    if version >= 7:
+        vbits = _bch_version_bits(version)
+        for i in range(18):
+            dark = bool((vbits >> i) & 1)
+            r, c = i // 3, size - 11 + (i % 3)
+            set_func(r, c, dark)
+            set_func(c, r, dark)
+
+    bit_idx = 0
+    col = size - 1
+    upward = True
+    while col > 0:
+        if col == 6:
+            col -= 1
+        row_range = range(size - 1, -1, -1) if upward else range(size)
+        for row in row_range:
+            for dc in (0, -1):
+                c = col + dc
+                if not reserved[row][c]:
+                    grid[row][c] = bool(stream_bits[bit_idx]) if bit_idx < len(stream_bits) else False
+                    bit_idx += 1
+        upward = not upward
+        col -= 2
+
+    mask_fns = [
+        lambda r, c: (r + c) % 2 == 0,
+        lambda r, c: r % 2 == 0,
+        lambda r, c: c % 3 == 0,
+        lambda r, c: (r + c) % 3 == 0,
+        lambda r, c: (r // 2 + c // 3) % 2 == 0,
+        lambda r, c: ((r * c) % 2 + (r * c) % 3) == 0,
+        lambda r, c: (((r * c) % 2) + ((r * c) % 3)) % 2 == 0,
+        lambda r, c: (((r + c) % 2) + ((r * c) % 3)) % 2 == 0,
+    ]
+
+    best_matrix: list[list[bool]] | None = None
+    best_penalty = 10**9
+
+    fmt_copy_1 = [
+        (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8),
+        (7, 8), (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
+    ]
+    fmt_copy_2 = [(size - 1 - i, 8) for i in range(7)] + [(8, size - 8 + i) for i in range(8)]
+
+    for mask_id, mask_fn in enumerate(mask_fns):
+        cand: list[list[bool]] = [
+            [
+                (bool(grid[r][c]) ^ mask_fn(r, c)) if not reserved[r][c] else bool(grid[r][c])
+                for c in range(size)
+            ]
+            for r in range(size)
+        ]
+        fbits = _bch_format_bits(mask_id)
+        for i in range(15):
+            dark = bool((fbits >> i) & 1)
+            r1, c1 = fmt_copy_1[i]
+            r2, c2 = fmt_copy_2[i]
+            cand[r1][c1] = dark
+            cand[r2][c2] = dark
+
+        penalty = _qr_penalty(cand)
+        if penalty < best_penalty:
+            best_penalty = penalty
+            best_matrix = cand
+
+    assert best_matrix is not None
+    return best_matrix
+
+
+def _qr_penalty(matrix: list[list[bool]]) -> int:
+    n = len(matrix)
+    penalty = 0
+    for line in matrix:
+        run = 1
+        for i in range(1, n):
+            if line[i] == line[i - 1]:
+                run += 1
+            else:
+                if run >= 5:
+                    penalty += 3 + (run - 5)
+                run = 1
+        if run >= 5:
+            penalty += 3 + (run - 5)
+    for c in range(n):
+        run = 1
+        for r in range(1, n):
+            if matrix[r][c] == matrix[r - 1][c]:
+                run += 1
+            else:
+                if run >= 5:
+                    penalty += 3 + (run - 5)
+                run = 1
+        if run >= 5:
+            penalty += 3 + (run - 5)
+    for r in range(n - 1):
+        for c in range(n - 1):
+            v = matrix[r][c]
+            if v == matrix[r][c + 1] == matrix[r + 1][c] == matrix[r + 1][c + 1]:
+                penalty += 3
+    p1 = (True, False, True, True, True, False, True, False, False, False, False)
+    p2 = (False, False, False, False, True, False, True, True, True, False, True)
+    for r in range(n):
+        for c in range(n - 10):
+            seg = tuple(matrix[r][c:c + 11])
+            if seg == p1 or seg == p2:
+                penalty += 40
+            col_seg = tuple(matrix[c + k][r] for k in range(11))
+            if col_seg == p1 or col_seg == p2:
+                penalty += 40
+    dark_count = sum(1 for row in matrix for cell in row if cell)
+    pct = (dark_count * 100) // (n * n)
+    penalty += min(abs(pct - 50) // 5, abs(pct - 45) // 5) * 10
+    return penalty
+
+
+def _render_qr_svg(matrix: list[list[bool]], quiet_zone: int = 2) -> str:
+    n = len(matrix)
+    total = n + 2 * quiet_zone
+    paths: list[str] = []
+    for r, row in enumerate(matrix):
+        c = 0
+        while c < n:
+            if row[c]:
+                start = c
+                while c < n and row[c]:
+                    c += 1
+                paths.append(f"M{start + quiet_zone},{r + quiet_zone}h{c - start}v1h-{c - start}z")
+            else:
+                c += 1
+    d_attr = "".join(paths)
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" '
+        f'shape-rendering="crispEdges">'
+        f'<rect width="{total}" height="{total}" fill="#ffffff"/>'
+        f'<path d="{d_attr}" fill="#0f172a"/>'
+        f"</svg>"
+    )
+
+
+def generate_qr_svg(
+    payload: str,
+    output_path: str | Path | None = None,
+    *,
+    prefer_qrencode: bool = True,
+) -> str:
+    """Vygeneruje čisté SVG QR kódu (přes ``qrencode``, jinak vestavěným QR kodérem)."""
+    text = str(payload).strip()
+    if not text:
+        raise DocumentValidationError("Obsah QR kódu nesmí být prázdný.")
+    svg: str | None = None
+    qrencode_bin = shutil.which("qrencode") if prefer_qrencode else None
+    if qrencode_bin:
+        done = subprocess.run(
+            [qrencode_bin, "-t", "SVG", "-m", "2", "-l", "M", "-o", "-", text],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if done.returncode == 0 and "<svg" in done.stdout:
+            svg = done.stdout
+    if svg is None:
+        svg = _render_qr_svg(_encode_qr_matrix(text))
+    if output_path is not None:
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(svg, encoding="utf-8")
+    return svg
+
+
+# --- Sestavení a deterministické ověření kontextu ----------------------------------------------
+
+def _infer_kind(template_kind: str | None, druh: str) -> str:
+    if template_kind is not None:
+        if template_kind not in {"osvedceni", "protokol", "zapis"}:
+            raise DocumentValidationError(f"Neznámý typ šablony: {template_kind!r}.")
+        return template_kind
+    return "zapis" if druh == "pouceni" else "osvedceni"
+
+
+def build_document_context(
+    payload: Mapping[str, Any],
+    *,
+    template_kind: str | None = None,
+    qr_svg_path: str | Path | None = None,
+    include_qr_svg: bool = True,
+) -> dict[str, Any]:
+    """Ověří všechna povinná pole a vrátí normalizovaný JSON kontext pro šablony Typst."""
+    if not isinstance(payload, Mapping):
+        raise DocumentValidationError("Vstupní podklady musí být JSON objekt.")
+
+    druh = _optional_str(payload, "druh")
+    if druh is None:
+        if template_kind == "zapis":
+            druh = "pouceni"
+        else:
+            raise DocumentValidationError("Chybí povinné pole 'druh' (elektrotechnik | vedouci | pouceni).")
+    if druh not in DRUH_CONFIG:
+        raise DocumentValidationError(
+            f"Neplatný stupeň způsobilosti '{druh}'. Povoleno: elektrotechnik, vedouci, pouceni."
+        )
+
+    kind = _infer_kind(template_kind, druh)
+    if druh == "pouceni" and kind in {"osvedceni", "protokol"}:
+        raise DocumentValidationError("Pro stupeň 'pouceni' lze použít výhradně šablonu zapis_pouceni.typ.")
+    if druh in {"elektrotechnik", "vedouci"} and kind == "zapis":
+        raise DocumentValidationError(
+            "Šablona zapis_pouceni.typ je určena pouze pro stupeň 'pouceni', nikoli pro elektrotechnik/vedouci."
+        )
+
+    spis = _require_non_empty_str(payload, "spis")
+    jmeno = _require_non_empty_str(payload, "jmeno")
+    prijmeni = _require_non_empty_str(payload, "prijmeni")
+    ucastnik_kod = _require_non_empty_str(payload, "ucastnik_kod")
+
+    exam_date = parse_iso_date(payload.get("provedeno"), "provedeno")
+    provedeno_iso = exam_date.isoformat()
+    expected_expiry = add_three_years(exam_date)
+
+    skore_pct = _parse_score_pct(payload.get("skore_pct"))
+    druh_cfg = DRUH_CONFIG[druh]
+    druh_nazev = _optional_str(payload, "druh_nazev") or druh_cfg["nazev"]
+    rozsah_napeti = _optional_str(payload, "rozsah_napeti") or druh_cfg["vychozi_rozsah"]
+
+    ctx: dict[str, Any] = {
+        "druh": druh,
+        "druh_nazev": druh_nazev,
+        "rozsah_napeti": rozsah_napeti,
+        "spis": spis,
+        "jmeno": jmeno,
+        "prijmeni": prijmeni,
+        "ucastnik_kod": ucastnik_kod,
+        "provedeno": provedeno_iso,
+        "skore_pct": skore_pct,
+        "misto_zkousky": _optional_str(payload, "misto_zkousky") or "Praha · Elektro Akademie Polarita",
+    }
+    for opt_key in (
+        "titul_pred",
+        "titul_za",
+        "datum_narozeni",
+        "pracovni_zarazeni",
+        "rozsah_cinnosti",
+        "kurz",
+        "doklad_vzdelani",
+        "delka_praxe",
+        "lekar_posudek",
+    ):
+        opt_val = _optional_str(payload, opt_key)
+        if opt_val is not None:
+            ctx[opt_key] = opt_val
+    if "datum_narozeni" in ctx:
+        ctx["datum_narozeni"] = parse_iso_date(ctx["datum_narozeni"], "datum_narozeni").isoformat()
+    for count_key in ("spravne_odpovedi", "celkem_otazek"):
+        if payload.get(count_key) is not None:
+            ctx[count_key] = int(payload[count_key])
+
+    primary_doc_no: str
+    if kind == "osvedceni":
+        cislo_osvedceni = _require_non_empty_str(payload, "cislo_osvedceni")
+        ctx["cislo_osvedceni"] = cislo_osvedceni
+        primary_doc_no = cislo_osvedceni
+        ctx["ustni_vysledek"] = _optional_str(payload, "ustni_vysledek") or "Prospěl"
+        predseda, clen_1, clen_2 = _extract_commission(payload)
+        ctx["predseda"] = predseda
+        ctx["clen_1"] = clen_1
+        ctx["clen_2"] = clen_2
+        platnost_raw = payload.get("platnost_do")
+        if platnost_raw is None:
+            ctx["platnost_do"] = expected_expiry.isoformat()
+        else:
+            parsed_expiry = parse_iso_date(platnost_raw, "platnost_do")
+            if parsed_expiry != expected_expiry:
+                raise DocumentValidationError(
+                    f"Pole 'platnost_do' ({parsed_expiry.isoformat()}) musí být přesně +3 roky od 'provedeno' ({expected_expiry.isoformat()})."
+                )
+            ctx["platnost_do"] = parsed_expiry.isoformat()
+    elif kind == "protokol":
+        cislo_protokolu = _require_non_empty_str(payload, "cislo_protokolu")
+        cislo_osvedceni = _optional_str(payload, "cislo_osvedceni")
+        ctx["cislo_protokolu"] = cislo_protokolu
+        if cislo_osvedceni is not None:
+            ctx["cislo_osvedceni"] = cislo_osvedceni
+        primary_doc_no = cislo_osvedceni or cislo_protokolu
+
+        predseda, clen_1, clen_2 = _extract_commission(payload)
+        ctx["predseda"] = predseda
+        ctx["clen_1"] = clen_1
+        ctx["clen_2"] = clen_2
+
+        ctx["predpoklad_vzdelani"] = _parse_bool_flag(payload.get("predpoklad_vzdelani"), "predpoklad_vzdelani")
+        ctx["predpoklad_praxe"] = _parse_bool_flag(payload.get("predpoklad_praxe"), "predpoklad_praxe")
+        ctx["predpoklad_zdravotni"] = _parse_bool_flag(payload.get("predpoklad_zdravotni"), "predpoklad_zdravotni")
+        ctx["kurz"] = _require_non_empty_str(payload, "kurz")
+
+        okruhy = payload.get("ustni_okruhy")
+        if not isinstance(okruhy, list) or not okruhy:
+            raise DocumentValidationError("Pro protokol komise musí být vyplněn seznam 'ustni_okruhy'.")
+        ctx["ustni_okruhy"] = okruhy
+        ctx["ustni_hodnoceni"] = _optional_str(payload, "ustni_hodnoceni") or _require_non_empty_str(
+            payload, "ustni_vysledek"
+        )
+        vyrok = _require_non_empty_str(payload, "celkovy_vyrok").upper()
+        if vyrok not in VERDICT_VALUES:
+            raise DocumentValidationError(f"Neplatný celkový výrok '{vyrok}'. Povoleno: PROSPĚL, NEPROSPĚL.")
+        ctx["celkovy_vyrok"] = vyrok
+
+        platnost_raw = payload.get("platnost_do")
+        if vyrok == "PROSPĚL":
+            if platnost_raw is None:
+                ctx["platnost_do"] = expected_expiry.isoformat()
+            else:
+                parsed_expiry = parse_iso_date(platnost_raw, "platnost_do")
+                if parsed_expiry != expected_expiry:
+                    raise DocumentValidationError(
+                        f"Pole 'platnost_do' ({parsed_expiry.isoformat()}) musí být přesně +3 roky od 'provedeno' ({expected_expiry.isoformat()})."
+                    )
+                ctx["platnost_do"] = parsed_expiry.isoformat()
+        elif platnost_raw is not None and str(platnost_raw).strip():
+            raise DocumentValidationError("Při výroku NEPROSPĚL nesmí být vyplněno 'platnost_do'.")
+    else:  # zapis
+        cislo_zapisu = _optional_str(payload, "cislo_zapisu") or _optional_str(payload, "cislo_osvedceni")
+        if not cislo_zapisu:
+            raise DocumentValidationError("Chybí povinné pole 'cislo_zapisu' (nebo 'cislo_osvedceni').")
+        ctx["cislo_zapisu"] = cislo_zapisu
+        primary_doc_no = cislo_zapisu
+        ctx["skolitel"] = _require_non_empty_str(payload, "skolitel")
+        if isinstance(payload.get("rozsah_pouceni"), list) and payload["rozsah_pouceni"]:
+            ctx["rozsah_pouceni"] = payload["rozsah_pouceni"]
+        vyrok = (_optional_str(payload, "celkovy_vyrok") or _optional_str(payload, "vysledek") or "PROSPĚL").upper()
+        if vyrok not in VERDICT_VALUES:
+            raise DocumentValidationError(f"Neplatné hodnocení '{vyrok}'. Povoleno: PROSPĚL, NEPROSPĚL.")
+        ctx["celkovy_vyrok"] = vyrok
+
+        platnost_raw = payload.get("platnost_do")
+        if platnost_raw is None:
+            ctx["platnost_do"] = expected_expiry.isoformat()
+        else:
+            parsed_expiry = parse_iso_date(platnost_raw, "platnost_do")
+            if parsed_expiry <= exam_date or parsed_expiry > expected_expiry:
+                raise DocumentValidationError(
+                    f"Platnost poučení ({parsed_expiry.isoformat()}) musí být v rozsahu 1 den až 3 roky od '{provedeno_iso}'."
+                )
+            ctx["platnost_do"] = parsed_expiry.isoformat()
+
+    expected_code = generate_verification_code(primary_doc_no, provedeno_iso)
+    provided_code = _optional_str(payload, "overeni_kod")
+    if provided_code is not None and not verify_verification_code(primary_doc_no, provedeno_iso, provided_code):
+        raise DocumentValidationError(
+            f"Ověřovací kód '{provided_code}' neodpovídá deterministickému kódu '{expected_code}'."
+        )
+    ctx["overeni_kod"] = expected_code
+
+    overeni_url = _optional_str(payload, "overeni_url") or f"{DEFAULT_VERIFY_BASE_URL}?code={expected_code}"
+    if not overeni_url.startswith("https://") or expected_code not in overeni_url:
+        raise DocumentValidationError("Pole 'overeni_url' musí být HTTPS adresa obsahující ověřovací kód.")
+    ctx["overeni_url"] = overeni_url
+
+    effective_qr_path = qr_svg_path or _optional_str(payload, "qr_svg_path")
+    svg_text = generate_qr_svg(overeni_url, effective_qr_path)
+    if effective_qr_path is not None:
+        ctx["qr_svg_path"] = str(effective_qr_path)
+    if include_qr_svg:
+        ctx["qr_svg"] = svg_text
+
+    return ctx
+
+
+# --- Sazba PDF přes Typst / polarita-typst -----------------------------------------------------
+
+def resolve_template_path(template_name: str | Path) -> Path:
+    """Najde Typst šablonu podle názvu nebo cesty."""
+    candidate = Path(template_name)
+    if candidate.is_file():
+        return candidate.resolve()
+    mapped = TEMPLATE_ALIASES.get(str(template_name).strip(), str(template_name).strip())
+    in_dir = TEMPLATES_DIR / mapped
+    if in_dir.is_file():
+        return in_dir.resolve()
+    raise FileNotFoundError(f"Šablona Typst nebyla nalezena: {template_name!r} (hledáno v {TEMPLATES_DIR}).")
+
+
+def find_typst_binary(typst_bin: str | Path | None = None) -> str:
+    """Vyhledá binárku ``polarita-typst`` nebo ``typst``."""
+    candidates: list[str] = []
+    if typst_bin is not None:
+        candidates.append(str(typst_bin))
+    env_bin = os.environ.get("POLARITA_TYPST_BIN", "").strip()
+    if env_bin:
+        candidates.append(env_bin)
+    candidates.extend(["/usr/local/bin/polarita-typst", "polarita-typst", "typst"])
+
+    for cand in candidates:
+        p = Path(cand)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        found = shutil.which(cand)
+        if found:
+            return found
+    raise FileNotFoundError(
+        "Nebyla nalezena binárka 'polarita-typst' ani 'typst' (nastavte POLARITA_TYPST_BIN nebo předejte typst_bin)."
+    )
+
+
+def render_typst_pdf(
+    template_name: str | Path,
+    context: Mapping[str, Any],
+    output_pdf: str | Path,
+    typst_bin: str | Path | None = None,
+) -> Path:
+    """Ověří kontext, zapíše JSON vstup a vysází PDF do ``output_pdf`` pomocí Typstu."""
+    template_path = resolve_template_path(template_name)
+    kind = TEMPLATE_KIND_BY_FILE.get(template_path.name)
+    validated = build_document_context(context, template_kind=kind)
+    binary = find_typst_binary(typst_bin)
+
+    out_path = Path(output_pdf).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="polarita-akademie-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        json_file = tmp_root / "data.json"
+        json_payload = json.dumps(validated, ensure_ascii=False, sort_keys=True)
+        json_file.write_text(json_payload, encoding="utf-8")
+
+        staged_pdf = tmp_root / "doklad.pdf"
+        cmd = [
+            binary,
+            "compile",
+            "--ignore-system-fonts",
+            "--creation-timestamp",
+            "0",
+            "--root",
+            str(template_path.parent),
+            "--input",
+            f"data={json_payload}",
+            "--input",
+            f"data_json_file={json_file}",
+            str(template_path),
+            str(staged_pdf),
+        ]
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if done.returncode != 0 or not staged_pdf.is_file():
+            detail = (done.stderr or done.stdout or "").strip()
+            raise RuntimeError(f"Sazba Typst selhala ({template_path.name}): {detail}")
+
+        pdf_bytes = staged_pdf.read_bytes()
+        if not pdf_bytes.startswith(b"%PDF-") or b"%%EOF" not in pdf_bytes[-2048:]:
+            raise RuntimeError(f"Výstup Typst není platné PDF: {staged_pdf}")
+
+        atomic_tmp = out_path.parent / f".{out_path.name}.{os.getpid()}.tmp"
+        try:
+            atomic_tmp.write_bytes(pdf_bytes)
+            os.replace(atomic_tmp, out_path)
+        finally:
+            atomic_tmp.unlink(missing_ok=True)
+
+    return out_path
+
+
+def _build_cli() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Validátor podkladů a generátor PDF dokladů Elektro Akademie Polarita."
+    )
+    parser.add_argument(
+        "--template",
+        required=True,
+        help="Název nebo cesta šablony (osvedceni_zpusobilost.typ, protokol_komise.typ, zapis_pouceni.typ).",
+    )
+    parser.add_argument("--input-json", required=True, help="Cesta ke vstupnímu JSON souboru.")
+    parser.add_argument("--output-pdf", help="Cesta k výstupnímu PDF souboru.")
+    parser.add_argument("--emit-context-json", help="Volitelně uloží ověřený kontext do JSON souboru.")
+    parser.add_argument("--emit-qr-svg", help="Volitelně uloží vygenerovaný QR kód jako SVG soubor.")
+    parser.add_argument("--typst-bin", help="Volitelná cesta k binárce polarita-typst / typst.")
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Pouze ověří vstupní JSON a vygeneruje kontext/QR bez volání Typstu.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_cli().parse_args(argv)
+    payload = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
+    template_path = resolve_template_path(args.template)
+    kind = TEMPLATE_KIND_BY_FILE.get(template_path.name)
+    context = build_document_context(
+        payload,
+        template_kind=kind,
+        qr_svg_path=args.emit_qr_svg,
+    )
+    if args.emit_context_json:
+        ctx_out = Path(args.emit_context_json)
+        ctx_out.parent.mkdir(parents=True, exist_ok=True)
+        ctx_out.write_text(json.dumps(context, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+
+    if args.check_only:
+        print(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "template": template_path.name,
+                    "druh": context["druh"],
+                    "overeni_kod": context["overeni_kod"],
+                    "platnost_do": context.get("platnost_do"),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if not args.output_pdf:
+        raise SystemExit("Pokud není zadáno --check-only, je nutné zadat --output-pdf.")
+    pdf_path = render_typst_pdf(template_path, context, args.output_pdf, typst_bin=args.typst_bin)
+    print(f"OK: {pdf_path} ({context['overeni_kod']})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -238,14 +238,14 @@ APP_TOOLS: dict[str, list[dict]] = {
     "lhutnik": [
         {
             "name": "call",
-            "description": "ERP Lhůtník a obchodní KPI (/lhutnik/, /api/kpi): search_deadlines(query?, limit?), get_kpi, propose_deadline_alert(case_id, datum_do, poznamka, validate_only?).",
+            "description": "ERP Lhůtník, zkoušky Akademie (Clean Room bez PII) a obchodní KPI (/lhutnik/, /zkousky, /api/kpi): search_deadlines(query?, limit?), get_kpi, list_exams, propose_deadline_alert(case_id, datum_do, poznamka, validate_only?).",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["search_deadlines", "get_kpi", "propose_deadline_alert"],
+                        "enum": ["search_deadlines", "get_kpi", "list_exams", "propose_deadline_alert"],
                     },
                     "query": {"type": "string"},
                     "limit": {"type": "integer"},

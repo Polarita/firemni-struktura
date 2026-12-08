@@ -177,6 +177,20 @@ def sync_web_and_caddy() -> None:
         )
         if old_ak in caddy_new:
             caddy_new = caddy_new.replace(old_ak, new_ak, 1)
+        # Veřejné GDPR-safe QR ověření osvědčení na https://akademie.polarita.cz/overeni (bez PII)
+        ak_handle = "\t\thandle @akademie {\n\t\t\treverse_proxy 10.239.32.24:8080 {"
+        ak_handle_with_overeni = (
+            "\t\thandle @akademie {\n"
+            "\t\t\t@akademie_overeni path /overeni /api/overeni/*\n"
+            "\t\t\thandle @akademie_overeni {\n"
+            "\t\t\t\treverse_proxy 10.239.32.10:8080 {\n"
+            "\t\t\t\t\theader_up X-Forwarded-Proto https\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t\treverse_proxy 10.239.32.24:8080 {"
+        )
+        if "@akademie_overeni" not in caddy_new and ak_handle in caddy_new:
+            caddy_new = caddy_new.replace(ak_handle, ak_handle_with_overeni, 1)
     else:
         anchor = "\troute {\n"
         if anchor not in caddy_raw:

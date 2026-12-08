@@ -207,6 +207,20 @@ BEGIN
     JOIN polarita_test_spisy.klient kl ON kl.id = o.klient_id
     WHERE z.dalsi_revize IS NOT NULL;
 
+    -- Zkoušky a osvědčení Elektro Akademie Polarita (GDPR-safe: bez osobních údajů)
+    INSERT INTO polarita_test_spisy.vyhledavani_index(id, druh, titulek, podtitulek, obsah, url, kancelare, upraveno)
+    SELECT
+        'lhuta:zkouska:' || zk.protokol::text,
+        'lhuta',
+        'Zkouška ' || coalesce(nullif(zk.cislo_osvedceni, ''), zk.spis) || ' · ' || zk.druh,
+        'Spis ' || zk.spis || ' · platnost do ' || to_char(zk.platnost_do, 'DD.MM.YYYY')
+            || CASE WHEN zk.overeni_kod IS NOT NULL THEN ' · kód ' || zk.overeni_kod ELSE '' END,
+        concat_ws(' ', zk.spis, zk.druh, zk.cislo_osvedceni, zk.overeni_kod, zk.ucastnik_kod, zk.kurz_kod, zk.stav, 'zkouska akademie osvedceni lhuta'),
+        '/lhutnik/zkousky',
+        ARRAY['11','14','15','16','17','18'],
+        now()
+    FROM polarita_test_lhutnik.zkousky zk;
+
     -- Dokumenty ve Vaultu (doplnění chybějících z vault_search.stranky)
     INSERT INTO polarita_test_spisy.vyhledavani_index(id, druh, titulek, podtitulek, obsah, url, kancelare, upraveno)
     SELECT

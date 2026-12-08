@@ -1,0 +1,10 @@
+[Unit]
+Description=Denní připomínky expirace Elektro Akademie Polarita v 06:55 Europe/Prague (A-05)
+
+[Timer]
+OnCalendar=*-*-* 06:55:00 Europe/Prague
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

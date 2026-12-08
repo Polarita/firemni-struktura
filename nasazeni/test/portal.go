@@ -240,6 +240,34 @@ func (p *portal) serveMetadata(w http.ResponseWriter, r *http.Request) {
 	io.Copy(w, res.Body)
 }
 
+// Veřejné GDPR-safe ověření platnosti osvědčení Elektro Akademie (pouze GET /overeni a /api/overeni/*, bez PII).
+func (p *portal) metadataPublic(w http.ResponseWriter, r *http.Request) {
+	targetURL := "http://metadata" + r.URL.Path
+	if r.URL.RawQuery != "" {
+		targetURL += "?" + r.URL.RawQuery
+	}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, targetURL, nil)
+	if err != nil {
+		http.Error(w, "Neplatná cesta", http.StatusBadRequest)
+		return
+	}
+	http.NewResponseController(w).SetWriteDeadline(time.Now().Add(metadataTimeout + 5*time.Second))
+	res, err := metadataClient.Do(req)
+	if err != nil {
+		http.Error(w, "Ověření osvědčení je dočasně nedostupné.", http.StatusServiceUnavailable)
+		return
+	}
+	defer res.Body.Close()
+	if ct := res.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+	w.WriteHeader(res.StatusCode)
+	io.Copy(w, res.Body)
+}
+
 const archiveFile = "/usr/local/share/polarita-paperless-url"
 
 var akademieAddress = regexp.MustCompile(`^https://[a-z0-9.-]+\.ts\.net:8451/my/$`)
@@ -421,6 +449,10 @@ func (p *portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, odberPrefix) {
 		potvrzeniOdhlaseni(w, r)
+		return
+	}
+	if (r.URL.Path == "/overeni" || strings.HasPrefix(r.URL.Path, "/api/overeni/")) && r.Method == http.MethodGet {
+		p.metadataPublic(w, r)
 		return
 	}
 	var token string

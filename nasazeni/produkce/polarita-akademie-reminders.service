@@ -1,0 +1,16 @@
+[Unit]
+Description=Denní hlídka expirace osvědčení Elektro Akademie Polarita (A-05)
+After=network-online.target incus.service polarita-agent-brana.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+LoadCredentialEncrypted=brana-creds:/etc/polarita/agent-brana/brana-creds.cred
+Environment=INCUS_CONF=/tmp/incus-conf
+StateDirectory=polarita-akademie
+ProtectSystem=strict
+NoNewPrivileges=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/polarita-akademie /run/pol-agent-brana /var/lib/incus
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/polarita-portal/polarita-akademie-bridge.py check-reminders
