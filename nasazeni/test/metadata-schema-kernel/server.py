@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from projektove_vypocty import cast_karty
 import hierarchie
+import kalibrace_meridel
 import kniha
 import ocpp_cteni
 import sqlite3
@@ -140,7 +141,7 @@ class Handler(BaseHTTPRequestHandler):
                 'content="width=device-width,initial-scale=1"><title>Termíny zkoušek Elektro Akademie Polarita</title>'
                 '<style>body{font-family:system-ui,sans-serif;max-width:1100px;margin:24px auto;padding:0 16px;color:#1f2328}'
                 'td,th{padding:8px 10px;border-bottom:1px solid #eaeef2}a{color:#0969da;text-decoration:none}</style></head>'
-                '<body><main><p><a href="./">← Lhůtník</a> · <a href="/spisy">Spisy</a></p>'
+                '<body><main><p><a href="./">← Lhůtník</a> · <a href="./meridla">Měřidla a kalibrace</a> · <a href="/spisy">Spisy</a></p>'
                 '<h1>Termíny zkoušek a osvědčení Elektro Akademie Polarita</h1>'
                 '<p style="color:#57606a">Přehled 3leté platnosti zkoušek bez osobních údajů (GDPR Clean Room). Hlídání expirací: 90 / 30 / 7 dnů předem.</p>'
                 + body_html + '</main></body></html>'
@@ -220,6 +221,27 @@ class Handler(BaseHTTPRequestHandler):
             )
             self.reply(200, page.encode(), "text/html; charset=utf-8")
             return
+        if self.command == "GET" and path == "/meridla":
+            self.reply(200, kalibrace_meridel.render_meridla_html(data).encode(), "text/html; charset=utf-8")
+            return
+        if self.command == "GET" and path == "/api/meridla":
+            self.reply(200, kalibrace_meridel.seznam_meridel(data, qs.get("semafor", "")))
+            return
+        if self.command == "POST" and path == "/api/meridla":
+            self.reply(201, kalibrace_meridel.uloz_meridlo(data, self.request_body()))
+            return
+        if self.command == "GET" and path == "/api/meridla/rezervace":
+            self.reply(200, kalibrace_meridel.seznam_rezervaci(data, qs.get("spis", "")))
+            return
+        if self.command == "POST" and path == "/api/meridla/rezervace":
+            self.reply(201, kalibrace_meridel.rezervuj_meridlo(data, self.request_body()))
+            return
+        if self.command == "POST" and path.startswith("/api/meridla/"):
+            match = re.fullmatch(r"/api/meridla/([^/]+)/kalibracni-list", path)
+            if match:
+                self.reply(200, kalibrace_meridel.pripoj_kalibracni_list(data, match.group(1), self.request_body()))
+                return
+            raise Problem(404, "Neznámá cesta měřidel.")
         if self.command == "GET" and path == "/api/hledat":
             is_exec = str(qs.get("exec", "")).lower() in ("1", "true", "yes")
             lim = int(qs["limit"]) if qs.get("limit", "").isdigit() else 20
@@ -316,6 +338,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.command == "GET" and path.startswith("/api/revize/"):
             parts = path.removeprefix("/api/revize/").split("/")
+            if len(parts) == 2 and parts[1] == "hlavicka-meridel":
+                self.reply(200, kalibrace_meridel.hlavicka_revize(data, parts[0]))
+                return
             if len(parts) != 2 or parts[1] != "navrh.pdf":
                 raise Problem(404, "Neznámý revizní doklad.")
             file = slozka_spisu(najdi(data, parts[0]), "revize") / "navrh.pdf"
@@ -323,6 +348,20 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem(404, "Spis nemá návrh revizní zprávy.")
             self.reply(200, file.read_bytes(), "application/pdf")
             return
+        if self.command == "POST" and path.startswith("/api/revize/"):
+            parts = path.removeprefix("/api/revize/").split("/")
+            if len(parts) == 2 and parts[1] == "meridla":
+                self.reply(
+                    201,
+                    kalibrace_meridel.rezervuj_meridlo(
+                        data,
+                        self.request_body(),
+                        vynuceny_ucel="revizni_zprava",
+                        vynuceny_spis=parts[0],
+                    ),
+                )
+                return
+            raise Problem(404, "Neznámá cesta revize.")
         if self.command == "GET" and path.startswith("/api/rozpocty/"):
             parts = path.removeprefix("/api/rozpocty/").split("/")
             formats = {"nabidka.xc4": "application/octet-stream",
@@ -420,7 +459,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.dispatch()
         except Problem as error:
-            self.reply(error.status, {"error": str(error)})
+            payload = {"error": str(error), **(error.details or {})}
+            self.reply(error.status, payload)
         except (ValueError, UnicodeError, RecursionError):
             self.reply(400, {"error": "Neplatný obsah požadavku"})
         except (OSError, RuntimeError, TimeoutError) as error:

@@ -238,17 +238,26 @@ APP_TOOLS: dict[str, list[dict]] = {
     "lhutnik": [
         {
             "name": "call",
-            "description": "ERP Lhůtník, zkoušky Akademie (Clean Room bez PII) a obchodní KPI (/lhutnik/, /zkousky, /api/kpi): search_deadlines(query?, limit?), get_kpi, list_exams, propose_deadline_alert(case_id, datum_do, poznamka, validate_only?).",
+            "description": "ERP Lhůtník, zkoušky Akademie (Clean Room bez PII), měřidla a obchodní KPI (/lhutnik/, /zkousky, /lhutnik/meridla, /api/kpi): search_deadlines(query?, limit?), get_kpi, list_exams, list_instruments(query?, stav?, semafor?), revision_instrument_header(case_id), propose_deadline_alert(case_id, datum_do, poznamka, validate_only?).",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["search_deadlines", "get_kpi", "list_exams", "propose_deadline_alert"],
+                        "enum": [
+                            "search_deadlines",
+                            "get_kpi",
+                            "list_exams",
+                            "list_instruments",
+                            "revision_instrument_header",
+                            "propose_deadline_alert",
+                        ],
                     },
                     "query": {"type": "string"},
                     "limit": {"type": "integer"},
+                    "stav": {"type": "string"},
+                    "semafor": {"type": "string"},
                     "case_id": {"type": "string"},
                     "datum_do": {"type": "string", "description": "Datum ve formátu YYYY-MM-DD."},
                     "poznamka": {"type": "string"},

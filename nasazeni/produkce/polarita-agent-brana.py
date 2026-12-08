@@ -86,7 +86,7 @@ APP_READ_ACTIONS: dict[str, tuple[str, ...]] = {
     "gitea": ("list_repos", "list_issues"),
     "rutiny": ("list_routines", "list_recent_runs", "audit_overview"),
     "spisy": ("search_ids", "get_detail", "list_clients"),
-    "lhutnik": ("search_deadlines", "get_kpi", "list_exams"),
+    "lhutnik": ("search_deadlines", "get_kpi", "list_exams", "list_instruments", "revision_instrument_header"),
     "wms": ("search_stock_ids", "get_stock_detail", "list_warehouses"),
 }
 
@@ -1342,6 +1342,32 @@ class BranaEngine:
             status, data = self._metadata_get("/api/zkousky")
             if status >= 400:
                 raise RuntimeError(f"/api/zkousky vrátilo HTTP {status}.")
+            return data
+
+        if action == "list_instruments":
+            # Přehled měřidel se semafory kalibrací a odkazy na Paperless kalibrační listy
+            params: dict[str, str] = {}
+            if args.get("stav"):
+                params["stav"] = str(args["stav"]).strip()[:40]
+            if args.get("semafor"):
+                params["semafor"] = str(args["semafor"]).strip()[:40]
+            if args.get("query"):
+                params["q"] = str(args["query"]).strip()[:120]
+            qs = f"?{urllib.parse.urlencode(params)}" if params else ""
+            status, data = self._metadata_get(f"/api/meridla{qs}")
+            if status >= 400:
+                raise RuntimeError(f"/api/meridla vrátilo HTTP {status}.")
+            return data
+
+        if action == "revision_instrument_header":
+            # Automaticky předvyplněná hlavička měřidel pro revizní zprávu spisu
+            case_id = self._validate_case_id_format(args.get("case_id") or args.get("spis"))
+            path = f"/api/revize/{urllib.parse.quote(case_id, safe='')}/hlavicka-meridel"
+            status, data = self._metadata_get(path)
+            if status == 404:
+                raise ValidationError(f"Spis '{case_id}' v /spisy neexistuje.")
+            if status >= 400:
+                raise RuntimeError(f"{path} vrátilo HTTP {status}.")
             return data
 
         if action == "propose_deadline_alert":

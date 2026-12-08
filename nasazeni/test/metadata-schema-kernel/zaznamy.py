@@ -19,8 +19,9 @@ _VAR_RE = re.compile(r":'([A-Za-z_][A-Za-z0-9_]*)'")
 
 
 class Problem(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, details=None):
         self.status = status
+        self.details = details or {}
         super().__init__(message)
 
 

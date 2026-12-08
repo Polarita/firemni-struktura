@@ -1,0 +1,10 @@
+[Unit]
+Description=Denní eskalační hlídka kalibrací měřidel v 06:50 Europe/Prague (M-08)
+
+[Timer]
+OnCalendar=*-*-* 06:50:00 Europe/Prague
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target
