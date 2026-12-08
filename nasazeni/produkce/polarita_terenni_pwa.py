@@ -1,0 +1,2294 @@
+#!/usr/bin/env python3
+"""Offline-first terénní PWA a synchronizační jádro pro revizní a montážní techniky (krok M-13).
+
+Čistý Python 3.10+ (pouze standardní knihovna) + čisté HTML5/CSS/JS bez externích závislostí.
+Vlastníci dle plánu Polarita-3.35: 3701 (Ondřej Němec), 3403 (Lukáš Král), 3801 (Šárka Benešová).
+
+Funkce modulu:
+1. Generuje kompletní PWA balíček (`manifest.webmanifest`, `sw.js` s cache-first + offline
+   fallbackem a `IndexedDB` úložištěm `polarita_field_pwa_v1`, mobilní HTML aplikaci `/teren`
+   s režimem „Letadlo / Offline“, kontrolním seznamem, fotoaparátem s GPS/časem, podpisem
+   prstem na canvasu a offline diktátem hlasové poznámky).
+2. Serverově vynucuje kontrolní seznam (checklist) dle typu výjezdu (`revize_ez`,
+   `montaz_rozvadece`, `havarie_p1`) -> při nekompletnosti `HTTP 422 CHECKLIST_NEKOMPLETNI`.
+3. Propojuje se s tvrdým kalibračním zámkem měřidel z M-08 -> při prošlé kalibraci nebo
+   neaktivním měřidle tvrdě odmítne uzavření (`HTTP 422 KALIBRACE_PROPADLA`).
+4. Ověřuje fotodokumentaci s GPS a časem (min. 5 fotek, SHA-256 každé fotky), podpis prstem
+   (`signature_svg` / `signature_png_b64`) a offline diktát do fronty pro lokální `Parakeet`
+   v zóně `sandbox_airgap` s tvrdým zámkem `Kanál R = FAIL_CLOSED`.
+5. Idempotentní synchronizační fronta (`sync_offline_batch`) zaručuje 0 duplicit při
+   opakovaném odeslání téhož `client_sync_id` / `idempotency_key` (`deduplicated: true`).
+6. Generuje deterministický neměnný PDF v1.4 protokol (`%PDF-1.4`) se SHA-256 otiskem,
+   zapisuje jej do `/spisy` a fronty `Paperless-ngx` ve stavu `LOCKED`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime, timezone
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import unicodedata
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
+
+VERSION = "3.35"
+RELEASE_TAG = "Polarita-3.35"
+PRAGUE_TZ = ZoneInfo("Europe/Prague")
+
+PWA_IDB_NAME = "polarita_field_pwa_v1"
+PWA_CACHE_NAME = "polarita-teren-pwa-v1-3.35"
+KANAL_R_MODE = "FAIL_CLOSED"
+AIRGAP_ZONE = "sandbox_airgap"
+STT_ENGINE = "parakeet"
+KOKPIT_HLAS_ROUTE = "/kokpit-hlas"
+
+MIN_PHOTOS_REQUIRED = 5
+SPIS_RE = re.compile(r"^POL-(?:[0-9]{4}-[0-9]{5}|[0-9]+)$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+FORBIDDEN_KANAL_R_KEYS = frozenset(
+    {
+        "emotion_analysis",
+        "sentiment_analysis",
+        "stress_analysis",
+        "tone_analysis",
+        "voice_biometrics",
+        "analyze_channel_r",
+        "evaluate_channel_r",
+        "channel_r_emotion",
+    }
+)
+
+CHECKLIST_TEMPLATES: dict[str, tuple[dict[str, Any], ...]] = {
+    "revize_ez": (
+        {
+            "id": "vizualni_prohlidka",
+            "label": "Vizuální prohlídka rozváděčů, krytí a značení obvodů",
+            "required": True,
+        },
+        {
+            "id": "izolacni_odpor",
+            "label": "Měření izolačního odporu obvodů a přívodů",
+            "required": True,
+        },
+        {
+            "id": "impedance_smycky",
+            "label": "Měření impedance poruchové smyčky a jistících prvků",
+            "required": True,
+        },
+        {
+            "id": "proudove_chranice",
+            "label": "Ověření funkce a vybavovacího času proudových chráničů",
+            "required": True,
+        },
+        {
+            "id": "pospojeni_uzemneni",
+            "label": "Kontrola ochranného pospojení a uzemňovací soustavy",
+            "required": True,
+        },
+        {
+            "id": "poznamka_zavady",
+            "label": "Poznámka k případným drobným závadám a doporučením",
+            "required": False,
+        },
+    ),
+    "montaz_rozvadece": (
+        {
+            "id": "kontrola_kusovniku",
+            "label": "Kontrola osazení přístrojů a mechanického upevnění",
+            "required": True,
+        },
+        {
+            "id": "utahovaci_momenty",
+            "label": "Kontrola dotažení silových i ovládacích svorek",
+            "required": True,
+        },
+        {
+            "id": "oznaceni_pristroju",
+            "label": "Štítkování přístrojů, svorkovnic a vložení schématu zapojení",
+            "required": True,
+        },
+        {
+            "id": "zkouska_funkce",
+            "label": "Funkční zkouška a ověření jištění před uvedením do provozu",
+            "required": True,
+        },
+        {
+            "id": "predani_klientovi",
+            "label": "Poučení obsluhy a předání průvodní dokumentace",
+            "required": True,
+        },
+        {
+            "id": "poznamka_montaz",
+            "label": "Doplňující montážní poznámka technika",
+            "required": False,
+        },
+    ),
+    "havarie_p1": (
+        {
+            "id": "odpojeni_nebezpeci",
+            "label": "Bezpečné zajištění místa zásahu a odpojení vadné části",
+            "required": True,
+        },
+        {
+            "id": "diagnostika_poruchy",
+            "label": "Identifikace příčiny poruchy nebo zkratu",
+            "required": True,
+        },
+        {
+            "id": "nouzova_oprava",
+            "label": "Provedení trvalé opravy nebo bezpečného provizoria",
+            "required": True,
+        },
+        {
+            "id": "zkouska_pod_napetim",
+            "label": "Kontrola izolačního stavu a bezpečnosti po obnovení napájení",
+            "required": True,
+        },
+        {
+            "id": "predani_objektu",
+            "label": "Předání zajištěného objektu správci nebo pohotovosti",
+            "required": True,
+        },
+        {
+            "id": "poznamka_havarie",
+            "label": "Poznámka k následnému servisnímu zásahu",
+            "required": False,
+        },
+    ),
+}
+
+DISPATCH_TYPE_LABELS: dict[str, str] = {
+    "revize_ez": "Pravidelná / výchozí revize elektroinstalace",
+    "montaz_rozvadece": "Montáž a předání rozváděče",
+    "havarie_p1": "Havarijní výjezd P1",
+}
+
+
+class FieldPwaError(Exception):
+    """Deterministická chyba doménového jádra terénní PWA s HTTP kódem."""
+
+    def __init__(
+        self,
+        status_code: int,
+        error_code: str,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code)
+        self.error_code = str(error_code)
+        self.message = str(message)
+        self.details = dict(details or {})
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status_code,
+            "error_code": self.error_code,
+            "message": self.message,
+            "details": self.details,
+        }
+
+
+def _now_prague_iso() -> str:
+    return datetime.now(PRAGUE_TZ).replace(microsecond=0).isoformat()
+
+
+def _prague_today() -> date:
+    return datetime.now(PRAGUE_TZ).date()
+
+
+def _parse_iso_date(value: Any, field_name: str) -> date:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, datetime):
+        return value.date()
+    if not isinstance(value, str) or not value.strip():
+        raise FieldPwaError(
+            422,
+            "KALIBRACE_PROPADLA",
+            f"Chybí platné datum kalibrace v poli {field_name}.",
+            details={"field": field_name},
+        )
+    raw = value.strip()
+    try:
+        return date.fromisoformat(raw[:10])
+    except ValueError:
+        raise FieldPwaError(
+            422,
+            "KALIBRACE_PROPADLA",
+            f"Neplatný formát data v poli {field_name}: {raw!r}.",
+            details={"field": field_name, "value": raw},
+        ) from None
+
+
+def _parse_iso_timestamp(value: Any, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise FieldPwaError(
+            422,
+            "FOTODOKUMENTACE_NEKOMPLETNI",
+            f"Chybí časová stopa ({field_name}).",
+            details={"field": field_name},
+        )
+    raw = value.strip()
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        datetime.fromisoformat(normalized)
+    except ValueError:
+        raise FieldPwaError(
+            422,
+            "FOTODOKUMENTACE_NEKOMPLETNI",
+            f"Neplatná časová stopa ({field_name}): {raw!r}.",
+            details={"field": field_name, "value": raw},
+        ) from None
+    return raw
+
+
+def _canonical_json_sha256(payload: Any) -> str:
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _decode_b64_bytes(raw_b64: str, field_name: str, error_code: str) -> bytes:
+    cleaned = raw_b64.strip()
+    if cleaned.startswith("data:") and "," in cleaned:
+        _, cleaned = cleaned.split(",", 1)
+    if not cleaned:
+        raise FieldPwaError(
+            422,
+            error_code,
+            f"Prázdná binární data v poli {field_name}.",
+            details={"field": field_name},
+        )
+    try:
+        decoded = base64.b64decode(cleaned, validate=True)
+    except Exception as exc:
+        raise FieldPwaError(
+            422,
+            error_code,
+            f"Neplatné base64 kódování v poli {field_name}: {exc}",
+            details={"field": field_name},
+        ) from None
+    if not decoded:
+        raise FieldPwaError(
+            422,
+            error_code,
+            f"Dekódovaný obsah pole {field_name} je prázdný.",
+            details={"field": field_name},
+        )
+    return decoded
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp_path.write_bytes(data)
+    os.replace(tmp_path, path)
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+# --- Generátor PWA balíčku (manifest, Service Worker, mobilní HTML /teren) --------------------
+
+def build_manifest() -> dict[str, Any]:
+    """Vrátí definici `manifest.webmanifest` pro offline-first terénní PWA."""
+    icon_svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">'
+        '<rect width="192" height="192" rx="32" fill="#0f172a"/>'
+        '<path d="M108 26L52 106h42l-10 60 56-80H98l10-60z" fill="#38bdf8"/>'
+        "</svg>"
+    )
+    icon_data_uri = "data:image/svg+xml;base64," + base64.b64encode(icon_svg.encode("utf-8")).decode("ascii")
+    return {
+        "name": "Polarita Terén PWA",
+        "short_name": "Polarita Terén",
+        "description": "Offline-first terénní aplikace pro revizní a montážní techniky Polarita s.r.o.",
+        "version": VERSION,
+        "start_url": "/teren",
+        "scope": "/teren",
+        "display": "standalone",
+        "orientation": "portrait",
+        "background_color": "#0f172a",
+        "theme_color": "#1e3a8a",
+        "lang": "cs",
+        "icons": [
+            {
+                "src": icon_data_uri,
+                "sizes": "192x192",
+                "type": "image/svg+xml",
+                "purpose": "any maskable",
+            },
+            {
+                "src": icon_data_uri,
+                "sizes": "512x512",
+                "type": "image/svg+xml",
+                "purpose": "any",
+            },
+        ],
+    }
+
+
+def render_manifest_json() -> str:
+    return json.dumps(build_manifest(), ensure_ascii=False, indent=2) + "\n"
+
+
+def render_service_worker_js() -> str:
+    """Vygeneruje čistý Service Worker `sw.js` s cache-first strategií, offline fallbackem a IndexedDB vazbou."""
+    return f"""/* Polarita Teren PWA Service Worker ({RELEASE_TAG}) */
+const CACHE_NAME = "{PWA_CACHE_NAME}";
+const IDB_STORAGE_NAME = "{PWA_IDB_NAME}";
+const OFFLINE_FALLBACK_URL = "/teren";
+const CORE_SHELL_ASSETS = [
+  "/teren",
+  "/teren/offline",
+  "/teren/manifest.webmanifest"
+];
+
+self.addEventListener("install", (event) => {{
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(CORE_SHELL_ASSETS)).then(() => self.skipWaiting())
+  );
+}});
+
+self.addEventListener("activate", (event) => {{
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(
+        keys.filter((key) => key !== CACHE_NAME).map((oldKey) => caches.delete(oldKey))
+      )
+    ).then(() => self.clients.claim())
+  );
+}});
+
+function offlineJsonResponse(reason) {{
+  return new Response(
+    JSON.stringify({{
+      offline: true,
+      queued_to_idb: IDB_STORAGE_NAME,
+      reason: reason || "offline_mode",
+      kanal_r: "{KANAL_R_MODE}"
+    }}),
+    {{
+      status: 503,
+      headers: {{ "Content-Type": "application/json; charset=utf-8" }}
+    }}
+  );
+}}
+
+self.addEventListener("fetch", (event) => {{
+  const req = event.request;
+  const url = new URL(req.url);
+
+  if (req.method === "POST" && url.pathname.startsWith("/api/teren/")) {{
+    event.respondWith(
+      fetch(req.clone()).catch(() => offlineJsonResponse("network_unavailable"))
+    );
+    return;
+  }}
+
+  if (req.method !== "GET") {{
+    return;
+  }}
+
+  if (url.pathname.startsWith("/api/teren/")) {{
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {{
+        const cached = await cache.match(req);
+        try {{
+          const netRes = await fetch(req);
+          if (netRes && netRes.ok) {{
+            cache.put(req, netRes.clone());
+          }}
+          return netRes;
+        }} catch (_err) {{
+          if (cached) {{
+            return cached;
+          }}
+          return offlineJsonResponse("api_cached_miss");
+        }}
+      }})
+    );
+    return;
+  }}
+
+  /* Cache-first pro aplikační shell /teren s offline fallbackem */
+  event.respondWith(
+    caches.match(req).then((cachedResponse) => {{
+      if (cachedResponse) {{
+        fetch(req).then((fresh) => {{
+          if (fresh && fresh.ok) {{
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, fresh));
+          }}
+        }}).catch(() => {{}});
+        return cachedResponse;
+      }}
+      return fetch(req).then((networkResponse) => {{
+        if (networkResponse && networkResponse.ok) {{
+          const clone = networkResponse.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
+        }}
+        return networkResponse;
+      }}).catch(async () => {{
+        const fallback = await caches.match(OFFLINE_FALLBACK_URL);
+        if (fallback) {{
+          return fallback;
+        }}
+        const offlinePage = await caches.match("/teren/offline");
+        if (offlinePage) {{
+          return offlinePage;
+        }}
+        return new Response(
+          "<!doctype html><html lang='cs'><meta charset='utf-8'><body><h1>Offline režim Polarita Terén</h1><p>Data zůstávají uložena v IndexedDB (" + IDB_STORAGE_NAME + ").</p></body></html>",
+          {{ status: 200, headers: {{ "Content-Type": "text/html; charset=utf-8" }} }}
+        );
+      }});
+    }})
+  );
+}});
+
+self.addEventListener("sync", (event) => {{
+  if (event.tag === "polarita-teren-sync") {{
+    event.waitUntil(
+      self.clients.matchAll({{ includeUncontrolled: true }}).then((clients) => {{
+        for (const client of clients) {{
+          client.postMessage({{ type: "POLARITA_SYNC_TRIGGER", storage: IDB_STORAGE_NAME }});
+        }}
+      }})
+    );
+  }}
+}});
+"""
+
+
+def render_offline_fallback_html() -> str:
+    """Statická záložní stránka pro offline stav mimo cache hlavního shellu."""
+    return f"""<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Polarita Terén — Offline režim</title>
+<style>
+  body {{ font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 20px; }}
+  .card {{ max-width: 560px; margin: 24px auto; background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 20px; }}
+  .badge {{ display: inline-block; background: #f59e0b; color: #0f172a; font-weight: 700; padding: 4px 10px; border-radius: 999px; font-size: 12px; }}
+  a.btn {{ display: inline-block; margin-top: 14px; background: #0284c7; color: #fff; text-decoration: none; padding: 10px 14px; border-radius: 8px; font-weight: 600; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">LETADLO / OFFLINE FALLBACK</span>
+    <h1>Polarita Terén PWA ({VERSION})</h1>
+    <p>Zařízení je bez signálu (sklep / trafostanice). Veškeré rozpracované protokoly, fotky s GPS, podpis prstem i hlasové diktáty zůstávají bezpečně v lokálním úložišti <code>{PWA_IDB_NAME}</code>.</p>
+    <a class="btn" href="/teren">Otevřít uloženou terénní aplikaci</a>
+  </div>
+</body>
+</html>
+"""
+
+
+def render_mobile_html() -> str:
+    """Vygeneruje mobilní HTML5/CSS/JS aplikaci `/teren` s IndexedDB, režimem Letadlo, checklistem, fotoaparátem, podpisem a diktátem."""
+    templates_json = json.dumps(CHECKLIST_TEMPLATES, ensure_ascii=False)
+    labels_json = json.dumps(DISPATCH_TYPE_LABELS, ensure_ascii=False)
+    return f"""<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#1e3a8a">
+<link rel="manifest" href="/teren/manifest.webmanifest">
+<title>Polarita Terén PWA ({RELEASE_TAG})</title>
+<style>
+  :root {{
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --border: #334155;
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --accent: #0284c7;
+    --ok: #16a34a;
+    --warn: #d97706;
+    --danger: #dc2626;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    font-family: system-ui, -apple-system, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 12px;
+    line-height: 1.4;
+  }}
+  .wrap {{ max-width: 720px; margin: 0 auto; }}
+  header {{
+    background: linear-gradient(135deg, #1e3a8a, #0f172a);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+    margin-bottom: 12px;
+  }}
+  .row {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }}
+  h1 {{ font-size: 18px; margin: 0 0 4px; }}
+  .sub {{ font-size: 12px; color: #cbd5e1; }}
+  .pill {{
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+  }}
+  .pill-online {{ background: var(--ok); color: #fff; }}
+  .pill-offline {{ background: var(--warn); color: #0f172a; }}
+  .card {{
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+    margin-bottom: 12px;
+  }}
+  .card h2 {{ font-size: 15px; margin: 0 0 10px; color: #38bdf8; }}
+  label.item {{
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 8px;
+    border-radius: 8px;
+    background: #0f172a;
+    margin-bottom: 6px;
+    border: 1px solid #1e293b;
+  }}
+  input[type="text"], select, textarea {{
+    width: 100%;
+    padding: 9px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: #0f172a;
+    color: var(--text);
+    margin-top: 4px;
+  }}
+  button {{
+    border: none;
+    border-radius: 8px;
+    padding: 10px 14px;
+    font-weight: 700;
+    cursor: pointer;
+    color: #fff;
+    background: var(--accent);
+  }}
+  button.secondary {{ background: #475569; }}
+  button.warn {{ background: var(--warn); color: #0f172a; }}
+  button.ok {{ background: var(--ok); }}
+  canvas#signature-pad {{
+    width: 100%;
+    height: 160px;
+    background: #ffffff;
+    border-radius: 8px;
+    touch-action: none;
+    border: 2px solid var(--border);
+  }}
+  .meta-box {{
+    font-family: ui-monospace, monospace;
+    font-size: 12px;
+    background: #0f172a;
+    padding: 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    overflow-x: auto;
+  }}
+  .photo-list {{ list-style: none; padding: 0; margin: 8px 0 0; font-size: 12px; }}
+  .photo-list li {{ padding: 6px 8px; background: #0f172a; border-radius: 6px; margin-bottom: 4px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="row">
+      <div>
+        <h1>Polarita Terén PWA</h1>
+        <div class="sub">Polarita s.r.o. · Verze {VERSION} · Úložiště <code>{PWA_IDB_NAME}</code></div>
+      </div>
+      <span id="net-pill" class="pill pill-online">ONLINE</span>
+    </div>
+    <div class="row" style="margin-top: 10px;">
+      <button id="btn-airplane" type="button" class="warn">Přepnout režim Letadlo / Offline</button>
+      <button id="btn-download-day" type="button" class="secondary">Stáhnout ranní výjezdy</button>
+    </div>
+  </header>
+
+  <section class="card">
+    <h2>1. Aktivní výjezd a kalibrační zámek (M-08)</h2>
+    <div class="row">
+      <div style="flex:1;min-width:180px;">
+        <label>Číslo spisu
+          <input id="spis-id" type="text" value="POL-2026-00413">
+        </label>
+      </div>
+      <div style="flex:1;min-width:180px;">
+        <label>Typ výjezdu
+          <select id="dispatch-type">
+            <option value="revize_ez">revize_ez — Revize elektroinstalace</option>
+            <option value="montaz_rozvadece">montaz_rozvadece — Montáž rozváděče</option>
+            <option value="havarie_p1">havarie_p1 — Havarijní zásah P1</option>
+          </select>
+        </label>
+      </div>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <div style="flex:1;min-width:180px;">
+        <label>Evidenční číslo měřidla
+          <input id="meter-id" type="text" value="MER-E2A-001">
+        </label>
+      </div>
+      <div style="flex:1;min-width:180px;">
+        <label>Platnost kalibrace do
+          <input id="meter-valid-until" type="text" value="2027-06-30">
+        </label>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>2. Povinný kontrolní seznam (serverově vynucený)</h2>
+    <div id="checklist-box"></div>
+  </section>
+
+  <section class="card">
+    <h2>3. Fotodokumentace s GPS a časovou stopou (min. {MIN_PHOTOS_REQUIRED} fotek)</h2>
+    <input id="photo-input" type="file" accept="image/*" capture="environment" multiple>
+    <ul id="photo-list" class="photo-list"></ul>
+  </section>
+
+  <section class="card">
+    <h2>4. Podpis prstem předání prací</h2>
+    <label>Jméno přebírajícího / technika
+      <input id="signer-name" type="text" value="Lukáš Král">
+    </label>
+    <div style="margin-top:8px;">
+      <canvas id="signature-pad" width="640" height="160"></canvas>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <button id="btn-clear-sig" type="button" class="secondary">Smazat podpis</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>5. Hlasová poznámka (offline Parakeet / online Kokpit hlas)</h2>
+    <div class="sub">Zámek zpracování: <code>Kanál R = {KANAL_R_MODE}</code> · Zóna přepisu: <code>{AIRGAP_ZONE}</code></div>
+    <div class="row" style="margin-top:8px;">
+      <button id="btn-dictate" type="button" class="secondary">Nahrát offline hlasovou poznámku</button>
+    </div>
+    <textarea id="voice-note-text" rows="3" placeholder="Poznámka / lokální přepis po návratu na signál..."></textarea>
+  </section>
+
+  <section class="card">
+    <h2>6. Fronta a idempotentní synchronizace</h2>
+    <div class="row">
+      <button id="btn-save-offline" type="button" class="secondary">Uložit do IndexedDB fronty</button>
+      <button id="btn-sync-now" type="button" class="ok">Synchronizovat do /spisy a Paperless-ngx</button>
+    </div>
+    <pre id="sync-status" class="meta-box" style="margin-top:10px;">Připraveno k práci v terénu.</pre>
+  </section>
+</div>
+
+<script>
+(() => {{
+  const IDB_STORE_NAME = "{PWA_IDB_NAME}";
+  const CHECKLIST_MAP = {templates_json};
+  const TYPE_LABELS = {labels_json};
+
+  let airplaneMode = false;
+  let capturedPhotos = [];
+  let signatureStrokes = [];
+  let currentStroke = [];
+  let isDrawing = false;
+  let queuedAudioChunks = [];
+  let mediaRecorder = null;
+
+  function isOffline() {{
+    return airplaneMode || !navigator.onLine;
+  }}
+
+  function refreshNetworkBadge() {{
+    const pill = document.getElementById("net-pill");
+    if (isOffline()) {{
+      pill.textContent = "LETADLO / OFFLINE";
+      pill.className = "pill pill-offline";
+    }} else {{
+      pill.textContent = "ONLINE";
+      pill.className = "pill pill-online";
+    }}
+  }}
+
+  function openFieldStorage() {{
+    return new Promise((resolve, reject) => {{
+      const req = indexedDB.open(IDB_STORE_NAME, 1);
+      req.onupgradeneeded = (ev) => {{
+        const storeRoot = ev.target.result;
+        if (!storeRoot.objectStoreNames.contains("dispatches")) {{
+          storeRoot.createObjectStore("dispatches", {{ keyPath: "spis_id" }});
+        }}
+        if (!storeRoot.objectStoreNames.contains("sync_queue")) {{
+          storeRoot.createObjectStore("sync_queue", {{ keyPath: "client_sync_id" }});
+        }}
+      }};
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    }});
+  }}
+
+  async function idbPut(storeName, value) {{
+    const storeRoot = await openFieldStorage();
+    return new Promise((resolve, reject) => {{
+      const tx = storeRoot.transaction(storeName, "readwrite");
+      tx.objectStore(storeName).put(value);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error);
+    }});
+  }}
+
+  async function idbAll(storeName) {{
+    const storeRoot = await openFieldStorage();
+    return new Promise((resolve, reject) => {{
+      const tx = storeRoot.transaction(storeName, "readonly");
+      const req = tx.objectStore(storeName).getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    }});
+  }}
+
+  async function sha256Hex(buffer) {{
+    const digest = await crypto.subtle.digest("SHA-256", buffer);
+    return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  }}
+
+  function renderChecklist() {{
+    const kind = document.getElementById("dispatch-type").value;
+    const box = document.getElementById("checklist-box");
+    const items = CHECKLIST_MAP[kind] || [];
+    box.innerHTML = "";
+    const info = document.createElement("div");
+    info.className = "sub";
+    info.style.marginBottom = "8px";
+    info.textContent = TYPE_LABELS[kind] || kind;
+    box.appendChild(info);
+
+    for (const item of items) {{
+      const label = document.createElement("label");
+      label.className = "item";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.dataset.itemId = item.id;
+      const span = document.createElement("span");
+      span.textContent = item.label + (item.required ? " *" : " (volitelné)");
+      label.appendChild(cb);
+      label.appendChild(span);
+      box.appendChild(label);
+    }}
+  }}
+
+  function readChecklistAnswers() {{
+    const answers = {{}};
+    for (const cb of document.querySelectorAll("#checklist-box input[type=checkbox]")) {{
+      answers[cb.dataset.itemId] = cb.checked;
+    }}
+    return answers;
+  }}
+
+  async function currentGpsCoords() {{
+    if (!navigator.geolocation) {{
+      return {{ lat: 50.0755, lon: 14.4378, accuracy_m: 15.0 }};
+    }}
+    return new Promise((resolve) => {{
+      navigator.geolocation.getCurrentPosition(
+        (pos) => resolve({{
+          lat: Number(pos.coords.latitude.toFixed(6)),
+          lon: Number(pos.coords.longitude.toFixed(6)),
+          accuracy_m: Number((pos.coords.accuracy || 10).toFixed(1))
+        }}),
+        () => resolve({{ lat: 50.0755, lon: 14.4378, accuracy_m: 25.0 }}),
+        {{ enableHighAccuracy: true, timeout: 4000 }}
+      );
+    }});
+  }}
+
+  function renderPhotos() {{
+    const ul = document.getElementById("photo-list");
+    ul.innerHTML = "";
+    capturedPhotos.forEach((p, idx) => {{
+      const li = document.createElement("li");
+      li.textContent = `#${{idx + 1}} ${{p.filename}} | GPS ${{p.gps.lat}},${{p.gps.lon}} | ${{p.captured_at}} | sha256:${{p.sha256.slice(0, 12)}}...`;
+      ul.appendChild(li);
+    }});
+  }}
+
+  const canvas = document.getElementById("signature-pad");
+  const ctx = canvas.getContext("2d");
+  ctx.lineWidth = 2.5;
+  ctx.lineCap = "round";
+  ctx.strokeStyle = "#0f172a";
+
+  function canvasPoint(ev) {{
+    const rect = canvas.getBoundingClientRect();
+    return {{
+      x: Number((((ev.clientX - rect.left) / rect.width) * canvas.width).toFixed(1)),
+      y: Number((((ev.clientY - rect.top) / rect.height) * canvas.height).toFixed(1))
+    }};
+  }}
+
+  canvas.addEventListener("pointerdown", (ev) => {{
+    isDrawing = true;
+    const pt = canvasPoint(ev);
+    currentStroke = [pt];
+    ctx.beginPath();
+    ctx.moveTo(pt.x, pt.y);
+  }});
+
+  canvas.addEventListener("pointermove", (ev) => {{
+    if (!isDrawing) return;
+    const pt = canvasPoint(ev);
+    currentStroke.push(pt);
+    ctx.lineTo(pt.x, pt.y);
+    ctx.stroke();
+  }});
+
+  function endStroke() {{
+    if (!isDrawing) return;
+    isDrawing = false;
+    if (currentStroke.length > 0) {{
+      signatureStrokes.push(currentStroke);
+    }}
+    currentStroke = [];
+  }}
+  canvas.addEventListener("pointerup", endStroke);
+  canvas.addEventListener("pointercancel", endStroke);
+
+  function buildSignaturePayload() {{
+    const paths = signatureStrokes.map((st) => {{
+      const cmds = st.map((p, i) => `${{i === 0 ? "M" : "L"}}${{p.x}} ${{p.y}}`).join(" ");
+      return `<path d="${{cmds}}" fill="none" stroke="#0f172a" stroke-width="2.5"/>`;
+    }}).join("");
+    const svg = paths ? `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${{canvas.width}} ${{canvas.height}}">${{paths}}</svg>` : "";
+    const dataUrl = canvas.toDataURL("image/png");
+    const pngB64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : "";
+    return {{
+      signer_name: document.getElementById("signer-name").value.trim(),
+      signed_at: new Date().toISOString(),
+      signature_svg: svg,
+      signature_png_b64: signatureStrokes.length ? pngB64 : ""
+    }};
+  }}
+
+  function buildSyncPayload() {{
+    const spisId = document.getElementById("spis-id").value.trim();
+    const clientSyncId = `sync-${{spisId}}-${{Date.now()}}`;
+    return {{
+      client_sync_id: clientSyncId,
+      idempotency_key: clientSyncId,
+      spis_id: spisId,
+      dispatch_type: document.getElementById("dispatch-type").value,
+      technician_id: "3403",
+      meter: {{
+        evidencni_cislo: document.getElementById("meter-id").value.trim(),
+        kalibrace_platna_do: document.getElementById("meter-valid-until").value.trim(),
+        stav: "aktivni"
+      }},
+      checklist: readChecklistAnswers(),
+      photos: capturedPhotos,
+      signature: buildSignaturePayload(),
+      voice_dictations: [
+        {{
+          dictation_id: `dict-${{spisId}}`,
+          mode: isOffline() ? "offline_parakeet_queue" : "online_kokpit_hlas",
+          target_engine: "{STT_ENGINE}",
+          target_zone: "{AIRGAP_ZONE}",
+          kanal_r: "{KANAL_R_MODE}",
+          text_preview: document.getElementById("voice-note-text").value.trim(),
+          audio_b64: queuedAudioChunks[0] || ""
+        }}
+      ]
+    }};
+  }}
+
+  document.getElementById("btn-airplane").addEventListener("click", () => {{
+    airplaneMode = !airplaneMode;
+    refreshNetworkBadge();
+  }});
+
+  document.getElementById("dispatch-type").addEventListener("change", renderChecklist);
+
+  document.getElementById("photo-input").addEventListener("change", async (ev) => {{
+    const files = Array.from(ev.target.files || []);
+    const gps = await currentGpsCoords();
+    for (const file of files) {{
+      const buf = await file.arrayBuffer();
+      const sha = await sha256Hex(buf);
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      capturedPhotos.push({{
+        filename: file.name,
+        captured_at: new Date().toISOString(),
+        gps,
+        sha256: sha,
+        content_b64: btoa(bin)
+      }});
+    }}
+    renderPhotos();
+  }});
+
+  document.getElementById("btn-clear-sig").addEventListener("click", () => {{
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    signatureStrokes = [];
+  }});
+
+  document.getElementById("btn-dictate").addEventListener("click", async () => {{
+    const status = document.getElementById("sync-status");
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {{
+      status.textContent = "Mikrofon není v tomto prohlížeči dostupný — použijte textový přepis poznámky.";
+      return;
+    }}
+    if (mediaRecorder && mediaRecorder.state === "recording") {{
+      mediaRecorder.stop();
+      document.getElementById("btn-dictate").textContent = "Nahrát offline hlasovou poznámku";
+      return;
+    }}
+    const stream = await navigator.mediaDevices.getUserMedia({{ audio: true }});
+    const chunks = [];
+    mediaRecorder = new MediaRecorder(stream);
+    mediaRecorder.ondataavailable = (e) => chunks.push(e.data);
+    mediaRecorder.onstop = async () => {{
+      const blob = new Blob(chunks, {{ type: "audio/webm" }});
+      const buf = await blob.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      queuedAudioChunks.push(btoa(bin));
+      status.textContent = `Offline diktát uložen do fronty pro Parakeet (${{AIRGAP_ZONE}}, Kanál R = {KANAL_R_MODE}).`;
+    }};
+    mediaRecorder.start();
+    document.getElementById("btn-dictate").textContent = "Zastavit nahrávání diktátu";
+  }});
+
+  document.getElementById("btn-download-day").addEventListener("click", async () => {{
+    const status = document.getElementById("sync-status");
+    if (isOffline()) {{
+      const cached = await idbAll("dispatches");
+      status.textContent = `Offline režim: načteno ${{cached.length}} výjezdů z IndexedDB (${{IDB_STORE_NAME}}).`;
+      return;
+    }}
+    const res = await fetch("/api/teren/vyjezdy?technician_id=3403");
+    const data = await res.json();
+    for (const d of (data.dispatches || [])) {{
+      await idbPut("dispatches", d);
+    }}
+    status.textContent = JSON.stringify(data, null, 2);
+  }});
+
+  document.getElementById("btn-save-offline").addEventListener("click", async () => {{
+    const payload = buildSyncPayload();
+    await idbPut("sync_queue", payload);
+    document.getElementById("sync-status").textContent =
+      `Uloženo offline do ${{IDB_STORE_NAME}} (client_sync_id=${{payload.client_sync_id}}).`;
+  }});
+
+  document.getElementById("btn-sync-now").addEventListener("click", async () => {{
+    const status = document.getElementById("sync-status");
+    if (isOffline()) {{
+      const payload = buildSyncPayload();
+      await idbPut("sync_queue", payload);
+      status.textContent = `Bez signálu: uloženo do IndexedDB fronty (${{payload.client_sync_id}}).`;
+      return;
+    }}
+    const queued = await idbAll("sync_queue");
+    const toSend = queued.length > 0 ? queued : [buildSyncPayload()];
+    const results = [];
+    for (const item of toSend) {{
+      const res = await fetch("/api/teren/sync", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify(item)
+      }});
+      const body = await res.json();
+      results.push({{ http_status: res.status, body }});
+    }}
+    status.textContent = JSON.stringify(results, null, 2);
+  }});
+
+  window.addEventListener("online", refreshNetworkBadge);
+  window.addEventListener("offline", refreshNetworkBadge);
+  if ("serviceWorker" in navigator) {{
+    navigator.serviceWorker.register("/teren/sw.js", {{ scope: "/teren" }}).catch(() => {{}});
+  }}
+  renderChecklist();
+  refreshNetworkBadge();
+}})();
+</script>
+</body>
+</html>
+"""
+
+
+def build_pwa_bundle() -> dict[str, str]:
+    """Vrátí kompletní sadu artefaktů PWA balíčku."""
+    return {
+        "manifest.webmanifest": render_manifest_json(),
+        "sw.js": render_service_worker_js(),
+        "teren.html": render_mobile_html(),
+        "offline.html": render_offline_fallback_html(),
+    }
+
+
+# --- Čistý Python generátor neměnného PDF v1.4 ------------------------------------------------
+
+def _pdf_ascii_cz(text: str) -> str:
+    """Převede text do deterministického ASCII pro Type1 Helvetica a escapuje závorky PDF."""
+    normalized = unicodedata.normalize("NFKD", str(text))
+    ascii_only = "".join(ch for ch in normalized if not unicodedata.combining(ch) and 32 <= ord(ch) <= 126)
+    return ascii_only.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _pdf_date_tag(iso_ts: str) -> str:
+    cleaned = iso_ts.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        dt = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    utc_dt = dt.astimezone(timezone.utc)
+    return f"D:{utc_dt.strftime('%Y%m%d%H%M%S')}Z"
+
+
+def _build_pdf_v14_pages(lines: Sequence[tuple[bool, str]]) -> list[bytes]:
+    """Rozdělí řádky protokolu na A4 PDF stránky a sestaví obsahové streamy."""
+    max_lines_per_page = 48
+    pages: list[bytes] = []
+    chunks = [lines[i : i + max_lines_per_page] for i in range(0, len(lines), max_lines_per_page)] or [[]]
+
+    for page_idx, chunk in enumerate(chunks, 1):
+        ops: list[str] = [
+            "BT",
+            "/F2 13 Tf",
+            "44 800 Td",
+            f"({_pdf_ascii_cz(f'Polarita s.r.o. | Terenni protokol ({RELEASE_TAG}) | Strana {page_idx}/{len(chunks)}')}) Tj",
+            "0 -22 Td",
+        ]
+        for is_bold, raw_line in chunk:
+            font = "/F2" if is_bold else "/F1"
+            size = "10" if is_bold else "9"
+            ops.append(f"{font} {size} Tf")
+            ops.append(f"({_pdf_ascii_cz(raw_line)}) Tj")
+            ops.append("0 -14 Td")
+        ops.append("ET")
+        stream_bytes = ("\n".join(ops) + "\n").encode("ascii")
+        pages.append(stream_bytes)
+    return pages
+
+
+def generate_immutable_protocol_pdf(protocol_doc: Mapping[str, Any]) -> tuple[bytes, str]:
+    """Vygeneruje platný deterministický PDF v1.4 dokument a spočítá jeho SHA-256 otisk."""
+    spis_id = str(protocol_doc.get("spis_id") or "")
+    protocol_id = str(protocol_doc.get("protocol_id") or "")
+    dispatch_type = str(protocol_doc.get("dispatch_type") or "")
+    technician_id = str(protocol_doc.get("technician_id") or "")
+    locked_at = str(protocol_doc.get("locked_at") or "2026-01-01T00:00:00+00:00")
+    client_sync_id = str(protocol_doc.get("client_sync_id") or "")
+    meter = protocol_doc.get("meter") or {}
+    checklist = protocol_doc.get("checklist") or {}
+    photos = protocol_doc.get("photos") or []
+    signature = protocol_doc.get("signature") or {}
+    dictations = protocol_doc.get("voice_dictations") or []
+
+    lines: list[tuple[bool, str]] = [
+        (True, f"Spis: {spis_id} | Protokol: {protocol_id} | Stav: LOCKED"),
+        (False, f"Typ vyjezdu: {dispatch_type} | Technik ID: {technician_id} | Zamceno: {locked_at}"),
+        (False, f"Idempotency / client_sync_id: {client_sync_id}"),
+        (True, "--- Meridlo a kalibracni zamek (M-08) ---"),
+        (
+            False,
+            f"Ev. cislo: {meter.get('evidencni_cislo', '')} | Nazev: {meter.get('nazev', '')} | "
+            f"Vyrobni c.: {meter.get('vyrobni_cislo', '')}",
+        ),
+        (
+            False,
+            f"Kalibracni list: {meter.get('kalibrace_cislo', '')} | Platna do: {meter.get('kalibrace_platna_do', '')} | "
+            f"Paperless: {meter.get('paperless_url', '')}",
+        ),
+        (True, "--- Serverove overeny kontrolni seznam (checklist) ---"),
+    ]
+    for item in checklist.get("items", []):
+        mark = "OK" if item.get("checked") else "VOLITELNE"
+        lines.append((False, f"[{mark}] {item.get('id', '')}: {item.get('label', '')}"))
+
+    lines.append((True, f"--- Fotodokumentace ({len(photos)} ks s GPS a SHA-256) ---"))
+    for idx, photo in enumerate(photos, 1):
+        gps = photo.get("gps") or {}
+        lines.append(
+            (
+                False,
+                f"#{idx} {photo.get('filename', '')} | GPS {gps.get('lat')},{gps.get('lon')} | "
+                f"{photo.get('captured_at', '')} | sha256:{str(photo.get('sha256', ''))[:24]}...",
+            )
+        )
+
+    lines.append((True, "--- Podpis prstem a predani ---"))
+    lines.append(
+        (
+            False,
+            f"Podepsal: {signature.get('signer_name', '')} | Cas: {signature.get('signed_at', '')} | "
+            f"Format: {signature.get('format', '')} | sha256:{str(signature.get('signature_sha256', ''))[:24]}...",
+        )
+    )
+
+    lines.append((True, f"--- Hlasove poznamky ({STT_ENGINE} / {AIRGAP_ZONE} / Kanal R={KANAL_R_MODE}) ---"))
+    if dictations:
+        for d in dictations:
+            lines.append(
+                (
+                    False,
+                    f"Diktat {d.get('dictation_id', '')}: stav={d.get('queue_status', '')}, "
+                    f"kanal_r={d.get('kanal_r', KANAL_R_MODE)}, text={str(d.get('text_preview', ''))[:70]}",
+                )
+            )
+    else:
+        lines.append((False, "Bez hlasove poznamky."))
+
+    page_streams = _build_pdf_v14_pages(lines)
+
+    # Sestavení PDF objektů:
+    # 1: Catalog, 2: Pages, 3: Helvetica, 4: Helvetica-Bold, 5: Info, pak pro každou stránku (Page, ContentStream).
+    objects: list[bytes] = []
+    page_obj_nums: list[int] = []
+
+    objects.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    # Placeholder pro Pages objekt (index 1 -> objekt 2), doplníme po sestavení stránek.
+    objects.append(b"")
+    objects.append(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n")
+    objects.append(b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n")
+
+    info_body = (
+        f"5 0 obj\n"
+        f"<< /Title ({_pdf_ascii_cz(f'Terenni protokol {spis_id}')}) "
+        f"/Author ({_pdf_ascii_cz('Polarita s.r.o.')}) "
+        f"/Subject ({_pdf_ascii_cz(f'Protokol {protocol_id} LOCKED')}) "
+        f"/Producer ({_pdf_ascii_cz(f'Polarita Teren PWA {VERSION}')}) "
+        f"/CreationDate ({_pdf_date_tag(locked_at)}) >>\n"
+        f"endobj\n"
+    ).encode("ascii")
+    objects.append(info_body)
+
+    next_obj_num = 6
+    for stream_bytes in page_streams:
+        page_num = next_obj_num
+        content_num = next_obj_num + 1
+        next_obj_num += 2
+        page_obj_nums.append(page_num)
+
+        page_obj = (
+            f"{page_num} 0 obj\n"
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> "
+            f"/Contents {content_num} 0 R >>\n"
+            f"endobj\n"
+        ).encode("ascii")
+        content_obj = (
+            f"{content_num} 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"endstream\nendobj\n"
+        )
+        objects.append(page_obj)
+        objects.append(content_obj)
+
+    kids = " ".join(f"{n} 0 R" for n in page_obj_nums)
+    objects[1] = f"2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {len(page_obj_nums)} >>\nendobj\n".encode("ascii")
+
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets: list[int] = [0]
+    for obj in objects:
+        offsets.append(len(out))
+        out.extend(obj)
+
+    xref_offset = len(out)
+    total_objs = len(objects) + 1
+    out.extend(f"xref\n0 {total_objs}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+
+    out.extend(
+        (
+            f"trailer\n<< /Size {total_objs} /Root 1 0 R /Info 5 0 R >>\n"
+            f"startxref\n{xref_offset}\n%%EOF\n"
+        ).encode("ascii")
+    )
+    pdf_bytes = bytes(out)
+    return pdf_bytes, hashlib.sha256(pdf_bytes).hexdigest()
+
+
+# --- Synchronizační a validační jádro FieldPwaEngine ------------------------------------------
+
+class FieldPwaEngine:
+    """Serverové synchronizační jádro offline-first terénní PWA (M-13)."""
+
+    def __init__(
+        self,
+        storage_dir: Path | str | None = None,
+        *,
+        meters_catalog: Mapping[str, Mapping[str, Any]] | None = None,
+        dispatches_catalog: Mapping[str, Mapping[str, Any]] | None = None,
+        min_photos: int = MIN_PHOTOS_REQUIRED,
+    ) -> None:
+        if storage_dir is None:
+            self._owned_tmp = tempfile.TemporaryDirectory(prefix="polarita_teren_pwa_")
+            self.storage_dir = Path(self._owned_tmp.name)
+        else:
+            self._owned_tmp = None
+            self.storage_dir = Path(storage_dir)
+
+        self.min_photos = int(min_photos)
+        self.spisy_dir = self.storage_dir / "spisy"
+        self.paperless_dir = self.storage_dir / "paperless_queue"
+        self.parakeet_dir = self.storage_dir / "parakeet_queue"
+        self.state_path = self.storage_dir / "pwa_state.json"
+
+        self.storage_dir.mkdir(parents=True, exist_ok=True)
+        self.spisy_dir.mkdir(parents=True, exist_ok=True)
+        self.paperless_dir.mkdir(parents=True, exist_ok=True)
+        self.parakeet_dir.mkdir(parents=True, exist_ok=True)
+
+        self._state = self._load_state()
+        if meters_catalog:
+            for code, meter in meters_catalog.items():
+                self.register_meter({**dict(meter), "evidencni_cislo": str(meter.get("evidencni_cislo") or code)})
+        if dispatches_catalog:
+            for spis_id, dispatch in dispatches_catalog.items():
+                self.register_dispatch({**dict(dispatch), "spis_id": str(dispatch.get("spis_id") or spis_id)})
+
+    def _load_state(self) -> dict[str, Any]:
+        if self.state_path.is_file():
+            return json.loads(self.state_path.read_text(encoding="utf-8"))
+        return {
+            "version": VERSION,
+            "meters": {},
+            "dispatches": {},
+            "sync_records": {},
+            "locked_protocols": {},
+            "spis_documents": {},
+            "paperless_documents": {},
+            "parakeet_jobs": {},
+        }
+
+    def _save_state(self) -> None:
+        _atomic_write_json(self.state_path, self._state)
+
+    def register_meter(self, meter: Mapping[str, Any]) -> dict[str, Any]:
+        code = str(meter.get("evidencni_cislo") or "").strip().upper()
+        if not code:
+            raise FieldPwaError(400, "NEPLATNE_MERIDLO", "Chybí evidenční číslo měřidla.")
+        record = dict(meter)
+        record["evidencni_cislo"] = code
+        self._state["meters"][code] = record
+        self._save_state()
+        return record
+
+    def register_dispatch(self, dispatch: Mapping[str, Any]) -> dict[str, Any]:
+        spis_id = str(dispatch.get("spis_id") or "").strip().upper()
+        if not SPIS_RE.fullmatch(spis_id):
+            raise FieldPwaError(400, "NEPLATNY_SPIS", f"Neplatné číslo spisu: {spis_id!r}.")
+        dispatch_type = str(dispatch.get("dispatch_type") or "").strip()
+        if dispatch_type not in CHECKLIST_TEMPLATES:
+            raise FieldPwaError(400, "NEPLATNY_TYP_VYJEZDU", f"Neznámý typ výjezdu: {dispatch_type!r}.")
+        record = dict(dispatch)
+        record["spis_id"] = spis_id
+        self._state["dispatches"][spis_id] = record
+        self._save_state()
+        return record
+
+    def get_checklist_template(self, dispatch_type: str) -> list[dict[str, Any]]:
+        if dispatch_type not in CHECKLIST_TEMPLATES:
+            raise FieldPwaError(
+                422,
+                "CHECKLIST_NEKOMPLETNI",
+                f"Neznámý typ výjezdu {dispatch_type!r} nemá definovaný kontrolní seznam.",
+                details={"dispatch_type": dispatch_type, "allowed_types": sorted(CHECKLIST_TEMPLATES)},
+            )
+        return [dict(item) for item in CHECKLIST_TEMPLATES[dispatch_type]]
+
+    def download_daily_dispatches(
+        self,
+        technician_id: str,
+        *,
+        target_date: date | str | None = None,
+    ) -> dict[str, Any]:
+        """Ranní stažení denních výjezdů do offline cache a IndexedDB `polarita_field_pwa_v1`."""
+        tech = str(technician_id or "").strip()
+        if not tech:
+            raise FieldPwaError(400, "TECHNIK_CHYBI", "Chybí identifikátor technika.")
+        ref_day = _parse_iso_date(target_date, "target_date").isoformat() if target_date else _prague_today().isoformat()
+
+        dispatches: list[dict[str, Any]] = []
+        for spis_id, rec in sorted(self._state["dispatches"].items()):
+            rec_tech = str(rec.get("technician_id") or "").strip()
+            rec_date = str(rec.get("scheduled_date") or ref_day).strip()
+            if rec_tech and rec_tech != tech:
+                continue
+            if target_date is not None and rec_date != ref_day:
+                continue
+            meter_code = str(rec.get("meter_code") or "").strip().upper()
+            meter_snapshot = self._state["meters"].get(meter_code) if meter_code else None
+            dispatches.append(
+                {
+                    **rec,
+                    "spis_id": spis_id,
+                    "checklist_template": self.get_checklist_template(rec["dispatch_type"]),
+                    "meter_snapshot": dict(meter_snapshot) if meter_snapshot else None,
+                    "min_photos": int(rec.get("min_photos") or self.min_photos),
+                }
+            )
+
+        return {
+            "technician_id": tech,
+            "date": ref_day,
+            "pwa_idb_name": PWA_IDB_NAME,
+            "cache_name": PWA_CACHE_NAME,
+            "version": VERSION,
+            "kanal_r": KANAL_R_MODE,
+            "offline_ready": True,
+            "dispatches": dispatches,
+            "checklist_templates": {k: [dict(x) for x in v] for k, v in CHECKLIST_TEMPLATES.items()},
+        }
+
+    def validate_checklist(
+        self,
+        dispatch_type: str,
+        checklist_answers: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    ) -> dict[str, Any]:
+        """Serverově vynutí kompletnost povinných položek kontrolního seznamu."""
+        template = self.get_checklist_template(dispatch_type)
+        if checklist_answers is None:
+            raise FieldPwaError(
+                422,
+                "CHECKLIST_NEKOMPLETNI",
+                "Kontrolní seznam nebyl vyplněn.",
+                details={"dispatch_type": dispatch_type, "missing_items": [i["id"] for i in template if i["required"]]},
+            )
+
+        answers_map: dict[str, Any] = {}
+        if isinstance(checklist_answers, Mapping):
+            answers_map = {str(k): v for k, v in checklist_answers.items()}
+        elif isinstance(checklist_answers, Sequence) and not isinstance(checklist_answers, (str, bytes)):
+            for entry in checklist_answers:
+                if isinstance(entry, Mapping) and entry.get("id"):
+                    answers_map[str(entry["id"])] = entry.get("checked", entry.get("ok", entry.get("value")))
+        else:
+            raise FieldPwaError(
+                422,
+                "CHECKLIST_NEKOMPLETNI",
+                "Neplatný formát kontrolního seznamu.",
+                details={"dispatch_type": dispatch_type},
+            )
+
+        missing_items: list[str] = []
+        evaluated_items: list[dict[str, Any]] = []
+        for item in template:
+            item_id = item["id"]
+            raw_val = answers_map.get(item_id)
+            if isinstance(raw_val, Mapping):
+                checked = bool(raw_val.get("checked") or raw_val.get("ok"))
+                note = str(raw_val.get("note") or "")
+            else:
+                checked = bool(raw_val)
+                note = ""
+
+            if item["required"] and not checked:
+                missing_items.append(item_id)
+            evaluated_items.append(
+                {
+                    "id": item_id,
+                    "label": item["label"],
+                    "required": item["required"],
+                    "checked": checked,
+                    "note": note,
+                }
+            )
+
+        if missing_items:
+            raise FieldPwaError(
+                422,
+                "CHECKLIST_NEKOMPLETNI",
+                f"Protokol nelze uzamknout: chybí povinné položky checklistu ({', '.join(missing_items)}).",
+                details={
+                    "dispatch_type": dispatch_type,
+                    "missing_items": missing_items,
+                },
+            )
+
+        return {
+            "dispatch_type": dispatch_type,
+            "completed_required": sum(1 for i in evaluated_items if i["required"] and i["checked"]),
+            "total_required": sum(1 for i in evaluated_items if i["required"]),
+            "items": evaluated_items,
+        }
+
+    def validate_calibration_lock(
+        self,
+        meter_input: Mapping[str, Any] | str | None,
+        *,
+        reference_date: date | str | None = None,
+    ) -> dict[str, Any]:
+        """Tvrdý kalibrační zámek propojený s evidencí měřidel z M-08 (`HTTP 422 KALIBRACE_PROPADLA`)."""
+        if meter_input is None:
+            raise FieldPwaError(
+                422,
+                "KALIBRACE_PROPADLA",
+                "K výjezdu není přiřazeno měřidlo s platnou kalibrací.",
+                details={"reason": "missing_meter"},
+            )
+
+        if isinstance(meter_input, str):
+            code = meter_input.strip().upper()
+            payload_meter: dict[str, Any] = {"evidencni_cislo": code}
+        elif isinstance(meter_input, Mapping):
+            payload_meter = dict(meter_input)
+            code = str(payload_meter.get("evidencni_cislo") or payload_meter.get("meter_code") or "").strip().upper()
+        else:
+            raise FieldPwaError(422, "KALIBRACE_PROPADLA", "Neplatný údaj měřidla.")
+
+        if not code:
+            raise FieldPwaError(422, "KALIBRACE_PROPADLA", "Chybí evidenční číslo měřidla.")
+
+        # Serverový katalog M-08 má vždy přednost před offline snapshotem z klienta.
+        catalog_meter = self._state["meters"].get(code)
+        merged = {**payload_meter, **catalog_meter} if catalog_meter else dict(payload_meter)
+        merged["evidencni_cislo"] = code
+
+        stav = str(merged.get("stav") or "aktivni").strip().lower()
+        kal_cislo = str(merged.get("kalibrace_cislo") or "").strip()
+        platna_do = _parse_iso_date(merged.get("kalibrace_platna_do"), "kalibrace_platna_do")
+        ref_day = _parse_iso_date(reference_date, "reference_date") if reference_date else _prague_today()
+
+        if stav != "aktivni":
+            raise FieldPwaError(
+                422,
+                "KALIBRACE_PROPADLA",
+                f"Měřidlo {code} je ve stavu '{stav}' a nesmí být použito k uzavření protokolu.",
+                details={
+                    "evidencni_cislo": code,
+                    "stav": stav,
+                    "kalibrace_cislo": kal_cislo,
+                    "kalibrace_platna_do": platna_do.isoformat(),
+                },
+            )
+
+        if platna_do < ref_day:
+            raise FieldPwaError(
+                422,
+                "KALIBRACE_PROPADLA",
+                f"Kalibrace měřidla {code} ({kal_cislo or 'bez čísla'}) expirovala dne {platna_do.isoformat()}.",
+                details={
+                    "evidencni_cislo": code,
+                    "kalibrace_cislo": kal_cislo,
+                    "kalibrace_platna_do": platna_do.isoformat(),
+                    "reference_date": ref_day.isoformat(),
+                },
+            )
+
+        return {
+            "evidencni_cislo": code,
+            "nazev": str(merged.get("nazev") or ""),
+            "vyrobni_cislo": str(merged.get("vyrobni_cislo") or ""),
+            "stav": stav,
+            "kalibrace_cislo": kal_cislo,
+            "kalibrace_platna_do": platna_do.isoformat(),
+            "paperless_doc_id": merged.get("paperless_doc_id"),
+            "paperless_url": str(merged.get("paperless_url") or ""),
+        }
+
+    def validate_photos(
+        self,
+        photos: Sequence[Mapping[str, Any]] | None,
+        *,
+        min_required: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Ověří počet fotek, GPS souřadnice, časovou stopu a spočítá SHA-256 každé fotky."""
+        needed = self.min_photos if min_required is None else int(min_required)
+        photo_list = list(photos or [])
+        if len(photo_list) < needed:
+            raise FieldPwaError(
+                422,
+                "FOTODOKUMENTACE_NEKOMPLETNI",
+                f"Vyžadováno minimálně {needed} fotografií s GPS a časovou stopou, dodáno {len(photo_list)}.",
+                details={"required": needed, "received": len(photo_list)},
+            )
+
+        validated: list[dict[str, Any]] = []
+        for idx, raw_photo in enumerate(photo_list, 1):
+            if not isinstance(raw_photo, Mapping):
+                raise FieldPwaError(
+                    422,
+                    "FOTODOKUMENTACE_NEKOMPLETNI",
+                    f"Fotografie #{idx} nemá platnou strukturu.",
+                    details={"photo_index": idx},
+                )
+            filename = str(raw_photo.get("filename") or f"foto-{idx:02d}.jpg").strip()
+            captured_at = _parse_iso_timestamp(raw_photo.get("captured_at"), f"photos[{idx}].captured_at")
+
+            gps = raw_photo.get("gps")
+            if not isinstance(gps, Mapping):
+                raise FieldPwaError(
+                    422,
+                    "FOTODOKUMENTACE_NEKOMPLETNI",
+                    f"Fotografie #{idx} ({filename}) postrádá GPS souřadnice.",
+                    details={"photo_index": idx, "filename": filename},
+                )
+            try:
+                lat = float(gps["lat"])
+                lon = float(gps["lon"])
+            except (KeyError, TypeError, ValueError):
+                raise FieldPwaError(
+                    422,
+                    "FOTODOKUMENTACE_NEKOMPLETNI",
+                    f"Fotografie #{idx} ({filename}) má neplatné GPS souřadnice.",
+                    details={"photo_index": idx, "filename": filename},
+                ) from None
+            if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                raise FieldPwaError(
+                    422,
+                    "FOTODOKUMENTACE_NEKOMPLETNI",
+                    f"GPS souřadnice fotografie #{idx} jsou mimo rozsah.",
+                    details={"photo_index": idx, "lat": lat, "lon": lon},
+                )
+
+            raw_b64 = raw_photo.get("content_b64")
+            raw_bytes = raw_photo.get("content_bytes")
+            declared_sha = str(raw_photo.get("sha256") or "").strip().lower()
+
+            if isinstance(raw_bytes, (bytes, bytearray)) and len(raw_bytes) > 0:
+                payload_bytes = bytes(raw_bytes)
+                computed_sha = hashlib.sha256(payload_bytes).hexdigest()
+                size_bytes = len(payload_bytes)
+            elif isinstance(raw_b64, str) and raw_b64.strip():
+                payload_bytes = _decode_b64_bytes(
+                    raw_b64,
+                    f"photos[{idx}].content_b64",
+                    "FOTODOKUMENTACE_NEKOMPLETNI",
+                )
+                computed_sha = hashlib.sha256(payload_bytes).hexdigest()
+                size_bytes = len(payload_bytes)
+            else:
+                raise FieldPwaError(
+                    422,
+                    "FOTODOKUMENTACE_NEKOMPLETNI",
+                    f"Fotografie #{idx} ({filename}) neobsahuje binární obsah (content_b64 / content_bytes).",
+                    details={"photo_index": idx, "filename": filename},
+                )
+
+            if declared_sha:
+                if not SHA256_RE.fullmatch(declared_sha) or declared_sha != computed_sha:
+                    raise FieldPwaError(
+                        422,
+                        "FOTODOKUMENTACE_NEKOMPLETNI",
+                        f"SHA-256 otisk fotografie #{idx} ({filename}) nesouhlasí s obsahem.",
+                        details={
+                            "photo_index": idx,
+                            "declared_sha256": declared_sha,
+                            "computed_sha256": computed_sha,
+                        },
+                    )
+
+            validated.append(
+                {
+                    "index": idx,
+                    "filename": filename,
+                    "captured_at": captured_at,
+                    "gps": {
+                        "lat": round(lat, 6),
+                        "lon": round(lon, 6),
+                        "accuracy_m": float(gps.get("accuracy_m", 10.0)),
+                    },
+                    "sha256": computed_sha,
+                    "size_bytes": size_bytes,
+                }
+            )
+        return validated
+
+    def validate_signature(self, signature: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Ověří ruční podpis prstem (`signature_svg` nebo `signature_png_b64`) a spočítá SHA-256."""
+        if not isinstance(signature, Mapping):
+            raise FieldPwaError(
+                422,
+                "PODPIS_CHYBI",
+                "Chybí předávací podpis prstem.",
+            )
+        signer_name = str(signature.get("signer_name") or "").strip()
+        if not signer_name:
+            raise FieldPwaError(
+                422,
+                "PODPIS_CHYBI",
+                "Chybí jméno podepisující osoby u podpisu prstem.",
+            )
+        signed_at = _parse_iso_timestamp(signature.get("signed_at") or _now_prague_iso(), "signature.signed_at")
+        svg = str(signature.get("signature_svg") or "").strip()
+        png_b64 = str(signature.get("signature_png_b64") or "").strip()
+
+        has_svg = bool(svg and "<svg" in svg.lower() and ("<path" in svg.lower() or "<polyline" in svg.lower()))
+        has_png = False
+        png_bytes = b""
+        if png_b64:
+            png_bytes = _decode_b64_bytes(png_b64, "signature.signature_png_b64", "PODPIS_CHYBI")
+            has_png = len(png_bytes) > 0
+
+        if not has_svg and not has_png:
+            raise FieldPwaError(
+                422,
+                "PODPIS_CHYBI",
+                "Podpis prstem musí obsahovat platný vektor (`signature_svg`) nebo PNG obrázek (`signature_png_b64`).",
+            )
+
+        hash_source = svg.encode("utf-8") if has_svg else png_bytes
+        if has_svg and has_png:
+            fmt = "svg+png"
+            hash_source = svg.encode("utf-8") + b"|" + png_bytes
+        elif has_svg:
+            fmt = "svg"
+        else:
+            fmt = "png"
+
+        return {
+            "signer_name": signer_name,
+            "signed_at": signed_at,
+            "format": fmt,
+            "has_svg": has_svg,
+            "has_png": has_png,
+            "signature_sha256": hashlib.sha256(hash_source).hexdigest(),
+        }
+
+    def validate_voice_dictations(
+        self,
+        dictations: Sequence[Mapping[str, Any]] | None,
+        *,
+        spis_id: str,
+        protocol_id: str,
+    ) -> list[dict[str, Any]]:
+        """Validuje offline hlasové diktáty a vynutí `Kanál R = FAIL_CLOSED` + cíl `Parakeet` v `sandbox_airgap`."""
+        normalized: list[dict[str, Any]] = []
+        for idx, raw in enumerate(dictations or [], 1):
+            if not isinstance(raw, Mapping):
+                raise FieldPwaError(
+                    422,
+                    "KANAL_R_FAIL_CLOSED",
+                    f"Hlasová poznámka #{idx} má neplatný formát.",
+                )
+
+            # Tvrdá ochrana Kanál R = FAIL_CLOSED (zákaz emoční / biometrické analýzy).
+            kanal_r_val = str(raw.get("kanal_r") or KANAL_R_MODE).strip().upper()
+            if kanal_r_val != KANAL_R_MODE:
+                raise FieldPwaError(
+                    422,
+                    "KANAL_R_FAIL_CLOSED",
+                    f"Kanál R musí být vždy {KANAL_R_MODE}; hodnota {kanal_r_val!r} je zakázána.",
+                    details={"dictation_index": idx, "kanal_r": kanal_r_val},
+                )
+            for key in FORBIDDEN_KANAL_R_KEYS:
+                if raw.get(key):
+                    raise FieldPwaError(
+                        422,
+                        "KANAL_R_FAIL_CLOSED",
+                        f"Kanál R = FAIL_CLOSED: nepovolený příznak `{key}` v diktátu #{idx}.",
+                        details={"dictation_index": idx, "forbidden_key": key},
+                    )
+
+            dictation_id = str(raw.get("dictation_id") or f"{protocol_id}-dict-{idx:02d}").strip()
+            mode = str(raw.get("mode") or "offline_parakeet_queue").strip()
+            audio_b64 = str(raw.get("audio_b64") or "").strip()
+            audio_sha256 = ""
+            audio_size_bytes = 0
+            if audio_b64:
+                audio_bytes = _decode_b64_bytes(audio_b64, f"voice_dictations[{idx}].audio_b64", "KANAL_R_FAIL_CLOSED")
+                audio_sha256 = hashlib.sha256(audio_bytes).hexdigest()
+                audio_size_bytes = len(audio_bytes)
+
+            normalized.append(
+                {
+                    "dictation_id": dictation_id,
+                    "spis_id": spis_id,
+                    "protocol_id": protocol_id,
+                    "mode": mode,
+                    "target_engine": STT_ENGINE,
+                    "target_zone": AIRGAP_ZONE,
+                    "kokpit_hlas_route": KOKPIT_HLAS_ROUTE,
+                    "kanal_r": KANAL_R_MODE,
+                    "kanal_r_evaluated": False,
+                    "queue_status": "QUEUED_FOR_PARAKEET" if mode.startswith("offline") else "READY_KOKPIT_HLAS",
+                    "text_preview": str(raw.get("text_preview") or "").strip(),
+                    "audio_sha256": audio_sha256,
+                    "audio_size_bytes": audio_size_bytes,
+                    "audio_b64": audio_b64,
+                }
+            )
+        return normalized
+
+    def _process_single_sync(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        client_sync_id = str(payload.get("client_sync_id") or payload.get("idempotency_key") or "").strip()
+        idempotency_key = str(payload.get("idempotency_key") or client_sync_id).strip()
+        if not idempotency_key:
+            raise FieldPwaError(
+                422,
+                "IDEMPOTENCY_KEY_CHYBI",
+                "Chybí `client_sync_id` nebo `idempotency_key` pro idempotentní synchronizaci.",
+            )
+
+        # 1. Idempotence: opakované odeslání stejného klíče nikdy nevytvoří duplicitní spis ani dokument.
+        existing = self._state["sync_records"].get(idempotency_key)
+        if existing is not None:
+            return {
+                **existing,
+                "deduplicated": True,
+            }
+
+        spis_id = str(payload.get("spis_id") or "").strip().upper()
+        if not SPIS_RE.fullmatch(spis_id):
+            raise FieldPwaError(
+                422,
+                "NEPLATNY_SPIS",
+                f"Neplatné číslo spisu: {spis_id!r} (očekáváno POL-RRRR-NNNNN).",
+                details={"spis_id": spis_id},
+            )
+
+        protocol_id = str(payload.get("protocol_id") or f"PROT-{spis_id}").strip()
+        # Neměnnost: pokud je protokol už LOCKED pod jiným idempotency klíčem, odmítni přepis.
+        if protocol_id in self._state["locked_protocols"]:
+            raise FieldPwaError(
+                409,
+                "PROTOKOL_UZAMCEN",
+                f"Protokol {protocol_id} je již ve stavu LOCKED a nelze jej změnit.",
+                details={
+                    "protocol_id": protocol_id,
+                    "existing_sha256": self._state["locked_protocols"][protocol_id]["protocol_sha256"],
+                },
+            )
+
+        dispatch_type = str(payload.get("dispatch_type") or "").strip()
+        technician_id = str(payload.get("technician_id") or "3403").strip()
+        locked_at = str(payload.get("locked_at") or payload.get("completed_at") or _now_prague_iso()).strip()
+        ref_date = payload.get("reference_date") or locked_at[:10]
+
+        # 2. Kompletní deterministická validace před jakýmkoliv zápisem (fail-closed).
+        checklist_res = self.validate_checklist(dispatch_type, payload.get("checklist"))
+        meter_res = self.validate_calibration_lock(
+            payload.get("meter") or payload.get("meter_code"),
+            reference_date=ref_date,
+        )
+        min_photos = int(payload.get("min_photos") or self.min_photos)
+        photos_res = self.validate_photos(payload.get("photos"), min_required=min_photos)
+        signature_res = self.validate_signature(payload.get("signature"))
+        dictations_res = self.validate_voice_dictations(
+            payload.get("voice_dictations"),
+            spis_id=spis_id,
+            protocol_id=protocol_id,
+        )
+
+        # 3. Generování deterministického neměnného PDF v1.4 protokolu.
+        protocol_doc = {
+            "protocol_id": protocol_id,
+            "spis_id": spis_id,
+            "dispatch_type": dispatch_type,
+            "technician_id": technician_id,
+            "client_sync_id": client_sync_id,
+            "idempotency_key": idempotency_key,
+            "protocol_status": "LOCKED",
+            "locked_at": locked_at,
+            "meter": meter_res,
+            "checklist": checklist_res,
+            "photos": photos_res,
+            "signature": signature_res,
+            "voice_dictations": [
+                {k: v for k, v in d.items() if k != "audio_b64"} for d in dictations_res
+            ],
+            "kanal_r": KANAL_R_MODE,
+        }
+        pdf_bytes, protocol_sha256 = generate_immutable_protocol_pdf(protocol_doc)
+
+        # 4. Zápis do `/spisy`, `Paperless-ngx` fronty a fronty `Parakeet` v `sandbox_airgap`.
+        paperless_doc_ref = f"PLX-{spis_id}-{protocol_sha256[:12]}"
+        spis_folder = self.spisy_dir / spis_id
+        spis_pdf_path = spis_folder / f"protokol-{protocol_id}.pdf"
+        spis_meta_path = spis_folder / f"protokol-{protocol_id}.json"
+        spis_stream_path = spis_folder / "stream.jsonl"
+
+        paperless_pdf_path = self.paperless_dir / f"{paperless_doc_ref}.pdf"
+        paperless_meta_path = self.paperless_dir / f"{paperless_doc_ref}.meta.json"
+
+        _atomic_write_bytes(spis_pdf_path, pdf_bytes)
+        _atomic_write_bytes(paperless_pdf_path, pdf_bytes)
+
+        full_record = {
+            **protocol_doc,
+            "protocol_sha256": protocol_sha256,
+            "pdf_size_bytes": len(pdf_bytes),
+            "paperless_doc_ref": paperless_doc_ref,
+            "spis_pdf_path": str(spis_pdf_path),
+            "paperless_pdf_path": str(paperless_pdf_path),
+        }
+        _atomic_write_json(spis_meta_path, full_record)
+        _atomic_write_json(
+            paperless_meta_path,
+            {
+                "paperless_doc_ref": paperless_doc_ref,
+                "spis_id": spis_id,
+                "protocol_id": protocol_id,
+                "protocol_sha256": protocol_sha256,
+                "document_type": "terenni_protokol",
+                "status": "LOCKED",
+                "tags": ["polarita", "teren", dispatch_type, "immutable"],
+            },
+        )
+
+        spis_folder.mkdir(parents=True, exist_ok=True)
+        stream_entry = json.dumps(
+            {
+                "event": "FIELD_PROTOCOL_LOCKED",
+                "spis_id": spis_id,
+                "protocol_id": protocol_id,
+                "protocol_sha256": protocol_sha256,
+                "paperless_doc_ref": paperless_doc_ref,
+                "technician_id": technician_id,
+                "locked_at": locked_at,
+                "kanal_r": KANAL_R_MODE,
+            },
+            ensure_ascii=False,
+        )
+        with spis_stream_path.open("a", encoding="utf-8") as fh:
+            fh.write(stream_entry + "\n")
+
+        parakeet_queue_refs: list[str] = []
+        for d in dictations_res:
+            job_ref = d["dictation_id"]
+            job_meta = {k: v for k, v in d.items() if k != "audio_b64"}
+            _atomic_write_json(self.parakeet_dir / f"{job_ref}.json", job_meta)
+            if d.get("audio_b64"):
+                _atomic_write_bytes(self.parakeet_dir / f"{job_ref}.audio.b64", d["audio_b64"].encode("ascii"))
+            self._state["parakeet_jobs"][job_ref] = job_meta
+            parakeet_queue_refs.append(job_ref)
+
+        sync_result = {
+            "status": "ok",
+            "protocol_status": "LOCKED",
+            "deduplicated": False,
+            "client_sync_id": client_sync_id,
+            "idempotency_key": idempotency_key,
+            "spis_id": spis_id,
+            "protocol_id": protocol_id,
+            "dispatch_type": dispatch_type,
+            "technician_id": technician_id,
+            "locked_at": locked_at,
+            "protocol_sha256": protocol_sha256,
+            "pdf_size_bytes": len(pdf_bytes),
+            "paperless_doc_ref": paperless_doc_ref,
+            "spis_pdf_path": str(spis_pdf_path),
+            "paperless_pdf_path": str(paperless_pdf_path),
+            "photos_count": len(photos_res),
+            "photo_sha256s": [p["sha256"] for p in photos_res],
+            "signature_sha256": signature_res["signature_sha256"],
+            "parakeet_queue_refs": parakeet_queue_refs,
+            "parakeet_zone": AIRGAP_ZONE,
+            "kanal_r": KANAL_R_MODE,
+            "meter_evidencni_cislo": meter_res["evidencni_cislo"],
+            "meter_kalibrace_cislo": meter_res["kalibrace_cislo"],
+        }
+
+        self._state["sync_records"][idempotency_key] = sync_result
+        self._state["locked_protocols"][protocol_id] = {
+            "protocol_sha256": protocol_sha256,
+            "paperless_doc_ref": paperless_doc_ref,
+            "idempotency_key": idempotency_key,
+            "spis_id": spis_id,
+        }
+        self._state["spis_documents"][protocol_id] = str(spis_pdf_path)
+        self._state["paperless_documents"][paperless_doc_ref] = str(paperless_pdf_path)
+        self._save_state()
+
+        return dict(sync_result)
+
+    def sync_offline_batch(self, batch_payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Idempotentně synchronizuje jednu dávku nebo seznam položek (`items`) z offline fronty."""
+        if not isinstance(batch_payload, Mapping):
+            raise FieldPwaError(400, "NEPLATNA_DAVKA", "Synchronizační dávka musí být JSON objekt.")
+
+        if "items" in batch_payload:
+            items = batch_payload["items"]
+            if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+                raise FieldPwaError(400, "NEPLATNA_DAVKA", "Pole `items` musí být seznam.")
+            results = [self._process_single_sync(item) for item in items]
+            return {
+                "status": "ok",
+                "count": len(results),
+                "deduplicated_count": sum(1 for r in results if r["deduplicated"]),
+                "deduplicated": all(r["deduplicated"] for r in results) if results else False,
+                "results": results,
+                "spis_documents_count": self.count_spis_pdfs(),
+                "paperless_documents_count": self.count_paperless_pdfs(),
+            }
+
+        return self._process_single_sync(batch_payload)
+
+    def count_spis_pdfs(self) -> int:
+        return sum(1 for _ in self.spisy_dir.rglob("*.pdf"))
+
+    def count_paperless_pdfs(self) -> int:
+        return sum(1 for _ in self.paperless_dir.glob("*.pdf"))
+
+    def count_parakeet_jobs(self) -> int:
+        return sum(1 for _ in self.parakeet_dir.glob("*.json"))
+
+    def close(self) -> None:
+        if self._owned_tmp is not None:
+            self._owned_tmp.cleanup()
+            self._owned_tmp = None
+
+
+# --- HTTP server pro lokální i testovací obsluhu PWA ------------------------------------------
+
+def create_pwa_http_server(
+    engine: FieldPwaEngine,
+    host: str = "127.0.0.1",
+    port: int = 0,
+) -> ThreadingHTTPServer:
+    """Vytvoří HTTP server obsluhující `/teren`, `/teren/manifest.webmanifest`, `/teren/sw.js` a `/api/teren/*`."""
+    bundle = build_pwa_bundle()
+
+    class FieldPwaHttpHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send_bytes(
+            self,
+            status_code: int,
+            body: bytes,
+            content_type: str,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            self.send_response(status_code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store" if content_type.startswith("application/json") else "public, max-age=60")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, status_code: int, payload: Any) -> None:
+            data = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            self._send_bytes(status_code, data, "application/json; charset=utf-8")
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path in ("/teren", "/teren/"):
+                self._send_bytes(200, bundle["teren.html"].encode("utf-8"), "text/html; charset=utf-8")
+                return
+            if path == "/teren/offline":
+                self._send_bytes(200, bundle["offline.html"].encode("utf-8"), "text/html; charset=utf-8")
+                return
+            if path == "/teren/manifest.webmanifest":
+                self._send_bytes(
+                    200,
+                    bundle["manifest.webmanifest"].encode("utf-8"),
+                    "application/manifest+json; charset=utf-8",
+                )
+                return
+            if path == "/teren/sw.js":
+                self._send_bytes(
+                    200,
+                    bundle["sw.js"].encode("utf-8"),
+                    "application/javascript; charset=utf-8",
+                    extra_headers={"Service-Worker-Allowed": "/teren"},
+                )
+                return
+            if path == "/api/teren/health":
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "version": VERSION,
+                        "pwa_idb_name": PWA_IDB_NAME,
+                        "kanal_r": KANAL_R_MODE,
+                        "spis_documents_count": engine.count_spis_pdfs(),
+                        "paperless_documents_count": engine.count_paperless_pdfs(),
+                    },
+                )
+                return
+            if path == "/api/teren/vyjezdy":
+                qs = parse_qs(parsed.query)
+                tech = (qs.get("technician_id") or ["3403"])[0]
+                target_day = (qs.get("date") or [None])[0]
+                try:
+                    result = engine.download_daily_dispatches(tech, target_date=target_day)
+                    self._send_json(200, result)
+                except FieldPwaError as exc:
+                    self._send_json(exc.status_code, exc.to_dict())
+                return
+
+            self._send_json(404, {"error_code": "NOT_FOUND", "message": f"Neznámá cesta: {path}"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path != "/api/teren/sync":
+                self._send_json(404, {"error_code": "NOT_FOUND", "message": f"Neznámá cesta: {parsed.path}"})
+                return
+
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw_body = self.rfile.read(length)
+                payload = json.loads(raw_body.decode("utf-8"))
+            except Exception as exc:
+                self._send_json(400, {"error_code": "NEPLATNY_JSON", "message": f"Neplatný JSON vstup: {exc}"})
+                return
+
+            try:
+                result = engine.sync_offline_batch(payload)
+                self._send_json(200, result)
+            except FieldPwaError as exc:
+                self._send_json(exc.status_code, exc.to_dict())
+
+    return ThreadingHTTPServer((host, port), FieldPwaHttpHandler)
+
+
+# --- Demo offline-sync simulace ---------------------------------------------------------------
+
+def _synthetic_png_b64(tag: str) -> str:
+    """Vytvoří malou deterministickou binární reprezentaci fotky/podpisu pro offline demo."""
+    raw = b"\x89PNG\r\n\x1a\nPOLARITA-TEREN-" + tag.encode("utf-8") + b"-IMG-DATA"
+    return base64.b64encode(raw).decode("ascii")
+
+
+def run_demo_offline_sync(storage_dir: Path | str | None = None) -> dict[str, Any]:
+    """Nasimuluje kompletní terénní výjezd v režimu Letadlo + 2x synchronizaci pro důkaz 0 duplicit."""
+    today_iso = _prague_today().isoformat()
+    valid_until = (_prague_today().replace(year=_prague_today().year + 1)).isoformat()
+    expired_date = (_prague_today().replace(year=_prague_today().year - 1)).isoformat()
+
+    engine = FieldPwaEngine(
+        storage_dir=storage_dir,
+        meters_catalog={
+            "MER-E2A-001": {
+                "evidencni_cislo": "MER-E2A-001",
+                "nazev": "Metrel EurotestXD MI 3155",
+                "vyrobni_cislo": "MI3155-2026-001",
+                "stav": "aktivni",
+                "kalibrace_cislo": "KL-2026-0412",
+                "kalibrace_platna_do": valid_until,
+                "paperless_doc_id": 42,
+                "paperless_url": "/archiv/documents/42/download/",
+            },
+            "MER-E2A-EXP": {
+                "evidencni_cislo": "MER-E2A-EXP",
+                "nazev": "Záložní měřič smyčky (expirovaný)",
+                "vyrobni_cislo": "EXP-2024-099",
+                "stav": "aktivni",
+                "kalibrace_cislo": "KL-2024-0099",
+                "kalibrace_platna_do": expired_date,
+                "paperless_doc_id": 19,
+                "paperless_url": "/archiv/documents/19/download/",
+            },
+        },
+        dispatches_catalog={
+            "POL-2026-00413": {
+                "spis_id": "POL-2026-00413",
+                "dispatch_type": "revize_ez",
+                "technician_id": "3403",
+                "scheduled_date": today_iso,
+                "object_name": "SVJ Sluneční 14 — hlavní rozvodna v suterénu",
+                "meter_code": "MER-E2A-001",
+            }
+        },
+    )
+
+    morning_pack = engine.download_daily_dispatches("3403", target_date=today_iso)
+    bundle = build_pwa_bundle()
+
+    # Práce v režimu Letadlo (bez signálu v suterénu): kompletní checklist, 5 fotek, podpis, offline diktát.
+    photos = []
+    for idx in range(1, 6):
+        b64 = _synthetic_png_b64(f"POL-2026-00413-photo-{idx}")
+        sha = hashlib.sha256(base64.b64decode(b64)).hexdigest()
+        photos.append(
+            {
+                "filename": f"rozvadec-suteren-{idx:02d}.jpg",
+                "captured_at": f"{today_iso}T09:{10 + idx:02d}:00+01:00",
+                "gps": {
+                    "lat": round(50.075500 + idx * 0.000012, 6),
+                    "lon": round(14.437800 + idx * 0.000015, 6),
+                    "accuracy_m": 6.5,
+                },
+                "sha256": sha,
+                "content_b64": b64,
+            }
+        )
+
+    batch_payload = {
+        "client_sync_id": "sync-offline-POL-2026-00413-001",
+        "idempotency_key": "sync-offline-POL-2026-00413-001",
+        "spis_id": "POL-2026-00413",
+        "protocol_id": "PROT-POL-2026-00413",
+        "dispatch_type": "revize_ez",
+        "technician_id": "3403",
+        "locked_at": f"{today_iso}T09:42:00+01:00",
+        "meter": {"evidencni_cislo": "MER-E2A-001"},
+        "checklist": {
+            "vizualni_prohlidka": True,
+            "izolacni_odpor": True,
+            "impedance_smycky": True,
+            "proudove_chranice": True,
+            "pospojeni_uzemneni": True,
+            "poznamka_zavady": "Výměna popisků okruhů 1 až 12 provedena.",
+        },
+        "photos": photos,
+        "signature": {
+            "signer_name": "Lukáš Král",
+            "signed_at": f"{today_iso}T09:40:00+01:00",
+            "signature_svg": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 90"><path d="M12 60 L90 25 L165 58 L240 20" fill="none" stroke="#0f172a" stroke-width="3"/></svg>',
+            "signature_png_b64": _synthetic_png_b64("signature-3403"),
+        },
+        "voice_dictations": [
+            {
+                "dictation_id": "dict-POL-2026-00413-01",
+                "mode": "offline_parakeet_queue",
+                "kanal_r": KANAL_R_MODE,
+                "text_preview": "Hlavní rozváděč v suterénu bez zjištěných závad, izolační odpory vyhovují.",
+                "audio_b64": _synthetic_png_b64("audio-note-01"),
+            }
+        ],
+    }
+
+    # Obnova signálu: 2x synchronizace stejné dávky pro ověření idempotence a 0 duplicit.
+    first_sync = engine.sync_offline_batch(batch_payload)
+    second_sync = engine.sync_offline_batch(batch_payload)
+
+    pdf_path = Path(first_sync["spis_pdf_path"])
+    pdf_header_valid = pdf_path.read_bytes().startswith(b"%PDF-1.4")
+
+    return {
+        "module": "M-13",
+        "release": RELEASE_TAG,
+        "airplane_mode_simulated": True,
+        "pwa_bundle": {
+            "idb_name": PWA_IDB_NAME,
+            "cache_name": PWA_CACHE_NAME,
+            "manifest_start_url": build_manifest()["start_url"],
+            "sw_has_cache_first": "caches.match(req)" in bundle["sw.js"],
+            "html_has_indexeddb": PWA_IDB_NAME in bundle["teren.html"],
+        },
+        "morning_download_count": len(morning_pack["dispatches"]),
+        "first_sync": first_sync,
+        "second_sync": second_sync,
+        "idempotency_verified": (
+            first_sync["deduplicated"] is False
+            and second_sync["deduplicated"] is True
+            and first_sync["protocol_sha256"] == second_sync["protocol_sha256"]
+            and first_sync["paperless_doc_ref"] == second_sync["paperless_doc_ref"]
+        ),
+        "zero_duplicates_verified": (
+            engine.count_spis_pdfs() == 1
+            and engine.count_paperless_pdfs() == 1
+            and engine.count_parakeet_jobs() == 1
+        ),
+        "pdf_v14_valid": pdf_header_valid,
+        "kanal_r": KANAL_R_MODE,
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="M-13 Offline-first terénní PWA a synchronizační jádro pro Polarita s.r.o."
+    )
+    parser.add_argument(
+        "--demo-offline-sync",
+        action="store_true",
+        help="Spustí end-to-end simulaci terénního výjezdu v režimu Letadlo a 2x idempotentní synchronizaci.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Vypíše výsledek ve strukturovaném JSON formátu.",
+    )
+    parser.add_argument(
+        "--storage-dir",
+        type=Path,
+        default=None,
+        help="Volitelná cesta k pracovnímu úložišti (/spisy, Paperless-ngx fronta, Parakeet fronta).",
+    )
+    parser.add_argument(
+        "--export-pwa",
+        type=Path,
+        default=None,
+        help="Vyexportuje statický PWA balíček (manifest.webmanifest, sw.js, teren.html, offline.html) do adresáře.",
+    )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Spustí lokální HTTP server pro PWA /teren a API /api/teren/*.",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (výchozí 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=18213, help="HTTP port (výchozí 18213).")
+    args = parser.parse_args(argv)
+
+    if args.export_pwa is not None:
+        out_dir: Path = args.export_pwa
+        out_dir.mkdir(parents=True, exist_ok=True)
+        bundle = build_pwa_bundle()
+        for filename, content in bundle.items():
+            _atomic_write_bytes(out_dir / filename, content.encode("utf-8"))
+        summary = {"status": "ok", "exported_to": str(out_dir), "files": sorted(bundle.keys())}
+        if args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            print(f"[M-13] PWA balíček vyexportován do {out_dir}")
+        return 0
+
+    if args.demo_offline_sync:
+        report = run_demo_offline_sync(storage_dir=args.storage_dir)
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[M-13] Demo offline sync OK: sha256={report['first_sync']['protocol_sha256']} "
+                f"dedup={report['second_sync']['deduplicated']}"
+            )
+        return 0
+
+    if args.serve:
+        engine = FieldPwaEngine(storage_dir=args.storage_dir)
+        server = create_pwa_http_server(engine, host=args.host, port=args.port)
+        actual_port = server.server_address[1]
+        print(f"[M-13] Terénní PWA běží na http://{args.host}:{actual_port}/teren", file=sys.stderr)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            server.shutdown()
+        return 0
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
