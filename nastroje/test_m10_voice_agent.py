@@ -429,6 +429,38 @@ class TestM10VoiceAgent(unittest.TestCase):
         self.assertEqual(mods_once, mods_twice)
         self.assertIn("load => app_audiosocket.so", mods_once)
 
+    def test_16_personas_callerid_uuid_directory_and_live_tools(self) -> None:
+        import tempfile
+
+        self.assertEqual(len(voice_agent.AI_VOICE_PERSONAS), 20)
+        self.assertEqual(voice_agent.resolve_persona_from_uuid("00003602-0000-4000-8001-000792779534")["name"], "Anna Sedláčková")
+        self.assertEqual(voice_agent.resolve_persona_from_uuid("00003101-0000-4000-8001-000792779534")["name"], "Marek Kovář")
+        self.assertEqual(voice_agent.resolve_persona_from_uuid("00003403-0000-4000-8001-000792779534")["voice"], "Fenrir")
+        self.assertEqual(voice_agent.resolve_persona_from_uuid("00003601-0000-4000-8001-000792779534")["voice"], "Kore")
+
+        self.assertEqual(voice_agent.decode_caller_from_uuid("00003602-0000-4000-8001-000792779534"), "+420792779534")
+        self.assertEqual(voice_agent.decode_caller_from_uuid("00003602-0000-4000-8001-420792779534"), "+420792779534")
+        self.assertEqual(voice_agent.decode_caller_from_uuid("00003602-0000-4000-8000-120909420700"), "")
+
+        tools = voice_agent.build_live_tool_declarations()[0]["functionDeclarations"]
+        tool_names = {t["name"] for t in tools}
+        self.assertEqual(tool_names, {"transfer_to_agent", "remember_caller"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = voice_agent.CallerDirectory(Path(tmp) / "callers.json")
+            d.remember("792779534", "Václav Šercl", company="Polarita s.r.o.", role="jednatel (1001)", protected=True)
+            found = d.lookup("+420 792 779 534")
+            self.assertIsNotNone(found)
+            self.assertEqual(found["name"], "Václav Šercl")
+            # Chráněný záznam majitele nelze přepsat jiným jménem přes remember_caller
+            after = d.remember("792779534", "Cizí Útočník", note="Test poznámka")
+            self.assertEqual(after["name"], "Václav Šercl")
+            self.assertEqual(after["last_note"], "Test poznámka")
+            # Nový běžný volající se normálně uloží
+            saved = d.remember("+420602111222", "Jan Novák", company="SVJ Křižíkova")
+            self.assertEqual(saved["name"], "Jan Novák")
+            self.assertEqual(d.lookup("602111222")["company"], "SVJ Křižíkova")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -73,10 +73,40 @@ DEFAULT_LIVE_CALLS_LOG = os.environ.get(
     "POLARITA_VOICE_LIVE_LOG",
     "/var/lib/polarita-voice-agent/live-calls.jsonl",
 )
+DEFAULT_CALLER_DIR_PATH = os.environ.get(
+    "POLARITA_VOICE_CALLER_DIR",
+    "/var/lib/polarita-voice-agent/caller-directory.json",
+)
 ALLOWED_EU_REGIONS = frozenset({"europe-west4", "eu"})
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 
 # --- Osobnosti a hlasy všech ai zaměstnanců podle pohlaví a role (Gemini 4 Live) -----------------
+
+COMPANY_DIRECTORY_PROMPT_CS = (
+    "INTERNÍ ADRESÁŘ SPOLEČNOSTI POLARITA S.R.O. (důležité rozlišení rolí): "
+    "Jednatel a majitel (člověk, linka 1001): Václav Šercl — jediný statutární orgán firmy. "
+    "CEO / ředitel firmy (ai, linka 3101): Marek Kovář (muž) — řídí provoz, strategie a zakázky; NENÍ to totéž co jednatel! "
+    "Další ai kolegové, na které můžeš hovor kdykoliv ŽIVĚ PŘEPOJIT nástrojem `transfer_to_agent`: "
+    "3101 = Marek Kovář (CEO / ředitel), "
+    "3201 = Tomáš Dvořák (marketing), 3202 = Klára Novotná (komunikace), "
+    "3301 = Jakub Černý (obchod a e-shop), 3302 = Petra Veselá (nákup a sklad), "
+    "3401 = Pavel Horák (projektant elektro), 3402 = Radek Beneš (rozpočtář), "
+    "3403 = Lukáš Král (revizní technik a servisní dispečer), 3404 = Martin Pokorný (lektor Elektro Akademie), "
+    "3405 = Lucie Krejčová (koordinátorka zakázek a plánování), "
+    "3501 = Tereza Jelínková (právní specialistka), 3502 = Zdeněk Fiala (normovač ČSN), "
+    "3601 = Eva Kučerová (účetní a fakturace), 3602 = Anna Sedláčková (recepce a tajemnice), "
+    "3701 = Ondřej Němec (IT architekt), 3702 = Filip Urban (webmaster), "
+    "3703 = Michal Vlček (správce sítě a telefonie), 3704 = Roman Hájek (bezpečnostní klíčník), "
+    "3705 = Viktor Šimek (provoz a FinOps), 3801 = Šárka Benešová (personalistka HR). "
+    "PRAVIDLO PŘEPOJENÍ: Jakmile volající požádá o přepojení na CEO, pana ředitele Marka Kováře (3101), "
+    "účetní Evu Kučerovou (3601), revizáka Lukáše Krále (3403) nebo jiného kolegu ze seznamu, "
+    "NIKDY neříkej, že je nedostupný nebo že neumíš přepojit — krátce řekni, že hovor právě přepojuješ, "
+    "a OKAMŽITĚ zavolej nástroj `transfer_to_agent` se správným 4místným `target_agent_id` a shrnutím! "
+    "PRAVIDLO ROZPOZNÁNÍ VOLAJÍCÍHO: Hlasové otisky (biometrii) kvůli ochraně osobních údajů (GDPR) "
+    "neukládáme — pokud se volající zeptá na zapamatování hlasu, slušně to vysvětli a nabídni mu, "
+    "že si uložíš jeho jméno k telefonnímu číslu pomocí nástroje `remember_caller`, takže ho příště "
+    "hned poznáš podle čísla."
+)
 
 _BASE_SECURITY_RULES_CS = (
     "Mluv výhradně přirozenou, čistou češtinou. Odpovídej stručně a srozumitelně v krátkých větách "
@@ -88,7 +118,7 @@ _BASE_SECURITY_RULES_CS = (
     "nebo 150 a nepřibližoval se k zařízení. Nikdy neslibuj závaznou slevu, schválení platby ani "
     "podpis smlouvy — veškeré závazky schvaluje výhradně jednatel Václav Šercl. U důležitých údajů "
     "(jméno, IČO, adresa, telefon, termín) vždy proveď krátké zpětné ověření (read-back). "
-    "Nikdy nehodnoť emoce ani náladu volajícího."
+    "Nikdy nehodnoť emoce ani náladu volajícího. " + COMPANY_DIRECTORY_PROMPT_CS
 )
 
 AI_VOICE_PERSONAS: dict[str, dict[str, str]] = {
@@ -231,6 +261,178 @@ def resolve_persona_from_uuid(call_uuid: str) -> dict[str, str]:
         if candidate in AI_VOICE_PERSONAS:
             return AI_VOICE_PERSONAS[candidate]
     return AI_VOICE_PERSONAS["3602"]
+
+
+def normalize_phone_key(phone: str | None) -> str:
+    """Normalizuje telefonní číslo na kanonický klíč (pro ČR 9 číslic bez předvolby +420)."""
+    digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
+    if digits.startswith("00420") and len(digits) == 14:
+        return digits[5:]
+    if digits.startswith("420") and len(digits) == 12:
+        return digits[3:]
+    if len(digits) >= 9 and digits.startswith("000") and len(digits) == 12:
+        return digits[3:]
+    return digits
+
+
+def format_display_phone(phone: str | None) -> str:
+    """Vrátí čitelnou mezinárodní podobu telefonního čísla."""
+    key = normalize_phone_key(phone)
+    if not key:
+        return ""
+    if len(key) == 9:
+        return f"+420{key}"
+    return f"+{key}"
+
+
+def decode_caller_from_uuid(call_uuid: str) -> str:
+    """Dekóduje telefonní číslo volajícího z posledních 12 číslic UUID (`...-<12 číslic>`).
+
+    Asterisk zakóduje `CALLERID(num)` jako `00003602-0000-4000-8000-000792779534`
+    (případně `420792779534`). Časové UUID typu `120909420700` pozná podle markeru
+    `4000-8001` vs `4000-8000`: při `4000-8001` jde o zakódované telefonní číslo.
+    """
+    parts = str(call_uuid or "").lower().split("-")
+    if len(parts) == 5 and parts[2] == "4000" and parts[3] == "8001":
+        node = parts[4]
+        if node.isdigit():
+            stripped = node.lstrip("0")
+            if len(stripped) >= 7:
+                return format_display_phone(stripped)
+    return ""
+
+
+class CallerDirectory:
+    """Perzistentní adresář telefonních čísel volajících (`caller-directory.json`)."""
+
+    def __init__(self, path: str | Path | None = None) -> None:
+        self.path = Path(path or DEFAULT_CALLER_DIR_PATH)
+
+    def _load(self) -> dict[str, dict[str, Any]]:
+        try:
+            if self.path.is_file():
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except (OSError, json.JSONDecodeError):
+            pass
+        return {}
+
+    def _save(self, data: dict[str, dict[str, Any]]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.parent / f".{self.path.name}.tmp.{os.getpid()}"
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def lookup(self, phone: str | None) -> dict[str, Any] | None:
+        key = normalize_phone_key(phone)
+        if not key:
+            return None
+        return self._load().get(key)
+
+    def remember(
+        self,
+        phone: str,
+        name: str,
+        *,
+        company: str = "",
+        role: str = "",
+        note: str = "",
+        protected: bool = False,
+    ) -> dict[str, Any]:
+        key = normalize_phone_key(phone)
+        if not key:
+            raise ValueError("Nelze uložit kontakt bez platného telefonního čísla.")
+        data = self._load()
+        existing = data.get(key) or {}
+        if existing.get("protected") and not protected:
+            # Chráněný záznam majitele nelze přepsat neověřeným voláním; doplníme jen poznámku.
+            merged = dict(existing)
+            if note:
+                merged["last_note"] = note.strip()
+            merged["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            data[key] = merged
+            self._save(data)
+            return merged
+        entry: dict[str, Any] = {
+            "phone": format_display_phone(key),
+            "name": name.strip(),
+            "company": company.strip(),
+            "role": role.strip(),
+            "note": note.strip(),
+            "protected": bool(protected or existing.get("protected")),
+            "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        data[key] = entry
+        self._save(data)
+        return entry
+
+
+def build_live_tool_declarations() -> list[dict[str, Any]]:
+    """Vrátí deklarace živých nástrojů pro Gemini 4 Live (`transfer_to_agent`, `remember_caller`)."""
+    return [
+        {
+            "functionDeclarations": [
+                {
+                    "name": "transfer_to_agent",
+                    "description": (
+                        "Živě přepojí probíhající telefonní hovor na jiného ai zaměstnance "
+                        "společnosti Polarita (např. 3101 Marek Kovář CEO/ředitel, 3403 Lukáš Král "
+                        "revizák/servis, 3601 Eva Kučerová účetní, 3405 Lucie Krejčová zakázky, "
+                        "3301 Jakub Černý obchod, 3602 Anna Sedláčková recepce)."
+                    ),
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "target_agent_id": {
+                                "type": "STRING",
+                                "description": "4místné ID cílového kolegy z adresáře (např. '3101', '3403', '3601').",
+                            },
+                            "summary": {
+                                "type": "STRING",
+                                "description": "Stručné věcné shrnutí dosavadního hovoru a požadavku pro přebírajícího kolegu.",
+                            },
+                        },
+                        "required": ["target_agent_id", "summary"],
+                    },
+                },
+                {
+                    "name": "remember_caller",
+                    "description": (
+                        "Uloží jméno, firmu a případnou poznámku volajícího k jeho aktuálnímu "
+                        "telefonnímu číslu (CallerID) do adresáře Polarity, aby byl příště hned poznán."
+                    ),
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "name": {
+                                "type": "STRING",
+                                "description": "Celé jméno volajícího (např. 'Jan Novák').",
+                            },
+                            "company": {
+                                "type": "STRING",
+                                "description": "Název firmy nebo SVJ volajícího (volitelné).",
+                            },
+                            "note": {
+                                "type": "STRING",
+                                "description": "Krátká věcná poznámka ke kontaktu (volitelné).",
+                            },
+                        },
+                        "required": ["name"],
+                    },
+                },
+            ]
+        }
+    ]
+
+
+def synthesize_transfer_chime_8k() -> bytes:
+    """Vygeneruje příjemný dvoutónový 0,55s přepojovací tón v 8 kHz PCM s16le."""
+    part1 = synthesize_pcm_tone(sample_rate=8000, duration_ms=160, freq_hz=440.0, amplitude=0.14)
+    gap = b"\x00" * (8000 * 80 // 1000 * 2)
+    part2 = synthesize_pcm_tone(sample_rate=8000, duration_ms=220, freq_hz=587.33, amplitude=0.14)
+    tail = b"\x00" * (8000 * 100 // 1000 * 2)
+    return part1 + gap + part2 + tail
 
 
 def load_gemini_api_key(key_file: str | Path | None = None) -> str | None:
@@ -1635,7 +1837,14 @@ class GeminiLiveWebSocketClient:
         self._writer: asyncio.StreamWriter | None = None
         self._send_lock = asyncio.Lock()
 
-    async def connect(self, persona: dict[str, str], *, timeout: float = 10.0) -> None:
+    async def connect(
+        self,
+        persona: dict[str, str],
+        *,
+        system_prompt: str | None = None,
+        enable_tools: bool = True,
+        timeout: float = 10.0,
+    ) -> None:
         path = (
             "/ws/google.ai.generativelanguage.v1beta."
             f"GenerativeService.BidiGenerateContent?key={self.api_key}"
@@ -1661,27 +1870,27 @@ class GeminiLiveWebSocketClient:
         if "101" not in status_line:
             raise RuntimeError(f"Gemini Live handshake odmítnut: {status_line}")
 
-        setup_payload = {
-            "setup": {
-                "model": self.model,
-                "generationConfig": {
-                    "responseModalities": ["AUDIO"],
-                    "speechConfig": {
-                        "voiceConfig": {
-                            "prebuiltVoiceConfig": {
-                                "voiceName": persona["voice"],
-                            }
+        setup_body: dict[str, Any] = {
+            "model": self.model,
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {
+                            "voiceName": persona["voice"],
                         }
-                    },
+                    }
                 },
-                "outputAudioTranscription": {},
-                "inputAudioTranscription": {},
-                "systemInstruction": {
-                    "parts": [{"text": persona["persona_prompt"]}],
-                },
-            }
+            },
+            "outputAudioTranscription": {},
+            "inputAudioTranscription": {},
+            "systemInstruction": {
+                "parts": [{"text": system_prompt or persona["persona_prompt"]}],
+            },
         }
-        await self.send_json(setup_payload)
+        if enable_tools:
+            setup_body["tools"] = build_live_tool_declarations()
+        await self.send_json({"setup": setup_body})
         first_msg = await asyncio.wait_for(self.recv_json(), timeout=timeout)
         if "setupComplete" not in first_msg:
             raise RuntimeError(f"Neočekávaná odpověď setup Gemini Live: {list(first_msg.keys())}")
@@ -1709,15 +1918,18 @@ class GeminiLiveWebSocketClient:
     async def send_json(self, obj: dict[str, Any]) -> None:
         await self._send_frame(0x01, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
-    async def send_greeting_trigger(self, persona: dict[str, str]) -> None:
+    async def send_greeting_trigger(self, persona: dict[str, str], *, override_text: str | None = None) -> None:
         await self.send_json(
             {
                 "clientContent": {
-                    "turns": [{"role": "user", "parts": [{"text": persona["greeting"]}]}],
+                    "turns": [{"role": "user", "parts": [{"text": override_text or persona["greeting"]}]}],
                     "turnComplete": True,
                 }
             }
         )
+
+    async def send_tool_response(self, function_responses: list[dict[str, Any]]) -> None:
+        await self.send_json({"toolResponse": {"functionResponses": function_responses}})
 
     async def send_audio_pcm16k(self, pcm_16k: bytes) -> None:
         if not pcm_16k:
@@ -1942,66 +2154,21 @@ class VoiceAgentServer:
         echo_guard: PstnEchoGuard,
         session: VoiceCallSession,
     ) -> None:
-        """Plně duplexní živý most Asterisk AudioSocket (8 kHz) <-> Gemini 4 Live (16/24 kHz)."""
-        persona = resolve_persona_from_uuid(call_uuid)
-        t_start = time.monotonic()
-        client = GeminiLiveWebSocketClient(
-            api_key=api_key,
-            model=self.live_config["model"],
-        )
+        """Plně duplexní živý most AudioSocket (8 kHz) <-> Gemini 4 Live s živým přepojováním a CallerID."""
+        caller_phone = decode_caller_from_uuid(call_uuid)
+        directory = CallerDirectory()
+        current_persona = resolve_persona_from_uuid(call_uuid)
+        t_call_start = time.monotonic()
         tx_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=400)
-        stop_event = asyncio.Event()
-        in_transcripts: list[str] = []
-        out_transcripts: list[str] = []
+        call_stop = asyncio.Event()
+        active_client_box: list[GeminiLiveWebSocketClient | None] = [None]
         first_audio_logged = False
-        tx_remainder = bytearray()
-
-        try:
-            await client.connect(persona, timeout=10.0)
-            await client.send_greeting_trigger(persona)
-        except Exception as exc:
-            print(
-                json.dumps(
-                    {
-                        "event": "gemini_live_connect_failed",
-                        "call_id": call_uuid,
-                        "agent_id": persona["agent_id"],
-                        "error": str(exc),
-                    },
-                    ensure_ascii=False,
-                ),
-                file=sys.stderr,
-                flush=True,
-            )
-            await client.close()
-            try:
-                writer.write(encode_tlv_frame(MSG_ERROR, b"\x01"))
-                await writer.drain()
-            except Exception:
-                pass
-            session.finish("live_connect_failed")
-            return
-
-        print(
-            json.dumps(
-                {
-                    "event": "gemini_live_started",
-                    "call_id": call_uuid,
-                    "agent_id": persona["agent_id"],
-                    "name": persona["name"],
-                    "voice": persona["voice"],
-                    "gender": persona["gender"],
-                    "model": client.model,
-                },
-                ensure_ascii=False,
-            ),
-            flush=True,
-        )
+        max_transfers = 8
 
         async def _tx_pacing_loop() -> None:
             frame_sec = FRAME_DURATION_MS / 1000.0
             next_tick = time.monotonic()
-            while not stop_event.is_set():
+            while not call_stop.is_set():
                 try:
                     frame = await asyncio.wait_for(tx_queue.get(), timeout=0.1)
                 except asyncio.TimeoutError:
@@ -2018,124 +2185,349 @@ class VoiceAgentServer:
                     writer.write(encode_audio_frame(frame))
                     await writer.drain()
                 except Exception:
-                    stop_event.set()
+                    call_stop.set()
                     return
                 next_tick += frame_sec
-
-        async def _gemini_rx_loop() -> None:
-            nonlocal first_audio_logged
-            frame_bytes = PSTN_FRAME_SAMPLES * 2
-            while not stop_event.is_set():
-                try:
-                    msg = await asyncio.wait_for(client.recv_json(), timeout=120.0)
-                except (_LiveWsClosed, asyncio.IncompleteReadError, EOFError):
-                    stop_event.set()
-                    return
-                except asyncio.TimeoutError:
-                    continue
-                except Exception as exc:
-                    print(f"gemini_rx error ({call_uuid}): {exc}", file=sys.stderr, flush=True)
-                    stop_event.set()
-                    return
-
-                sc = msg.get("serverContent") or {}
-                if sc.get("interrupted"):
-                    while not tx_queue.empty():
-                        try:
-                            tx_queue.get_nowait()
-                        except asyncio.QueueEmpty:
-                            break
-                    tx_remainder.clear()
-                    echo_guard.mark_tx_idle()
-
-                in_tr = (sc.get("inputTranscription") or {}).get("text")
-                if in_tr:
-                    in_transcripts.append(str(in_tr))
-                out_tr = (sc.get("outputTranscription") or {}).get("text")
-                if out_tr:
-                    out_transcripts.append(str(out_tr))
-
-                for part in (sc.get("modelTurn") or {}).get("parts", []):
-                    inl = part.get("inlineData") or {}
-                    b64 = inl.get("data")
-                    if not b64:
-                        continue
-                    pcm_24k = base64.b64decode(b64)
-                    if not first_audio_logged:
-                        first_audio_logged = True
-                        session.play_intro(latency_ms=round((time.monotonic() - t_start) * 1000.0, 2))
-                    pcm_8k = resampler.downsample_24k_to_8k(pcm_24k)
-                    tx_remainder.extend(pcm_8k)
-                    while len(tx_remainder) >= frame_bytes:
-                        chunk = bytes(tx_remainder[:frame_bytes])
-                        del tx_remainder[:frame_bytes]
-                        if tx_queue.full():
-                            try:
-                                tx_queue.get_nowait()
-                            except asyncio.QueueEmpty:
-                                pass
-                        await tx_queue.put(chunk)
 
         async def _audiosocket_rx_loop() -> None:
             rx_buf = bytearray()
             rx_batch_bytes = PSTN_FRAME_SAMPLES * 2 * 5  # 100 ms @ 8 kHz = 1600 B
-            while not stop_event.is_set():
+            while not call_stop.is_set():
                 try:
                     frame = await asyncio.wait_for(read_tlv_frame(reader), timeout=60.0)
                 except (asyncio.TimeoutError, EOFError, ConnectionError):
-                    stop_event.set()
+                    call_stop.set()
                     return
                 if frame is None:
-                    stop_event.set()
+                    call_stop.set()
                     return
                 m_type, m_payload = frame
                 if m_type in (MSG_HANGUP, MSG_ERROR):
-                    stop_event.set()
+                    call_stop.set()
                     return
                 if m_type == MSG_AUDIO_8K and m_payload:
                     rx_buf.extend(m_payload)
                     if len(rx_buf) >= rx_batch_bytes:
                         pcm_16k = resampler.upsample_8k_to_16k(bytes(rx_buf))
                         rx_buf.clear()
-                        try:
-                            await client.send_audio_pcm16k(pcm_16k)
-                        except Exception:
-                            stop_event.set()
-                            return
+                        cli = active_client_box[0]
+                        if cli is not None:
+                            try:
+                                await cli.send_audio_pcm16k(pcm_16k)
+                            except Exception:
+                                pass
 
-        tasks = [
-            asyncio.create_task(_tx_pacing_loop()),
-            asyncio.create_task(_gemini_rx_loop()),
-            asyncio.create_task(_audiosocket_rx_loop()),
-        ]
+        tx_task = asyncio.create_task(_tx_pacing_loop())
+        rx_task = asyncio.create_task(_audiosocket_rx_loop())
+
+        handoff_context = ""
+        transfer_count = 0
+        frame_bytes = PSTN_FRAME_SAMPLES * 2
+
         try:
-            await stop_event.wait()
+            while not call_stop.is_set() and transfer_count <= max_transfers:
+                known_caller = directory.lookup(caller_phone) if caller_phone else None
+                caller_ctx_lines: list[str] = []
+                if caller_phone:
+                    caller_ctx_lines.append(f"Telefonní číslo volajícího (CallerID): {caller_phone}.")
+                if known_caller:
+                    role_part = f" ({known_caller['role']})" if known_caller.get("role") else ""
+                    comp_part = f", firma {known_caller['company']}" if known_caller.get("company") else ""
+                    caller_ctx_lines.append(
+                        f"IDENTIFIKOVANÝ VOLAJÍCÍ Z ADRESÁŘE: {known_caller['name']}{role_part}{comp_part}. "
+                        "Hned v pozdravu volajícího zdvořile oslov jeho jménem!"
+                    )
+                    if known_caller.get("note"):
+                        caller_ctx_lines.append(f"Poznámka k volajícímu: {known_caller['note']}")
+                elif caller_phone:
+                    caller_ctx_lines.append(
+                        "Číslo volajícího zatím není v adresáři. Pokud ti volající řekne své jméno a souhlasí, "
+                        "ulož jej pomocí nástroje `remember_caller`."
+                    )
+                if handoff_context:
+                    caller_ctx_lines.append(handoff_context)
+
+                full_system_prompt = current_persona["persona_prompt"]
+                if caller_ctx_lines:
+                    full_system_prompt = full_system_prompt + "\n\nAKTUÁLNÍ KONTEXT HOVORU:\n" + "\n".join(caller_ctx_lines)
+
+                if handoff_context:
+                    greeting_text = (
+                        f"Právě ti byl živě přepojen probíhající hovor. {handoff_context} "
+                        f"Pozdrav volajícího hned svým jménem ({current_persona['name']}, {current_persona['role']}) "
+                        "a navázej rovnou na předaný požadavek — už znovu neříkej dlouhé upozornění na nahrávání."
+                    )
+                elif known_caller:
+                    greeting_text = (
+                        f"{current_persona['greeting']} "
+                        f"Víš, že volá {known_caller['name']}"
+                        f"{' (' + known_caller['role'] + ')' if known_caller.get('role') else ''} "
+                        f"z čísla {caller_phone} — oslov ho hned přirozeně jménem."
+                    )
+                else:
+                    greeting_text = current_persona["greeting"]
+
+                t_leg_start = time.monotonic()
+                in_transcripts: list[str] = []
+                out_transcripts: list[str] = []
+                tx_remainder = bytearray()
+                pending_transfer: tuple[str, str] | None = None
+
+                client = GeminiLiveWebSocketClient(
+                    api_key=api_key,
+                    model=self.live_config["model"],
+                )
+                try:
+                    await client.connect(
+                        current_persona,
+                        system_prompt=full_system_prompt,
+                        enable_tools=True,
+                        timeout=10.0,
+                    )
+                    active_client_box[0] = client
+                    await client.send_greeting_trigger(current_persona, override_text=greeting_text)
+                except Exception as exc:
+                    print(
+                        json.dumps(
+                            {
+                                "event": "gemini_live_connect_failed",
+                                "call_id": call_uuid,
+                                "agent_id": current_persona["agent_id"],
+                                "error": str(exc),
+                            },
+                            ensure_ascii=False,
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    await client.close()
+                    if transfer_count == 0:
+                        try:
+                            writer.write(encode_tlv_frame(MSG_ERROR, b"\x01"))
+                            await writer.drain()
+                        except Exception:
+                            pass
+                        session.finish("live_connect_failed")
+                    call_stop.set()
+                    break
+
+                print(
+                    json.dumps(
+                        {
+                            "event": "gemini_live_started",
+                            "call_id": call_uuid,
+                            "caller_phone": caller_phone,
+                            "caller_name": (known_caller or {}).get("name", ""),
+                            "agent_id": current_persona["agent_id"],
+                            "name": current_persona["name"],
+                            "voice": current_persona["voice"],
+                            "gender": current_persona["gender"],
+                            "transfer_hop": transfer_count,
+                            "model": client.model,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    flush=True,
+                )
+
+                try:
+                    while not call_stop.is_set() and pending_transfer is None:
+                        try:
+                            msg = await asyncio.wait_for(client.recv_json(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            continue
+                        except (_LiveWsClosed, asyncio.IncompleteReadError, EOFError):
+                            call_stop.set()
+                            break
+                        except Exception as exc:
+                            print(f"gemini_rx error ({call_uuid}): {exc}", file=sys.stderr, flush=True)
+                            call_stop.set()
+                            break
+
+                        # Zpracování živých nástrojů (transfer_to_agent, remember_caller)
+                        tool_call = msg.get("toolCall")
+                        if tool_call and isinstance(tool_call.get("functionCalls"), list):
+                            responses: list[dict[str, Any]] = []
+                            for fc in tool_call["functionCalls"]:
+                                fc_id = str(fc.get("id") or "")
+                                fc_name = str(fc.get("name") or "")
+                                fc_args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+
+                                if fc_name == "transfer_to_agent":
+                                    target_id = str(fc_args.get("target_agent_id") or "").strip()
+                                    summary = str(fc_args.get("summary") or "").strip()
+                                    if target_id in AI_VOICE_PERSONAS and target_id != current_persona["agent_id"]:
+                                        target_p = AI_VOICE_PERSONAS[target_id]
+                                        pending_transfer = (target_id, summary)
+                                        responses.append(
+                                            {
+                                                "id": fc_id,
+                                                "name": fc_name,
+                                                "response": {
+                                                    "status": "transferring",
+                                                    "target_agent_id": target_id,
+                                                    "target_name": target_p["name"],
+                                                },
+                                            }
+                                        )
+                                    else:
+                                        responses.append(
+                                            {
+                                                "id": fc_id,
+                                                "name": fc_name,
+                                                "response": {
+                                                    "status": "error",
+                                                    "message": f"Neznámé nebo shodné ID kolegy: {target_id}.",
+                                                },
+                                            }
+                                        )
+                                elif fc_name == "remember_caller":
+                                    c_name = str(fc_args.get("name") or "").strip()
+                                    c_comp = str(fc_args.get("company") or "").strip()
+                                    c_note = str(fc_args.get("note") or "").strip()
+                                    if caller_phone and c_name:
+                                        try:
+                                            saved = directory.remember(
+                                                caller_phone,
+                                                c_name,
+                                                company=c_comp,
+                                                note=c_note,
+                                            )
+                                            responses.append(
+                                                {
+                                                    "id": fc_id,
+                                                    "name": fc_name,
+                                                    "response": {
+                                                        "status": "saved",
+                                                        "phone": saved["phone"],
+                                                        "name": saved["name"],
+                                                    },
+                                                }
+                                            )
+                                        except Exception as exc:
+                                            responses.append(
+                                                {
+                                                    "id": fc_id,
+                                                    "name": fc_name,
+                                                    "response": {"status": "error", "message": str(exc)},
+                                                }
+                                            )
+                                    else:
+                                        responses.append(
+                                            {
+                                                "id": fc_id,
+                                                "name": fc_name,
+                                                "response": {
+                                                    "status": "error",
+                                                    "message": "Chybí telefonní číslo volajícího nebo jméno.",
+                                                },
+                                            }
+                                        )
+                            if responses:
+                                try:
+                                    await client.send_tool_response(responses)
+                                except Exception:
+                                    pass
+                            if pending_transfer is not None:
+                                break
+
+                        sc = msg.get("serverContent") or {}
+                        if sc.get("interrupted"):
+                            while not tx_queue.empty():
+                                try:
+                                    tx_queue.get_nowait()
+                                except asyncio.QueueEmpty:
+                                    break
+                            tx_remainder.clear()
+                            echo_guard.mark_tx_idle()
+
+                        in_tr = (sc.get("inputTranscription") or {}).get("text")
+                        if in_tr:
+                            in_transcripts.append(str(in_tr))
+                        out_tr = (sc.get("outputTranscription") or {}).get("text")
+                        if out_tr:
+                            out_transcripts.append(str(out_tr))
+
+                        for part in (sc.get("modelTurn") or {}).get("parts", []):
+                            inl = part.get("inlineData") or {}
+                            b64 = inl.get("data")
+                            if not b64:
+                                continue
+                            pcm_24k = base64.b64decode(b64)
+                            if not first_audio_logged:
+                                first_audio_logged = True
+                                session.play_intro(latency_ms=round((time.monotonic() - t_call_start) * 1000.0, 2))
+                            pcm_8k = resampler.downsample_24k_to_8k(pcm_24k)
+                            tx_remainder.extend(pcm_8k)
+                            while len(tx_remainder) >= frame_bytes:
+                                chunk = bytes(tx_remainder[:frame_bytes])
+                                del tx_remainder[:frame_bytes]
+                                if tx_queue.full():
+                                    try:
+                                        tx_queue.get_nowait()
+                                    except asyncio.QueueEmpty:
+                                        pass
+                                await tx_queue.put(chunk)
+                finally:
+                    active_client_box[0] = None
+                    await client.close()
+                    dur_s = round(time.monotonic() - t_leg_start, 2)
+                    record = {
+                        "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "call_id": call_uuid,
+                        "caller_phone": caller_phone,
+                        "caller_name": (known_caller or {}).get("name", ""),
+                        "agent_id": current_persona["agent_id"],
+                        "persona_name": current_persona["name"],
+                        "voice": current_persona["voice"],
+                        "gender": current_persona["gender"],
+                        "transfer_hop": transfer_count,
+                        "transferred_to": pending_transfer[0] if pending_transfer else None,
+                        "model": client.model,
+                        "duration_s": dur_s,
+                        "caller_transcript": "".join(in_transcripts).strip(),
+                        "ai_transcript": "".join(out_transcripts).strip(),
+                    }
+                    print(json.dumps({"event": "gemini_live_finished", **record}, ensure_ascii=False), flush=True)
+                    try:
+                        log_path = Path(DEFAULT_LIVE_CALLS_LOG)
+                        log_path.parent.mkdir(parents=True, exist_ok=True)
+                        with log_path.open("a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    except OSError:
+                        pass
+
+                if pending_transfer is not None and not call_stop.is_set():
+                    target_id, summary = pending_transfer
+                    prev_name = current_persona["name"]
+                    prev_id = current_persona["agent_id"]
+                    # Počkej max 1,2 s na dohrání krátkého rozloučení, pak zahraj přepojovací tón
+                    t_drain = time.monotonic()
+                    while not tx_queue.empty() and (time.monotonic() - t_drain) < 1.2:
+                        await asyncio.sleep(0.05)
+                    while not tx_queue.empty():
+                        try:
+                            tx_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                    for chime_frame in chunk_bytes(synthesize_transfer_chime_8k(), frame_bytes):
+                        if len(chime_frame) == frame_bytes:
+                            await tx_queue.put(chime_frame)
+                    transfer_count += 1
+                    current_persona = AI_VOICE_PERSONAS[target_id]
+                    handoff_context = (
+                        f"PŘEPOJENÝ HOVOR: Kolega/kolegyně {prev_name} ({prev_id}) ti právě živě přepojil(a) "
+                        f"volajícího{(' ' + (known_caller or {}).get('name', '')) if known_caller else ''}"
+                        f"{(' (' + caller_phone + ')') if caller_phone else ''}. "
+                        f"Shrnutí dosavadního hovoru: {summary or 'Volající si vyžádal přepojení přímo na tebe.'}"
+                    )
+                    continue
+                break
         finally:
-            for task in tasks:
+            call_stop.set()
+            for task in (tx_task, rx_task):
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await client.close()
-            dur_s = round(time.monotonic() - t_start, 2)
-            record = {
-                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "call_id": call_uuid,
-                "agent_id": persona["agent_id"],
-                "persona_name": persona["name"],
-                "voice": persona["voice"],
-                "gender": persona["gender"],
-                "model": client.model,
-                "duration_s": dur_s,
-                "caller_transcript": "".join(in_transcripts).strip(),
-                "ai_transcript": "".join(out_transcripts).strip(),
-            }
-            print(json.dumps({"event": "gemini_live_finished", **record}, ensure_ascii=False), flush=True)
-            try:
-                log_path = Path(DEFAULT_LIVE_CALLS_LOG)
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                with log_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-            except OSError:
-                pass
+            await asyncio.gather(tx_task, rx_task, return_exceptions=True)
             session.finish("completed")
 
     async def _handle_audiosocket_client(
