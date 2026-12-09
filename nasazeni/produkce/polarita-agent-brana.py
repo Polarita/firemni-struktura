@@ -40,7 +40,10 @@ import urllib.parse
 import urllib.request
 from uuid import UUID
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+except ImportError:  # pragma: no cover - testy v čistém CI venv bez cryptography
+    AESGCM = None  # type: ignore[assignment]
 
 SOCK_PATH = Path(os.environ.get("POLARITA_BRANA_SOCK", "/run/pol-agent-brana/brana.sock"))
 AUDIT_PATH = Path(os.environ.get("POLARITA_BRANA_AUDIT", "/var/lib/polarita-agent-brana/audit.jsonl"))
@@ -188,6 +191,8 @@ def sign_hs256_jwt(payload: dict, secret: str) -> str:
 
 
 def create_umami_token(user_id: str, app_secret: str) -> str:
+    if AESGCM is None:
+        raise RuntimeError("Knihovna cryptography není dostupná pro šifrování Umami tokenu.")
     secret_hex = hashlib.sha512(app_secret.encode("utf-8")).hexdigest()
     now = int(time.time())
     jwt_str = sign_hs256_jwt({"userId": user_id, "iat": now, "exp": now + 300}, secret_hex)
