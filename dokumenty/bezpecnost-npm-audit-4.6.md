@@ -1,4 +1,4 @@
-# Bezpečnostní audit uzamčených npm závislostí (`N23`, `Polarita-4.5`)
+# Bezpečnostní audit uzamčených npm závislostí (`N23`, `Polarita-4.6`)
 
 - **Datum kontroly:** `2026-12-09`
 - **Rozsah:** read-only porovnání tří uzamčených lockfile v repozitáři (`nasazeni/test/{paperclip,medusa,web}/package-lock.json`) proti nasazeným instancím `paperclip-test` a `medusa-test` uvnitř `polarita-hq` a dotaz na oficiální bezpečnostní registr npm (`/-/npm/v1/security/advisories/bulk`).
@@ -44,7 +44,7 @@ Souhrn hlášení registru npm: `0 critical`, `1 high`, `4 moderate`, `1 low`.
 
 - Registr npm vrací **0 upozornění** (`0 critical`, `0 high`, `0 moderate`, `0 low`). Bez nutnosti zásahu.
 
-## 3. Verdikt pro vydání `Polarita-4.5` (Vlna B)
+## 3. Verdikt pro vydání `Polarita-4.6` (Vlna B)
 
 - Žádné z hlášených kritických ani vysokých upozornění v `paperclip-test` a `medusa-test` není v současné konfiguraci Polarity dosažitelnou zranitelností ze sítě.
 - Stav je zdokumentován včetně přesných otisků lockfile, příčinných řetězců a řízeného plánu aktualizace v samostatném servisním okně bez rizika rozbití běžících instancí.

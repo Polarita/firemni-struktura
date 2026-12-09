@@ -1,4 +1,4 @@
-# Interní kalkulační a provizní matice (`N8`) · Verze 4.5
+# Interní kalkulační a provizní matice (`N8`) · Verze 4.6
 
 Interní pravidla pro `3402 rozpoctar`, `3405 zakazky`, `3201 marketing` a `3601 ucetni`. Čísla se neopisují — hodnoty jsou v [`cenik.json`](./cenik.json) a v generovaném [`prehled-cen.md`](./prehled-cen.md) (stav `SCHVÁLENO 1001`, 15. 11. 2026); výpočty provádí [`pricing.py`](./pricing.py).
 
