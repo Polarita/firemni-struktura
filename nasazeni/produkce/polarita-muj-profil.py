@@ -1025,7 +1025,7 @@ def render_profile_page(
         <div class="row">
           <form method="post" action="{p}/telefon/qr"><button class="btn" type="submit">Vygenerovat jednorázový QR kód pro Linphone</button></form>
           <form method="post" action="{p}/telefon/pin"><button class="btn btn-sec" type="submit">Zobrazit PIN schránky</button></form>
-          <a class="btn btn-sec" href="{phone_web_url}">Telefonní seznam (web)</a>
+          <a class="btn btn-sec" href="{phone_web_url}" target="_blank" rel="noopener noreferrer">Telefonní seznam (web)</a>
           <a class="btn btn-sec" href="{phone_pdf_url}" target="_blank" rel="noopener">Telefonní seznam (PDF)</a>
           <form method="post" action="{p}/telefon/rotovat" onsubmit="return confirm('Opravdu otočit SIP heslo? Starý telefon přestane volat, dokud nenaskenujete nový QR kód.');">
             <button class="btn btn-danger" type="submit">Ztracený telefon — otočit SIP heslo</button>
