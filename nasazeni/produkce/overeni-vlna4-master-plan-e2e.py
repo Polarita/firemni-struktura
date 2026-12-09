@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministický finální audit Master plánu, DR zkouška a brána S7 (krok M-24, Polarita-3.35).
+"""Deterministický finální audit Master plánu, DR zkouška a brána S7 (krok M-24, Polarita-3.4).
 
 Spustitelný lokálně i na `polarita-hq` čistě v Pythonu 3.10+ (pouze standardní knihovna,
 0 mutací produkčních databází). Provede kompletní revizi celého Master plánu (`M-00` až `M-24`):
@@ -396,7 +396,7 @@ def run_dr_restore_drill(kanon_path: Path = KANON_JSON) -> dict[str, Any]:
                 {
                     "database": target_db,
                     "kind": "domain",
-                    "release": "Polarita-3.35",
+                    "release": "Polarita-3.4",
                     "wal_lsn": f"0/{tx_seq:08X}",
                     "committed_tx": tx_seq,
                     "tables_verified": True,
@@ -413,7 +413,7 @@ def run_dr_restore_drill(kanon_path: Path = KANON_JSON) -> dict[str, Any]:
                 {
                     "database": svc_name,
                     "kind": "service",
-                    "release": "Polarita-3.35",
+                    "release": "Polarita-3.4",
                     "wal_lsn": f"0/{tx_seq:08X}",
                     "committed_tx": tx_seq,
                     "tables_verified": True,
@@ -425,9 +425,9 @@ def run_dr_restore_drill(kanon_path: Path = KANON_JSON) -> dict[str, Any]:
             pre_hashes[svc_name] = _sha256_bytes(payload)
 
         vault_files = {
-            "04-Pravo-a-Smlouvy/pravni-minimum.md": "# Právní báze (Polarita-3.35)\n",
-            "03-Normy-a-Metodiky/metodiky-index.md": "# Normová báze (Polarita-3.35)\n",
-            "07-IT-a-Architektura/s6-ziva-prirucka.md": "# Živá příručka S6 (Polarita-3.35)\n",
+            "04-Pravo-a-Smlouvy/pravni-minimum.md": "# Právní báze (Polarita-3.4)\n",
+            "03-Normy-a-Metodiky/metodiky-index.md": "# Normová báze (Polarita-3.4)\n",
+            "07-IT-a-Architektura/s6-ziva-prirucka.md": "# Živá příručka S6 (Polarita-3.4)\n",
         }
         for rel_path, content in vault_files.items():
             f = vault_src / rel_path
@@ -1094,13 +1094,13 @@ class Wave4MasterPlanRunner:
                         and mock_sub.call_count == 1
                     )
 
-        # Podklady pro Strategickou bránu S7 (Blok 19): G1..G5 v předprodukční Verzi 3.35 vyžadují ostrý provoz -> DRAFT NO-GO pro 1001
+        # Podklady pro Strategickou bránu S7 (Blok 19): G1..G5 v předprodukční Verzi 3.4 vyžadují ostrý provoz -> DRAFT NO-GO pro 1001
         criteria = [
             {
                 "id": "G1",
                 "name": "Bezchybný interní provoz na polarita-hq",
                 "threshold": "12-18 měsíců od Go-Live Gate",
-                "measured": "0 měsíců ostrého provozu (ověřeno v TEST / pilotu Verze 3.35)",
+                "measured": "0 měsíců ostrého provozu (ověřeno v TEST / pilotu Verze 3.4)",
                 "source": "Vault 07-IT-a-Architektura + Checkmk Raw",
                 "prepare_agent": "3703",
                 "judge_agent": "3704",
@@ -1169,7 +1169,7 @@ class Wave4MasterPlanRunner:
             "milestone": "M-24",
             "package": "S7",
             "block": "Blok 19",
-            "release": "Polarita-3.35",
+            "release": "Polarita-3.4",
             "draft_state": "DRAFT",
             "recommended_verdict": "NO-GO",
             "mutation_confirm": True,
@@ -1190,7 +1190,7 @@ class Wave4MasterPlanRunner:
             "target": "decisions",
             "operation": "MASTER_PLAN_FINAL_CLOSURE",
             "milestone": "M-24",
-            "release": "Polarita-3.35",
+            "release": "Polarita-3.4",
             "mutation_confirm": True,
             "status": "pending",
             "direct_db_mutation": False,
@@ -1292,7 +1292,7 @@ class Wave4MasterPlanRunner:
 
         return {
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "release_tag": "Polarita-3.35",
+            "release_tag": "Polarita-3.4",
             "wave": "Vlna 4",
             "milestone": "M-24",
             "vault_dossier_path": VAULT_DOSSIER_REL,
@@ -1327,7 +1327,7 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
     service_list = ", ".join(f"`{s}`" for s in dr["service_databases"])
 
     lines = [
-        "# Celková revize Master plánu, DR zkouška a Strategická brána S7 (`Polarita-3.35`, krok `M-24`)",
+        "# Celková revize Master plánu, DR zkouška a Strategická brána S7 (`Polarita-3.4`, krok `M-24`)",
         "",
         f"- **Cílové umístění ve Vaultu:** `{report['vault_dossier_path']}`",
         f"- **Datum a čas revize:** `{report['timestamp']}`",
@@ -1421,7 +1421,7 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Deterministická celková revize Master plánu, DR zkouška a brána S7 (M-24, Polarita-3.35)."
+        description="Deterministická celková revize Master plánu, DR zkouška a brána S7 (M-24, Polarita-3.4)."
     )
     parser.add_argument("--json", action="store_true", help="Vypíše čistý JSON výsledek na stdout.")
     parser.add_argument("--write-dossier", default=None, help="Volitelná cesta pro uložení Markdown dossieru.")

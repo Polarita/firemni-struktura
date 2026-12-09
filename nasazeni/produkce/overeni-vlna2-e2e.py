@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministický auditní a E2E uzávěrkový skript pro Vlnu 2 (krok M-12, Polarita-3.35).
+"""Deterministický auditní a E2E uzávěrkový skript pro Vlnu 2 (krok M-12, Polarita-3.4).
 
 Spustitelný lokálně i na `polarita-hq` čistě v Pythonu 3.10+ (pouze standardní knihovna,
 0 mutací produkčních databází). Ověří všech 6 milníků Vlny 2 (`M-07` až `M-12`):
@@ -754,7 +754,7 @@ class Wave2ClosureRunner:
 
         return {
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "release_tag": "Polarita-3.35",
+            "release_tag": "Polarita-3.4",
             "wave": "Vlna 2",
             "milestone": "M-12",
             "overall_ok": overall_ok,
@@ -778,7 +778,7 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
     status_text = "SCHVÁLENO / UZAVŘENO (100 % PASS)" if report["overall_ok"] else "BLOKOVÁNO (CHYBY)"
 
     lines = [
-        "# Uzávěrkový dossier Vlny 2 (`Polarita-3.35`, krok `M-12`)",
+        "# Uzávěrkový dossier Vlny 2 (`Polarita-3.4`, krok `M-12`)",
         "",
         f"- **Datum a čas auditu:** `{report['timestamp']}`",
         f"- **Stav uzávěrky Vlny 2:** **{status_text}**",
@@ -817,7 +817,7 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Deterministický E2E audit a uzávěrka Vlny 2 (M-07 až M-12, Polarita-3.35)."
+        description="Deterministický E2E audit a uzávěrka Vlny 2 (M-07 až M-12, Polarita-3.4)."
     )
     parser.add_argument("--json", action="store_true", help="Vypíše čistý JSON výsledek na stdout.")
     parser.add_argument("--write-dossier", default=None, help="Volitelná cesta pro uložení Markdown dossieru.")
