@@ -353,6 +353,101 @@ def build_product_create_payload(
     return payload
 
 
+def _normalize_price_amount(raw: Any) -> int | float | None:
+    """Normalizuje číselnou částku ceny z MedusaJS (int/float/numeric str) pro přesné porovnání."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        return int(raw) if raw.is_integer() else raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+        except ValueError:
+            return None
+        return int(num) if num.is_integer() else num
+    return None
+
+
+def _select_course_variant(existing: dict[str, Any], sku: str) -> dict[str, Any] | None:
+    """Vybere primární variantu kurzu (přednostně dle SKU, jinak první variantu)."""
+    variants = [v for v in (existing.get("variants") or []) if isinstance(v, dict)]
+    if not variants:
+        return None
+    for variant in variants:
+        if variant.get("sku") == sku:
+            return variant
+    return variants[0]
+
+
+def _extract_base_currency_price(
+    prices: list[dict[str, Any]],
+    currency_code: str = "czk",
+) -> tuple[dict[str, Any] | None, int | float | None]:
+    """Najde základní cenu varianty pro danou měnu (bez dodatečných cenových pravidel)."""
+    target_currency = currency_code.strip().lower()
+    matching = [
+        p
+        for p in prices
+        if isinstance(p, dict) and str(p.get("currency_code") or "").strip().lower() == target_currency
+    ]
+    if not matching:
+        return None, None
+    base_candidates = [p for p in matching if not p.get("rules")]
+    chosen = base_candidates[0] if base_candidates else matching[0]
+    return chosen, _normalize_price_amount(chosen.get("amount"))
+
+
+def _build_updated_variant_prices(
+    existing_prices: list[dict[str, Any]],
+    desired_amount: int,
+    currency_code: str = "czk",
+) -> list[dict[str, Any]]:
+    """Sestaví seznam cen varianty pro MedusaJS v2 se zachováním ostatních měn a pravidel."""
+    target_currency = currency_code.strip().lower()
+    base_match, _ = _extract_base_currency_price(existing_prices, target_currency)
+    updated: list[dict[str, Any]] = []
+    replaced = False
+
+    for price in existing_prices:
+        if not isinstance(price, dict):
+            continue
+        if price is base_match:
+            entry: dict[str, Any] = {
+                "currency_code": target_currency,
+                "amount": int(desired_amount),
+            }
+            if price.get("id"):
+                entry["id"] = price["id"]
+            if price.get("rules"):
+                entry["rules"] = price["rules"]
+            updated.append(entry)
+            replaced = True
+        else:
+            p_currency = str(price.get("currency_code") or "").strip().lower()
+            p_amount = _normalize_price_amount(price.get("amount"))
+            if not p_currency or p_amount is None:
+                continue
+            preserved: dict[str, Any] = {
+                "currency_code": p_currency,
+                "amount": p_amount,
+            }
+            if price.get("id"):
+                preserved["id"] = price["id"]
+            if price.get("rules"):
+                preserved["rules"] = price["rules"]
+            updated.append(preserved)
+
+    if not replaced:
+        updated.append({"currency_code": target_currency, "amount": int(desired_amount)})
+
+    return updated
+
+
 def sync_course_product(
     client: MedusaAdminClient,
     course: dict[str, Any],
@@ -360,7 +455,7 @@ def sync_course_product(
     sales_channel_id: str,
     dry_run: bool,
 ) -> dict[str, Any]:
-    """Idempotentně založí nebo aktualizuje jeden produkt kurzu v MedusaJS."""
+    """Idempotentně založí nebo aktualizuje jeden produkt kurzu včetně ceny varianty v MedusaJS."""
     handle = course["handle"]
     candidates = client.paginate("products", "products", handle=handle)
     matches = [p for p in candidates if p.get("handle") == handle]
@@ -404,11 +499,21 @@ def sync_course_product(
     detail = client.request(
         "GET",
         f"products/{product_id}",
-        query={"fields": "id,title,handle,status,collection_id,metadata,sales_channels.id,variants.id,variants.sku"},
+        query={
+            "fields": (
+                "id,title,handle,description,status,collection_id,metadata,"
+                "sales_channels.id,variants.id,variants.sku,variants.title,"
+                "variants.manage_inventory,*variants.prices"
+            )
+        },
     )
     existing = detail.get("product") or existing_summary
 
     update_body: dict[str, Any] = {}
+    if existing.get("title") != course["fullname"]:
+        update_body["title"] = course["fullname"]
+    if (existing.get("description") or "") != course["summary"]:
+        update_body["description"] = course["summary"]
     if existing.get("status") != "published":
         update_body["status"] = "published"
     if collection_id and existing.get("collection_id") != collection_id:
@@ -422,7 +527,69 @@ def sync_course_product(
     if any(current_meta.get(k) != v for k, v in expected_metadata.items()):
         update_body["metadata"] = {**current_meta, **expected_metadata}
 
-    if not update_body:
+    variant = _select_course_variant(existing, course["shortname"])
+    variant_id: str | None = variant.get("id") if isinstance(variant, dict) else None
+    variant_create_body: dict[str, Any] | None = None
+    variant_update_body: dict[str, Any] = {}
+    price_changed = False
+    current_price_czk: int | float | None = None
+    price_diff: dict[str, Any] | None = None
+    changes: list[str] = list(update_body.keys())
+
+    if variant is None or not variant_id:
+        price_changed = True
+        variant_create_body = {
+            "title": course["fullname"],
+            "sku": course["shortname"],
+            "manage_inventory": False,
+            "options": {"Typ": "Online kurz"},
+            "prices": [{"currency_code": "czk", "amount": course["price_czk"]}],
+        }
+        price_diff = {
+            "currency_code": "czk",
+            "old_amount": None,
+            "new_amount": course["price_czk"],
+            "variant_id": None,
+        }
+        changes.extend(["variant_create", "variant_price_czk"])
+    else:
+        raw_prices = variant.get("prices")
+        if raw_prices is None:
+            v_detail = client.request(
+                "GET",
+                f"products/{product_id}/variants/{variant_id}",
+                query={"fields": "id,sku,title,manage_inventory,*prices"},
+            )
+            v_obj = v_detail.get("variant") or v_detail
+            if isinstance(v_obj, dict):
+                variant = {**variant, **v_obj}
+            raw_prices = variant.get("prices")
+        existing_prices = raw_prices if isinstance(raw_prices, list) else []
+        _, current_price_czk = _extract_base_currency_price(existing_prices, "czk")
+        if current_price_czk != course["price_czk"]:
+            price_changed = True
+            variant_update_body["prices"] = _build_updated_variant_prices(
+                existing_prices,
+                course["price_czk"],
+                "czk",
+            )
+            price_diff = {
+                "currency_code": "czk",
+                "old_amount": current_price_czk,
+                "new_amount": course["price_czk"],
+                "variant_id": variant_id,
+            }
+            changes.append("variant_price_czk")
+        if variant.get("sku") != course["shortname"]:
+            variant_update_body["sku"] = course["shortname"]
+            changes.append("variant_sku")
+        if variant.get("manage_inventory") is True:
+            variant_update_body["manage_inventory"] = False
+            changes.append("variant_manage_inventory")
+
+    sorted_changes = sorted(set(changes))
+
+    if not sorted_changes:
         return {
             "shortname": course["shortname"],
             "handle": handle,
@@ -431,11 +598,12 @@ def sync_course_product(
             "qualification_type": course["qualification_type"],
             "status": existing.get("status", "published"),
             "product_id": product_id,
+            "variant_id": variant_id,
             "action": "unchanged",
         }
 
     if dry_run:
-        return {
+        result: dict[str, Any] = {
             "shortname": course["shortname"],
             "handle": handle,
             "sku": course["shortname"],
@@ -443,13 +611,31 @@ def sync_course_product(
             "qualification_type": course["qualification_type"],
             "status": "published",
             "product_id": product_id,
+            "variant_id": variant_id,
             "action": "would_update",
-            "changes": sorted(update_body.keys()),
+            "changes": sorted_changes,
         }
+        if price_changed and price_diff is not None:
+            result["old_price_czk"] = current_price_czk
+            result["price_diff"] = price_diff
+        return result
 
-    res = client.request("POST", f"products/{product_id}", body=update_body)
-    updated = res.get("product") or res
-    return {
+    updated = existing
+    if update_body:
+        res = client.request("POST", f"products/{product_id}", body=update_body)
+        updated = res.get("product") or res
+
+    if variant_create_body is not None:
+        v_res = client.request("POST", f"products/{product_id}/variants", body=variant_create_body)
+        created_v = v_res.get("variant") or v_res
+        if isinstance(created_v, dict) and created_v.get("id"):
+            variant_id = created_v["id"]
+            if price_diff is not None:
+                price_diff["variant_id"] = variant_id
+    elif variant_update_body and variant_id:
+        client.request("POST", f"products/{product_id}/variants/{variant_id}", body=variant_update_body)
+
+    result = {
         "shortname": course["shortname"],
         "handle": handle,
         "sku": course["shortname"],
@@ -457,9 +643,14 @@ def sync_course_product(
         "qualification_type": course["qualification_type"],
         "status": updated.get("status", "published"),
         "product_id": product_id,
+        "variant_id": variant_id,
         "action": "updated",
-        "changes": sorted(update_body.keys()),
+        "changes": sorted_changes,
     }
+    if price_changed and price_diff is not None:
+        result["old_price_czk"] = current_price_czk
+        result["price_diff"] = price_diff
+    return result
 
 
 def offline_dry_run_plan(courses: list[dict[str, Any]], reason: str) -> dict[str, Any]:

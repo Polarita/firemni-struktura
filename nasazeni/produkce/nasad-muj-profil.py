@@ -11,17 +11,19 @@
 from __future__ import annotations
 
 import base64
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
 import json
 import os
 from pathlib import Path
 import secrets
+import ssl
 import subprocess
 import time
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
-KC_HOST = "10.239.32.11"
-KC_PORT = 8080
+DEFAULT_KEYCLOAK_URL = "https://auth.polarita.cz"
+KEYCLOAK_URL = os.environ.get("POLARITA_KEYCLOAK_URL") or os.environ.get("POLARITA_AUTH_ORIGIN") or DEFAULT_KEYCLOAK_URL
+KEYCLOAK_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 REALM = "polarita"
 IAM_CLIENT = "polarita-iam-sprava"
 IAM_CRED = Path("/etc/polarita/iam-proxy/polarita-iam-sprava.cred")
@@ -37,12 +39,39 @@ def run(cmd: list[str], *, input_bytes: bytes | None = None) -> str:
     return subprocess.run(cmd, input=input_bytes, capture_output=True, check=True).stdout.decode("utf-8", errors="replace")
 
 
-def kc_token() -> str:
+def build_keycloak_ssl_context(ca_file: str | None = None) -> ssl.SSLContext:
+    ca = ca_file if ca_file is not None else (os.environ.get("POLARITA_KEYCLOAK_CA_FILE", "").strip() or None)
+    if ca and not Path(ca).is_file():
+        raise FileNotFoundError(f"Chybí CA certifikát pro Keycloak: {ca}")
+    ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca)
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def open_keycloak_connection(base_url: str | None = None, *, timeout: float = 20.0, ca_file: str | None = None):
+    raw = (base_url or os.environ.get("POLARITA_KEYCLOAK_URL", "").strip() or KEYCLOAK_URL or DEFAULT_KEYCLOAK_URL).strip().rstrip("/")
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError(f"Neplatná adresa Keycloaku: {raw!r}")
+    base_path = parsed.path.rstrip("/")
+    prefix = base_path if base_path.endswith("/identita") else f"{base_path}/identita"
+    if scheme == "https":
+        return HTTPSConnection(host, parsed.port or 443, timeout=timeout, context=build_keycloak_ssl_context(ca_file=ca_file)), prefix
+    if scheme == "http" and host in KEYCLOAK_LOOPBACK_HOSTS:
+        return HTTPConnection(host, parsed.port or 80, timeout=timeout), prefix
+    raise ValueError(f"Nešifrované HTTP připojení ke Keycloaku na '{host}' je zakázáno (vyžadováno ověřené HTTPS/TLS).")
+
+
+def kc_token(base_url: str | None = None, *, ca_file: str | None = None) -> str:
     sec = run(["systemd-creds", "decrypt", f"--name={IAM_CLIENT}", str(IAM_CRED), "-"]).strip()
-    conn = HTTPConnection(KC_HOST, KC_PORT, timeout=20)
+    conn, prefix = open_keycloak_connection(base_url, timeout=20, ca_file=ca_file)
     body = urlencode({"grant_type": "client_credentials", "client_id": IAM_CLIENT, "client_secret": sec}).encode()
     try:
-        conn.request("POST", f"/identita/realms/{REALM}/protocol/openid-connect/token", body=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        conn.request("POST", f"{prefix}/realms/{REALM}/protocol/openid-connect/token", body=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
         res = conn.getresponse()
         raw = res.read()
         if res.status != 200:
@@ -52,15 +81,15 @@ def kc_token() -> str:
         conn.close()
 
 
-def kc_api(tok: str, method: str, path: str, data=None):
-    conn = HTTPConnection(KC_HOST, KC_PORT, timeout=20)
+def kc_api(tok: str, method: str, path: str, data=None, *, base_url: str | None = None, ca_file: str | None = None):
+    conn, prefix = open_keycloak_connection(base_url, timeout=20, ca_file=ca_file)
     hdrs = {"Authorization": f"Bearer {tok}"}
     body = None
     if data is not None:
         hdrs["Content-Type"] = "application/json"
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
     try:
-        conn.request(method, f"/identita/admin/realms/{REALM}{path}", body=body, headers=hdrs)
+        conn.request(method, f"{prefix}/admin/realms/{REALM}{path}", body=body, headers=hdrs)
         res = conn.getresponse()
         raw = res.read()
         if res.status >= 400:
@@ -165,6 +194,7 @@ Environment=POLARITA_PROFIL_HOST=127.0.0.1
 Environment=POLARITA_PROFIL_PORT=18203
 Environment=POLARITA_PORTAL_ORIGIN=https://reditelstvi.polarita.cz
 Environment=POLARITA_AUTH_ORIGIN=https://auth.polarita.cz
+Environment=POLARITA_KEYCLOAK_URL=https://auth.polarita.cz
 Environment=POLARITA_TAILNET_HOST={tailnet_host}
 LoadCredentialEncrypted=polarita-iam-sprava:/etc/polarita/iam-proxy/polarita-iam-sprava.cred
 ExecStart=/usr/bin/python3 -I -B /usr/local/lib/polarita-portal/polarita-muj-profil.py

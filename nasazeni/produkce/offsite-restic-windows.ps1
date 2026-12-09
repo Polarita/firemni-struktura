@@ -25,6 +25,11 @@ param(
 
     [string]$RestServerVersion = "0.14.0",
 
+    [ValidateSet("amd64", "arm64")]
+    [string]$RestServerArch = "amd64",
+
+    [string]$ExpectedRestServerSha256 = "",
+
     [string]$HtpasswdLine = ""
 )
 
@@ -50,22 +55,57 @@ function Find-Tool([string]$Name, [string[]]$ExtraPaths) {
     return $null
 }
 
-# 2. Stažení oficiální binárky rest-server pro Windows amd64 (pokud ještě není)
+# 2. Stažení a ověření SHA-256 oficiální ukotvené binárky rest-server pro Windows (N30)
+$ApprovedRestServerChecksums = @{
+    "0.14.0:amd64" = "98e31e33816861722e0f04c7f56811a3ff2f37e006def217ad6eda8e438c9d82"
+    "0.14.0:arm64" = "b870395b8b51feca23d187cca5993aaf9e4998442e6ab78cce78ee72fc619969"
+}
+$releaseKey = "${RestServerVersion}:${RestServerArch}"
+if ($ExpectedRestServerSha256) {
+    $expectedHash = $ExpectedRestServerSha256.Trim().ToLowerInvariant()
+} elseif ($ApprovedRestServerChecksums.ContainsKey($releaseKey)) {
+    $expectedHash = $ApprovedRestServerChecksums[$releaseKey]
+} else {
+    throw "Pro rest-server ${releaseKey} není evidován schválený SHA-256 otisk. Předej explicitně parametr -ExpectedRestServerSha256."
+}
+if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
+    throw "Neplatný formát očekávaného SHA-256 otisku pro rest-server: '${expectedHash}'."
+}
+
 $restExe = Join-Path $InstallDir "rest-server.exe"
-if (-not (Test-Path $restExe)) {
-    $zipName = "rest-server_${RestServerVersion}_windows_amd64.zip"
+$versionMarker = Join-Path $InstallDir "rest-server.sha256"
+$expectedMarker = "${releaseKey}:${expectedHash}"
+$currentMarker = if (Test-Path $versionMarker) { (Get-Content -Path $versionMarker -Raw).Trim() } else { "" }
+
+if (-not (Test-Path $restExe) -or $currentMarker -ne $expectedMarker) {
+    $zipName = "rest-server_${RestServerVersion}_windows_${RestServerArch}.zip"
     $url = "https://github.com/restic/rest-server/releases/download/v${RestServerVersion}/${zipName}"
     $zipPath = Join-Path $env:TEMP $zipName
-    Write-Host "Stahuji rest-server v${RestServerVersion} z GitHub Releases..."
-    Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
     $extractDir = Join-Path $env:TEMP "rest-server-extract"
+    Write-Host "Stahuji schválený rest-server v${RestServerVersion} (${RestServerArch}) z GitHub Releases..."
+    Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+    $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $expectedHash) {
+        Remove-Item -Force -ErrorAction SilentlyContinue $zipPath
+        throw "Kontrola SHA-256 pro ${zipName} selhala! Očekáváno: ${expectedHash}, získáno: ${actualHash}. Soubor byl smazán a instalace přerušena."
+    }
+    Write-Host "SHA-256 ověřen (${actualHash}). Rozbaluji rest-server.exe..."
     if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
     $found = Get-ChildItem -Path $extractDir -Filter "rest-server.exe" -Recurse | Select-Object -First 1
-    if (-not $found) { throw "V archivu nebyl nalezen rest-server.exe" }
-    Copy-Item -Path $found.FullName -Destination $restExe -Force
+    if (-not $found) {
+        Remove-Item -Force -ErrorAction SilentlyContinue $zipPath
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir
+        throw "V archivu nebyl nalezen rest-server.exe"
+    }
+    $restExeTmp = Join-Path $InstallDir "rest-server.exe.new"
+    Copy-Item -Path $found.FullName -Destination $restExeTmp -Force
+    Move-Item -Path $restExeTmp -Destination $restExe -Force
+    [IO.File]::WriteAllText($versionMarker, ($expectedMarker + "`n"), (New-Object Text.UTF8Encoding($false)))
     Remove-Item -Force $zipPath
     Remove-Item -Recurse -Force $extractDir
+} else {
+    Write-Host "Schválený rest-server ${releaseKey} je již nainstalován a ověřen (SHA-256=${expectedHash})."
 }
 
 # 3. Generování TLS certifikátu (vlastní certifikát s SAN IP pro VPN rozhraní)

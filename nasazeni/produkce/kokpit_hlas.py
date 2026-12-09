@@ -18,23 +18,25 @@ a Proactive Video v Kokpitu (firma.polarita.cz).
 
 from __future__ import annotations
 
-import base64
 import copy
 from datetime import datetime, timedelta, timezone
-import hashlib
-import hmac
 import json
 import os
 from pathlib import Path
 import re
 import socket
-import ssl
-import struct
 import subprocess
+import sys
 from typing import Any, Callable
 import unicodedata
 import urllib.error
 import urllib.request
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import polarita_pg_client  # noqa: E402
 
 DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
 AUTH_TOKENS_URL = "https://generativelanguage.googleapis.com/v1alpha/auth_tokens"
@@ -593,96 +595,30 @@ def _sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def _pg_query_scalar(host: str, port: int, db: str, user: str, password: str, sql: str, timeout: float = 8.0) -> str | None:
-    """Minimální pure-Python TLS + SCRAM-SHA-256 dotaz do PostgreSQL pro zápis návrhu do Decisions."""
-    raw_sock = socket.create_connection((host, port), timeout=timeout)
-    try:
-        raw_sock.sendall(struct.pack("!II", 8, 80877103))
-        if raw_sock.recv(1) != b"S":
-            raise RuntimeError("PostgreSQL odmítl TLS spojení.")
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        s = ctx.wrap_socket(raw_sock, server_hostname=host)
-    except Exception:
-        raw_sock.close()
-        raise
-
-    def recv_exact(n: int) -> bytes:
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = s.recv(n - len(buf))
-            if not chunk:
-                raise EOFError("PostgreSQL ukončil spojení.")
-            buf.extend(chunk)
-        return bytes(buf)
-
-    def read_msg() -> tuple[bytes, bytes]:
-        mtype = recv_exact(1)
-        (mlen,) = struct.unpack("!I", recv_exact(4))
-        return mtype, recv_exact(mlen - 4)
-
-    def send_msg(mtype: bytes, payload: bytes) -> None:
-        s.sendall(mtype + struct.pack("!I", len(payload) + 4) + payload)
-
-    try:
-        startup = struct.pack("!I", 196608) + f"user\x00{user}\x00database\x00{db}\x00\x00".encode("utf-8")
-        s.sendall(struct.pack("!I", len(startup) + 4) + startup)
-        client_nonce = base64.b64encode(os.urandom(18)).decode("ascii")
-        client_first_bare = f"n={user},r={client_nonce}"
-
-        while True:
-            mtype, body = read_msg()
-            if mtype == b"R":
-                (auth_type,) = struct.unpack("!I", body[:4])
-                if auth_type == 0:
-                    continue
-                if auth_type == 10:
-                    client_first = f"n,,{client_first_bare}".encode("utf-8")
-                    send_msg(b"p", b"SCRAM-SHA-256\x00" + struct.pack("!I", len(client_first)) + client_first)
-                elif auth_type == 11:
-                    server_first = body[4:].decode("utf-8")
-                    parts = dict(item.split("=", 1) for item in server_first.split(",") if "=" in item)
-                    salted = hashlib.pbkdf2_hmac(
-                        "sha256",
-                        password.encode("utf-8"),
-                        base64.b64decode(parts["s"]),
-                        int(parts["i"]),
-                    )
-                    client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
-                    stored_key = hashlib.sha256(client_key).digest()
-                    cf_wo_proof = f"c=biws,r={parts['r']}"
-                    auth_msg = f"{client_first_bare},{server_first},{cf_wo_proof}".encode("utf-8")
-                    client_sig = hmac.new(stored_key, auth_msg, hashlib.sha256).digest()
-                    proof = bytes(a ^ b for a, b in zip(client_key, client_sig))
-                    send_msg(b"p", f"{cf_wo_proof},p={base64.b64encode(proof).decode('ascii')}".encode("utf-8"))
-                elif auth_type == 12:
-                    continue
-                else:
-                    raise RuntimeError(f"Nepodporovaná PG autentizace: {auth_type}")
-            elif mtype == b"Z":
-                break
-            elif mtype == b"E":
-                raise RuntimeError(f"Chyba PG autentizace: {body.decode('utf-8', errors='replace')}")
-
-        send_msg(b"Q", sql.encode("utf-8") + b"\x00")
-        scalar: str | None = None
-        while True:
-            mtype, body = read_msg()
-            if mtype == b"D":
-                (ncols,) = struct.unpack("!H", body[:2])
-                if ncols >= 1:
-                    (col_len,) = struct.unpack("!i", body[2:6])
-                    if col_len >= 0:
-                        scalar = body[6 : 6 + col_len].decode("utf-8", errors="replace")
-            elif mtype == b"E":
-                raise RuntimeError(f"Chyba PG dotazu: {body.decode('utf-8', errors='replace')}")
-            elif mtype == b"Z":
-                break
-        send_msg(b"X", b"")
-        return scalar
-    finally:
-        s.close()
+def _pg_query_scalar(
+    host: str,
+    port: int,
+    db: str,
+    user: str,
+    password: str,
+    sql: str,
+    timeout: float = 8.0,
+    *,
+    ca_file: str | Path | None = None,
+    server_hostname: str | None = None,
+) -> str | None:
+    """Deleguje TLS (verify-full) + SCRAM-SHA-256 dotaz do sdíleného klienta `polarita_pg_client`."""
+    return polarita_pg_client.pg_query_scalar(
+        host=host,
+        port=port,
+        db=db,
+        user=user,
+        password=password,
+        sql=sql,
+        timeout=timeout,
+        ca_file=ca_file,
+        server_hostname=server_hostname,
+    )
 
 
 def _load_brana_creds() -> dict[str, Any]:
@@ -732,6 +668,8 @@ def _submit_task_decision_to_pg(decision_payload: dict[str, Any]) -> str:
         user=str(creds.get("pg_ro_user", "brana_ro")),
         password=str(pw),
         sql=sql,
+        ca_file=creds.get("pg_ro_ca_file"),
+        server_hostname=creds.get("pg_ro_server_hostname"),
     )
     if not approval_id:
         raise RuntimeError("Nepodařilo se založit návrh úkolu ve frontě Decisions.")

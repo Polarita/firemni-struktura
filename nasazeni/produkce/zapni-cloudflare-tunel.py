@@ -12,11 +12,15 @@ Bezpečnostní zásady:
 """
 from __future__ import annotations
 
+import base64
+from collections.abc import Callable, Mapping
+import hashlib
 import json
 import os
 from pathlib import Path
+import platform
+import re
 import secrets
-import base64
 import subprocess
 import sys
 import urllib.error
@@ -29,6 +33,14 @@ TUNNEL_NAME = "polarita-public"
 WEB_HOSTS = ("polarita.cz", "www.polarita.cz", "novy.polarita.cz")
 SHOP_HOSTS = ("polarita.eu", "www.polarita.eu", "shop.polarita.eu")
 AKADEMIE_HOSTS = ("akademie.polarita.cz",)
+
+CLOUDFLARED_VERSION = "2026.11.2"
+CLOUDFLARED_SHA256: dict[str, str] = {
+    "amd64": "56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf",
+    "arm64": "04a7b7f08bce85d56b26ffe1fdbfbb21a074495a363d16f0783c40e25b5c5281",
+}
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_CLOUDFLARED_VERSION_RE = re.compile(r"^[0-9]{4}\.[0-9]{1,2}\.[0-9]+$")
 
 
 def load_cf_token() -> str:
@@ -400,17 +412,143 @@ def sync_web_and_caddy() -> None:
         print("[cf-tunnel] Caddyfile už má ostré hosty polarita.cz + polarita.eu", flush=True)
 
 
-def install_cloudflared_and_service() -> None:
-    bin_path = Path("/usr/local/bin/cloudflared")
-    if not bin_path.is_file():
-        print("[cf-tunnel] Stahuji oficiální binárku cloudflared (linux-amd64)...", flush=True)
-        url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
-        tmp = bin_path.with_name(".cloudflared.new")
-        subprocess.run(["curl", "-fsSL", "-o", str(tmp), url], check=True)
+def detect_cloudflared_arch(machine: str | None = None) -> str:
+    raw = (machine or platform.machine() or "").strip().lower()
+    if raw in ("x86_64", "amd64"):
+        return "amd64"
+    if raw in ("aarch64", "arm64"):
+        return "arm64"
+    raise RuntimeError(f"Nepodporovaná architektura pro cloudflared: {raw!r}")
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def resolve_cloudflared_release(
+    *,
+    version: str | None = None,
+    expected_sha256: str | None = None,
+    arch: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, str, str, str]:
+    """Vrátí pevně ukotvenou verzi, architekturu, povinný SHA-256 otisk a URL vydání cloudflared (N30)."""
+    env = os.environ if environ is None else environ
+    eff_arch = detect_cloudflared_arch(arch)
+    eff_version = (version if version is not None else env.get("POLARITA_CLOUDFLARED_VERSION") or CLOUDFLARED_VERSION).strip()
+    if not _CLOUDFLARED_VERSION_RE.fullmatch(eff_version):
+        raise ValueError(f"Neplatná nebo neukotvená verze cloudflared: {eff_version!r}")
+
+    raw_sha = (expected_sha256 if expected_sha256 is not None else env.get("POLARITA_CLOUDFLARED_SHA256") or "").strip().lower()
+    if not raw_sha:
+        if eff_version == CLOUDFLARED_VERSION and eff_arch in CLOUDFLARED_SHA256:
+            raw_sha = CLOUDFLARED_SHA256[eff_arch]
+        else:
+            raise ValueError(
+                f"Pro verzi cloudflared {eff_version} ({eff_arch}) chybí povinný SHA-256 otisk "
+                f"(nastavte POLARITA_CLOUDFLARED_SHA256)."
+            )
+    if not _SHA256_RE.fullmatch(raw_sha):
+        raise ValueError(f"Neplatný formát SHA-256 otisku pro cloudflared: {raw_sha!r}")
+
+    url = f"https://github.com/cloudflare/cloudflared/releases/download/{eff_version}/cloudflared-linux-{eff_arch}"
+    return eff_version, eff_arch, raw_sha, url
+
+
+def _default_download_binary(url: str, dest: Path) -> None:
+    subprocess.run(["curl", "-fsSL", "-o", str(dest), url], check=True)
+
+
+def ensure_verified_cloudflared_binary(
+    *,
+    bin_path: Path = Path("/usr/local/bin/cloudflared"),
+    version: str | None = None,
+    expected_sha256: str | None = None,
+    arch: str | None = None,
+    downloader: Callable[[str, Path], None] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Ověří existující binárku cloudflared nebo stáhne ukotvenou verzi s povinnou kontrolou SHA-256 před instalací."""
+    eff_version, eff_arch, eff_sha, url = resolve_cloudflared_release(
+        version=version,
+        expected_sha256=expected_sha256,
+        arch=arch,
+        environ=environ,
+    )
+    if bin_path.is_file():
+        existing_sha = sha256_file(bin_path)
+        if existing_sha == eff_sha:
+            return {
+                "status": "verified_existing",
+                "version": eff_version,
+                "arch": eff_arch,
+                "sha256": existing_sha,
+                "url": url,
+                "path": str(bin_path),
+            }
+        print(
+            f"[cf-tunnel] Stávající {bin_path} má jiný SHA-256 ({existing_sha[:12]}… != {eff_sha[:12]}…), "
+            f"stahuji schválenou verzi {eff_version} ({eff_arch})...",
+            flush=True,
+        )
+    else:
+        print(
+            f"[cf-tunnel] Stahuji schválenou binárku cloudflared {eff_version} (linux-{eff_arch})...",
+            flush=True,
+        )
+
+    bin_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = bin_path.with_name(f".{bin_path.name}.new.{os.getpid()}")
+    fetch = downloader or _default_download_binary
+    try:
+        fetch(url, tmp)
+        if not tmp.is_file():
+            raise RuntimeError(f"Stažený dočasný soubor neexistuje: {tmp}")
+        actual_sha = sha256_file(tmp)
+        if actual_sha != eff_sha:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Kontrola SHA-256 pro cloudflared {eff_version} ({eff_arch}) selhala: "
+                f"očekáváno {eff_sha}, získáno {actual_sha}. Binárka nebyla nainstalována."
+            )
         os.chmod(tmp, 0o755)
         tmp.replace(bin_path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+    return {
+        "status": "installed",
+        "version": eff_version,
+        "arch": eff_arch,
+        "sha256": actual_sha,
+        "url": url,
+        "path": str(bin_path),
+    }
+
+
+def install_cloudflared_and_service(
+    *,
+    version: str | None = None,
+    expected_sha256: str | None = None,
+    arch: str | None = None,
+) -> None:
+    bin_path = Path("/usr/local/bin/cloudflared")
+    install_res = ensure_verified_cloudflared_binary(
+        bin_path=bin_path,
+        version=version,
+        expected_sha256=expected_sha256,
+        arch=arch,
+    )
     ver = subprocess.check_output([str(bin_path), "--version"], text=True).strip()
-    print(f"[cf-tunnel] cloudflared připraven: {ver}", flush=True)
+    print(
+        f"[cf-tunnel] cloudflared připraven ({install_res['status']}, sha256={install_res['sha256'][:16]}…): {ver}",
+        flush=True,
+    )
 
     launcher = Path("/usr/local/lib/polarita-portal/spust-cf-tunel.sh")
     launcher.parent.mkdir(parents=True, exist_ok=True)

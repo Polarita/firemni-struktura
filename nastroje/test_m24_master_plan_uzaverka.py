@@ -18,7 +18,7 @@ Spuštění:
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 import importlib.util
 import json
 import os
@@ -33,6 +33,37 @@ ROOT = Path(__file__).resolve().parents[1]
 PROD_DIR = ROOT / "nasazeni" / "produkce"
 NASTROJE_DIR = ROOT / "nastroje"
 E2E_V4_SCRIPT = PROD_DIR / "overeni-vlna4-master-plan-e2e.py"
+REF_NOW_UTC = datetime(2026, 12, 9, 18, 0, 0, tzinfo=timezone.utc)
+VALID_SNAPSHOT_ID = "a" * 64
+
+
+def _write_dr_fixtures(
+    root: Path,
+    *,
+    restore_payload: dict | None = None,
+    offsite_payload: dict | None = None,
+) -> tuple[Path, Path]:
+    restore_file = root / "posledni-overena-obnova.json"
+    offsite_file = root / "posledni-offsite-zaloha.json"
+    if restore_payload is None:
+        restore_payload = {
+            "restic_snapshot": VALID_SNAPSHOT_ID,
+            "vek_zalohy_s": 240,
+            "obnova_s": 1440,
+            "dokonceno_utc": "2026-12-08T12:00:00+00:00",
+        }
+    if offsite_payload is None:
+        offsite_payload = {
+            "ok": True,
+            "status": "OK",
+            "cas_utc": "2026-12-09T16:30:00Z",
+            "pocet_snimku": 13,
+            "posledni_snimek_id": VALID_SNAPSHOT_ID,
+            "posledni_snimek_cas": "2026-12-09T02:00:00Z",
+        }
+    restore_file.write_text(json.dumps(restore_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    offsite_file.write_text(json.dumps(offsite_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return restore_file, offsite_file
 
 
 def _load_module(name: str, path: Path):
@@ -53,8 +84,19 @@ class TestM24MasterPlanFinalAuditAndDr(unittest.TestCase):
         cls.e2e_mod = _load_module("m24_overeni_vlna4", E2E_V4_SCRIPT)
         cls.aigis = _load_module("m24_aigis", NASTROJE_DIR / "aigis_ci_gate.py")
         cls.canon = json.loads((NASTROJE_DIR / "kanon.json").read_text(encoding="utf-8"))
-        cls.runner = cls.e2e_mod.Wave4MasterPlanRunner(reference_date=date(2026, 12, 9))
+        cls._tmpdir = tempfile.TemporaryDirectory(prefix="polarita_m24_test_")
+        cls.restore_fixture, cls.offsite_fixture = _write_dr_fixtures(Path(cls._tmpdir.name))
+        cls.runner = cls.e2e_mod.Wave4MasterPlanRunner(
+            reference_date=date(2026, 12, 9),
+            restore_evidence_path=cls.restore_fixture,
+            offsite_evidence_path=cls.offsite_fixture,
+            now_utc=REF_NOW_UTC,
+        )
         cls.report = cls.runner.run_all()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmpdir.cleanup()
 
     def test_01_script_executable_kanon_and_db_names(self) -> None:
         """Skript je spustitelný (+x), ctí malé `ai`, zakázané vzory i kanonické názvy DB."""
@@ -159,27 +201,97 @@ class TestM24MasterPlanFinalAuditAndDr(unittest.TestCase):
         step_ids = [s["step_id"] for s in matrix["steps"]]
         self.assertEqual(step_ids, [f"M-{i:02d}" for i in range(24)])
 
-    def test_08_dr_restore_drill_sha256_all_15_dbs_vault_legal_and_rpo_rto(self) -> None:
-        """DR zkouška v izolovaném temp adresáři obnoví 6 doménových + 9 servisních DB, Vault, legal-archive a Restic."""
-        dr = self.e2e_mod.run_dr_restore_drill()
+    def test_08_dr_restore_drill_verifies_real_evidence_and_fails_closed(self) -> None:
+        """DR kontrola čte skutečné soubory obnovy a off-site replikace (bez simulace) a selže fail-closed."""
+        dr = self.e2e_mod.run_dr_restore_drill(
+            restore_evidence_path=self.restore_fixture,
+            offsite_evidence_path=self.offsite_fixture,
+            now_utc=REF_NOW_UTC,
+        )
         self.assertTrue(dr["passed"])
+        self.assertEqual(dr["verification_mode"], "real_evidence")
         self.assertTrue(dr["isolated_restore"])
         self.assertEqual(dr["domain_databases_count"], 6)
         self.assertEqual(dr["domain_databases"], self.canon["domain_databases"])
         self.assertEqual(dr["service_databases_count"], 9)
         self.assertEqual(dr["service_databases"], self.canon["service_databases"])
         self.assertEqual(dr["total_databases_restored"], 15)
-        self.assertTrue(dr["vault_restored"])
-        self.assertTrue(dr["legal_archive_restored"])
-        self.assertEqual(dr["components_verified_count"], 17)
-        self.assertEqual(len(dr["restic_snapshot_id"]), 64)
+        self.assertEqual(dr["restic_snapshot_id"], VALID_SNAPSHOT_ID)
         self.assertTrue(dr["restic_snapshot_verified"])
-        self.assertTrue(dr["sha256_exact_match"])
-        self.assertEqual(dr["mismatches"], [])
-        self.assertEqual(dr["pre_bundle_sha256"], dr["post_bundle_sha256"])
-        self.assertEqual(dr["lost_transactions"], 0)
-        self.assertLessEqual(dr["rpo_measured_minutes"], 15.0)
-        self.assertLessEqual(dr["rto_measured_minutes"], 60.0)
+        self.assertAlmostEqual(dr["rpo_measured_minutes"], 4.0, places=4)
+        self.assertAlmostEqual(dr["rto_measured_minutes"], 24.0, places=4)
+        self.assertEqual(dr["rto_measured_seconds"], 1440.0)
+        self.assertEqual(dr["offsite_status"], "OK")
+        self.assertTrue(dr["offsite_verified"])
+        self.assertEqual(dr["errors"], [])
+
+        # Chybějící důkaz -> FAIL CLOSED
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            missing_dr = self.e2e_mod.run_dr_restore_drill(
+                restore_evidence_path=tmp_root / "missing-obnova.json",
+                offsite_evidence_path=tmp_root / "missing-offsite.json",
+                now_utc=REF_NOW_UTC,
+            )
+            self.assertFalse(missing_dr["passed"])
+            codes = {e["code"] for e in missing_dr["errors"]}
+            self.assertIn("RESTORE_EVIDENCE_MISSING", codes)
+            self.assertIn("OFFSITE_EVIDENCE_MISSING", codes)
+
+            # Zastaralá obnova (>168 h) a zastaralý off-site (>36 h) -> FAIL CLOSED
+            stale_restore, stale_offsite = _write_dr_fixtures(
+                tmp_root,
+                restore_payload={
+                    "restic_snapshot": VALID_SNAPSHOT_ID,
+                    "vek_zalohy_s": 180,
+                    "obnova_s": 1200,
+                    "dokonceno_utc": "2026-12-01T15:00:00+00:00",
+                },
+                offsite_payload={
+                    "ok": True,
+                    "status": "OK",
+                    "cas_utc": "2026-12-07T01:00:00Z",
+                    "pocet_snimku": 13,
+                    "posledni_snimek_id": VALID_SNAPSHOT_ID,
+                    "posledni_snimek_cas": "2026-12-07T00:30:00Z",
+                },
+            )
+            stale_dr = self.e2e_mod.run_dr_restore_drill(
+                restore_evidence_path=stale_restore,
+                offsite_evidence_path=stale_offsite,
+                now_utc=REF_NOW_UTC,
+            )
+            self.assertFalse(stale_dr["passed"])
+            stale_codes = {e["code"] for e in stale_dr["errors"]}
+            self.assertIn("RESTORE_EVIDENCE_STALE", stale_codes)
+            self.assertIn("OFFSITE_EVIDENCE_STALE", stale_codes)
+
+            # Překročené SLO (RPO > 15 min, RTO > 60 min) a offsite status != OK -> FAIL CLOSED
+            slo_restore, slo_offsite = _write_dr_fixtures(
+                tmp_root,
+                restore_payload={
+                    "restic_snapshot": VALID_SNAPSHOT_ID,
+                    "vek_zalohy_s": 1500,
+                    "obnova_s": 4200,
+                    "dokonceno_utc": "2026-12-09T12:00:00+00:00",
+                },
+                offsite_payload={
+                    "ok": False,
+                    "status": "FAILED",
+                    "cas_utc": "2026-12-09T16:00:00Z",
+                    "pocet_snimku": 13,
+                },
+            )
+            slo_dr = self.e2e_mod.run_dr_restore_drill(
+                restore_evidence_path=slo_restore,
+                offsite_evidence_path=slo_offsite,
+                now_utc=REF_NOW_UTC,
+            )
+            self.assertFalse(slo_dr["passed"])
+            slo_codes = {e["code"] for e in slo_dr["errors"]}
+            self.assertIn("RPO_SLO_EXCEEDED", slo_codes)
+            self.assertIn("RTO_SLO_EXCEEDED", slo_codes)
+            self.assertIn("OFFSITE_STATUS_NOT_OK", slo_codes)
 
     def test_09_annual_legal_and_norm_registry_compliance(self) -> None:
         """Roční kontrola souladu s 06-REGISTR-OVERENI-PRAVA-A-NOREM.md projde bez výhrad."""
@@ -249,9 +361,23 @@ class TestM24MasterPlanFinalAuditAndDr(unittest.TestCase):
     def test_14_cli_json_and_write_dossier_markdown(self) -> None:
         """CLI `--json --write-dossier` vrátí validní JSON a zapíše kompletní Vault Markdown dossier."""
         with tempfile.TemporaryDirectory() as tmp:
-            dossier_path = Path(tmp) / "07-IT-a-Architektura" / "m24-celkova-revize-master-planu-dr-a-brana-s7.md"
+            tmp_root = Path(tmp)
+            restore_file, offsite_file = _write_dr_fixtures(tmp_root)
+            dossier_path = tmp_root / "07-IT-a-Architektura" / "m24-celkova-revize-master-planu-dr-a-brana-s7.md"
             proc = subprocess.run(
-                [sys.executable, str(E2E_V4_SCRIPT), "--json", "--write-dossier", str(dossier_path)],
+                [
+                    sys.executable,
+                    str(E2E_V4_SCRIPT),
+                    "--json",
+                    "--write-dossier",
+                    str(dossier_path),
+                    "--restore-evidence",
+                    str(restore_file),
+                    "--offsite-evidence",
+                    str(offsite_file),
+                    "--now-utc",
+                    REF_NOW_UTC.isoformat(),
+                ],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -261,6 +387,8 @@ class TestM24MasterPlanFinalAuditAndDr(unittest.TestCase):
             self.assertIs(cli_rep["overall_ok"], True)
             self.assertEqual(cli_rep["failed"], 0)
             self.assertEqual(cli_rep["master_plan_matrix"]["passed_steps"], 24)
+            self.assertEqual(cli_rep["dr_restore_drill"]["rpo_measured_minutes"], 4.0)
+            self.assertEqual(cli_rep["dr_restore_drill"]["rto_measured_minutes"], 24.0)
             self.assertIs(cli_rep["s7_strategic_gate"]["s7_saas_launched"], False)
             self.assertIs(cli_rep["s7_strategic_gate"]["s7_requires_1001_signature"], True)
 

@@ -1,0 +1,14 @@
+{
+  "name": "polarita-s6-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Samo-dokumentující Playwright E2E testy pro živou provozní příručku Polarita (Balíček S6 / Blok 18).",
+  "scripts": {
+    "test": "playwright test --config=playwright.config.mjs --reporter=list",
+    "list": "playwright test --config=playwright.config.mjs --list"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0"
+  }
+}

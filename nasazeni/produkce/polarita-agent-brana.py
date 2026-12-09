@@ -30,8 +30,6 @@ import re
 import signal
 import socket
 import socketserver
-import ssl
-import struct
 import sys
 import threading
 import time
@@ -39,6 +37,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from uuid import UUID
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import polarita_pg_client  # noqa: E402
 
 try:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -275,98 +279,30 @@ def audit_log(entry: dict) -> None:
             fh.write(line)
 
 
-def pg_query_scalar(host: str, port: int, db: str, user: str, password: str, sql: str, timeout: float = 5.0) -> str | None:
-    """Minimální pure-Python TLS + SCRAM-SHA-256 dotaz do PostgreSQL (jen čtení, 0 externích závislostí)."""
-    raw_sock = socket.create_connection((host, port), timeout=timeout)
-    try:
-        raw_sock.sendall(struct.pack("!II", 8, 80877103))
-        if raw_sock.recv(1) != b"S":
-            raise RuntimeError("PostgreSQL odmítl TLS spojení.")
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        s = ctx.wrap_socket(raw_sock, server_hostname=host)
-    except Exception:
-        raw_sock.close()
-        raise
-
-    def recv_exact(n: int) -> bytes:
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = s.recv(n - len(buf))
-            if not chunk:
-                raise EOFError("PostgreSQL ukončil spojení.")
-            buf.extend(chunk)
-        return bytes(buf)
-
-    def read_msg() -> tuple[bytes, bytes]:
-        mtype = recv_exact(1)
-        (mlen,) = struct.unpack("!I", recv_exact(4))
-        return mtype, recv_exact(mlen - 4)
-
-    def send_msg(mtype: bytes, payload: bytes) -> None:
-        s.sendall(mtype + struct.pack("!I", len(payload) + 4) + payload)
-
-    try:
-        startup = struct.pack("!I", 196608) + f"user\x00{user}\x00database\x00{db}\x00\x00".encode("utf-8")
-        s.sendall(struct.pack("!I", len(startup) + 4) + startup)
-
-        client_nonce = base64.b64encode(os.urandom(18)).decode("ascii")
-        client_first_bare = f"n={user},r={client_nonce}"
-
-        while True:
-            mtype, body = read_msg()
-            if mtype == b"R":
-                (auth_type,) = struct.unpack("!I", body[:4])
-                if auth_type == 0:
-                    continue
-                if auth_type == 10:
-                    client_first = f"n,,{client_first_bare}".encode("utf-8")
-                    payload = b"SCRAM-SHA-256\x00" + struct.pack("!I", len(client_first)) + client_first
-                    send_msg(b"p", payload)
-                elif auth_type == 11:
-                    server_first = body[4:].decode("utf-8")
-                    parts = dict(item.split("=", 1) for item in server_first.split(",") if "=" in item)
-                    salted = hashlib.pbkdf2_hmac(
-                        "sha256",
-                        password.encode("utf-8"),
-                        base64.b64decode(parts["s"]),
-                        int(parts["i"]),
-                    )
-                    client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
-                    stored_key = hashlib.sha256(client_key).digest()
-                    cf_wo_proof = f"c=biws,r={parts['r']}"
-                    auth_msg = f"{client_first_bare},{server_first},{cf_wo_proof}".encode("utf-8")
-                    client_sig = hmac.new(stored_key, auth_msg, hashlib.sha256).digest()
-                    proof = bytes(a ^ b for a, b in zip(client_key, client_sig))
-                    send_msg(b"p", f"{cf_wo_proof},p={base64.b64encode(proof).decode('ascii')}".encode("utf-8"))
-                elif auth_type == 12:
-                    continue
-                else:
-                    raise RuntimeError(f"Nepodporovaný PG auth typ: {auth_type}")
-            elif mtype == b"Z":
-                break
-            elif mtype == b"E":
-                raise RuntimeError(f"PG chyba při přihlášení: {body.decode('utf-8', errors='replace')}")
-
-        send_msg(b"Q", sql.encode("utf-8") + b"\x00")
-        result: str | None = None
-        while True:
-            mtype, body = read_msg()
-            if mtype == b"D" and result is None:
-                (ncols,) = struct.unpack("!H", body[:2])
-                if ncols >= 1:
-                    (col_len,) = struct.unpack("!i", body[2:6])
-                    if col_len >= 0:
-                        result = body[6 : 6 + col_len].decode("utf-8")
-            elif mtype == b"Z":
-                break
-            elif mtype == b"E":
-                raise RuntimeError(f"PG chyba dotazu: {body.decode('utf-8', errors='replace')}")
-        send_msg(b"X", b"")
-        return result
-    finally:
-        s.close()
+def pg_query_scalar(
+    host: str,
+    port: int,
+    db: str,
+    user: str,
+    password: str,
+    sql: str,
+    timeout: float = 5.0,
+    *,
+    ca_file: str | Path | None = None,
+    server_hostname: str | None = None,
+) -> str | None:
+    """Deleguje TLS (verify-full) + SCRAM-SHA-256 dotaz do sdíleného klienta `polarita_pg_client`."""
+    return polarita_pg_client.pg_query_scalar(
+        host=host,
+        port=port,
+        db=db,
+        user=user,
+        password=password,
+        sql=sql,
+        timeout=timeout,
+        ca_file=ca_file,
+        server_hostname=server_hostname,
+    )
 
 
 class BranaEngine:
@@ -402,6 +338,8 @@ class BranaEngine:
             user=str(self.creds.get("pg_ro_user", "brana_ro")),
             password=str(pw),
             sql=sql,
+            ca_file=self.creds.get("pg_ro_ca_file"),
+            server_hostname=self.creds.get("pg_ro_server_hostname"),
         )
 
     @staticmethod
@@ -951,6 +889,8 @@ class BranaEngine:
                 password=str(pw),
                 sql=sql,
                 timeout=10.0,
+                ca_file=self.creds.get("pg_ro_ca_file"),
+                server_hostname=self.creds.get("pg_ro_server_hostname"),
             )
             return json.loads(raw) if raw else []
 
@@ -1125,6 +1065,8 @@ class BranaEngine:
             password=str(pw),
             sql=sql,
             timeout=10.0,
+            ca_file=self.creds.get("pg_ro_ca_file"),
+            server_hostname=self.creds.get("pg_ro_server_hostname"),
         )
         if not approval_id:
             raise RuntimeError("Nepodařilo se založit požadavek ve frontě Decisions.")

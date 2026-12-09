@@ -847,8 +847,164 @@ def _derive_call_id(in_wav: Path, out_wav: Path | None = None) -> str:
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(tmp, path)
+
+
+DELIVERY_STATE_SUBDIR = ".delivery-state"
+DELIVERY_STATE_SCHEMA = "polarita.fect3d.delivery.v1"
+RECIPIENT_KEYS = ("file_written", "case_db_recorded", "zulip_notified")
+
+
+class Fect3dDeliveryError(RuntimeError):
+    """Vyhozeno při neúplném doručení FECT 3D výpisu jednomu nebo více příjemcům."""
+
+    def __init__(
+        self,
+        call_id: str,
+        failed_recipients: dict[str, str],
+        delivery_state: dict[str, Any],
+    ) -> None:
+        self.call_id = call_id
+        self.failed_recipients = dict(failed_recipients)
+        self.delivery_state = delivery_state
+        details = ", ".join(f"{k}: {v}" for k, v in sorted(failed_recipients.items()))
+        super().__init__(f"Neúplné doručení FECT 3D pro hovor {call_id} ({details})")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _delivery_state_path(
+    out_dir: Path | None,
+    call_id: str,
+    state_dir: Path | None = None,
+) -> Path | None:
+    base = state_dir if state_dir is not None else (out_dir / DELIVERY_STATE_SUBDIR if out_dir is not None else None)
+    if base is None:
+        return None
+    return base / f"{call_id}.delivery.json"
+
+
+def _empty_recipient_state() -> dict[str, Any]:
+    return {
+        "required": False,
+        "delivered": False,
+        "delivered_at": None,
+        "target": None,
+        "result": None,
+        "error": None,
+        "attempts": 0,
+    }
+
+
+def _load_delivery_state(state_path: Path | None, call_id: str) -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "schema": DELIVERY_STATE_SCHEMA,
+        "call_id": call_id,
+        "case_id": None,
+        "updated_at": None,
+        "complete": False,
+        "recipients": {key: _empty_recipient_state() for key in RECIPIENT_KEYS},
+    }
+    if state_path is None or not state_path.is_file():
+        return state
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return state
+    if not isinstance(raw, dict):
+        return state
+    state["case_id"] = raw.get("case_id")
+    state["updated_at"] = raw.get("updated_at")
+    state["complete"] = bool(raw.get("complete", False))
+    raw_recipients = raw.get("recipients")
+    if isinstance(raw_recipients, dict):
+        for key in RECIPIENT_KEYS:
+            item = raw_recipients.get(key)
+            if isinstance(item, dict):
+                merged = _empty_recipient_state()
+                merged.update(item)
+                merged["required"] = bool(merged.get("required", False))
+                merged["delivered"] = bool(merged.get("delivered", False))
+                merged["attempts"] = int(merged.get("attempts") or 0)
+                state["recipients"][key] = merged
+    return state
+
+
+def _save_delivery_state(state_path: Path | None, state: dict[str, Any]) -> None:
+    if state_path is None:
+        return
+    state["updated_at"] = _utc_now_iso()
+    _atomic_write_json(state_path, state)
+
+
+def _is_valid_dossier_dict(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if not all(isinstance(data.get(sec), dict) for sec in ("F", "E", "C", "T")):
+        return False
+    return bool(str(data["F"].get("call_id") or "").strip())
+
+
+def _load_existing_dossier(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if _is_valid_dossier_dict(data) else None
+
+
+def _compute_delivery_complete(
+    state: dict[str, Any],
+    *,
+    require_file: bool,
+    require_case_stream: bool,
+    require_zulip: bool,
+) -> bool:
+    recipients = state.get("recipients") or {}
+    if require_file and not bool((recipients.get("file_written") or {}).get("delivered")):
+        return False
+    if require_case_stream and not bool((recipients.get("case_db_recorded") or {}).get("delivered")):
+        return False
+    if require_zulip and not bool((recipients.get("zulip_notified") or {}).get("delivered")):
+        return False
+    return True
+
+
+def is_call_delivery_complete(
+    out_dir: Path,
+    call_id: str,
+    *,
+    post_stream: bool = True,
+    do_notify_zulip: bool = True,
+    state_dir: Path | None = None,
+) -> bool:
+    """Vrátí True teprve tehdy, když mají všichni nakonfigurovaní příjemci potvrzené doručení."""
+    out_json = out_dir / f"{call_id}.fect3d.json"
+    state_path = _delivery_state_path(out_dir, call_id, state_dir=state_dir)
+    if state_path is None or not state_path.is_file():
+        return False
+    if not out_json.is_file():
+        return False
+    state = _load_delivery_state(state_path, call_id)
+    recipients = state["recipients"]
+    if not recipients["file_written"]["delivered"]:
+        return False
+    has_case_id = bool(state.get("case_id")) or bool(recipients["case_db_recorded"]["required"])
+    require_case_stream = bool(post_stream and has_case_id)
+    if require_case_stream and not recipients["case_db_recorded"]["delivered"]:
+        return False
+    if do_notify_zulip and not recipients["zulip_notified"]["delivered"]:
+        return False
+    return bool(state.get("complete"))
 
 
 def process_pair(
@@ -858,47 +1014,186 @@ def process_pair(
     case_id: str | None = None,
     transcript_json: Path | None = None,
     out_dir: Path | None = None,
+    state_dir: Path | None = None,
     metadata_sock: Path | str = DEFAULT_METADATA_SOCK,
     brana_sock: Path | str = DEFAULT_BRANA_SOCK,
     post_stream: bool = False,
     do_notify_zulip: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Zpracuje dvojici WAV souborů (nebo hotový JSON přepis) do FECT 3D výstupu."""
-    if transcript_json is not None:
-        transcript = json.loads(transcript_json.read_text(encoding="utf-8"))
-    else:
-        transcript = transcribe_pair_airgap(in_wav, out_wav)
+    """Zpracuje dvojici WAV souborů (nebo hotový JSON přepis) s idempotentním doručením po příjemcích."""
+    dossier: dict[str, Any] | None = None
+    reused_existing_file = False
+    derived_call_id = _derive_call_id(in_wav, out_wav)
 
-    if isinstance(transcript, dict) and not transcript.get("call_id"):
-        transcript = {**transcript, "call_id": _derive_call_id(in_wav, out_wav)}
+    if transcript_json is None and out_dir is not None:
+        existing_candidate = out_dir / f"{derived_call_id}.fect3d.json"
+        loaded_dossier = _load_existing_dossier(existing_candidate)
+        if loaded_dossier is not None:
+            dossier = loaded_dossier
+            reused_existing_file = True
 
-    dossier = build_fect3d_dossier(transcript, case_id=case_id)
+    if dossier is None:
+        if transcript_json is not None:
+            transcript = json.loads(transcript_json.read_text(encoding="utf-8"))
+        else:
+            transcript = transcribe_pair_airgap(in_wav, out_wav)
+
+        if isinstance(transcript, dict) and not transcript.get("call_id"):
+            transcript = {**transcript, "call_id": derived_call_id}
+
+        dossier = build_fect3d_dossier(transcript, case_id=case_id)
+
     call_id = dossier["F"]["call_id"]
+    resolved_case = dossier["F"]["case_id"]
+    state_path = _delivery_state_path(out_dir, call_id, state_dir=state_dir)
+    state = _load_delivery_state(state_path, call_id)
+    state["case_id"] = resolved_case
+
+    require_file = out_dir is not None
+    require_case_stream = bool(post_stream and resolved_case)
+    require_zulip = bool(do_notify_zulip)
+
+    file_rec = state["recipients"]["file_written"]
+    case_rec = state["recipients"]["case_db_recorded"]
+    zulip_rec = state["recipients"]["zulip_notified"]
+
+    file_rec["required"] = require_file
+    case_rec["required"] = require_case_stream
+    zulip_rec["required"] = require_zulip
+
+    if dry_run:
+        return {
+            "dossier": dossier,
+            "output_json": str(out_dir / f"{call_id}.fect3d.json") if out_dir is not None else None,
+            "stream_posted": bool(case_rec["delivered"]),
+            "stream_result": case_rec.get("result"),
+            "zulip_notified": bool(zulip_rec["delivered"]),
+            "zulip_result": zulip_rec.get("result"),
+            "dry_run": True,
+            "delivery_state": state,
+            "delivery_state_path": str(state_path) if state_path is not None else None,
+            "delivered_this_run": [],
+            "skipped_already_delivered": [],
+        }
+
+    delivered_this_run: list[str] = []
+    skipped_already_delivered: list[str] = []
+    failed_recipients: dict[str, str] = {}
 
     written_path: str | None = None
-    if out_dir is not None and not dry_run:
+    if require_file and out_dir is not None:
         target = out_dir / f"{call_id}.fect3d.json"
-        _atomic_write_json(target, dossier)
         written_path = str(target)
+        if file_rec["delivered"] and target.is_file():
+            skipped_already_delivered.append("file_written")
+        elif target.is_file() and (reused_existing_file or _load_existing_dossier(target) is not None):
+            file_rec["delivered"] = True
+            file_rec["delivered_at"] = file_rec["delivered_at"] or _utc_now_iso()
+            file_rec["target"] = written_path
+            file_rec["error"] = None
+            file_rec["reused_existing"] = True
+            skipped_already_delivered.append("file_written")
+            state["complete"] = _compute_delivery_complete(
+                state,
+                require_file=require_file,
+                require_case_stream=require_case_stream,
+                require_zulip=require_zulip,
+            )
+            _save_delivery_state(state_path, state)
+        else:
+            file_rec["attempts"] += 1
+            try:
+                _atomic_write_json(target, dossier)
+                file_rec["delivered"] = True
+                file_rec["delivered_at"] = _utc_now_iso()
+                file_rec["target"] = written_path
+                file_rec["error"] = None
+                delivered_this_run.append("file_written")
+            except Exception as exc:
+                file_rec["error"] = str(exc)
+                failed_recipients["file_written"] = str(exc)
+            state["complete"] = _compute_delivery_complete(
+                state,
+                require_file=require_file,
+                require_case_stream=require_case_stream,
+                require_zulip=require_zulip,
+            )
+            _save_delivery_state(state_path, state)
 
-    stream_result: Any = None
-    resolved_case = dossier["F"]["case_id"]
-    if post_stream and resolved_case and not dry_run:
-        stream_result = post_to_spis_stream(resolved_case, dossier, metadata_sock=metadata_sock)
+    stream_result: Any = case_rec.get("result")
+    if require_case_stream and resolved_case:
+        if case_rec["delivered"]:
+            skipped_already_delivered.append("case_db_recorded")
+        else:
+            case_rec["attempts"] += 1
+            case_rec["target"] = resolved_case
+            try:
+                stream_result = post_to_spis_stream(resolved_case, dossier, metadata_sock=metadata_sock)
+                case_rec["delivered"] = True
+                case_rec["delivered_at"] = _utc_now_iso()
+                case_rec["result"] = stream_result
+                case_rec["error"] = None
+                delivered_this_run.append("case_db_recorded")
+            except Exception as exc:
+                case_rec["error"] = str(exc)
+                failed_recipients["case_db_recorded"] = str(exc)
+            state["complete"] = _compute_delivery_complete(
+                state,
+                require_file=require_file,
+                require_case_stream=require_case_stream,
+                require_zulip=require_zulip,
+            )
+            _save_delivery_state(state_path, state)
 
-    zulip_result: Any = None
-    if do_notify_zulip and not dry_run:
-        zulip_result = notify_zulip(dossier, brana_sock=brana_sock)
+    zulip_result: Any = zulip_rec.get("result")
+    if require_zulip:
+        if zulip_rec["delivered"]:
+            skipped_already_delivered.append("zulip_notified")
+        else:
+            zulip_rec["attempts"] += 1
+            zulip_rec["target"] = f"{dossier['F']['target_stream']}/hovor-{call_id}"
+            try:
+                zulip_result = notify_zulip(dossier, brana_sock=brana_sock)
+                zulip_rec["delivered"] = True
+                zulip_rec["delivered_at"] = _utc_now_iso()
+                zulip_rec["result"] = zulip_result
+                zulip_rec["error"] = None
+                delivered_this_run.append("zulip_notified")
+            except Exception as exc:
+                zulip_rec["error"] = str(exc)
+                failed_recipients["zulip_notified"] = str(exc)
+            state["complete"] = _compute_delivery_complete(
+                state,
+                require_file=require_file,
+                require_case_stream=require_case_stream,
+                require_zulip=require_zulip,
+            )
+            _save_delivery_state(state_path, state)
+
+    state["complete"] = _compute_delivery_complete(
+        state,
+        require_file=require_file,
+        require_case_stream=require_case_stream,
+        require_zulip=require_zulip,
+    )
+    _save_delivery_state(state_path, state)
+
+    if failed_recipients or not state["complete"]:
+        raise Fect3dDeliveryError(call_id, failed_recipients or {"delivery": "incomplete"}, state)
 
     return {
         "dossier": dossier,
         "output_json": written_path,
-        "stream_posted": bool(stream_result is not None),
+        "stream_posted": bool(case_rec["delivered"]),
         "stream_result": stream_result,
-        "zulip_notified": bool(zulip_result is not None),
+        "zulip_notified": bool(zulip_rec["delivered"]),
         "zulip_result": zulip_result,
-        "dry_run": dry_run,
+        "dry_run": False,
+        "delivery_state": state,
+        "delivery_state_path": str(state_path) if state_path is not None else None,
+        "delivered_this_run": delivered_this_run,
+        "skipped_already_delivered": skipped_already_delivered,
     }
 
 
@@ -908,6 +1203,9 @@ def _discover_ready_pairs(
     *,
     quiet_sec: float = 5.0,
     now_ts: float | None = None,
+    post_stream: bool = True,
+    do_notify_zulip: bool = True,
+    state_dir: Path | None = None,
 ) -> list[tuple[str, Path, Path]]:
     if not spool_dir.is_dir():
         return []
@@ -925,8 +1223,13 @@ def _discover_ready_pairs(
 
     ready: list[tuple[str, Path, Path]] = []
     for call_id in sorted(set(in_files) & set(out_files)):
-        out_json = out_dir / f"{call_id}.fect3d.json"
-        if out_json.exists():
+        if is_call_delivery_complete(
+            out_dir,
+            call_id,
+            post_stream=post_stream,
+            do_notify_zulip=do_notify_zulip,
+            state_dir=state_dir,
+        ):
             continue
         in_p = in_files[call_id]
         out_p = out_files[call_id]
@@ -1018,7 +1321,13 @@ def watch_spool(
     blocked_ids: set[str] = set()
 
     while True:
-        pairs = _discover_ready_pairs(spool_dir, out_dir, quiet_sec=quiet_sec)
+        pairs = _discover_ready_pairs(
+            spool_dir,
+            out_dir,
+            quiet_sec=quiet_sec,
+            post_stream=post_stream,
+            do_notify_zulip=do_notify_zulip,
+        )
         for call_id, in_wav, out_wav in pairs:
             if call_id in blocked_ids:
                 continue
@@ -1055,6 +1364,17 @@ def watch_spool(
                         "output_json": res["output_json"],
                     }
                 )
+            except Fect3dDeliveryError as exc:
+                attempts = failed_attempts.get(call_id, 0) + 1
+                failed_attempts[call_id] = attempts
+                err_item = {
+                    "call_id": call_id,
+                    "error": str(exc),
+                    "attempt": str(attempts),
+                    "failed_recipients": sorted(exc.failed_recipients.keys()),
+                }
+                errors.append(err_item)
+                print(json.dumps(err_item, ensure_ascii=False), file=sys.stderr, flush=True)
             except Exception as exc:
                 attempts = failed_attempts.get(call_id, 0) + 1
                 failed_attempts[call_id] = attempts

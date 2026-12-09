@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import html
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -26,6 +26,7 @@ import re
 import secrets
 import socket
 import sqlite3
+import ssl
 import string
 import subprocess
 import threading
@@ -38,8 +39,9 @@ LISTEN_PORT = int(os.environ.get("POLARITA_PROFIL_PORT", "18203"))
 PORTAL_ORIGIN = os.environ.get("POLARITA_PORTAL_ORIGIN", "https://firma.polarita.cz")
 AUTH_ORIGIN = os.environ.get("POLARITA_AUTH_ORIGIN", "https://auth.polarita.cz")
 TAILNET_HOST = os.environ.get("POLARITA_TAILNET_HOST", "localhost")
-KC_HOST = os.environ.get("POLARITA_KC_HOST", "10.239.32.11")
-KC_PORT = int(os.environ.get("POLARITA_KC_PORT", "8080"))
+DEFAULT_KEYCLOAK_URL = "https://auth.polarita.cz"
+KEYCLOAK_URL = os.environ.get("POLARITA_KEYCLOAK_URL") or AUTH_ORIGIN or DEFAULT_KEYCLOAK_URL
+KEYCLOAK_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 REALM = "polarita"
 IAM_CLIENT = "polarita-iam-sprava"
 ASTERISK_CT = "asterisk-test"
@@ -462,8 +464,63 @@ def init_db() -> None:
 
 
 # =============================================================================
-# Keycloak Admin REST klient (přímé čtení z 10.239.32.11:8080)
+# Keycloak Admin REST klient (ověřené HTTPS/TLS, fail-closed bez plaintext HTTP)
 # =============================================================================
+def build_keycloak_ssl_context(ca_file: str | None = None) -> ssl.SSLContext:
+    """Vytvoří přísný ověřený TLS kontext pro komunikaci s Keycloakem (CERT_REQUIRED + check_hostname)."""
+    ca = ca_file if ca_file is not None else (os.environ.get("POLARITA_KEYCLOAK_CA_FILE", "").strip() or None)
+    if ca and not Path(ca).is_file():
+        raise FileNotFoundError(f"Chybí CA certifikát pro Keycloak: {ca}")
+    ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca)
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def resolve_keycloak_base_url(base_url: str | None = None) -> str:
+    raw = (
+        base_url
+        or os.environ.get("POLARITA_KEYCLOAK_URL", "").strip()
+        or KEYCLOAK_URL
+        or AUTH_ORIGIN
+        or DEFAULT_KEYCLOAK_URL
+    ).strip().rstrip("/")
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError(f"Neplatná adresa Keycloaku bez hostitele: {raw!r}")
+    if scheme == "https":
+        return raw
+    if scheme == "http":
+        if host in KEYCLOAK_LOOPBACK_HOSTS:
+            return raw
+        raise ValueError(
+            f"Nešifrované HTTP připojení ke Keycloaku na nelokální hostitel '{host}' je zakázáno (vyžadováno ověřené HTTPS/TLS)."
+        )
+    raise ValueError(f"Nepodporované schéma URL pro Keycloak: {scheme!r} (vyžadováno https://).")
+
+
+def open_keycloak_connection(
+    base_url: str | None = None,
+    *,
+    timeout: float = 15.0,
+    ca_file: str | None = None,
+) -> tuple[HTTPConnection | HTTPSConnection, str]:
+    """Otevře ověřené HTTPS spojení ke Keycloaku (plaintext HTTP povolen jen na loopbacku pro lokální testy)."""
+    validated = resolve_keycloak_base_url(base_url)
+    parsed = urlparse(validated)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    base_path = parsed.path.rstrip("/")
+    prefix = base_path if base_path.endswith("/identita") else f"{base_path}/identita"
+    if scheme == "https":
+        ctx = build_keycloak_ssl_context(ca_file=ca_file)
+        return HTTPSConnection(host, parsed.port or 443, timeout=timeout, context=ctx), prefix
+    return HTTPConnection(host, parsed.port or 80, timeout=timeout), prefix
+
+
 def get_iam_secret() -> str:
     cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
     if cred_dir:
@@ -476,14 +533,14 @@ def get_iam_secret() -> str:
     ).strip()
 
 
-def kc_token() -> str:
+def kc_token(base_url: str | None = None, *, ca_file: str | None = None) -> str:
     sec = get_iam_secret()
-    conn = HTTPConnection(KC_HOST, KC_PORT, timeout=15)
+    conn, prefix = open_keycloak_connection(base_url, timeout=15, ca_file=ca_file)
     body = urlencode({"grant_type": "client_credentials", "client_id": IAM_CLIENT, "client_secret": sec}).encode("utf-8")
     try:
         conn.request(
             "POST",
-            f"/identita/realms/{REALM}/protocol/openid-connect/token",
+            f"{prefix}/realms/{REALM}/protocol/openid-connect/token",
             body=body,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
@@ -496,15 +553,23 @@ def kc_token() -> str:
         conn.close()
 
 
-def kc_api(tok: str, method: str, path: str, data: Any = None) -> Any:
-    conn = HTTPConnection(KC_HOST, KC_PORT, timeout=15)
+def kc_api(
+    tok: str,
+    method: str,
+    path: str,
+    data: Any = None,
+    *,
+    base_url: str | None = None,
+    ca_file: str | None = None,
+) -> Any:
+    conn, prefix = open_keycloak_connection(base_url, timeout=15, ca_file=ca_file)
     hdrs = {"Authorization": f"Bearer {tok}"}
     body = None
     if data is not None:
         hdrs["Content-Type"] = "application/json"
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
     try:
-        conn.request(method, f"/identita/admin/realms/{REALM}{path}", body=body, headers=hdrs)
+        conn.request(method, f"{prefix}/admin/realms/{REALM}{path}", body=body, headers=hdrs)
         res = conn.getresponse()
         raw = res.read()
         if res.status >= 400:

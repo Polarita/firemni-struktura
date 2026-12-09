@@ -326,6 +326,241 @@ class TestFect3DDaemon(unittest.TestCase):
             self.assertEqual(res["quarantined"][0]["reason"], "MAX_RETRIES_EXCEEDED")
             self.assertTrue((spool / ".quarantine" / "bad-call-in.wav").is_file())
 
+    def test_n19_partial_failure_zulip_retry_delivers_exactly_once_per_recipient(self) -> None:
+        from unittest import mock
+
+        call_id = "call-n19-zulip-retry"
+        transcript = {
+            "call_id": call_id,
+            "duration_sec": 18.0,
+            "segments": [
+                {
+                    "channel": "in",
+                    "start_sec": 2.0,
+                    "end_sec": 9.0,
+                    "text": "Volám ohledně revize ke spisu POL-2026-00042.",
+                },
+                {
+                    "channel": "out",
+                    "start_sec": 10.0,
+                    "end_sec": 16.0,
+                    "text": "Děkuji, poznamenávám ke spisu POL-2026-00042.",
+                },
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spool = Path(tmp) / "spool"
+            out = Path(tmp) / "out"
+            spool.mkdir()
+            out.mkdir()
+            for suffix in ("-in.wav", "-out.wav"):
+                (spool / f"{call_id}{suffix}").write_bytes(b"RIFF" + b"\x02" * 256)
+
+            file_writes: list[Path] = []
+            orig_atomic_write = fect3d._atomic_write_json
+
+            def tracked_atomic_write(path: Path, data):
+                if path.name.endswith(".fect3d.json"):
+                    file_writes.append(path)
+                return orig_atomic_write(path, data)
+
+            zulip_attempts = {"count": 0, "succeeded": 0}
+
+            def flaky_zulip(dossier, brana_sock=fect3d.DEFAULT_BRANA_SOCK, *, timeout=20.0):
+                zulip_attempts["count"] += 1
+                if zulip_attempts["count"] == 1:
+                    raise RuntimeError("brana.sock dočasně nedostupná")
+                zulip_attempts["succeeded"] += 1
+                return {"id": 9001}
+
+            with (
+                mock.patch.object(fect3d, "transcribe_pair_airgap", return_value=transcript) as m_transcribe,
+                mock.patch.object(fect3d, "post_to_spis_stream", return_value={"ok": True, "id": 55}) as m_stream,
+                mock.patch.object(fect3d, "notify_zulip", side_effect=flaky_zulip),
+                mock.patch.object(fect3d, "_atomic_write_json", side_effect=tracked_atomic_write),
+            ):
+                run1 = fect3d.watch_spool(spool, out, quiet_sec=0.0, once=True, max_retries=1)
+                self.assertEqual(len(run1["processed"]), 0)
+                self.assertEqual(len(run1["errors"]), 1)
+                self.assertEqual(len(run1["quarantined"]), 0)
+                self.assertEqual(m_transcribe.call_count, 1)
+                self.assertEqual(len(file_writes), 1)
+                self.assertEqual(m_stream.call_count, 1)
+                self.assertEqual(zulip_attempts["count"], 1)
+                self.assertEqual(zulip_attempts["succeeded"], 0)
+
+                state_path = fect3d._delivery_state_path(out, call_id)
+                self.assertIsNotNone(state_path)
+                state1 = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertFalse(state1["complete"])
+                self.assertTrue(state1["recipients"]["file_written"]["delivered"])
+                self.assertTrue(state1["recipients"]["case_db_recorded"]["delivered"])
+                self.assertFalse(state1["recipients"]["zulip_notified"]["delivered"])
+                self.assertFalse(fect3d.is_call_delivery_complete(out, call_id))
+
+                ready_after_fail = fect3d._discover_ready_pairs(spool, out, quiet_sec=0.0)
+                self.assertEqual([cid for cid, _, _ in ready_after_fail], [call_id])
+
+                # Opakovaný průchod po obnově Zulipu: soubor ani spis se nesmí duplikovat.
+                run2 = fect3d.watch_spool(spool, out, quiet_sec=0.0, once=True, max_retries=1)
+                self.assertEqual(len(run2["processed"]), 1)
+                self.assertEqual(len(run2["errors"]), 0)
+                self.assertEqual(m_transcribe.call_count, 1)
+                self.assertEqual(len(file_writes), 1)
+                self.assertEqual(m_stream.call_count, 1)
+                self.assertEqual(zulip_attempts["count"], 2)
+                self.assertEqual(zulip_attempts["succeeded"], 1)
+
+                state2 = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertTrue(state2["complete"])
+                self.assertTrue(state2["recipients"]["file_written"]["delivered"])
+                self.assertTrue(state2["recipients"]["case_db_recorded"]["delivered"])
+                self.assertTrue(state2["recipients"]["zulip_notified"]["delivered"])
+                self.assertTrue(fect3d.is_call_delivery_complete(out, call_id))
+
+                # Třetí průchod musí plně doručený hovor přeskočit bez dalších volání.
+                run3 = fect3d.watch_spool(spool, out, quiet_sec=0.0, once=True)
+                self.assertEqual(len(run3["processed"]), 0)
+                self.assertEqual(len(run3["errors"]), 0)
+                self.assertEqual(m_transcribe.call_count, 1)
+                self.assertEqual(len(file_writes), 1)
+                self.assertEqual(m_stream.call_count, 1)
+                self.assertEqual(zulip_attempts["count"], 2)
+
+    def test_n19_crash_after_file_write_without_state_recovers_missing_recipients_once(self) -> None:
+        from unittest import mock
+
+        call_id = "call-n19-crash-file"
+        transcript = {
+            "call_id": call_id,
+            "duration_sec": 12.0,
+            "segments": [
+                {
+                    "channel": "in",
+                    "start_sec": 1.0,
+                    "end_sec": 6.0,
+                    "text": "Hlásím havárii rozváděče ke spisu POL-2026-00077.",
+                }
+            ],
+        }
+        prewritten_dossier = fect3d.build_fect3d_dossier(transcript)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spool = Path(tmp) / "spool"
+            out = Path(tmp) / "out"
+            spool.mkdir()
+            out.mkdir()
+            for suffix in ("-in.wav", "-out.wav"):
+                (spool / f"{call_id}{suffix}").write_bytes(b"RIFF" + b"\x03" * 256)
+
+            # Simulace pádu démona bezprostředně po zápisu .fect3d.json (bez stavového souboru).
+            fect_file = out / f"{call_id}.fect3d.json"
+            original_text = json.dumps(prewritten_dossier, ensure_ascii=False, indent=2) + "\n"
+            fect_file.write_text(original_text, encoding="utf-8")
+
+            file_writes: list[Path] = []
+            orig_atomic_write = fect3d._atomic_write_json
+
+            def tracked_atomic_write(path: Path, data):
+                if path.name.endswith(".fect3d.json"):
+                    file_writes.append(path)
+                return orig_atomic_write(path, data)
+
+            with (
+                mock.patch.object(
+                    fect3d,
+                    "transcribe_pair_airgap",
+                    side_effect=AssertionError("Existující validní .fect3d.json se nesmí znovu přepisovat Parakeetem."),
+                ),
+                mock.patch.object(fect3d, "post_to_spis_stream", return_value={"ok": True}) as m_stream,
+                mock.patch.object(fect3d, "notify_zulip", return_value={"id": 77}) as m_zulip,
+                mock.patch.object(fect3d, "_atomic_write_json", side_effect=tracked_atomic_write),
+            ):
+                ready = fect3d._discover_ready_pairs(spool, out, quiet_sec=0.0)
+                self.assertEqual([cid for cid, _, _ in ready], [call_id])
+
+                res = fect3d.watch_spool(spool, out, quiet_sec=0.0, once=True)
+                self.assertEqual(len(res["processed"]), 1)
+                self.assertEqual(len(res["errors"]), 0)
+                self.assertEqual(len(file_writes), 0)
+                self.assertEqual(fect_file.read_text(encoding="utf-8"), original_text)
+                self.assertEqual(m_stream.call_count, 1)
+                self.assertEqual(m_zulip.call_count, 1)
+                self.assertTrue(fect3d.is_call_delivery_complete(out, call_id))
+
+                # Další průchod již nic neopakuje.
+                res2 = fect3d.watch_spool(spool, out, quiet_sec=0.0, once=True)
+                self.assertEqual(len(res2["processed"]), 0)
+                self.assertEqual(m_stream.call_count, 1)
+                self.assertEqual(m_zulip.call_count, 1)
+
+    def test_n19_case_stream_failure_keeps_zulip_confirmed_and_retries_only_case_stream(self) -> None:
+        from unittest import mock
+
+        call_id = "call-n19-spis-retry"
+        transcript = {
+            "call_id": call_id,
+            "duration_sec": 15.0,
+            "segments": [
+                {
+                    "channel": "in",
+                    "start_sec": 1.0,
+                    "end_sec": 8.0,
+                    "text": "Dotaz k faktuře za spis POL-2026-00088.",
+                }
+            ],
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spool = Path(tmp) / "spool"
+            out = Path(tmp) / "out"
+            spool.mkdir()
+            out.mkdir()
+            for suffix in ("-in.wav", "-out.wav"):
+                (spool / f"{call_id}{suffix}").write_bytes(b"RIFF" + b"\x04" * 256)
+
+            stream_calls = {"count": 0, "succeeded": 0}
+
+            def flaky_stream(case_id, dossier, metadata_sock=fect3d.DEFAULT_METADATA_SOCK):
+                stream_calls["count"] += 1
+                if stream_calls["count"] == 1:
+                    raise RuntimeError("metadata socket nedostupný")
+                stream_calls["succeeded"] += 1
+                return {"ok": True, "case_id": case_id}
+
+            with (
+                mock.patch.object(fect3d, "transcribe_pair_airgap", return_value=transcript) as m_transcribe,
+                mock.patch.object(fect3d, "post_to_spis_stream", side_effect=flaky_stream),
+                mock.patch.object(fect3d, "notify_zulip", return_value={"id": 88}) as m_zulip,
+            ):
+                run1 = fect3d.watch_spool(spool, out, quiet_sec=0.0, once=True)
+                self.assertEqual(len(run1["processed"]), 0)
+                self.assertEqual(len(run1["errors"]), 1)
+                self.assertEqual(m_zulip.call_count, 1)
+                self.assertEqual(stream_calls["count"], 1)
+                self.assertEqual(stream_calls["succeeded"], 0)
+
+                state1 = json.loads(fect3d._delivery_state_path(out, call_id).read_text(encoding="utf-8"))
+                self.assertFalse(state1["complete"])
+                self.assertTrue(state1["recipients"]["file_written"]["delivered"])
+                self.assertFalse(state1["recipients"]["case_db_recorded"]["delivered"])
+                self.assertTrue(state1["recipients"]["zulip_notified"]["delivered"])
+
+                run2 = fect3d.watch_spool(spool, out, quiet_sec=0.0, once=True)
+                self.assertEqual(len(run2["processed"]), 1)
+                self.assertEqual(len(run2["errors"]), 0)
+                self.assertEqual(m_transcribe.call_count, 1)
+                self.assertEqual(m_zulip.call_count, 1)
+                self.assertEqual(stream_calls["count"], 2)
+                self.assertEqual(stream_calls["succeeded"], 1)
+
+                # Stavový podadresář `.delivery-state` nesmí rušit retenční sken (N24).
+                records = retention.collect_call_records(spool, out, Path(tmp) / "archive")
+                self.assertEqual([r["call_id"] for r in records], [call_id])
+                plan = retention.plan_retention_actions(records, now_ts=datetime.now(timezone.utc))
+                self.assertEqual(plan["alerts"], [])
+
 
 class TestVoiceRetention(unittest.TestCase):
     """Testy retenčního cyklu (90 dnů / LEGAL_HOLD) a neměnného archivu."""

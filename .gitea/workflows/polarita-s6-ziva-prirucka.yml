@@ -51,10 +51,27 @@ jobs:
             echo "POLARITA_E2E_BASE_URL není nastavena — E2E prostředí v Incus není připojeno (fail-closed)."
             exit 1
           fi
-          if [ -d e2e ] && command -v npx >/dev/null 2>&1; then
-            npx playwright test --reporter=list
+          if [ ! -f e2e/package.json ] || [ ! -f e2e/playwright.config.mjs ]; then
+            echo "Chybí spustitelná Playwright konfigurace v e2e/ (e2e/package.json, e2e/playwright.config.mjs)."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import importlib.util, os, sys
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("s6", "nasazeni/produkce/polarita_manual_builder_s6.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          specs = {p.name: p.read_text(encoding="utf-8") for p in sorted(Path("e2e").glob("*.spec.ts"))}
+          if len(specs) < 6:
+              raise SystemExit(f"Očekáváno minimálně 6 E2E specifikací v e2e/, nalezeno {len(specs)}")
+          findings = mod.validate_e2e_boundaries(base_url=os.environ.get("POLARITA_E2E_BASE_URL"), e2e_specs=specs)
+          if findings:
+              raise SystemExit(f"Bezpečnostní kontrola e2e/*.spec.ts selhala: {findings}")
+          PY
+          if command -v npx >/dev/null 2>&1; then
+            npx --prefix e2e playwright test --config=e2e/playwright.config.mjs --reporter=list
           else
-            echo "Playwright sada v e2e/ není v tomto repozitáři přítomna; běh přeskakuje živou aplikaci bez zápisu do Vaultu."
+            echo "Nástroj npx není na runneru polarita-incus dostupný (fail-closed)."
             exit 1
           fi
 

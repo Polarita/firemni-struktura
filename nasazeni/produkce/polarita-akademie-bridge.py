@@ -15,15 +15,12 @@ import base64
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timezone
 import hashlib
-import hmac
 import http.client
 import json
 import os
 from pathlib import Path
 import re
 import socket
-import ssl
-import struct
 import subprocess
 import sys
 import urllib.error
@@ -39,6 +36,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import akademie_doklady  # noqa: E402
+import polarita_pg_client  # noqa: E402
 
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 DEFAULT_CREDS_PATH = Path("/etc/polarita/agent-brana/brana-creds")
@@ -150,98 +148,22 @@ def pg_query_scalar(
     password: str,
     sql: str,
     timeout: float = 10.0,
+    *,
+    ca_file: str | Path | None = None,
+    server_hostname: str | None = None,
 ) -> str | None:
-    """Minimální pure-Python TLS + SCRAM-SHA-256 dotaz do PostgreSQL (0 externích závislostí)."""
-    raw_sock = socket.create_connection((host, port), timeout=timeout)
-    try:
-        raw_sock.sendall(struct.pack("!II", 8, 80877103))
-        if raw_sock.recv(1) != b"S":
-            raise RuntimeError("PostgreSQL odmítl TLS spojení.")
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-    except Exception:
-        raw_sock.close()
-        raise
-
-    def recv_exact(n: int) -> bytes:
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = sock.recv(n - len(buf))
-            if not chunk:
-                raise EOFError("PostgreSQL ukončil spojení.")
-            buf.extend(chunk)
-        return bytes(buf)
-
-    def read_msg() -> tuple[bytes, bytes]:
-        mtype = recv_exact(1)
-        (mlen,) = struct.unpack("!I", recv_exact(4))
-        return mtype, recv_exact(mlen - 4)
-
-    def send_msg(mtype: bytes, payload: bytes) -> None:
-        sock.sendall(mtype + struct.pack("!I", len(payload) + 4) + payload)
-
-    try:
-        startup = struct.pack("!I", 196608) + f"user\x00{user}\x00database\x00{db}\x00\x00".encode("utf-8")
-        sock.sendall(struct.pack("!I", len(startup) + 4) + startup)
-
-        client_nonce = base64.b64encode(os.urandom(18)).decode("ascii")
-        client_first_bare = f"n={user},r={client_nonce}"
-
-        while True:
-            mtype, body = read_msg()
-            if mtype == b"R":
-                (auth_type,) = struct.unpack("!I", body[:4])
-                if auth_type == 0:
-                    continue
-                if auth_type == 10:
-                    client_first = f"n,,{client_first_bare}".encode("utf-8")
-                    payload = b"SCRAM-SHA-256\x00" + struct.pack("!I", len(client_first)) + client_first
-                    send_msg(b"p", payload)
-                elif auth_type == 11:
-                    server_first = body[4:].decode("utf-8")
-                    parts = dict(item.split("=", 1) for item in server_first.split(",") if "=" in item)
-                    salted = hashlib.pbkdf2_hmac(
-                        "sha256",
-                        password.encode("utf-8"),
-                        base64.b64decode(parts["s"]),
-                        int(parts["i"]),
-                    )
-                    client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
-                    stored_key = hashlib.sha256(client_key).digest()
-                    cf_wo_proof = f"c=biws,r={parts['r']}"
-                    auth_msg = f"{client_first_bare},{server_first},{cf_wo_proof}".encode("utf-8")
-                    client_sig = hmac.new(stored_key, auth_msg, hashlib.sha256).digest()
-                    proof = bytes(a ^ b for a, b in zip(client_key, client_sig))
-                    send_msg(b"p", f"{cf_wo_proof},p={base64.b64encode(proof).decode('ascii')}".encode("utf-8"))
-                elif auth_type == 12:
-                    continue
-                else:
-                    raise RuntimeError(f"Nepodporovaný PG auth typ: {auth_type}")
-            elif mtype == b"Z":
-                break
-            elif mtype == b"E":
-                raise RuntimeError(f"PG chyba při přihlášení: {body.decode('utf-8', errors='replace')}")
-
-        send_msg(b"Q", sql.encode("utf-8") + b"\x00")
-        result: str | None = None
-        while True:
-            mtype, body = read_msg()
-            if mtype == b"D" and result is None:
-                (ncols,) = struct.unpack("!H", body[:2])
-                if ncols >= 1:
-                    (col_len,) = struct.unpack("!i", body[2:6])
-                    if col_len >= 0:
-                        result = body[6 : 6 + col_len].decode("utf-8")
-            elif mtype == b"Z":
-                break
-            elif mtype == b"E":
-                raise RuntimeError(f"PG chyba dotazu: {body.decode('utf-8', errors='replace')}")
-        send_msg(b"X", b"")
-        return result
-    finally:
-        sock.close()
+    """Deleguje TLS (verify-full) + SCRAM-SHA-256 dotaz do sdíleného klienta `polarita_pg_client`."""
+    return polarita_pg_client.pg_query_scalar(
+        host=host,
+        port=port,
+        db=db,
+        user=user,
+        password=password,
+        sql=sql,
+        timeout=timeout,
+        ca_file=ca_file,
+        server_hostname=server_hostname,
+    )
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -698,6 +620,8 @@ def submit_certificate_decision(
             password=str(pw),
             sql=f"SELECT id::text FROM agents WHERE metadata->>'polaritaId' = {_sql_literal(BRIDGE_AGENT_PID)} LIMIT 1;",
             timeout=10.0,
+            ca_file=creds.get("pg_ro_ca_file"),
+            server_hostname=creds.get("pg_ro_server_hostname"),
         )
     if not agent_uuid:
         raise RuntimeError(f"Chybí UUID agenta {BRIDGE_AGENT_PID} pro založení Decisions.")
@@ -750,6 +674,8 @@ def submit_certificate_decision(
         password=str(pw),
         sql=sql,
         timeout=10.0,
+        ca_file=creds.get("pg_ro_ca_file"),
+        server_hostname=creds.get("pg_ro_server_hostname"),
     )
     if not approval_id or not approval_id.strip():
         raise RuntimeError("Funkce public.brana_submit_decision nevrátila ID žádosti.")

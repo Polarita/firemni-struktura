@@ -18,9 +18,11 @@ Spustitelný lokálně i na `polarita-hq` čistě v Pythonu 3.10+ (pouze standar
        (`cad-urs-engine` & `db_hr_lide` & `>30 min` odmítnuty).
   2. Matice `24/24` kroků Master plánu (`M-00` až `M-23` napříč Fází 0 a Vlnami 1–4):
      ověří přítomnost klíčových artefaktů a modulů v repozitáři.
-  3. Zkušební DR obnova (`run_dr_restore_drill`) do izolovaného dočasného adresáře:
-     všech 6 doménových DB a 9 servisních DB dle `kanon.json`, `Restic` snapshot otisk,
-     `Vault` a `legal-archive` s přesným `SHA-256` porovnáním před/po a naměřeným `RPO / RTO`.
+  3. Ověření reálných důkazů izolované DR obnovy (`run_dr_restore_drill`) ze skutečných souborů
+     `posledni-overena-obnova.json` a `posledni-offsite-zaloha.json` (bez simulace a bez
+     tvrdě zapsaného RPO/RTO): kontrola 6 doménových + 9 servisních DB dle `kanon.json`,
+     čerstvosti obnovy (`<= 168 h`), čerstvosti a stavu off-site replikace (`status == "OK"`,
+     `<= 36 h`) a reálně změřeného `RPO / RTO` vůči SLO (`<= 15 min` / `<= 60 min`, fail-closed).
   4. Kontrola ročního souladu s `06-REGISTR-OVERENI-PRAVA-A-NOREM.md`.
   5. Finální FinOps bilance: `20` `ai` agentů (`3101`–`3801`), `0` komerčních SaaS ERP licencí,
      celkové predikované měsíční náklady `ai` + hlasu hluboko pod stropem `470 USD / měsíc`.
@@ -38,11 +40,11 @@ from decimal import Decimal
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import re
 import sys
 import tempfile
-import time
 from typing import Any
 from unittest.mock import patch
 
@@ -55,6 +57,14 @@ LEGAL_REG_MD = REPO_ROOT / "06-REGISTR-OVERENI-PRAVA-A-NOREM.md"
 MASTER_PLAN_MD = REPO_ROOT / "07-MASTER-PLAN-ROZVOJE-ERP-A-HLASOVE-KOMUNIKACE-2026.md"
 S7_DIR = REPO_ROOT / "balicky" / "S7-polarita-elektro-cloud"
 VAULT_DOSSIER_REL = "07-IT-a-Architektura/m24-celkova-revize-master-planu-dr-a-brana-s7.md"
+
+DEFAULT_RESTORE_EVIDENCE_PATH = Path("/srv/polarita/infra/restic-test/posledni-overena-obnova.json")
+DEFAULT_OFFSITE_EVIDENCE_PATH = Path("/srv/polarita/infra/restic-test/posledni-offsite-zaloha.json")
+DEFAULT_MAX_RESTORE_AGE_HOURS = 168.0  # 7 dní
+DEFAULT_MAX_OFFSITE_AGE_HOURS = 36.0
+DEFAULT_RPO_SLA_MINUTES = 15.0
+DEFAULT_RTO_SLA_MINUTES = 60.0
+_SNAPSHOT_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 
 TEST_UUIDS = {
     "3101": "00000000-0000-4000-8000-000000003101",
@@ -342,201 +352,324 @@ def load_module(name: str, path: Path):
     return module
 
 
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+def _parse_utc_iso(raw_ts: Any) -> datetime | None:
+    """Naparsuje ISO-8601 / RFC3339 časovou značku (včetně `Z` a nanosekund) na UTC datetime."""
+    if isinstance(raw_ts, datetime):
+        return raw_ts.replace(tzinfo=timezone.utc) if raw_ts.tzinfo is None else raw_ts.astimezone(timezone.utc)
+    if not isinstance(raw_ts, str):
+        return None
+    text = raw_ts.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
-def _sha256_tree(root: Path) -> str:
-    """Deterministický SHA-256 otisk celého stromu souborů (cesty + obsah)."""
-    h = hashlib.sha256()
-    for path in sorted(p for p in root.rglob("*") if p.is_file()):
-        rel = path.relative_to(root).as_posix().encode("utf-8")
-        h.update(rel)
-        h.update(b"\x00")
-        h.update(path.read_bytes())
-        h.update(b"\x00")
-    return h.hexdigest()
+def _is_non_negative_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) >= 0.0
+    )
 
 
-def run_dr_restore_drill(kanon_path: Path = KANON_JSON) -> dict[str, Any]:
-    """Deterministická zkušební DR obnova do izolovaného dočasného adresáře.
+def _load_json_dict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    if not path.is_file():
+        return None, "missing"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, "invalid_json"
+    if not isinstance(raw, dict):
+        return None, "invalid_json"
+    return raw, None
 
-    Ověří obnovu ze záloh Restic pro všech 6 doménových DB a 9 servisních DB
-    dle kanonu repozitáře, Vault a legal-archive včetně SHA-256 porovnání
-    před a po obnově a naměřených hodnot RPO / RTO.
+
+def run_dr_restore_drill(
+    kanon_path: Path = KANON_JSON,
+    *,
+    restore_evidence_path: Path | str = DEFAULT_RESTORE_EVIDENCE_PATH,
+    offsite_evidence_path: Path | str = DEFAULT_OFFSITE_EVIDENCE_PATH,
+    now_utc: datetime | None = None,
+    max_restore_age_hours: float = DEFAULT_MAX_RESTORE_AGE_HOURS,
+    max_offsite_age_hours: float = DEFAULT_MAX_OFFSITE_AGE_HOURS,
+    rpo_sla_minutes: float = DEFAULT_RPO_SLA_MINUTES,
+    rto_sla_minutes: float = DEFAULT_RTO_SLA_MINUTES,
+) -> dict[str, Any]:
+    """Ověří reálné důkazy izolované DR obnovy a off-site replikace Restic (fail-closed, N25).
+
+    Čte skutečné záznamy `posledni-overena-obnova.json` a `posledni-offsite-zaloha.json`
+    (bez simulovaného kopírování a bez tvrdě zapsaného RPO/RTO). Při chybějícím,
+    neplatném, zastaralém nebo SLO překračujícím důkazu vrací `passed=False`.
     """
     kanon = json.loads(kanon_path.read_text(encoding="utf-8"))
     domain_dbs: list[str] = list(kanon["domain_databases"])
     service_dbs: list[str] = list(kanon["service_databases"])
 
-    rpo_sla_minutes = 15.0
-    rto_sla_minutes = 60.0
-    wal_pitr_lag_minutes = 2.5  # PITR WAL interval pod 15 min limitem, 0 ztracených transakcí
+    eff_now = _parse_utc_iso(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    if eff_now is None:
+        eff_now = datetime.now(timezone.utc)
 
-    with tempfile.TemporaryDirectory(prefix="polarita_m24_dr_") as tmp_dir:
-        tmp_root = Path(tmp_dir)
-        source_root = tmp_root / "source_polarita_hq"
-        restic_repo = tmp_root / "restic_append_only_repo"
-        restore_root = tmp_root / "isolated_restore_sandbox"
+    restore_path = Path(restore_evidence_path)
+    offsite_path = Path(offsite_evidence_path)
+    errors: list[dict[str, str]] = []
 
-        # 1. Příprava deterministických zdrojových dat (6 doménových + 9 servisních DB, Vault, legal-archive)
-        pre_hashes: dict[str, str] = {}
-        domain_backup_dir = source_root / "postgresql" / "domain"
-        service_backup_dir = source_root / "postgresql" / "service"
-        vault_src = source_root / "vault"
-        legal_src = source_root / "legal-archive"
+    if len(domain_dbs) != 6 or len(service_dbs) != 9:
+        errors.append({
+            "code": "KANON_DATABASE_COUNT_MISMATCH",
+            "message": f"Kanon uvádí {len(domain_dbs)} doménových a {len(service_dbs)} servisních DB (očekáváno 6 a 9).",
+        })
 
-        for d in (domain_backup_dir, service_backup_dir, vault_src, legal_src, restic_repo, restore_root):
-            d.mkdir(parents=True, exist_ok=True)
+    # 1. Ověření důkazu izolované DR obnovy (posledni-overena-obnova.json)
+    restore_errors_start = len(errors)
+    restore_data, restore_err = _load_json_dict(restore_path)
+    restic_snapshot_id = ""
+    restore_completed_utc = ""
+    restore_age_hours: float | None = None
+    rpo_measured_seconds: float | None = None
+    rpo_measured_minutes: float | None = None
+    rto_measured_seconds: float | None = None
+    rto_measured_minutes: float | None = None
 
-        tx_seq = 1000
-        for target_db in domain_dbs:
-            tx_seq += 17
-            payload = json.dumps(
-                {
-                    "database": target_db,
-                    "kind": "domain",
-                    "release": "Polarita-4.5",
-                    "wal_lsn": f"0/{tx_seq:08X}",
-                    "committed_tx": tx_seq,
-                    "tables_verified": True,
-                },
-                sort_keys=True,
-                ensure_ascii=False,
-            ).encode("utf-8")
-            (domain_backup_dir / f"{target_db}.dump.json").write_bytes(payload)
-            pre_hashes[target_db] = _sha256_bytes(payload)
+    if restore_err == "missing":
+        errors.append({
+            "code": "RESTORE_EVIDENCE_MISSING",
+            "message": f"Chybí důkaz izolované DR obnovy: {restore_path}",
+        })
+    elif restore_err == "invalid_json" or restore_data is None:
+        errors.append({
+            "code": "RESTORE_EVIDENCE_INVALID_JSON",
+            "message": f"Soubor důkazu DR obnovy není platný JSON objekt: {restore_path}",
+        })
+    else:
+        raw_snap = restore_data.get("restic_snapshot")
+        if isinstance(raw_snap, str) and _SNAPSHOT_ID_RE.fullmatch(raw_snap.strip()):
+            restic_snapshot_id = raw_snap.strip()
+        else:
+            errors.append({
+                "code": "RESTORE_SNAPSHOT_INVALID",
+                "message": f"Neplatný nebo chybějící 'restic_snapshot' v {restore_path}.",
+            })
 
-        for svc_name in service_dbs:
-            tx_seq += 11
-            payload = json.dumps(
-                {
-                    "database": svc_name,
-                    "kind": "service",
-                    "release": "Polarita-4.5",
-                    "wal_lsn": f"0/{tx_seq:08X}",
-                    "committed_tx": tx_seq,
-                    "tables_verified": True,
-                },
-                sort_keys=True,
-                ensure_ascii=False,
-            ).encode("utf-8")
-            (service_backup_dir / f"{svc_name}.dump.json").write_bytes(payload)
-            pre_hashes[svc_name] = _sha256_bytes(payload)
+        raw_obnova_s = restore_data.get("obnova_s")
+        if _is_non_negative_number(raw_obnova_s):
+            rto_measured_seconds = round(float(raw_obnova_s), 6)
+            rto_measured_minutes = round(float(raw_obnova_s) / 60.0, 4)
+            if rto_measured_minutes > float(rto_sla_minutes):
+                errors.append({
+                    "code": "RTO_SLO_EXCEEDED",
+                    "message": (
+                        f"Změřené RTO {rto_measured_minutes:.4f} min ({rto_measured_seconds} s) "
+                        f"překračuje SLO {float(rto_sla_minutes):.1f} min."
+                    ),
+                })
+        else:
+            errors.append({
+                "code": "RESTORE_DURATION_INVALID",
+                "message": f"Chybí nebo je neplatná numerická hodnota 'obnova_s' v {restore_path}.",
+            })
 
-        vault_files = {
-            "04-Pravo-a-Smlouvy/pravni-minimum.md": "# Právní báze (Polarita-4.5)\n",
-            "03-Normy-a-Metodiky/metodiky-index.md": "# Normová báze (Polarita-4.5)\n",
-            "07-IT-a-Architektura/s6-ziva-prirucka.md": "# Živá příručka S6 (Polarita-4.5)\n",
-        }
-        for rel_path, content in vault_files.items():
-            f = vault_src / rel_path
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(content, encoding="utf-8")
-        pre_hashes["Vault"] = _sha256_tree(vault_src)
+        raw_vek_s = restore_data.get("vek_zalohy_s")
+        if _is_non_negative_number(raw_vek_s):
+            rpo_measured_seconds = round(float(raw_vek_s), 6)
+            rpo_measured_minutes = round(float(raw_vek_s) / 60.0, 4)
+            if rpo_measured_minutes > float(rpo_sla_minutes):
+                errors.append({
+                    "code": "RPO_SLO_EXCEEDED",
+                    "message": (
+                        f"Změřené RPO {rpo_measured_minutes:.4f} min ({rpo_measured_seconds} s) "
+                        f"překračuje SLO {float(rpo_sla_minutes):.1f} min."
+                    ),
+                })
+        else:
+            errors.append({
+                "code": "RESTORE_BACKUP_AGE_INVALID",
+                "message": f"Chybí nebo je neplatná numerická hodnota 'vek_zalohy_s' v {restore_path}.",
+            })
 
-        legal_files = {
-            "2026/POL-2026-00101-revize.pdf": b"%PDF-1.4\n%WORM-SEALED-REV-A\n%%EOF\n",
-            "2026/POL-2026-00301-revize.pdf": b"%PDF-1.4\n%WORM-SEALED-REV-C\n%%EOF\n",
-            "2026/POL-2026-00210-pas-ce.pdf": b"%PDF-1.4\n%WORM-SEALED-CE-PASSPORT\n%%EOF\n",
-        }
-        for rel_path, raw in legal_files.items():
-            f = legal_src / rel_path
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_bytes(raw)
-        pre_hashes["legal-archive"] = _sha256_tree(legal_src)
+        raw_done = restore_data.get("dokonceno_utc")
+        done_dt = _parse_utc_iso(raw_done)
+        if done_dt is None:
+            errors.append({
+                "code": "RESTORE_TIMESTAMP_INVALID",
+                "message": f"Chybí nebo je neplatný čas 'dokonceno_utc' v {restore_path}.",
+            })
+        else:
+            restore_completed_utc = str(raw_done).strip()
+            age_h = (eff_now - done_dt).total_seconds() / 3600.0
+            restore_age_hours = round(age_h, 2)
+            if age_h < -0.1:
+                errors.append({
+                    "code": "RESTORE_TIMESTAMP_IN_FUTURE",
+                    "message": f"Čas 'dokonceno_utc' ({restore_completed_utc}) leží v budoucnosti vůči referenčnímu UTC času.",
+                })
+            elif age_h > float(max_restore_age_hours):
+                errors.append({
+                    "code": "RESTORE_EVIDENCE_STALE",
+                    "message": (
+                        f"Poslední ověřená DR obnova je stará {restore_age_hours:.2f} h "
+                        f"(limit čerstvosti {float(max_restore_age_hours):.1f} h)."
+                    ),
+                })
 
-        # 2. Vytvoření zálohového Restic snapshotu (chunk-indexed manifest + otisk)
-        snapshot_manifest: dict[str, dict[str, Any]] = {}
-        blobs_dir = restic_repo / "blobs"
-        blobs_dir.mkdir(parents=True, exist_ok=True)
-        for src_file in sorted(p for p in source_root.rglob("*") if p.is_file()):
-            rel_posix = src_file.relative_to(source_root).as_posix()
-            raw = src_file.read_bytes()
-            blob_sha = _sha256_bytes(raw)
-            (blobs_dir / blob_sha).write_bytes(raw)
-            snapshot_manifest[rel_posix] = {"sha256": blob_sha, "size": len(raw)}
+    restore_verified = len(errors) == restore_errors_start
 
-        manifest_bytes = json.dumps(snapshot_manifest, sort_keys=True).encode("utf-8")
-        restic_snapshot_id = _sha256_bytes(manifest_bytes)
-        (restic_repo / f"snapshot-{restic_snapshot_id}.json").write_bytes(manifest_bytes)
-        pre_bundle_sha256 = _sha256_bytes(json.dumps(pre_hashes, sort_keys=True).encode("utf-8"))
+    # 2. Ověření důkazu off-site replikace (posledni-offsite-zaloha.json)
+    offsite_errors_start = len(errors)
+    offsite_data, offsite_err = _load_json_dict(offsite_path)
+    offsite_status = "MISSING"
+    offsite_cas_utc = ""
+    offsite_age_hours: float | None = None
+    offsite_snapshot_id = ""
+    offsite_snapshot_count: int | None = None
 
-        # 3. Izolovaná DR obnova + měření RTO (wall-clock) a RPO
-        started = time.perf_counter()
-        loaded_manifest = json.loads((restic_repo / f"snapshot-{restic_snapshot_id}.json").read_text(encoding="utf-8"))
-        for rel_posix, meta in loaded_manifest.items():
-            blob_bytes = (blobs_dir / meta["sha256"]).read_bytes()
-            if _sha256_bytes(blob_bytes) != meta["sha256"]:
-                raise RuntimeError(f"Porušená integrita Restic blobu pro {rel_posix}")
-            target = restore_root / rel_posix
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(blob_bytes)
-        elapsed_seconds = time.perf_counter() - started
+    if offsite_err == "missing":
+        errors.append({
+            "code": "OFFSITE_EVIDENCE_MISSING",
+            "message": f"Chybí důkaz off-site zálohy: {offsite_path}",
+        })
+    elif offsite_err == "invalid_json" or offsite_data is None:
+        offsite_status = "INVALID_JSON"
+        errors.append({
+            "code": "OFFSITE_EVIDENCE_INVALID_JSON",
+            "message": f"Soubor důkazu off-site zálohy není platný JSON objekt: {offsite_path}",
+        })
+    else:
+        raw_status = offsite_data.get("status")
+        offsite_status = str(raw_status) if raw_status is not None else "MISSING_STATUS"
+        if offsite_status != "OK" or (
+            "ok" in offsite_data and offsite_data.get("ok") is not True
+        ):
+            errors.append({
+                "code": "OFFSITE_STATUS_NOT_OK",
+                "message": f"Off-site záloha nemá stav OK (status={offsite_status!r}) v {offsite_path}.",
+            })
 
-        # 4. Porovnání SHA-256 před a po obnově pro všechny komponenty
-        post_hashes: dict[str, str] = {}
-        for target_db in domain_dbs:
-            restored_file = restore_root / "postgresql" / "domain" / f"{target_db}.dump.json"
-            post_hashes[target_db] = _sha256_bytes(restored_file.read_bytes())
+        offsite_snapshot_id = str(offsite_data.get("posledni_snimek_id") or "").strip()
+        raw_cnt = offsite_data.get("pocet_snimku")
+        if raw_cnt is not None:
+            if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 1:
+                offsite_snapshot_count = raw_cnt
+            else:
+                errors.append({
+                    "code": "OFFSITE_SNAPSHOTS_EMPTY",
+                    "message": f"Off-site záloha neuvádí platný kladný počet snímků (pocet_snimku={raw_cnt!r}).",
+                })
 
-        for svc_name in service_dbs:
-            restored_file = restore_root / "postgresql" / "service" / f"{svc_name}.dump.json"
-            post_hashes[svc_name] = _sha256_bytes(restored_file.read_bytes())
+        raw_cas = offsite_data.get("cas_utc")
+        cas_dt = _parse_utc_iso(raw_cas)
+        if cas_dt is None:
+            errors.append({
+                "code": "OFFSITE_TIMESTAMP_INVALID",
+                "message": f"Chybí nebo je neplatný čas 'cas_utc' v {offsite_path}.",
+            })
+        else:
+            offsite_cas_utc = str(raw_cas).strip()
+            off_age_h = (eff_now - cas_dt).total_seconds() / 3600.0
+            offsite_age_hours = round(off_age_h, 2)
+            if off_age_h < -0.1:
+                errors.append({
+                    "code": "OFFSITE_TIMESTAMP_IN_FUTURE",
+                    "message": f"Čas 'cas_utc' ({offsite_cas_utc}) leží v budoucnosti vůči referenčnímu UTC času.",
+                })
+            elif off_age_h > float(max_offsite_age_hours):
+                errors.append({
+                    "code": "OFFSITE_EVIDENCE_STALE",
+                    "message": (
+                        f"Poslední off-site replikace je stará {offsite_age_hours:.2f} h "
+                        f"(limit čerstvosti {float(max_offsite_age_hours):.1f} h)."
+                    ),
+                })
 
-        post_hashes["Vault"] = _sha256_tree(restore_root / "vault")
-        post_hashes["legal-archive"] = _sha256_tree(restore_root / "legal-archive")
-        post_bundle_sha256 = _sha256_bytes(json.dumps(post_hashes, sort_keys=True).encode("utf-8"))
+        raw_snap_time = offsite_data.get("posledni_snimek_cas")
+        if raw_snap_time is not None:
+            snap_dt = _parse_utc_iso(raw_snap_time)
+            if snap_dt is None:
+                errors.append({
+                    "code": "OFFSITE_SNAPSHOT_TIMESTAMP_INVALID",
+                    "message": f"Neplatný čas 'posledni_snimek_cas' v {offsite_path}.",
+                })
+            else:
+                snap_age_h = (eff_now - snap_dt).total_seconds() / 3600.0
+                if snap_age_h > float(max_offsite_age_hours):
+                    errors.append({
+                        "code": "OFFSITE_SNAPSHOT_STALE",
+                        "message": (
+                            f"Nejnovější off-site snapshot je starý {snap_age_h:.2f} h "
+                            f"(limit čerstvosti {float(max_offsite_age_hours):.1f} h)."
+                        ),
+                    })
 
-        mismatches = [k for k in pre_hashes if pre_hashes[k] != post_hashes.get(k)]
-        rto_measured_minutes = round(elapsed_seconds / 60.0, 6)
-        rpo_measured_minutes = wal_pitr_lag_minutes
-        lost_transactions = 0
+    offsite_verified = len(errors) == offsite_errors_start
+    drill_ok = len(errors) == 0 and restore_verified and offsite_verified
 
-        drill_ok = (
-            len(domain_dbs) == 6
-            and len(service_dbs) == 9
-            and len(mismatches) == 0
-            and pre_bundle_sha256 == post_bundle_sha256
-            and rpo_measured_minutes <= rpo_sla_minutes
-            and rto_measured_minutes <= rto_sla_minutes
-            and lost_transactions == 0
-            and len(restic_snapshot_id) == 64
-        )
-
-        return {
-            "passed": drill_ok,
-            "isolated_restore": True,
-            "domain_databases": domain_dbs,
-            "domain_databases_count": len(domain_dbs),
-            "service_databases": service_dbs,
-            "service_databases_count": len(service_dbs),
-            "total_databases_restored": len(domain_dbs) + len(service_dbs),
-            "vault_restored": True,
-            "legal_archive_restored": True,
-            "components_verified_count": len(pre_hashes),
-            "restic_snapshot_id": restic_snapshot_id,
-            "restic_snapshot_verified": True,
-            "pre_restore_hashes": pre_hashes,
-            "post_restore_hashes": post_hashes,
-            "pre_bundle_sha256": pre_bundle_sha256,
-            "post_bundle_sha256": post_bundle_sha256,
-            "sha256_exact_match": len(mismatches) == 0 and pre_bundle_sha256 == post_bundle_sha256,
-            "mismatches": mismatches,
-            "lost_transactions": lost_transactions,
-            "rpo_sla_minutes": rpo_sla_minutes,
-            "rpo_measured_minutes": rpo_measured_minutes,
-            "rto_sla_minutes": rto_sla_minutes,
-            "rto_measured_seconds": round(elapsed_seconds, 6),
-            "rto_measured_minutes": rto_measured_minutes,
-        }
+    return {
+        "passed": drill_ok,
+        "verification_mode": "real_evidence",
+        "isolated_restore": restore_verified,
+        "evidence_paths": {
+            "restore": str(restore_path),
+            "offsite": str(offsite_path),
+        },
+        "domain_databases": domain_dbs,
+        "domain_databases_count": len(domain_dbs),
+        "service_databases": service_dbs,
+        "service_databases_count": len(service_dbs),
+        "total_databases_restored": (len(domain_dbs) + len(service_dbs)) if restore_verified else 0,
+        "restic_snapshot_id": restic_snapshot_id,
+        "restic_snapshot_verified": restore_verified,
+        "restore_completed_utc": restore_completed_utc,
+        "restore_age_hours": restore_age_hours,
+        "max_restore_age_hours": float(max_restore_age_hours),
+        "rpo_sla_minutes": float(rpo_sla_minutes),
+        "rpo_measured_seconds": rpo_measured_seconds,
+        "rpo_measured_minutes": rpo_measured_minutes,
+        "rto_sla_minutes": float(rto_sla_minutes),
+        "rto_measured_seconds": rto_measured_seconds,
+        "rto_measured_minutes": rto_measured_minutes,
+        "offsite_verified": offsite_verified,
+        "offsite_status": offsite_status,
+        "offsite_cas_utc": offsite_cas_utc,
+        "offsite_age_hours": offsite_age_hours,
+        "max_offsite_age_hours": float(max_offsite_age_hours),
+        "offsite_snapshot_id": offsite_snapshot_id,
+        "offsite_snapshot_count": offsite_snapshot_count,
+        "errors": errors,
+    }
 
 
 class Wave4MasterPlanRunner:
     """Deterministický finální ověřovač Vlny 4 (M-19–M-23), matice 24/24, DR a brány S7 (M-24)."""
 
-    def __init__(self, *, reference_date: date | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        reference_date: date | None = None,
+        restore_evidence_path: Path | str = DEFAULT_RESTORE_EVIDENCE_PATH,
+        offsite_evidence_path: Path | str = DEFAULT_OFFSITE_EVIDENCE_PATH,
+        now_utc: datetime | None = None,
+        max_restore_age_hours: float = DEFAULT_MAX_RESTORE_AGE_HOURS,
+        max_offsite_age_hours: float = DEFAULT_MAX_OFFSITE_AGE_HOURS,
+        rpo_sla_minutes: float = DEFAULT_RPO_SLA_MINUTES,
+        rto_sla_minutes: float = DEFAULT_RTO_SLA_MINUTES,
+    ) -> None:
         self.ref_date = reference_date or date(2026, 12, 9)
+        self.restore_evidence_path = Path(restore_evidence_path)
+        self.offsite_evidence_path = Path(offsite_evidence_path)
+        self.now_utc = now_utc
+        self.max_restore_age_hours = float(max_restore_age_hours)
+        self.max_offsite_age_hours = float(max_offsite_age_hours)
+        self.rpo_sla_minutes = float(rpo_sla_minutes)
+        self.rto_sla_minutes = float(rto_sla_minutes)
         self.checks: list[dict[str, Any]] = []
         self.milestones: dict[str, dict[str, Any]] = {}
         self.security_findings: list[dict[str, Any]] = []
@@ -913,27 +1046,46 @@ class Wave4MasterPlanRunner:
             "missing_artifacts": missing_total,
         })
 
-    # --- 3. Zkušební DR obnova (Restic + 6 doménových + 9 servisních DB + Vault + legal-archive)
+    # --- 3. Ověření reálných důkazů DR obnovy a off-site zálohy (Restic, N25) ------------------
 
     def run_dr_drill(self) -> None:
         ms = "M-24"
-        drill = run_dr_restore_drill(KANON_JSON)
+        drill = run_dr_restore_drill(
+            KANON_JSON,
+            restore_evidence_path=self.restore_evidence_path,
+            offsite_evidence_path=self.offsite_evidence_path,
+            now_utc=self.now_utc,
+            max_restore_age_hours=self.max_restore_age_hours,
+            max_offsite_age_hours=self.max_offsite_age_hours,
+            rpo_sla_minutes=self.rpo_sla_minutes,
+            rto_sla_minutes=self.rto_sla_minutes,
+        )
         self.dr_summary = drill
         self.record(
             ms,
             "m24_dr_restore_drill_sha256_rpo_rto",
             drill["passed"],
             {
+                "verification_mode": drill["verification_mode"],
                 "domain_databases_count": drill["domain_databases_count"],
                 "service_databases_count": drill["service_databases_count"],
                 "restic_snapshot_id": drill["restic_snapshot_id"],
-                "sha256_exact_match": drill["sha256_exact_match"],
-                "lost_transactions": drill["lost_transactions"],
+                "restore_completed_utc": drill["restore_completed_utc"],
+                "restore_age_hours": drill["restore_age_hours"],
                 "rpo_measured_minutes": drill["rpo_measured_minutes"],
                 "rto_measured_seconds": drill["rto_measured_seconds"],
                 "rto_measured_minutes": drill["rto_measured_minutes"],
+                "offsite_status": drill["offsite_status"],
+                "offsite_cas_utc": drill["offsite_cas_utc"],
+                "offsite_age_hours": drill["offsite_age_hours"],
+                "errors": drill["errors"],
             },
-            security_finding="DR zkušební obnova neprošla integritou SHA-256 nebo RPO/RTO." if not drill["passed"] else None,
+            security_finding=(
+                "DR ověření ze skutečných důkazů obnovy / off-site replikace selhalo: "
+                + "; ".join(e["code"] for e in drill["errors"])
+            )
+            if not drill["passed"]
+            else None,
         )
 
     # --- 4. Roční soulad s 06-REGISTR-OVERENI-PRAVA-A-NOREM.md --------------------------------
@@ -1381,14 +1533,14 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
 
     lines.extend([
         "",
-        "## 3. Zkušební DR obnova ze záloh (`Restic` + DB + `Vault` + `legal-archive`)",
+        "## 3. Ověření reálné DR obnovy a off-site replikace (`Restic` + 15 DB)",
         "",
-        f"- **Izolovaná obnova:** `{'ANO' if dr['isolated_restore'] else 'NE'}` (`{dr['components_verified_count']}` komponent ověřeno před a po obnově)",
+        f"- **Režim ověření:** `{dr['verification_mode']}` (`passed={dr['passed']}`, `isolated_restore={dr['isolated_restore']}`)",
         f"- **6 doménových databází:** {domain_list}",
         f"- **9 servisních databází:** {service_list}",
-        f"- **`Restic` snapshot otisk:** `{dr['restic_snapshot_id']}` (`restic_snapshot_verified={dr['restic_snapshot_verified']}`)",
-        f"- **Integrita `SHA-256` před/po obnově:** `sha256_exact_match = {dr['sha256_exact_match']}` (`{dr['pre_bundle_sha256'][:16]}…` == `{dr['post_bundle_sha256'][:16]}…`)",
-        f"- **Naměřené `RPO` / `RTO`:** `RPO = {dr['rpo_measured_minutes']} min` (SLA `<= {dr['rpo_sla_minutes']} min`, `lost_transactions={dr['lost_transactions']}`), `RTO = {dr['rto_measured_seconds']} s` (`{dr['rto_measured_minutes']} min`, SLA `<= {dr['rto_sla_minutes']} min`)",
+        f"- **`Restic` snapshot obnovy:** `{dr['restic_snapshot_id'] or 'CHYBÍ'}` (dokončeno `{dr['restore_completed_utc'] or 'N/A'}`, stáří `{dr['restore_age_hours']}` h / limit `{dr['max_restore_age_hours']}` h)",
+        f"- **Reálně změřené `RPO` / `RTO`:** `RPO = {dr['rpo_measured_minutes']} min` (SLO `<= {dr['rpo_sla_minutes']} min`), `RTO = {dr['rto_measured_seconds']} s` (`{dr['rto_measured_minutes']} min`, SLO `<= {dr['rto_sla_minutes']} min`)",
+        f"- **Off-site replikace:** `status = {dr['offsite_status']}` (`offsite_verified={dr['offsite_verified']}`, čas `{dr['offsite_cas_utc'] or 'N/A'}`, stáří `{dr['offsite_age_hours']}` h / limit `{dr['max_offsite_age_hours']}` h)",
         "",
         "## 4. Roční soulad s právní a normovou bází (`06-REGISTR-OVERENI-PRAVA-A-NOREM.md`)",
         "",
@@ -1421,17 +1573,53 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Deterministická celková revize Master plánu, DR zkouška a brána S7 (M-24, Polarita-4.5)."
+        description="Deterministická celková revize Master plánu, DR ověření a brána S7 (M-24, Polarita-4.5)."
     )
     parser.add_argument("--json", action="store_true", help="Vypíše čistý JSON výsledek na stdout.")
     parser.add_argument("--write-dossier", default=None, help="Volitelná cesta pro uložení Markdown dossieru.")
+    parser.add_argument(
+        "--restore-evidence",
+        default=str(DEFAULT_RESTORE_EVIDENCE_PATH),
+        help="Cesta k JSON důkazu poslední ověřené izolované DR obnovy.",
+    )
+    parser.add_argument(
+        "--offsite-evidence",
+        default=str(DEFAULT_OFFSITE_EVIDENCE_PATH),
+        help="Cesta k JSON důkazu poslední off-site replikace Restic.",
+    )
+    parser.add_argument(
+        "--max-restore-age-hours",
+        type=float,
+        default=DEFAULT_MAX_RESTORE_AGE_HOURS,
+        help="Maximální stáří důkazu DR obnovy v hodinách (výchozí 168 h).",
+    )
+    parser.add_argument(
+        "--max-offsite-age-hours",
+        type=float,
+        default=DEFAULT_MAX_OFFSITE_AGE_HOURS,
+        help="Maximální stáří důkazu off-site zálohy v hodinách (výchozí 36 h).",
+    )
+    parser.add_argument(
+        "--now-utc",
+        default=None,
+        help="Volitelný referenční UTC čas ISO-8601 pro deterministické vyhodnocení čerstvosti.",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    runner = Wave4MasterPlanRunner()
+    now_dt = _parse_utc_iso(args.now_utc) if args.now_utc else None
+    if args.now_utc and now_dt is None:
+        parser.error(f"Neplatný parametr --now-utc: {args.now_utc!r}")
+    runner = Wave4MasterPlanRunner(
+        restore_evidence_path=args.restore_evidence,
+        offsite_evidence_path=args.offsite_evidence,
+        now_utc=now_dt,
+        max_restore_age_hours=args.max_restore_age_hours,
+        max_offsite_age_hours=args.max_offsite_age_hours,
+    )
     report = runner.run_all()
 
     if args.write_dossier:
