@@ -3,7 +3,7 @@
 
 Čistý Python 3.10+ (pouze standardní knihovna), bez externích závislostí.
 Rozšiřuje centrální sklad `MAIN-101` (`db_eshop`) pro výjezdy servisních vozů (`VAN-01`, `VAN-02`, ...)
-a napojuje je na spis zakázky `POL-RRRR-NNNNN` (`db_erp_lhutnik`, release `Polarita-3.4`):
+a napojuje je na spis zakázky `POL-RRRR-NNNNN` (`db_erp_lhutnik`, release `Polarita-4.0`):
   1. Dekodér `GS1` čárových/QR kódů (`parse_gs1_code`) podporující `GS1 AI` `(01)` GTIN,
      `(10)` šarže/LOT, `(21)` sériové číslo, `(310x)` délka/hmotnost s desetinným posunem,
      `(37)` počet kusů, FNC1 (`\\x1d`) i závorkovou notaci.
@@ -37,7 +37,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
-RELEASE_TAG = "Polarita-3.4"
+RELEASE_TAG = "Polarita-4.0"
 
 CASE_ID_RE = re.compile(r"^POL-[0-9]{4}-[0-9]{5}$")
 VAN_CODE_RE = re.compile(r"^VAN-[0-9]{2,3}$")
