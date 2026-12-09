@@ -414,6 +414,12 @@ class VanStockItem:
         self.unit_cost_czk = _q_czk(_to_decimal(self.unit_cost_czk, "unit_cost_czk"))
         self.unit_price_czk = _q_czk(_to_decimal(self.unit_price_czk, "unit_price_czk"))
         self.quantity = _to_decimal(self.quantity, "quantity")
+        if self.unit_cost_czk < Decimal("0.00"):
+            raise VanWmsProblem(400, "Jednotková nákupní cena nesmí být záporná.", error_code="ZAPORNA_CENA")
+        if self.unit_price_czk < Decimal("0.00"):
+            raise VanWmsProblem(400, "Jednotková prodejní cena nesmí být záporná.", error_code="ZAPORNA_CENA")
+        if self.quantity < Decimal("0"):
+            raise VanWmsProblem(400, "Množství na skladě nesmí být záporné.", error_code="ZAPORNE_MNOZSTVI")
         if self.is_cable_drum:
             if self.remaining_mm < 0 or self.initial_mm < 0:
                 raise VanWmsProblem(400, "Délka bubnu v mm nesmí být záporná.", error_code="NEPLATNA_DELKA")
@@ -456,6 +462,10 @@ class CaseFinancialState:
         self.revenue_czk = _q_czk(_to_decimal(self.revenue_czk, "revenue_czk"))
         self.labor_cost_czk = _q_czk(_to_decimal(self.labor_cost_czk, "labor_cost_czk"))
         self.material_cost_czk = _q_czk(_to_decimal(self.material_cost_czk, "material_cost_czk"))
+        if self.revenue_czk < Decimal("0.00"):
+            raise VanWmsProblem(400, "Výnos spisu nesmí být záporný.", error_code="ZAPORNY_VYNOS")
+        if self.labor_cost_czk < Decimal("0.00") or self.material_cost_czk < Decimal("0.00"):
+            raise VanWmsProblem(400, "Náklady spisu nesmí být záporné.", error_code="ZAPORNE_NAKLADY")
 
     def summary(self) -> dict[str, Any]:
         total_cost = _q_czk(self.labor_cost_czk + self.material_cost_czk)
@@ -489,6 +499,7 @@ class VanWmsService:
         self.movements: list[dict[str, Any]] = []
         self.audit_log: list[dict[str, Any]] = []
         self.decisions_queue: list[dict[str, Any]] = []
+        self._idempotency_cache: dict[str, dict[str, Any]] = {}
 
     def register_stock_item(self, item: VanStockItem) -> None:
         key = (item.van_code, item.sku)
@@ -511,21 +522,28 @@ class VanWmsService:
 
     def find_by_gs1(self, van_code: str, parsed_gs1: dict[str, Any]) -> VanStockItem:
         van = validate_van_code(van_code)
-        gtin = parsed_gs1.get("gtin")
-        lot = parsed_gs1.get("lot")
+        gtin = str(parsed_gs1.get("gtin") or "").strip()
+        lot = str(parsed_gs1.get("lot") or "").strip() or None
+        if not gtin:
+            raise VanWmsProblem(
+                400,
+                "GS1 kód neobsahuje povinný identifikátor (01) GTIN.",
+                error_code="CHYBI_GTIN",
+                details={"van_code": van},
+            )
         candidates = [
             item
             for (v_code, _sku), item in self.stock.items()
-            if v_code == van and (not gtin or item.gtin == gtin)
+            if v_code == van and item.gtin == gtin
         ]
-        if lot:
-            lot_matches = [item for item in candidates if item.lot == lot]
-            if lot_matches:
-                candidates = lot_matches
+        if lot is not None:
+            candidates = [item for item in candidates if item.lot == lot]
         if not candidates:
             raise VanWmsProblem(
                 404,
-                f"Na voze {van} nebyla nalezena položka pro GTIN '{gtin}'.",
+                f"Na voze {van} nebyla nalezena položka pro GTIN '{gtin}'"
+                + (f" a šarži (10) '{lot}'" if lot else "")
+                + ".",
                 error_code="POLOZKA_NENALEZENA",
                 details={"van_code": van, "gtin": gtin, "lot": lot},
             )
@@ -631,6 +649,7 @@ class VanWmsService:
         person_no: int,
         items: list[dict[str, Any]],
         note: str = "",
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Atomicky vydá 1..N položek z vozu `VAN-*` na spis `POL-RRRR-NNNNN`.
 
@@ -639,6 +658,15 @@ class VanWmsService:
         - Drobné výdeje do prahu `Decisions` zapíše ihned s auditem a přepočtem marže spisu;
           výdeje nad prahem směruje jako `pending` návrh do `Decisions`.
         """
+        clean_idem: str | None = None
+        if idempotency_key is not None:
+            clean_idem = str(idempotency_key).strip()
+            if not clean_idem:
+                raise VanWmsProblem(400, "Prázdný idempotency_key.", error_code="NEPLATNY_IDEMPOTENCY_KEY")
+            cached = self._idempotency_cache.get(clean_idem)
+            if cached is not None:
+                return {**deepcopy(cached), "idempotent_replay": True}
+
         van = validate_van_code(van_code)
         case_norm = validate_case_id(case_id)
         person = validate_person_no(person_no)
@@ -738,7 +766,7 @@ class VanWmsService:
                         "items": prepared_lines,
                     },
                 )
-                return {
+                result = {
                     "status": "PENDING_DECISIONS",
                     "decisions_required": True,
                     "decision": decision,
@@ -746,7 +774,11 @@ class VanWmsService:
                     "case_id": case_norm,
                     "batch_cost_czk": str(batch_cost),
                     "case_financials": self.cases[case_norm].summary(),
+                    "idempotent_replay": False,
                 }
+                if clean_idem is not None:
+                    self._idempotency_cache[clean_idem] = deepcopy(result)
+                return result
 
             case_obj = self.cases[case_norm]
             case_obj.material_cost_czk = _q_czk(case_obj.material_cost_czk + batch_cost)
@@ -766,7 +798,7 @@ class VanWmsService:
             case_obj.issued_lines.extend(prepared_lines)
             self.movements.append(movement)
             audit = self._append_audit("VAN_STOCK_ISSUE", movement)
-            return {
+            result = {
                 "status": "APPLIED",
                 "decisions_required": False,
                 "movement_id": movement_id,
@@ -777,7 +809,11 @@ class VanWmsService:
                 "lines": prepared_lines,
                 "batch_cost_czk": str(batch_cost),
                 "case_financials": case_obj.summary(),
+                "idempotent_replay": False,
             }
+            if clean_idem is not None:
+                self._idempotency_cache[clean_idem] = deepcopy(result)
+            return result
         except Exception:
             self.stock = stock_snapshot
             self.cases = cases_snapshot

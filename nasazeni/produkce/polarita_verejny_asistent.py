@@ -44,8 +44,8 @@ BLUEPRINT_VERSION = "3.35"
 # Výchozí přepínač Fáze B zůstává vypnutý (False), dokud jej výslovně neschválí jednatel 1001.
 PUBLIC_VOICE_GUIDE_ENABLED: bool = False
 
-ALLOWED_WIDGET_PUBLIC_EXACT: tuple[str, ...] = ("/packs/js/sdk.js",)
-ALLOWED_WIDGET_PUBLIC_PREFIXES: tuple[str, ...] = ("/api/v1/widget/",)
+ALLOWED_WIDGET_PUBLIC_EXACT: tuple[str, ...] = ("/packs/js/sdk.js", "/widget", "/cable")
+ALLOWED_WIDGET_PUBLIC_PREFIXES: tuple[str, ...] = ("/api/v1/widget/", "/packs/", "/widget/")
 
 FORBIDDEN_INTERNAL_PREFIXES: tuple[str, ...] = (
     "/app",
@@ -565,7 +565,7 @@ def render_caddy_public_widget_block(
             f"\n"
             f"    # Jediné povolené veřejné endpointy Chatwoot CE widgetu\n"
             f"    @public_chatwoot_widget {{\n"
-            f"        path /packs/js/sdk.js /api/v1/widget/*\n"
+            f"        path /widget /widget/* /packs/js/sdk.js /packs/* /api/v1/widget/* /cable\n"
             f"    }}\n"
             f"    handle @public_chatwoot_widget {{\n"
             f"        reverse_proxy 10.239.32.25:3000 {{\n"
@@ -603,7 +603,7 @@ def render_caddy_public_widget_block(
         "caddyfile": caddyfile,
         "csp_header": csp_header,
         "domains": [cfg["domain"] for cfg in resolved],
-        "allowed_public_paths": ["/packs/js/sdk.js", "/api/v1/widget/*"],
+        "allowed_public_paths": ["/widget", "/widget/*", "/packs/js/sdk.js", "/packs/*", "/api/v1/widget/*", "/cable"],
         "blocked_internal_paths": ["/app/*", "/api/v1/accounts/*", "/spisy", "/lhutnik", "brana.sock"],
         "internal_access_controls": ["Headscale VPN", "oauth2-proxy"],
         "zone": "dmz_edge",
@@ -712,7 +712,13 @@ def render_approved_public_template(template_id: str, params: dict[str, str] | N
         str(k): re.sub(r"[\r\n<>]+", " ", str(v)).strip()[:120]
         for k, v in (params or {}).items()
     }
-    return APPROVED_PUBLIC_TEMPLATES[template_id].format(**safe_params)
+    try:
+        return APPROVED_PUBLIC_TEMPLATES[template_id].format(**safe_params)
+    except KeyError as exc:
+        missing_param = exc.args[0] if exc.args else "unknown"
+        raise ValueError(
+            f"Šablona '{template_id}' vyžaduje povinný parametr '{missing_param}'."
+        ) from None
 
 
 class ChatwootDraftBridge:
@@ -1148,6 +1154,7 @@ def build_public_voice_guide_session_config(
         "direct_write_tools": [],
         "allowed_tools": ["propose_inquiry_to_decisions"],
         "tool_declarations": [tool_declaration],
+        "system_instruction": system_instruction,
         "decisions_target": {
             "queue": "Decisions",
             "mutation_confirm": True,

@@ -591,6 +591,102 @@ class TestM16VicepasmoveNabidky(unittest.TestCase):
         self.assertTrue(payload["selection_result"]["decisions_proposal"]["mutation_confirm"])
         self.assertEqual(payload["selection_result"]["esign_bridge_handoff"]["state"], "DRAFT")
 
+    def test_19_security_regressions_contacts_headers_token_hidden_and_proxy_ip(self) -> None:
+        quote_svc = m16.MultiTierQuoteService(offer_date=date(2026, 12, 10))
+        quote = quote_svc.build_quote(
+            case_id="POL-2026-00599",
+            client_name="SVJ Testová 9",
+            object_name="SVJ Testová 9",
+        )
+        quote_html = m16.render_quote_page_html(quote)
+        self.assertIn("name='contact_name'", quote_html)
+        self.assertIn("name='contact_email'", quote_html)
+        self.assertIn("name='contact_phone'", quote_html)
+        self.assertNotIn("vybor@klient.example", quote_html)
+
+        svc = m16.SignedScheduleLinkService(secret_key=secrets.token_bytes(32))
+        resched_link = svc.create_link(
+            case_id="POL-2026-00599",
+            object_id="OBJ-599",
+            object_name="SVJ Testová 9",
+            proposed_term="2026-12-28T09:00:00+01:00",
+            action="reschedule",
+            offered_slots=["2026-12-29T10:00:00+01:00"],
+        )
+
+        handler_cls = m16.create_http_handler(
+            svc,
+            quote_svc,
+            quotes_by_id={quote["quote_id"]: quote},
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 1. Bezpečnostní hlavičky + token v hidden inputu místo action query stringu
+            resched_url = f"http://127.0.0.1:{port}/terminy/preplanovat?{urlencode({'token': resched_link['token']})}"
+            with urlopen(Request(resched_url)) as resp:
+                self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+                self.assertIn("frame-ancestors 'none'", resp.headers.get("Content-Security-Policy", ""))
+                body_html = resp.read().decode("utf-8")
+                self.assertIn("<input type='hidden' name='token'", body_html)
+                self.assertIn("action='/terminy/preplanovat'", body_html)
+
+            # 2. X-Forwarded-For je při trust_proxy=False ignorováno (client_ip zůstane 127.0.0.1)
+            conf_link = svc.create_link(
+                case_id="POL-2026-00598",
+                object_id="OBJ-598",
+                object_name="SVJ Testová 8",
+                proposed_term="2026-12-28T09:00:00+01:00",
+            )
+            conf_url = f"http://127.0.0.1:{port}/terminy/potvrdit?{urlencode({'token': conf_link['token'], 'format': 'json'})}"
+            with urlopen(Request(conf_url, headers={"X-Forwarded-For": "203.0.113.99"})) as resp:
+                conf_json = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(conf_json["evidence"]["client_ip"], "127.0.0.1")
+
+            # 3. Chybějící contact_email, neplatný JSON, neplatný variant_code a nečíselný Content-Length -> 400
+            for body_bytes, hdrs in (
+                (
+                    json.dumps({"quote_id": quote["quote_id"], "variant_code": "ZAKLAD", "contact_name": "X"}).encode("utf-8"),
+                    {"Content-Type": "application/json"},
+                ),
+                (
+                    b"{not-valid-json",
+                    {"Content-Type": "application/json"},
+                ),
+                (
+                    json.dumps(
+                        {
+                            "quote_id": quote["quote_id"],
+                            "variant_code": "NEEXISTUJE",
+                            "contact_name": "Jan",
+                            "contact_email": "jan@svj.cz",
+                        }
+                    ).encode("utf-8"),
+                    {"Content-Type": "application/json"},
+                ),
+                (
+                    b"{}",
+                    {"Content-Type": "application/json", "Content-Length": "abc"},
+                ),
+            ):
+                req = Request(
+                    f"http://127.0.0.1:{port}/nabidky/vyber",
+                    data=body_bytes,
+                    headers=hdrs,
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as http_err:
+                    urlopen(req)
+                self.assertEqual(http_err.exception.code, 400)
+                http_err.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

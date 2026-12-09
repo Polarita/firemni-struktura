@@ -246,7 +246,21 @@ class ClientSession:
             roles = tuple(str(item) for item in raw_roles)
 
         exp_raw = data.get("expires_at")
-        expires_at = int(exp_raw) if exp_raw is not None else None
+        if exp_raw is not None and exp_raw != "":
+            if isinstance(exp_raw, bool):
+                raise UnauthorizedSessionError(
+                    error_code="INVALID_SESSION_EXPIRY",
+                    message="Neplatný typ expirace relace (expires_at).",
+                )
+            try:
+                expires_at = int(exp_raw)
+            except (TypeError, ValueError):
+                raise UnauthorizedSessionError(
+                    error_code="INVALID_SESSION_EXPIRY",
+                    message="Neplatný číselný formát expirace relace (X-Auth-Expires-At).",
+                ) from None
+        else:
+            expires_at = None
 
         return cls(
             principal_id=str(data.get("principal_id") or "").strip(),
@@ -411,7 +425,7 @@ def verify_qr_token(
     bid = validate_identifier(payload.get("bid"), "building_id")
     swid = validate_identifier(payload.get("swid"), "switchboard_id")
     exp = payload.get("exp")
-    if not isinstance(exp, int):
+    if isinstance(exp, bool) or not isinstance(exp, int):
         raise UnauthorizedSessionError(
             error_code="INVALID_QR_SIGNATURE",
             message="QR token neobsahuje platnou expiraci.",
@@ -1315,6 +1329,46 @@ class SvjPortalService:
         clean_swid: str | None = None
         if switchboard_id:
             clean_swid = validate_identifier(switchboard_id, "switchboard_id")
+            allowed_swids = {
+                str(item.get("switchboard_id"))
+                for item in self._buildings[bid].get("rozvadece", [])
+                if item.get("switchboard_id")
+            }
+            if clean_swid not in allowed_swids:
+                other_bid = next(
+                    (
+                        other_id
+                        for other_id, bdata in self._buildings.items()
+                        if other_id != bid
+                        and any(
+                            str(item.get("switchboard_id")) == clean_swid
+                            for item in bdata.get("rozvadece", [])
+                        )
+                    ),
+                    None,
+                )
+                if other_bid is not None:
+                    self.acl.record_audit(
+                        event_type="IDOR_BLOCKED",
+                        outcome="DENY",
+                        http_status=403,
+                        error_code="FORBIDDEN_BUILDING_ACL",
+                        session=sess,
+                        resource_type="switchboard",
+                        resource_id=clean_swid,
+                        requested_building_id=bid,
+                        resource_building_id=other_bid,
+                        detail=f"Rozváděč '{clean_swid}' patří k jinému objektu '{other_bid}'.",
+                    )
+                    raise ForbiddenBuildingAclError(
+                        f"Rozváděč '{clean_swid}' nepatří k objektu '{bid}'.",
+                        details={"building_id": bid, "switchboard_id": clean_swid},
+                    )
+                raise InvalidResourceIdentifierError(
+                    f"Rozváděč '{clean_swid}' neexistuje v objektu '{bid}'.",
+                    error_code="INVALID_SWITCHBOARD_FOR_BUILDING",
+                    details={"building_id": bid, "switchboard_id": clean_swid},
+                )
 
         ts = _utc_now_iso()
         year = datetime.now(timezone.utc).year
@@ -1538,7 +1592,7 @@ class SvjPortalService:
 
             lhuty_html = "".join(
                 f'<li>{esc(l["typ"])} — do <strong>{esc(l["platnost_do"])}</strong> '
-                f'[{esc(l["stav"])}] (<a href="{esc(l["lhutnik_url"])}">Lhůtník</a>)</li>'
+                f'[{esc(l["stav"])}] (<a href="{esc(_safe_portal_url(l.get("lhutnik_url")))}">Lhůtník</a>)</li>'
                 for l in selected_card["lhutnik_lhuty"]
             ) or "<li>Žádné evidované lhůty.</li>"
 
@@ -1681,6 +1735,18 @@ def render_svj_portal_html(
     )
 
 
+MAX_REQUEST_BODY_BYTES = 1_048_576
+
+
+def _safe_portal_url(url: Any) -> str:
+    raw = str(url or "").strip()
+    if raw.startswith("/") and not raw.startswith("//"):
+        return raw
+    if raw.lower().startswith("https://"):
+        return raw
+    return "#"
+
+
 def _security_headers(content_type: str) -> list[tuple[str, str]]:
     return [
         ("Content-Type", content_type),
@@ -1697,17 +1763,45 @@ def _security_headers(content_type: str) -> list[tuple[str, str]]:
 class SvjPortalRouter:
     """Sdílený HTTP/WSGI směrovač vynucující `per-building ACL` a ochranu query parametrů."""
 
-    def __init__(self, service: SvjPortalService) -> None:
+    def __init__(
+        self,
+        service: SvjPortalService,
+        *,
+        trust_proxy_headers: bool = False,
+        proxy_shared_secret: str | None = None,
+    ) -> None:
         self.service = service
+        self.trust_proxy_headers = bool(trust_proxy_headers)
+        self.proxy_shared_secret = proxy_shared_secret
 
     def _extract_session(self, headers: Mapping[str, str]) -> ClientSession | None:
         norm = {k.lower(): v for k, v in headers.items()}
         auth = norm.get("authorization", "").strip()
-        if auth.lower().startswith("bearer "):
+        if auth:
+            if not auth.lower().startswith("bearer "):
+                raise UnauthorizedSessionError(
+                    error_code="INVALID_SESSION_TOKEN",
+                    message="Nepodporovaný typ hlavičky Authorization.",
+                )
             token = auth[7:].strip()
-            resolved = self.service.resolve_token_session(token)
-            if resolved is not None:
-                return resolved
+            resolved = self.service.resolve_token_session(token) if token else None
+            if resolved is None:
+                raise UnauthorizedSessionError(
+                    error_code="INVALID_SESSION_TOKEN",
+                    message="Neplatný nebo expirovaný Bearer token.",
+                )
+            return resolved
+
+        if not self.trust_proxy_headers:
+            return None
+
+        if self.proxy_shared_secret is not None:
+            provided = norm.get("x-polarita-proxy-secret", "")
+            if not provided or not hmac.compare_digest(provided, self.proxy_shared_secret):
+                raise UnauthorizedSessionError(
+                    error_code="INVALID_PROXY_SECRET",
+                    message="Chybí nebo nesouhlasí sdílené tajemství reverzní proxy.",
+                )
 
         principal = norm.get("x-auth-principal") or norm.get("x-forwarded-user") or ""
         if not principal.strip():
@@ -1788,10 +1882,10 @@ class SvjPortalRouter:
     ) -> tuple[int, list[tuple[str, str]], bytes]:
         """Zpracuje HTTP požadavek a vrátí `(status, headers, body_bytes)`."""
         parsed_url = urlparse(raw_target)
-        session = self._extract_session(headers)
+        session: ClientSession | None = None
 
         try:
-            path = self._check_raw_path_traversal(parsed_url.path, session)
+            path = self._check_raw_path_traversal(parsed_url.path, None)
             if path == "/healthz" and method.upper() == "GET":
                 payload = {
                     "status": "ok",
@@ -1804,6 +1898,8 @@ class SvjPortalRouter:
                     _security_headers("application/json; charset=utf-8"),
                     json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 )
+
+            session = self._extract_session(headers)
 
             query = self._parse_query_single(parsed_url.query, session)
             upper_method = method.upper()
@@ -1967,9 +2063,18 @@ class SvjPortalRouter:
         return obj
 
 
-def make_wsgi_app(service: SvjPortalService | None = None) -> Callable[[dict[str, Any], Callable[..., Any]], list[bytes]]:
+def make_wsgi_app(
+    service: SvjPortalService | None = None,
+    *,
+    trust_proxy_headers: bool = False,
+    proxy_shared_secret: str | None = None,
+) -> Callable[[dict[str, Any], Callable[..., Any]], list[bytes]]:
     """Vytvoří WSGI aplikaci (`PEP 3333`) pro nasazení klientského portálu."""
-    router = SvjPortalRouter(service or SvjPortalService())
+    router = SvjPortalRouter(
+        service or SvjPortalService(),
+        trust_proxy_headers=trust_proxy_headers,
+        proxy_shared_secret=proxy_shared_secret,
+    )
 
     def wsgi_app(environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
         method = environ.get("REQUEST_METHOD", "GET")
@@ -1985,9 +2090,35 @@ def make_wsgi_app(service: SvjPortalService | None = None) -> Callable[[dict[str
         if "CONTENT_TYPE" in environ:
             headers["Content-Type"] = str(environ["CONTENT_TYPE"])
 
-        try:
-            length = int(environ.get("CONTENT_LENGTH") or 0)
-        except ValueError:
+        raw_cl = environ.get("CONTENT_LENGTH")
+        if raw_cl is not None and str(raw_cl).strip() != "":
+            try:
+                length = int(raw_cl)
+            except (TypeError, ValueError):
+                start_response("400 Bad Request", _security_headers("application/json; charset=utf-8"))
+                return [
+                    json.dumps(
+                        {"ok": False, "http_status": 400, "error_code": "INVALID_CONTENT_LENGTH", "message": "Neplatná hlavička Content-Length."},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                ]
+            if length < 0:
+                start_response("400 Bad Request", _security_headers("application/json; charset=utf-8"))
+                return [
+                    json.dumps(
+                        {"ok": False, "http_status": 400, "error_code": "INVALID_CONTENT_LENGTH", "message": "Záporná hodnota Content-Length."},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                ]
+            if length > MAX_REQUEST_BODY_BYTES:
+                start_response("413 Payload Too Large", _security_headers("application/json; charset=utf-8"))
+                return [
+                    json.dumps(
+                        {"ok": False, "http_status": 413, "error_code": "PAYLOAD_TOO_LARGE", "message": f"Tělo požadavku překračuje limit {MAX_REQUEST_BODY_BYTES} B."},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                ]
+        else:
             length = 0
         body = environ["wsgi.input"].read(length) if length > 0 and "wsgi.input" in environ else b""
 
@@ -1999,6 +2130,7 @@ def make_wsgi_app(service: SvjPortalService | None = None) -> Callable[[dict[str
             401: "401 Unauthorized",
             403: "403 Forbidden",
             404: "404 Not Found",
+            413: "413 Payload Too Large",
         }
         start_response(reason_map.get(status_code, f"{status_code} Status"), resp_headers)
         return [resp_body]
@@ -2015,17 +2147,61 @@ class SvjPortalHttpHandler(BaseHTTPRequestHandler):
         path_only = urlparse(self.path).path
         print(f"[svj-portal] {self.command} {path_only}", flush=True)
 
-    def _dispatch(self, method: str) -> None:
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length > 0 else b""
-        hdrs = {k: v for k, v in self.headers.items()}
-        status_code, resp_headers, resp_body = self.router.handle(method, self.path, hdrs, body)
+    def _send_raw(self, status_code: int, resp_headers: list[tuple[str, str]], resp_body: bytes) -> None:
         self.send_response(status_code)
         for k, v in resp_headers:
             self.send_header(k, v)
         self.send_header("Content-Length", str(len(resp_body)))
         self.end_headers()
         self.wfile.write(resp_body)
+
+    def _dispatch(self, method: str) -> None:
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is not None and raw_cl.strip() != "":
+            try:
+                length = int(raw_cl)
+            except ValueError:
+                err_body = json.dumps(
+                    {
+                        "ok": False,
+                        "http_status": 400,
+                        "error_code": "INVALID_CONTENT_LENGTH",
+                        "message": "Neplatná hlavička Content-Length.",
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                self._send_raw(400, _security_headers("application/json; charset=utf-8"), err_body)
+                return
+            if length < 0:
+                err_body = json.dumps(
+                    {
+                        "ok": False,
+                        "http_status": 400,
+                        "error_code": "INVALID_CONTENT_LENGTH",
+                        "message": "Content-Length nesmí být záporný.",
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                self._send_raw(400, _security_headers("application/json; charset=utf-8"), err_body)
+                return
+            if length > MAX_REQUEST_BODY_BYTES:
+                err_body = json.dumps(
+                    {
+                        "ok": False,
+                        "http_status": 413,
+                        "error_code": "PAYLOAD_TOO_LARGE",
+                        "message": f"Požadavek překračuje limit {MAX_REQUEST_BODY_BYTES} B.",
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                self._send_raw(413, _security_headers("application/json; charset=utf-8"), err_body)
+                return
+        else:
+            length = 0
+        body = self.rfile.read(length) if length > 0 else b""
+        hdrs = {k: v for k, v in self.headers.items()}
+        status_code, resp_headers, resp_body = self.router.handle(method, self.path, hdrs, body)
+        self._send_raw(status_code, resp_headers, resp_body)
 
     def do_GET(self) -> None:  # noqa: N802
         self._dispatch("GET")
@@ -2038,9 +2214,16 @@ def create_http_server(
     host: str = "127.0.0.1",
     port: int = 18215,
     service: SvjPortalService | None = None,
+    *,
+    trust_proxy_headers: bool = False,
+    proxy_shared_secret: str | None = None,
 ) -> ThreadingHTTPServer:
     """Vytvoří `ThreadingHTTPServer` navázaný na `SvjPortalRouter`."""
-    router = SvjPortalRouter(service or SvjPortalService())
+    router = SvjPortalRouter(
+        service or SvjPortalService(),
+        trust_proxy_headers=trust_proxy_headers,
+        proxy_shared_secret=proxy_shared_secret,
+    )
 
     class _BoundHandler(SvjPortalHttpHandler):
         pass
@@ -2215,11 +2398,18 @@ def run_acl_pentest() -> dict[str, Any]:
         f"{st_qr_sig} {err_qr_sig}",
     )
 
-    # 6. Izolace realmu a interních zaměstnaneckých rolí
-    st_realm, _, body_realm = router.handle(
+    # 6. Izolace realmu a interních zaměstnaneckých rolí (proxy hlavičky jen s platným secret)
+    proxy_secret = secrets.token_hex(16)
+    trusted_router = SvjPortalRouter(
+        portal,
+        trust_proxy_headers=True,
+        proxy_shared_secret=proxy_secret,
+    )
+    st_realm, _, body_realm = trusted_router.handle(
         "GET",
         "/portal/buildings/OBJ-A",
         {
+            "X-Polarita-Proxy-Secret": proxy_secret,
             "X-Auth-Principal": "3701-ondrej-nemec",
             "X-Auth-Org-Id": "POLARITA",
             "X-Auth-Realm": "polarita",

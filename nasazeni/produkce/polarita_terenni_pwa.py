@@ -34,8 +34,10 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
 import tempfile
+import threading
 import unicodedata
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -53,8 +55,14 @@ STT_ENGINE = "parakeet"
 KOKPIT_HLAS_ROUTE = "/kokpit-hlas"
 
 MIN_PHOTOS_REQUIRED = 5
+MAX_POST_BODY_BYTES = 10_485_760
 SPIS_RE = re.compile(r"^POL-(?:[0-9]{4}-[0-9]{5}|[0-9]+)$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+UNSAFE_SVG_RE = re.compile(
+    r"<\s*script\b|\bon\w+\s*=|javascript\s*:|<\s*foreignobject\b",
+    re.IGNORECASE,
+)
 
 FORBIDDEN_KANAL_R_KEYS = frozenset(
     {
@@ -290,9 +298,45 @@ def _decode_b64_bytes(raw_b64: str, field_name: str, error_code: str) -> bytes:
     return decoded
 
 
+def _validate_safe_id(value: str, field_name: str, error_code: str = "NEPLATNY_IDENTIFIKATOR") -> str:
+    cleaned = str(value or "").strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not SAFE_ID_RE.fullmatch(cleaned)
+    ):
+        raise FieldPwaError(
+            422,
+            error_code,
+            f"Neplatný identifikátor v poli {field_name}: povoleny jsou pouze znaky [A-Za-z0-9._-] bez '..' a lomítek.",
+            details={"field": field_name, "value": cleaned[:80]},
+        )
+    return cleaned
+
+
+def _ensure_within_base(base: Path, target: Path) -> Path:
+    resolved_base = base.resolve()
+    resolved_target = target.resolve()
+    try:
+        resolved_target.relative_to(resolved_base)
+    except ValueError:
+        raise FieldPwaError(
+            422,
+            "NEPLATNA_CESTA",
+            f"Cílová cesta '{target.name}' opouští povolený základní adresář.",
+            details={"target": target.name},
+        ) from None
+    return resolved_target
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp_path = path.with_name(
+        f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+    )
     tmp_path.write_bytes(data)
     os.replace(tmp_path, path)
 
@@ -392,6 +436,9 @@ function offlineJsonResponse(reason) {{
 self.addEventListener("fetch", (event) => {{
   const req = event.request;
   const url = new URL(req.url);
+  if (url.origin !== self.location.origin) {{
+    return;
+  }}
 
   if (req.method === "POST" && url.pathname.startsWith("/api/teren/")) {{
     event.respondWith(
@@ -410,9 +457,9 @@ self.addEventListener("fetch", (event) => {{
         const cached = await cache.match(req);
         try {{
           const netRes = await fetch(req);
-          if (netRes && netRes.ok) {{
-            cache.put(req, netRes.clone());
-          }}
+          if (netRes && netRes.ok && url.origin === self.location.origin) {{
+          cache.put(req, netRes.clone());
+        }}
           return netRes;
         }} catch (_err) {{
           if (cached) {{
@@ -430,14 +477,14 @@ self.addEventListener("fetch", (event) => {{
     caches.match(req).then((cachedResponse) => {{
       if (cachedResponse) {{
         fetch(req).then((fresh) => {{
-          if (fresh && fresh.ok) {{
+          if (fresh && fresh.ok && url.origin === self.location.origin) {{
             caches.open(CACHE_NAME).then((cache) => cache.put(req, fresh));
           }}
         }}).catch(() => {{}});
         return cachedResponse;
       }}
       return fetch(req).then((networkResponse) => {{
-        if (networkResponse && networkResponse.ok) {{
+        if (networkResponse && networkResponse.ok && url.origin === self.location.origin) {{
           const clone = networkResponse.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
         }}
@@ -770,6 +817,16 @@ def render_mobile_html() -> str:
     }});
   }}
 
+  async function idbDelete(storeName, key) {{
+    const storeRoot = await openFieldStorage();
+    return new Promise((resolve, reject) => {{
+      const tx = storeRoot.transaction(storeName, "readwrite");
+      tx.objectStore(storeName).delete(key);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error);
+    }});
+  }}
+
   async function sha256Hex(buffer) {{
     const digest = await crypto.subtle.digest("SHA-256", buffer);
     return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -971,13 +1028,14 @@ def render_mobile_html() -> str:
     mediaRecorder = new MediaRecorder(stream);
     mediaRecorder.ondataavailable = (e) => chunks.push(e.data);
     mediaRecorder.onstop = async () => {{
+      stream.getTracks().forEach(t => t.stop());
       const blob = new Blob(chunks, {{ type: "audio/webm" }});
       const buf = await blob.arrayBuffer();
       const bytes = new Uint8Array(buf);
       let bin = "";
       for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
       queuedAudioChunks.push(btoa(bin));
-      status.textContent = `Offline diktát uložen do fronty pro Parakeet (${{AIRGAP_ZONE}}, Kanál R = {KANAL_R_MODE}).`;
+      status.textContent = `Offline diktát uložen do fronty pro Parakeet ({AIRGAP_ZONE}, Kanál R = {KANAL_R_MODE}).`;
     }};
     mediaRecorder.start();
     document.getElementById("btn-dictate").textContent = "Zastavit nahrávání diktátu";
@@ -998,9 +1056,21 @@ def render_mobile_html() -> str:
     status.textContent = JSON.stringify(data, null, 2);
   }});
 
+  let formDirty = false;
+  let lastSavedSyncId = null;
+  for (const elId of ["spis-id", "dispatch-type", "meter-id", "meter-valid-until", "voice-note-text"]) {{
+    const el = document.getElementById(elId);
+    if (el) {{
+      el.addEventListener("input", () => {{ formDirty = true; }});
+      el.addEventListener("change", () => {{ formDirty = true; }});
+    }}
+  }}
+
   document.getElementById("btn-save-offline").addEventListener("click", async () => {{
     const payload = buildSyncPayload();
     await idbPut("sync_queue", payload);
+    formDirty = false;
+    lastSavedSyncId = payload.client_sync_id;
     document.getElementById("sync-status").textContent =
       `Uloženo offline do ${{IDB_STORE_NAME}} (client_sync_id=${{payload.client_sync_id}}).`;
   }});
@@ -1010,11 +1080,28 @@ def render_mobile_html() -> str:
     if (isOffline()) {{
       const payload = buildSyncPayload();
       await idbPut("sync_queue", payload);
+      formDirty = false;
+      lastSavedSyncId = payload.client_sync_id;
       status.textContent = `Bez signálu: uloženo do IndexedDB fronty (${{payload.client_sync_id}}).`;
       return;
     }}
     const queued = await idbAll("sync_queue");
-    const toSend = queued.length > 0 ? queued : [buildSyncPayload()];
+    const toSend = [...queued];
+    const currentForm = buildSyncPayload();
+    const hasDraft = Boolean(
+      currentForm.spis_id &&
+      (formDirty ||
+        currentForm.photos.length > 0 ||
+        currentForm.signature.signature_svg ||
+        currentForm.signature.signature_png_b64 ||
+        Object.values(currentForm.checklist || {{}}).some(Boolean) ||
+        (currentForm.voice_dictations && currentForm.voice_dictations[0] &&
+          (currentForm.voice_dictations[0].text_preview || currentForm.voice_dictations[0].audio_b64)))
+    );
+    const alreadySavedUnchanged = lastSavedSyncId && queued.some((q) => q.client_sync_id === lastSavedSyncId) && !formDirty;
+    if (toSend.length === 0 || (hasDraft && !alreadySavedUnchanged)) {{
+      toSend.push(currentForm);
+    }}
     const results = [];
     for (const item of toSend) {{
       const res = await fetch("/api/teren/sync", {{
@@ -1024,6 +1111,12 @@ def render_mobile_html() -> str:
       }});
       const body = await res.json();
       results.push({{ http_status: res.status, body }});
+      if (res.ok && item.client_sync_id) {{
+        await idbDelete("sync_queue", item.client_sync_id);
+        if (item.client_sync_id === currentForm.client_sync_id) {{
+          formDirty = false;
+        }}
+      }}
     }}
     status.textContent = JSON.stringify(results, null, 2);
   }});
@@ -1262,6 +1355,7 @@ class FieldPwaEngine:
             self.storage_dir = Path(storage_dir)
 
         self.min_photos = int(min_photos)
+        self._lock = threading.RLock()
         self.spisy_dir = self.storage_dir / "spisy"
         self.paperless_dir = self.storage_dir / "paperless_queue"
         self.parakeet_dir = self.storage_dir / "parakeet_queue"
@@ -1303,8 +1397,9 @@ class FieldPwaEngine:
             raise FieldPwaError(400, "NEPLATNE_MERIDLO", "Chybí evidenční číslo měřidla.")
         record = dict(meter)
         record["evidencni_cislo"] = code
-        self._state["meters"][code] = record
-        self._save_state()
+        with self._lock:
+            self._state["meters"][code] = record
+            self._save_state()
         return record
 
     def register_dispatch(self, dispatch: Mapping[str, Any]) -> dict[str, Any]:
@@ -1316,8 +1411,9 @@ class FieldPwaEngine:
             raise FieldPwaError(400, "NEPLATNY_TYP_VYJEZDU", f"Neznámý typ výjezdu: {dispatch_type!r}.")
         record = dict(dispatch)
         record["spis_id"] = spis_id
-        self._state["dispatches"][spis_id] = record
-        self._save_state()
+        with self._lock:
+            self._state["dispatches"][spis_id] = record
+            self._save_state()
         return record
 
     def get_checklist_template(self, dispatch_type: str) -> list[dict[str, Any]]:
@@ -1343,24 +1439,26 @@ class FieldPwaEngine:
         ref_day = _parse_iso_date(target_date, "target_date").isoformat() if target_date else _prague_today().isoformat()
 
         dispatches: list[dict[str, Any]] = []
-        for spis_id, rec in sorted(self._state["dispatches"].items()):
-            rec_tech = str(rec.get("technician_id") or "").strip()
-            rec_date = str(rec.get("scheduled_date") or ref_day).strip()
-            if rec_tech and rec_tech != tech:
-                continue
-            if target_date is not None and rec_date != ref_day:
-                continue
-            meter_code = str(rec.get("meter_code") or "").strip().upper()
-            meter_snapshot = self._state["meters"].get(meter_code) if meter_code else None
-            dispatches.append(
-                {
-                    **rec,
-                    "spis_id": spis_id,
-                    "checklist_template": self.get_checklist_template(rec["dispatch_type"]),
-                    "meter_snapshot": dict(meter_snapshot) if meter_snapshot else None,
-                    "min_photos": int(rec.get("min_photos") or self.min_photos),
-                }
-            )
+        with self._lock:
+            items_snapshot = sorted(self._state["dispatches"].items())
+            for spis_id, rec in items_snapshot:
+                rec_tech = str(rec.get("technician_id") or "").strip()
+                rec_date = str(rec.get("scheduled_date") or ref_day).strip()
+                if rec_tech and rec_tech != tech:
+                    continue
+                if target_date is not None and rec_date != ref_day:
+                    continue
+                meter_code = str(rec.get("meter_code") or "").strip().upper()
+                meter_snapshot = self._state["meters"].get(meter_code) if meter_code else None
+                dispatches.append(
+                    {
+                        **rec,
+                        "spis_id": spis_id,
+                        "checklist_template": self.get_checklist_template(rec["dispatch_type"]),
+                        "meter_snapshot": dict(meter_snapshot) if meter_snapshot else None,
+                        "min_photos": max(self.min_photos, int(rec.get("min_photos") or self.min_photos)),
+                    }
+                )
 
         return {
             "technician_id": tech,
@@ -1473,9 +1571,17 @@ class FieldPwaEngine:
         if not code:
             raise FieldPwaError(422, "KALIBRACE_PROPADLA", "Chybí evidenční číslo měřidla.")
 
-        # Serverový katalog M-08 má vždy přednost před offline snapshotem z klienta.
-        catalog_meter = self._state["meters"].get(code)
-        merged = {**payload_meter, **catalog_meter} if catalog_meter else dict(payload_meter)
+        # Serverový katalog M-08 je jediným zdrojem pravdy; neznámé měřidlo se vždy odmítá.
+        with self._lock:
+            catalog_meter = self._state["meters"].get(code)
+        if not catalog_meter:
+            raise FieldPwaError(
+                422,
+                "KALIBRACE_PROPADLA",
+                f"Neznámé měřidlo {code}: není evidováno v serverovém katalogu měřidel.",
+                details={"evidencni_cislo": code, "reason": "unknown_meter"},
+            )
+        merged = dict(catalog_meter)
         merged["evidencni_cislo"] = code
 
         stav = str(merged.get("stav") or "aktivni").strip().lower()
@@ -1527,7 +1633,7 @@ class FieldPwaEngine:
         min_required: int | None = None,
     ) -> list[dict[str, Any]]:
         """Ověří počet fotek, GPS souřadnice, časovou stopu a spočítá SHA-256 každé fotky."""
-        needed = self.min_photos if min_required is None else int(min_required)
+        needed = self.min_photos if min_required is None else max(self.min_photos, int(min_required))
         photo_list = list(photos or [])
         if len(photo_list) < needed:
             raise FieldPwaError(
@@ -1647,6 +1753,13 @@ class FieldPwaEngine:
         svg = str(signature.get("signature_svg") or "").strip()
         png_b64 = str(signature.get("signature_png_b64") or "").strip()
 
+        if svg and UNSAFE_SVG_RE.search(svg):
+            raise FieldPwaError(
+                422,
+                "PODPIS_CHYBI",
+                "Podpis SVG obsahuje nepovolený aktivní obsah.",
+            )
+
         has_svg = bool(svg and "<svg" in svg.lower() and ("<path" in svg.lower() or "<polyline" in svg.lower()))
         has_png = False
         png_bytes = b""
@@ -1714,7 +1827,10 @@ class FieldPwaEngine:
                         details={"dictation_index": idx, "forbidden_key": key},
                     )
 
-            dictation_id = str(raw.get("dictation_id") or f"{protocol_id}-dict-{idx:02d}").strip()
+            dictation_id = _validate_safe_id(
+                raw.get("dictation_id") or f"{protocol_id}-dict-{idx:02d}",
+                f"voice_dictations[{idx}].dictation_id",
+            )
             mode = str(raw.get("mode") or "offline_parakeet_queue").strip()
             audio_b64 = str(raw.get("audio_b64") or "").strip()
             audio_sha256 = ""
@@ -1744,209 +1860,248 @@ class FieldPwaEngine:
             )
         return normalized
 
-    def _process_single_sync(self, payload: Mapping[str, Any]) -> dict[str, Any]:
-        client_sync_id = str(payload.get("client_sync_id") or payload.get("idempotency_key") or "").strip()
-        idempotency_key = str(payload.get("idempotency_key") or client_sync_id).strip()
-        if not idempotency_key:
-            raise FieldPwaError(
-                422,
-                "IDEMPOTENCY_KEY_CHYBI",
-                "Chybí `client_sync_id` nebo `idempotency_key` pro idempotentní synchronizaci.",
+    def _process_single_sync(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        server_today: date | str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            client_sync_id = str(payload.get("client_sync_id") or payload.get("idempotency_key") or "").strip()
+            idempotency_key = str(payload.get("idempotency_key") or client_sync_id).strip()
+            if not idempotency_key:
+                raise FieldPwaError(
+                    422,
+                    "IDEMPOTENCY_KEY_CHYBI",
+                    "Chybí `client_sync_id` nebo `idempotency_key` pro idempotentní synchronizaci.",
+                )
+
+            # 1. Idempotence: opakované odeslání stejného klíče nikdy nevytvoří duplicitní spis ani dokument.
+            existing = self._state["sync_records"].get(idempotency_key)
+            if existing is not None:
+                return {
+                    **existing,
+                    "deduplicated": True,
+                }
+
+            spis_id = str(payload.get("spis_id") or "").strip().upper()
+            if not SPIS_RE.fullmatch(spis_id):
+                raise FieldPwaError(
+                    422,
+                    "NEPLATNY_SPIS",
+                    f"Neplatné číslo spisu: {spis_id!r} (očekáváno POL-RRRR-NNNNN).",
+                    details={"spis_id": spis_id},
+                )
+
+            protocol_id = _validate_safe_id(
+                payload.get("protocol_id") or f"PROT-{spis_id}",
+                "protocol_id",
+            )
+            # Neměnnost: pokud je protokol už LOCKED pod jiným idempotency klíčem, odmítni přepis.
+            if protocol_id in self._state["locked_protocols"]:
+                raise FieldPwaError(
+                    409,
+                    "PROTOKOL_UZAMCEN",
+                    f"Protokol {protocol_id} je již ve stavu LOCKED a nelze jej změnit.",
+                    details={
+                        "protocol_id": protocol_id,
+                        "existing_sha256": self._state["locked_protocols"][protocol_id]["protocol_sha256"],
+                    },
+                )
+
+            dispatch_type = str(payload.get("dispatch_type") or "").strip()
+            technician_id = str(payload.get("technician_id") or "3403").strip()
+            locked_at = str(payload.get("locked_at") or payload.get("completed_at") or _now_prague_iso()).strip()
+            ref_date = server_today if server_today is not None else _prague_today()
+
+            # 2. Kompletní deterministická validace před jakýmkoliv zápisem (fail-closed).
+            checklist_res = self.validate_checklist(dispatch_type, payload.get("checklist"))
+            meter_res = self.validate_calibration_lock(
+                payload.get("meter") or payload.get("meter_code"),
+                reference_date=ref_date,
+            )
+            raw_min_photos = payload.get("min_photos")
+            if raw_min_photos is None:
+                effective_min_photos = self.min_photos
+            else:
+                try:
+                    effective_min_photos = max(self.min_photos, int(raw_min_photos))
+                except (TypeError, ValueError):
+                    raise FieldPwaError(
+                        422,
+                        "FOTODOKUMENTACE_NEKOMPLETNI",
+                        "Neplatná hodnota parametru min_photos.",
+                    ) from None
+            photos_res = self.validate_photos(payload.get("photos"), min_required=effective_min_photos)
+            signature_res = self.validate_signature(payload.get("signature"))
+            dictations_res = self.validate_voice_dictations(
+                payload.get("voice_dictations"),
+                spis_id=spis_id,
+                protocol_id=protocol_id,
             )
 
-        # 1. Idempotence: opakované odeslání stejného klíče nikdy nevytvoří duplicitní spis ani dokument.
-        existing = self._state["sync_records"].get(idempotency_key)
-        if existing is not None:
-            return {
-                **existing,
-                "deduplicated": True,
+            # 3. Generování deterministického neměnného PDF v1.4 protokolu.
+            protocol_doc = {
+                "protocol_id": protocol_id,
+                "spis_id": spis_id,
+                "dispatch_type": dispatch_type,
+                "technician_id": technician_id,
+                "client_sync_id": client_sync_id,
+                "idempotency_key": idempotency_key,
+                "protocol_status": "LOCKED",
+                "locked_at": locked_at,
+                "meter": meter_res,
+                "checklist": checklist_res,
+                "photos": photos_res,
+                "signature": signature_res,
+                "voice_dictations": [
+                    {k: v for k, v in d.items() if k != "audio_b64"} for d in dictations_res
+                ],
+                "kanal_r": KANAL_R_MODE,
             }
+            pdf_bytes, protocol_sha256 = generate_immutable_protocol_pdf(protocol_doc)
 
-        spis_id = str(payload.get("spis_id") or "").strip().upper()
-        if not SPIS_RE.fullmatch(spis_id):
-            raise FieldPwaError(
-                422,
-                "NEPLATNY_SPIS",
-                f"Neplatné číslo spisu: {spis_id!r} (očekáváno POL-RRRR-NNNNN).",
-                details={"spis_id": spis_id},
+            # 4. Zápis do `/spisy`, `Paperless-ngx` fronty a fronty `Parakeet` v `sandbox_airgap`.
+            paperless_doc_ref = f"PLX-{spis_id}-{protocol_sha256[:12]}"
+            spis_folder = _ensure_within_base(self.spisy_dir, self.spisy_dir / spis_id)
+            spis_pdf_path = _ensure_within_base(self.spisy_dir, spis_folder / f"protokol-{protocol_id}.pdf")
+            spis_meta_path = _ensure_within_base(self.spisy_dir, spis_folder / f"protokol-{protocol_id}.json")
+            spis_stream_path = _ensure_within_base(self.spisy_dir, spis_folder / "stream.jsonl")
+
+            paperless_pdf_path = _ensure_within_base(self.paperless_dir, self.paperless_dir / f"{paperless_doc_ref}.pdf")
+            paperless_meta_path = _ensure_within_base(
+                self.paperless_dir, self.paperless_dir / f"{paperless_doc_ref}.meta.json"
             )
 
-        protocol_id = str(payload.get("protocol_id") or f"PROT-{spis_id}").strip()
-        # Neměnnost: pokud je protokol už LOCKED pod jiným idempotency klíčem, odmítni přepis.
-        if protocol_id in self._state["locked_protocols"]:
-            raise FieldPwaError(
-                409,
-                "PROTOKOL_UZAMCEN",
-                f"Protokol {protocol_id} je již ve stavu LOCKED a nelze jej změnit.",
-                details={
+            parakeet_targets: list[tuple[dict[str, Any], Path, Path | None]] = []
+            for d in dictations_res:
+                job_ref = d["dictation_id"]
+                job_meta_path = _ensure_within_base(self.parakeet_dir, self.parakeet_dir / f"{job_ref}.json")
+                job_audio_path = (
+                    _ensure_within_base(self.parakeet_dir, self.parakeet_dir / f"{job_ref}.audio.b64")
+                    if d.get("audio_b64")
+                    else None
+                )
+                parakeet_targets.append((d, job_meta_path, job_audio_path))
+
+            _atomic_write_bytes(spis_pdf_path, pdf_bytes)
+            _atomic_write_bytes(paperless_pdf_path, pdf_bytes)
+
+            full_record = {
+                **protocol_doc,
+                "protocol_sha256": protocol_sha256,
+                "pdf_size_bytes": len(pdf_bytes),
+                "paperless_doc_ref": paperless_doc_ref,
+                "spis_pdf_path": str(spis_pdf_path),
+                "paperless_pdf_path": str(paperless_pdf_path),
+            }
+            _atomic_write_json(spis_meta_path, full_record)
+            _atomic_write_json(
+                paperless_meta_path,
+                {
+                    "paperless_doc_ref": paperless_doc_ref,
+                    "spis_id": spis_id,
                     "protocol_id": protocol_id,
-                    "existing_sha256": self._state["locked_protocols"][protocol_id]["protocol_sha256"],
+                    "protocol_sha256": protocol_sha256,
+                    "document_type": "terenni_protokol",
+                    "status": "LOCKED",
+                    "tags": ["polarita", "teren", dispatch_type, "immutable"],
                 },
             )
 
-        dispatch_type = str(payload.get("dispatch_type") or "").strip()
-        technician_id = str(payload.get("technician_id") or "3403").strip()
-        locked_at = str(payload.get("locked_at") or payload.get("completed_at") or _now_prague_iso()).strip()
-        ref_date = payload.get("reference_date") or locked_at[:10]
+            spis_folder.mkdir(parents=True, exist_ok=True)
+            stream_entry = json.dumps(
+                {
+                    "event": "FIELD_PROTOCOL_LOCKED",
+                    "spis_id": spis_id,
+                    "protocol_id": protocol_id,
+                    "protocol_sha256": protocol_sha256,
+                    "paperless_doc_ref": paperless_doc_ref,
+                    "technician_id": technician_id,
+                    "locked_at": locked_at,
+                    "kanal_r": KANAL_R_MODE,
+                },
+                ensure_ascii=False,
+            )
+            with spis_stream_path.open("a", encoding="utf-8") as fh:
+                fh.write(stream_entry + "\n")
 
-        # 2. Kompletní deterministická validace před jakýmkoliv zápisem (fail-closed).
-        checklist_res = self.validate_checklist(dispatch_type, payload.get("checklist"))
-        meter_res = self.validate_calibration_lock(
-            payload.get("meter") or payload.get("meter_code"),
-            reference_date=ref_date,
-        )
-        min_photos = int(payload.get("min_photos") or self.min_photos)
-        photos_res = self.validate_photos(payload.get("photos"), min_required=min_photos)
-        signature_res = self.validate_signature(payload.get("signature"))
-        dictations_res = self.validate_voice_dictations(
-            payload.get("voice_dictations"),
-            spis_id=spis_id,
-            protocol_id=protocol_id,
-        )
+            parakeet_queue_refs: list[str] = []
+            for d, job_meta_path, job_audio_path in parakeet_targets:
+                job_ref = d["dictation_id"]
+                job_meta = {k: v for k, v in d.items() if k != "audio_b64"}
+                _atomic_write_json(job_meta_path, job_meta)
+                if job_audio_path is not None and d.get("audio_b64"):
+                    _atomic_write_bytes(job_audio_path, d["audio_b64"].encode("ascii"))
+                self._state["parakeet_jobs"][job_ref] = job_meta
+                parakeet_queue_refs.append(job_ref)
 
-        # 3. Generování deterministického neměnného PDF v1.4 protokolu.
-        protocol_doc = {
-            "protocol_id": protocol_id,
-            "spis_id": spis_id,
-            "dispatch_type": dispatch_type,
-            "technician_id": technician_id,
-            "client_sync_id": client_sync_id,
-            "idempotency_key": idempotency_key,
-            "protocol_status": "LOCKED",
-            "locked_at": locked_at,
-            "meter": meter_res,
-            "checklist": checklist_res,
-            "photos": photos_res,
-            "signature": signature_res,
-            "voice_dictations": [
-                {k: v for k, v in d.items() if k != "audio_b64"} for d in dictations_res
-            ],
-            "kanal_r": KANAL_R_MODE,
-        }
-        pdf_bytes, protocol_sha256 = generate_immutable_protocol_pdf(protocol_doc)
-
-        # 4. Zápis do `/spisy`, `Paperless-ngx` fronty a fronty `Parakeet` v `sandbox_airgap`.
-        paperless_doc_ref = f"PLX-{spis_id}-{protocol_sha256[:12]}"
-        spis_folder = self.spisy_dir / spis_id
-        spis_pdf_path = spis_folder / f"protokol-{protocol_id}.pdf"
-        spis_meta_path = spis_folder / f"protokol-{protocol_id}.json"
-        spis_stream_path = spis_folder / "stream.jsonl"
-
-        paperless_pdf_path = self.paperless_dir / f"{paperless_doc_ref}.pdf"
-        paperless_meta_path = self.paperless_dir / f"{paperless_doc_ref}.meta.json"
-
-        _atomic_write_bytes(spis_pdf_path, pdf_bytes)
-        _atomic_write_bytes(paperless_pdf_path, pdf_bytes)
-
-        full_record = {
-            **protocol_doc,
-            "protocol_sha256": protocol_sha256,
-            "pdf_size_bytes": len(pdf_bytes),
-            "paperless_doc_ref": paperless_doc_ref,
-            "spis_pdf_path": str(spis_pdf_path),
-            "paperless_pdf_path": str(paperless_pdf_path),
-        }
-        _atomic_write_json(spis_meta_path, full_record)
-        _atomic_write_json(
-            paperless_meta_path,
-            {
-                "paperless_doc_ref": paperless_doc_ref,
+            sync_result = {
+                "status": "ok",
+                "protocol_status": "LOCKED",
+                "deduplicated": False,
+                "client_sync_id": client_sync_id,
+                "idempotency_key": idempotency_key,
                 "spis_id": spis_id,
                 "protocol_id": protocol_id,
-                "protocol_sha256": protocol_sha256,
-                "document_type": "terenni_protokol",
-                "status": "LOCKED",
-                "tags": ["polarita", "teren", dispatch_type, "immutable"],
-            },
-        )
-
-        spis_folder.mkdir(parents=True, exist_ok=True)
-        stream_entry = json.dumps(
-            {
-                "event": "FIELD_PROTOCOL_LOCKED",
-                "spis_id": spis_id,
-                "protocol_id": protocol_id,
-                "protocol_sha256": protocol_sha256,
-                "paperless_doc_ref": paperless_doc_ref,
+                "dispatch_type": dispatch_type,
                 "technician_id": technician_id,
                 "locked_at": locked_at,
+                "protocol_sha256": protocol_sha256,
+                "pdf_size_bytes": len(pdf_bytes),
+                "paperless_doc_ref": paperless_doc_ref,
+                "spis_pdf_path": str(spis_pdf_path),
+                "paperless_pdf_path": str(paperless_pdf_path),
+                "photos_count": len(photos_res),
+                "photo_sha256s": [p["sha256"] for p in photos_res],
+                "signature_sha256": signature_res["signature_sha256"],
+                "parakeet_queue_refs": parakeet_queue_refs,
+                "parakeet_zone": AIRGAP_ZONE,
                 "kanal_r": KANAL_R_MODE,
-            },
-            ensure_ascii=False,
-        )
-        with spis_stream_path.open("a", encoding="utf-8") as fh:
-            fh.write(stream_entry + "\n")
+                "meter_evidencni_cislo": meter_res["evidencni_cislo"],
+                "meter_kalibrace_cislo": meter_res["kalibrace_cislo"],
+            }
 
-        parakeet_queue_refs: list[str] = []
-        for d in dictations_res:
-            job_ref = d["dictation_id"]
-            job_meta = {k: v for k, v in d.items() if k != "audio_b64"}
-            _atomic_write_json(self.parakeet_dir / f"{job_ref}.json", job_meta)
-            if d.get("audio_b64"):
-                _atomic_write_bytes(self.parakeet_dir / f"{job_ref}.audio.b64", d["audio_b64"].encode("ascii"))
-            self._state["parakeet_jobs"][job_ref] = job_meta
-            parakeet_queue_refs.append(job_ref)
+            self._state["sync_records"][idempotency_key] = sync_result
+            self._state["locked_protocols"][protocol_id] = {
+                "protocol_sha256": protocol_sha256,
+                "paperless_doc_ref": paperless_doc_ref,
+                "idempotency_key": idempotency_key,
+                "spis_id": spis_id,
+            }
+            self._state["spis_documents"][protocol_id] = str(spis_pdf_path)
+            self._state["paperless_documents"][paperless_doc_ref] = str(paperless_pdf_path)
+            self._save_state()
 
-        sync_result = {
-            "status": "ok",
-            "protocol_status": "LOCKED",
-            "deduplicated": False,
-            "client_sync_id": client_sync_id,
-            "idempotency_key": idempotency_key,
-            "spis_id": spis_id,
-            "protocol_id": protocol_id,
-            "dispatch_type": dispatch_type,
-            "technician_id": technician_id,
-            "locked_at": locked_at,
-            "protocol_sha256": protocol_sha256,
-            "pdf_size_bytes": len(pdf_bytes),
-            "paperless_doc_ref": paperless_doc_ref,
-            "spis_pdf_path": str(spis_pdf_path),
-            "paperless_pdf_path": str(paperless_pdf_path),
-            "photos_count": len(photos_res),
-            "photo_sha256s": [p["sha256"] for p in photos_res],
-            "signature_sha256": signature_res["signature_sha256"],
-            "parakeet_queue_refs": parakeet_queue_refs,
-            "parakeet_zone": AIRGAP_ZONE,
-            "kanal_r": KANAL_R_MODE,
-            "meter_evidencni_cislo": meter_res["evidencni_cislo"],
-            "meter_kalibrace_cislo": meter_res["kalibrace_cislo"],
-        }
+            return dict(sync_result)
 
-        self._state["sync_records"][idempotency_key] = sync_result
-        self._state["locked_protocols"][protocol_id] = {
-            "protocol_sha256": protocol_sha256,
-            "paperless_doc_ref": paperless_doc_ref,
-            "idempotency_key": idempotency_key,
-            "spis_id": spis_id,
-        }
-        self._state["spis_documents"][protocol_id] = str(spis_pdf_path)
-        self._state["paperless_documents"][paperless_doc_ref] = str(paperless_pdf_path)
-        self._save_state()
-
-        return dict(sync_result)
-
-    def sync_offline_batch(self, batch_payload: Mapping[str, Any]) -> dict[str, Any]:
+    def sync_offline_batch(
+        self,
+        batch_payload: Mapping[str, Any],
+        *,
+        server_today: date | str | None = None,
+    ) -> dict[str, Any]:
         """Idempotentně synchronizuje jednu dávku nebo seznam položek (`items`) z offline fronty."""
         if not isinstance(batch_payload, Mapping):
             raise FieldPwaError(400, "NEPLATNA_DAVKA", "Synchronizační dávka musí být JSON objekt.")
 
-        if "items" in batch_payload:
-            items = batch_payload["items"]
-            if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
-                raise FieldPwaError(400, "NEPLATNA_DAVKA", "Pole `items` musí být seznam.")
-            results = [self._process_single_sync(item) for item in items]
-            return {
-                "status": "ok",
-                "count": len(results),
-                "deduplicated_count": sum(1 for r in results if r["deduplicated"]),
-                "deduplicated": all(r["deduplicated"] for r in results) if results else False,
-                "results": results,
-                "spis_documents_count": self.count_spis_pdfs(),
-                "paperless_documents_count": self.count_paperless_pdfs(),
-            }
+        with self._lock:
+            if "items" in batch_payload:
+                items = batch_payload["items"]
+                if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+                    raise FieldPwaError(400, "NEPLATNA_DAVKA", "Pole `items` musí být seznam.")
+                results = [self._process_single_sync(item, server_today=server_today) for item in items]
+                return {
+                    "status": "ok",
+                    "count": len(results),
+                    "deduplicated_count": sum(1 for r in results if r["deduplicated"]),
+                    "deduplicated": all(r["deduplicated"] for r in results) if results else False,
+                    "results": results,
+                    "spis_documents_count": self.count_spis_pdfs(),
+                    "paperless_documents_count": self.count_paperless_pdfs(),
+                }
 
-        return self._process_single_sync(batch_payload)
+            return self._process_single_sync(batch_payload, server_today=server_today)
 
     def count_spis_pdfs(self) -> int:
         return sum(1 for _ in self.spisy_dir.rglob("*.pdf"))
@@ -2055,11 +2210,31 @@ def create_pwa_http_server(
                 self._send_json(404, {"error_code": "NOT_FOUND", "message": f"Neznámá cesta: {parsed.path}"})
                 return
 
+            raw_cl = self.headers.get("Content-Length")
             try:
-                length = int(self.headers.get("Content-Length") or "0")
+                if raw_cl is None or not raw_cl.strip():
+                    raise ValueError("Chybí hlavička Content-Length.")
+                length = int(raw_cl)
+                if length < 0:
+                    raise ValueError("Content-Length nesmí být záporný.")
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"error_code": "NEPLATNA_DELKA", "message": f"Neplatný Content-Length: {exc}"})
+                return
+
+            if length > MAX_POST_BODY_BYTES:
+                self._send_json(
+                    413,
+                    {
+                        "error_code": "PAYLOAD_PRILIS_VELKY",
+                        "message": f"Tělo požadavku ({length} B) překračuje limit {MAX_POST_BODY_BYTES} B.",
+                    },
+                )
+                return
+
+            try:
                 raw_body = self.rfile.read(length)
                 payload = json.loads(raw_body.decode("utf-8"))
-            except Exception as exc:
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
                 self._send_json(400, {"error_code": "NEPLATNY_JSON", "message": f"Neplatný JSON vstup: {exc}"})
                 return
 
@@ -2068,6 +2243,8 @@ def create_pwa_http_server(
                 self._send_json(200, result)
             except FieldPwaError as exc:
                 self._send_json(exc.status_code, exc.to_dict())
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"error_code": "NEPLATNY_VSTUP", "message": f"Neplatná struktura vstupu: {exc}"})
 
     return ThreadingHTTPServer((host, port), FieldPwaHttpHandler)
 

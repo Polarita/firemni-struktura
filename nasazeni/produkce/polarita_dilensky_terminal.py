@@ -613,6 +613,12 @@ class WorkshopTerminalService:
         ver = self.verifications.get(verification_id)
         if ver is None:
             raise TerminalProblem(404, f"Ověření '{verification_id}' nenalezeno.", error_code="OVERENI_NENALEZENO")
+        if ver["status"] not in {"OPEN", "IN_PROGRESS"}:
+            raise TerminalProblem(
+                409,
+                f"Ověření '{verification_id}' je ve stavu '{ver['status']}' a nelze ho znovu uzavřít.",
+                error_code="NEPLATNY_STAV",
+            )
         self._assert_person_competent(ver["verifier_person_no"])
 
         missing_points = [pt["code"] for pt in VERIFICATION_POINTS if pt["code"] not in ver["items"]]
@@ -737,6 +743,12 @@ class WorkshopTerminalService:
         decl = self.declarations.get(declaration_id)
         if decl is None:
             raise TerminalProblem(404, f"Prohlášení '{declaration_id}' nenalezeno.", error_code="PROHLASENI_NENALEZENO")
+        if decl["status"] != "DRAFT":
+            raise TerminalProblem(
+                409,
+                f"Prohlášení '{declaration_id}' je ve stavu '{decl['status']}' a nelze ho podepsat.",
+                error_code="NEPLATNY_STAV",
+            )
         ver = self.verifications[decl["verification_id"]]
         if ver["status"] != "CLOSED_PASS":
             raise TerminalProblem(422, "Ověření není ve stavu CLOSED_PASS.", error_code="NEPLATNY_PODKLAD")
@@ -1108,6 +1120,7 @@ class RentalService:
         if dir_norm not in {"HANDOVER", "RETURN"}:
             raise TerminalProblem(400, f"Neplatný směr protokolu '{direction}'.", error_code="NEPLATNY_SMER")
 
+        orig: dict[str, Any] | None = None
         if supersedes_protocol_id:
             orig = self.protocols.get(supersedes_protocol_id)
             if orig is None or orig["reservation_id"] != reservation_id or orig["direction"] != dir_norm:
@@ -1116,7 +1129,6 @@ class RentalService:
                     "Náhradní protokol musí patřit ke stejné výpůjčce a mít stejný směr jako původní.",
                     error_code="NEPLATNA_NAHRADA_PROTOKOLU",
                 )
-            orig["status"] = "SUPERSEDED"
 
         clean_photos = [str(k).strip() for k in photo_keys if str(k).strip()]
         if len(clean_photos) < self.min_photos:
@@ -1138,6 +1150,9 @@ class RentalService:
                 "Elektrocentrála vyžaduje zápis motohodin a stavu paliva (%).",
                 error_code="CHYBI_MOTOHODINY",
             )
+
+        if orig is not None:
+            orig["status"] = "SUPERSEDED"
 
         proto_id = f"PROT-{len(self.protocols) + 1:05d}"
         body = {

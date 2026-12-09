@@ -433,6 +433,25 @@ class TestM17VerejnyAsistent(unittest.TestCase):
         self.assertEqual(payload["phase_b"]["approved_1001_session"]["kanal_r"], "FAIL_CLOSED")
         self.assertTrue(payload["phase_b"]["decisions_proposal"]["mutation_confirm"])
 
+    def test_19_regressions_system_instruction_caddy_paths_and_template_error(self) -> None:
+        sess = m17.build_public_voice_guide_session_config(
+            domain="www.polarita.cz",
+            enabled=True,
+            approved_by_1001=True,
+        )
+        self.assertIn("system_instruction", sess)
+        self.assertIn("FAIL_CLOSED", sess["system_instruction"])
+
+        caddy = m17.render_caddy_public_widget_block()
+        cfg = caddy["caddyfile"]
+        for expected_path in ("/widget", "/packs/*", "/cable"):
+            self.assertIn(expected_path, cfg)
+            self.assertIn(expected_path, caddy["allowed_public_paths"])
+
+        with self.assertRaises(ValueError) as ctx:
+            m17.render_approved_public_template("ack_inquiry_cz", {})
+        self.assertIn("case_id", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

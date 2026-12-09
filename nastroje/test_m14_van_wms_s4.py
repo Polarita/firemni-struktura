@@ -655,6 +655,132 @@ class TestWorkshopTerminalAndRentalS4(unittest.TestCase):
             "KALIBRACE_PROPADLA",
         )
 
+    def test_20_security_regressions_voided_resurrection_and_van_wms_guards(self) -> None:
+        # 1. VOIDED / CLOSED_PASS verifikace nesmí jít znovu uzavřít (409), ani podepsat znovu (409)
+        ws, today = self._setup_workshop()
+        ver = ws.open_verification(unit_id="U-01", verifier_person_no=1002)
+        self._fill_all_pass_points(ws, ver["verification_id"], today)
+        closed = ws.close_verification(
+            verification_id=ver["verification_id"],
+            label_photo_keys=["garage://s4/U-01/stitek.jpg"],
+            test_date=today,
+        )
+        with self.assertRaises(terminal_s4.TerminalProblem) as reclose_err:
+            ws.close_verification(
+                verification_id=ver["verification_id"],
+                label_photo_keys=["garage://s4/U-01/stitek.jpg"],
+                test_date=today,
+            )
+        self.assertEqual(reclose_err.exception.status, 409)
+
+        ws.sign_declaration_and_unlock_labels(
+            declaration_id=closed["declaration"]["declaration_id"],
+            signer_person_no=1001,
+        )
+        with self.assertRaises(terminal_s4.TerminalProblem) as resign_err:
+            ws.sign_declaration_and_unlock_labels(
+                declaration_id=closed["declaration"]["declaration_id"],
+                signer_person_no=1001,
+            )
+        self.assertEqual(resign_err.exception.status, 409)
+
+        ws.void_passed_verification(
+            verification_id=ver["verification_id"],
+            confirmed_by_person_no=1001,
+            reason="Test zákazu vzkříšení zneplatněného ověření",
+        )
+        with self.assertRaises(terminal_s4.TerminalProblem) as voided_reclose_err:
+            ws.close_verification(
+                verification_id=ver["verification_id"],
+                label_photo_keys=["garage://s4/U-01/stitek.jpg"],
+                test_date=today,
+            )
+        self.assertEqual(voided_reclose_err.exception.status, 409)
+
+        # 2. create_and_seal_protocol nesmí přepsat orig["status"] = SUPERSEDED, když selže validace nového protokolu
+        rent, r_today = self._setup_rental()
+        p_from = datetime(2026, 12, 10, 8, 0, tzinfo=terminal_s4.PRAGUE_TZ)
+        p_to = datetime(2026, 12, 12, 8, 0, tzinfo=terminal_s4.PRAGUE_TZ)
+        req = rent.request_rental(
+            case_id="POL-2026-00299",
+            asset_code="GEN-15KVA-01",
+            renter_id="R-01",
+            period_from=p_from,
+            period_to=p_to,
+            today=r_today,
+        )
+        res_id = req["reservation"]["reservation_id"]
+        rent.confirm_rental(
+            reservation_id=res_id,
+            price_list_id="PL-APPROVED",
+            confirmed_decisions_ref="DEC-1001-GEN-99",
+            confirmed_by_person_no=1001,
+            deposit_received=True,
+            today=r_today,
+        )
+        orig_proto = rent.create_and_seal_protocol(
+            reservation_id=res_id,
+            direction="HANDOVER",
+            polarita_person_no=1002,
+            renter_signer_ref="SUB-01",
+            condition="OK",
+            accessories_check={"Kabel 400V": True},
+            photo_keys=["g://1.jpg", "g://2.jpg", "g://3.jpg", "g://4.jpg"],
+            operating_hours="100.0",
+            fuel_level_percent=90,
+        )
+        with self.assertRaises(terminal_s4.TerminalProblem) as fail_sup:
+            rent.create_and_seal_protocol(
+                reservation_id=res_id,
+                direction="HANDOVER",
+                polarita_person_no=1002,
+                renter_signer_ref="SUB-01",
+                condition="OK",
+                accessories_check={"Kabel 400V": True},
+                photo_keys=["g://only-one.jpg"],
+                operating_hours="100.0",
+                fuel_level_percent=90,
+                supersedes_protocol_id=orig_proto["protocol_id"],
+            )
+        self.assertEqual(fail_sup.exception.status, 422)
+        self.assertEqual(rent.protocols[orig_proto["protocol_id"]]["status"], "SEALED")
+
+        # 3. VanWmsService: idempotency_key, záporné hodnoty a přísné find_by_gs1
+        svc = van_wms.build_demo_dod_service()
+        before_qty = svc.get_stock_item("VAN-01", "JIST-B16-1P").quantity
+        r1 = svc.issue_to_case(
+            van_code="VAN-01",
+            case_id="POL-2026-00101",
+            person_no=1002,
+            items=[{"sku": "JIST-B16-1P", "quantity": 2}],
+            idempotency_key="van-idem-001",
+        )
+        r2 = svc.issue_to_case(
+            van_code="VAN-01",
+            case_id="POL-2026-00101",
+            person_no=1002,
+            items=[{"sku": "JIST-B16-1P", "quantity": 2}],
+            idempotency_key="van-idem-001",
+        )
+        self.assertFalse(r1["idempotent_replay"])
+        self.assertTrue(r2["idempotent_replay"])
+        self.assertEqual(r1["movement_id"], r2["movement_id"])
+        self.assertEqual(svc.get_stock_item("VAN-01", "JIST-B16-1P").quantity, before_qty - Decimal("2"))
+
+        with self.assertRaises(van_wms.VanWmsProblem):
+            van_wms.VanStockItem("VAN-01", "BAD-QTY", "X", "08594001234561", "ks", Decimal("10"), Decimal("20"), quantity=Decimal("-1"))
+        with self.assertRaises(van_wms.VanWmsProblem):
+            van_wms.VanStockItem("VAN-01", "BAD-COST", "X", "08594001234561", "ks", Decimal("-10"), Decimal("20"), quantity=Decimal("1"))
+        with self.assertRaises(van_wms.VanWmsProblem):
+            van_wms.CaseFinancialState("POL-2026-00199", "Bad", Decimal("-100"))
+
+        with self.assertRaises(van_wms.VanWmsProblem) as gtin_err:
+            svc.find_by_gs1("VAN-01", {"lot": "LOT26JIST08"})
+        self.assertEqual(gtin_err.exception.status, 400)
+        with self.assertRaises(van_wms.VanWmsProblem) as lot_err:
+            svc.find_by_gs1("VAN-01", {"gtin": "08594009876541", "lot": "NEEXISTUJICI-LOT"})
+        self.assertEqual(lot_err.exception.status, 404)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

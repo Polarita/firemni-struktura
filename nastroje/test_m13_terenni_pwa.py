@@ -460,6 +460,150 @@ class TestM13TerenniPwa(unittest.TestCase):
             data["second_sync"]["protocol_sha256"],
         )
 
+    def test_17_security_path_traversal_protocol_and_dictation_id_rejected(self) -> None:
+        for bad_proto in ("../evil", "a/b", "..", "a\\b", "PROT-" + "X" * 80):
+            with self.subTest(bad_proto=bad_proto):
+                with self.assertRaises(pwa_mod.FieldPwaError) as ctx:
+                    self.engine.sync_offline_batch(
+                        self._valid_batch(
+                            client_sync_id=f"sync-trav-{hash(bad_proto)}",
+                            idempotency_key=f"sync-trav-{hash(bad_proto)}",
+                            protocol_id=bad_proto,
+                        )
+                    )
+                self.assertEqual(ctx.exception.status_code, 422)
+                self.assertEqual(ctx.exception.error_code, "NEPLATNY_IDENTIFIKATOR")
+
+        for bad_dict in ("../escape", "dir/job", "..", "x\\y"):
+            with self.subTest(bad_dict=bad_dict):
+                with self.assertRaises(pwa_mod.FieldPwaError) as ctx:
+                    self.engine.sync_offline_batch(
+                        self._valid_batch(
+                            client_sync_id=f"sync-dict-{hash(bad_dict)}",
+                            idempotency_key=f"sync-dict-{hash(bad_dict)}",
+                            spis_id="POL-2026-00430",
+                            protocol_id="PROT-POL-2026-00430",
+                            voice_dictations=[{"dictation_id": bad_dict, "mode": "offline_parakeet_queue"}],
+                        )
+                    )
+                self.assertEqual(ctx.exception.status_code, 422)
+                self.assertEqual(ctx.exception.error_code, "NEPLATNY_IDENTIFIKATOR")
+
+    def test_18_security_unknown_meter_backdated_ref_and_min_photos_floor(self) -> None:
+        # Neznámé měřidlo nesmí projít ani s podvrženým stavem a datem z klienta
+        with self.assertRaises(pwa_mod.FieldPwaError) as ctx_unknown:
+            self.engine.sync_offline_batch(
+                self._valid_batch(
+                    client_sync_id="sync-unknown-meter",
+                    idempotency_key="sync-unknown-meter",
+                    spis_id="POL-2026-00431",
+                    protocol_id="PROT-POL-2026-00431",
+                    meter={
+                        "evidencni_cislo": "MER-NEEXISTUJE",
+                        "stav": "aktivni",
+                        "kalibrace_platna_do": "2099-12-31",
+                    },
+                )
+            )
+        self.assertEqual(ctx_unknown.exception.status_code, 422)
+        self.assertEqual(ctx_unknown.exception.error_code, "KALIBRACE_PROPADLA")
+
+        # Zpětné datování reference_date nebo locked_at v payloadu nesmí obejít dnešní prošlou kalibraci
+        with self.assertRaises(pwa_mod.FieldPwaError) as ctx_backdate:
+            self.engine.sync_offline_batch(
+                self._valid_batch(
+                    client_sync_id="sync-backdate-ref",
+                    idempotency_key="sync-backdate-ref",
+                    spis_id="POL-2026-00432",
+                    protocol_id="PROT-POL-2026-00432",
+                    locked_at="2020-01-01T10:00:00+01:00",
+                    reference_date="2020-01-01",
+                    meter={"evidencni_cislo": "MER-E2A-EXP"},
+                )
+            )
+        self.assertEqual(ctx_backdate.exception.status_code, 422)
+        self.assertEqual(ctx_backdate.exception.error_code, "KALIBRACE_PROPADLA")
+
+        # Interní parametr server_today pro deterministické testy musí fungovat
+        ok_det = self.engine.sync_offline_batch(
+            self._valid_batch(
+                client_sync_id="sync-server-today",
+                idempotency_key="sync-server-today",
+                spis_id="POL-2026-00433",
+                protocol_id="PROT-POL-2026-00433",
+                meter={"evidencni_cislo": "MER-E2A-EXP"},
+            ),
+            server_today=date.fromisoformat(self.expired_date) - timedelta(days=1),
+        )
+        self.assertEqual(ok_det["protocol_status"], "LOCKED")
+
+        # min_photos z klienta nesmí snížit serverový limit
+        with self.assertRaises(pwa_mod.FieldPwaError) as ctx_photos:
+            self.engine.sync_offline_batch(
+                self._valid_batch(
+                    client_sync_id="sync-low-photos",
+                    idempotency_key="sync-low-photos",
+                    spis_id="POL-2026-00434",
+                    protocol_id="PROT-POL-2026-00434",
+                    min_photos=1,
+                    photos=_sample_photos(2, today_iso=self.today.isoformat()),
+                )
+            )
+        self.assertEqual(ctx_photos.exception.status_code, 422)
+        self.assertEqual(ctx_photos.exception.error_code, "FOTODOKUMENTACE_NEKOMPLETNI")
+
+    def test_19_security_unsafe_svg_js_fixes_and_http_limits(self) -> None:
+        unsafe_svgs = (
+            '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><path d="M0 0 L10 10"/></svg>',
+            '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><path d="M0 0 L10 10"/></svg>',
+            '<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"><path d="M0 0 L10 10"/></a></svg>',
+            '<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div>x</div></foreignObject><path d="M0 0"/></svg>',
+        )
+        for idx, bad_svg in enumerate(unsafe_svgs, 1):
+            with self.subTest(idx=idx):
+                with self.assertRaises(pwa_mod.FieldPwaError) as ctx_svg:
+                    self.engine.validate_signature({"signer_name": "Test", "signature_svg": bad_svg})
+                self.assertEqual(ctx_svg.exception.status_code, 422)
+
+        bundle = pwa_mod.build_pwa_bundle()
+        html = bundle["teren.html"]
+        sw_js = bundle["sw.js"]
+        self.assertNotIn("${AIRGAP_ZONE}", html)
+        self.assertIn("stream.getTracks().forEach(t => t.stop())", html)
+        self.assertIn('idbDelete("sync_queue"', html)
+        self.assertIn("url.origin !== self.location.origin", sw_js)
+
+        server = pwa_mod.create_pwa_http_server(self.engine, host="127.0.0.1", port=0)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            bad_cl_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/teren/sync",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "Content-Length": "abc"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as cl_err:
+                urllib.request.urlopen(bad_cl_req, timeout=5)
+            self.assertEqual(cl_err.exception.code, 400)
+            cl_err.exception.close()
+
+            too_big_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/teren/sync",
+                data=b"{}",
+                headers={"Content-Type": "application/json", "Content-Length": str(10_485_761)},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as big_err:
+                urllib.request.urlopen(too_big_req, timeout=5)
+            self.assertEqual(big_err.exception.code, 413)
+            big_err.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

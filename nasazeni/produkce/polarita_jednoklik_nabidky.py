@@ -47,6 +47,7 @@ import re
 import secrets
 import socket
 import sys
+import threading
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 import uuid
@@ -211,6 +212,7 @@ class SignedScheduleLinkService:
         self.base_url = base_url.rstrip("/")
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self._state_path = Path(state_path) if state_path is not None else None
+        self._lock = threading.RLock()
 
         self._tokens: dict[str, dict[str, Any]] = {}
         self._consumed_nonces: dict[str, dict[str, Any]] = {}
@@ -234,29 +236,33 @@ class SignedScheduleLinkService:
     def _save_state(self) -> None:
         if self._state_path is None:
             return
-        self._state_path.parent.mkdir(parents=True, exist_ok=True)
-        snapshot = {
-            "tokens": self._tokens,
-            "consumed_nonces": self._consumed_nonces,
-            "lhutnik_records": self._lhutnik_records,
-            "resource_calendar": self._resource_calendar,
-            "stream_events": self._stream_events,
-            "audit_log": self._audit_log,
-        }
-        tmp_path = self._state_path.with_suffix(self._state_path.suffix + ".tmp")
-        tmp_path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp_path.replace(self._state_path)
+        with self._lock:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            snapshot = {
+                "tokens": self._tokens,
+                "consumed_nonces": self._consumed_nonces,
+                "lhutnik_records": self._lhutnik_records,
+                "resource_calendar": self._resource_calendar,
+                "stream_events": self._stream_events,
+                "audit_log": self._audit_log,
+            }
+            tmp_path = self._state_path.with_name(
+                f".{self._state_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
+            )
+            tmp_path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self._state_path)
 
     def _load_state(self) -> None:
         if self._state_path is None or not self._state_path.exists():
             return
-        snapshot = json.loads(self._state_path.read_text(encoding="utf-8"))
-        self._tokens = dict(snapshot.get("tokens") or {})
-        self._consumed_nonces = dict(snapshot.get("consumed_nonces") or {})
-        self._lhutnik_records = dict(snapshot.get("lhutnik_records") or {})
-        self._resource_calendar = dict(snapshot.get("resource_calendar") or {})
-        self._stream_events = dict(snapshot.get("stream_events") or {})
-        self._audit_log = list(snapshot.get("audit_log") or [])
+        with self._lock:
+            snapshot = json.loads(self._state_path.read_text(encoding="utf-8"))
+            self._tokens = dict(snapshot.get("tokens") or {})
+            self._consumed_nonces = dict(snapshot.get("consumed_nonces") or {})
+            self._lhutnik_records = dict(snapshot.get("lhutnik_records") or {})
+            self._resource_calendar = dict(snapshot.get("resource_calendar") or {})
+            self._stream_events = dict(snapshot.get("stream_events") or {})
+            self._audit_log = list(snapshot.get("audit_log") or [])
 
     def create_link(
         self,
@@ -321,44 +327,45 @@ class SignedScheduleLinkService:
         route = "potvrdit" if action == "confirm" else "preplanovat"
         url = f"{self.base_url}/{route}?{urlencode({'token': token})}"
 
-        self._tokens[nonce] = {
-            "token_id": token_id,
-            "case_id": valid_case_id,
-            "object_id": clean_object_id,
-            "object_name": clean_object_name,
-            "action": action,
-            "proposed_term": clean_term,
-            "issued_at_utc": iat_ts["utc_iso"],
-            "expires_at_utc": exp_ts["utc_iso"],
-            "exp": exp,
-            "consumed": False,
-        }
-        self._lhutnik_records.setdefault(
-            valid_case_id,
-            {
+        with self._lock:
+            self._tokens[nonce] = {
+                "token_id": token_id,
                 "case_id": valid_case_id,
                 "object_id": clean_object_id,
                 "object_name": clean_object_name,
-                "revision_type": payload["revision_type"],
-                "scheduled_term": clean_term,
-                "status": "PROPOSED",
-                "lhutnik_path": f"/lhutnik/spis/{valid_case_id}",
-                "updated_at_utc": iat_ts["utc_iso"],
-            },
-        )
-        self._resource_calendar.setdefault(
-            valid_case_id,
-            {
-                "case_id": valid_case_id,
-                "object_id": clean_object_id,
-                "technician_id": payload["technician_id"],
-                "van_code": payload["van_code"],
-                "term": clean_term,
-                "calendar_status": "TENTATIVE",
-                "updated_at_utc": iat_ts["utc_iso"],
-            },
-        )
-        self._save_state()
+                "action": action,
+                "proposed_term": clean_term,
+                "issued_at_utc": iat_ts["utc_iso"],
+                "expires_at_utc": exp_ts["utc_iso"],
+                "exp": exp,
+                "consumed": False,
+            }
+            self._lhutnik_records.setdefault(
+                valid_case_id,
+                {
+                    "case_id": valid_case_id,
+                    "object_id": clean_object_id,
+                    "object_name": clean_object_name,
+                    "revision_type": payload["revision_type"],
+                    "scheduled_term": clean_term,
+                    "status": "PROPOSED",
+                    "lhutnik_path": f"/lhutnik/spis/{valid_case_id}",
+                    "updated_at_utc": iat_ts["utc_iso"],
+                },
+            )
+            self._resource_calendar.setdefault(
+                valid_case_id,
+                {
+                    "case_id": valid_case_id,
+                    "object_id": clean_object_id,
+                    "technician_id": payload["technician_id"],
+                    "van_code": payload["van_code"],
+                    "term": clean_term,
+                    "calendar_status": "TENTATIVE",
+                    "updated_at_utc": iat_ts["utc_iso"],
+                },
+            )
+            self._save_state()
 
         action_label = "Potvrzení termínu revize" if action == "confirm" else "Přeplánování termínu revize"
         return {
@@ -457,33 +464,34 @@ class SignedScheduleLinkService:
 
     def verify_token_preview(self, token: str) -> dict[str, Any]:
         """Zkontroluje platnost odkazu bez jeho spotřebování (např. pro zobrazení formuláře přeplánování)."""
-        payload, err = self._verify_and_decode(token)
-        if err is not None:
-            return err
-        assert payload is not None
-        now_ts = _format_timestamps(self._now_utc())
-        if now_ts["epoch"] >= int(payload["exp"]):
-            return self._error_response(
-                HTTPStatus.GONE,
-                "TOKEN_EXPIRED",
-                "Platnost jednorázového odkazu vypršela (410 Gone).",
-                extra={"case_id": payload["case_id"], "token_id": payload["token_id"]},
-            )
-        nonce = str(payload["nonce"])
-        if nonce in self._consumed_nonces or self._tokens.get(nonce, {}).get("consumed"):
-            return self._error_response(
-                HTTPStatus.GONE,
-                "TOKEN_USED",
-                "Jednorázový odkaz již byl použit a je zneplatněn (410 Gone).",
-                extra={"case_id": payload["case_id"], "token_id": payload["token_id"]},
-            )
-        return {
-            "ok": True,
-            "http_status": int(HTTPStatus.OK.value),
-            "http_reason": HTTPStatus.OK.phrase,
-            "status": "VALID_PREVIEW",
-            "payload": payload,
-        }
+        with self._lock:
+            payload, err = self._verify_and_decode(token)
+            if err is not None:
+                return err
+            assert payload is not None
+            now_ts = _format_timestamps(self._now_utc())
+            if now_ts["epoch"] >= int(payload["exp"]):
+                return self._error_response(
+                    HTTPStatus.GONE,
+                    "TOKEN_EXPIRED",
+                    "Platnost jednorázového odkazu vypršela (410 Gone).",
+                    extra={"case_id": payload["case_id"], "token_id": payload["token_id"]},
+                )
+            nonce = str(payload["nonce"])
+            if nonce in self._consumed_nonces or self._tokens.get(nonce, {}).get("consumed"):
+                return self._error_response(
+                    HTTPStatus.GONE,
+                    "TOKEN_USED",
+                    "Jednorázový odkaz již byl použit a je zneplatněn (410 Gone).",
+                    extra={"case_id": payload["case_id"], "token_id": payload["token_id"]},
+                )
+            return {
+                "ok": True,
+                "http_status": int(HTTPStatus.OK.value),
+                "http_reason": HTTPStatus.OK.phrase,
+                "status": "VALID_PREVIEW",
+                "payload": payload,
+            }
 
     def handle_click(
         self,
@@ -495,6 +503,24 @@ class SignedScheduleLinkService:
         expected_action: str | None = None,
     ) -> dict[str, Any]:
         """Zpracuje 1-klik potvrzení nebo přeplánování termínu a zapíše důkazní stopu."""
+        with self._lock:
+            return self._handle_click_locked(
+                token,
+                client_ip=client_ip,
+                user_agent=user_agent,
+                requested_term=requested_term,
+                expected_action=expected_action,
+            )
+
+    def _handle_click_locked(
+        self,
+        token: str,
+        *,
+        client_ip: str,
+        user_agent: str,
+        requested_term: str | None = None,
+        expected_action: str | None = None,
+    ) -> dict[str, Any]:
         payload, err = self._verify_and_decode(token)
         if err is not None:
             self._audit_log.append(
@@ -708,15 +734,20 @@ class SignedScheduleLinkService:
 
     def get_lhutnik_record(self, case_id: str) -> dict[str, Any] | None:
         """Vrátí aktuální stav záznamu pro `/lhutnik/`."""
-        return self._lhutnik_records.get(_validate_case_id(case_id))
+        with self._lock:
+            rec = self._lhutnik_records.get(_validate_case_id(case_id))
+            return dict(rec) if rec is not None else None
 
     def get_calendar_entry(self, case_id: str) -> dict[str, Any] | None:
         """Vrátí aktuální rezervaci v kalendáři zdrojů."""
-        return self._resource_calendar.get(_validate_case_id(case_id))
+        with self._lock:
+            entry = self._resource_calendar.get(_validate_case_id(case_id))
+            return dict(entry) if entry is not None else None
 
     def get_stream_events(self, case_id: str) -> list[dict[str, Any]]:
         """Vrátí události zapsané do 360° Streamu spisu."""
-        return list(self._stream_events.get(_validate_case_id(case_id), []))
+        with self._lock:
+            return list(self._stream_events.get(_validate_case_id(case_id), []))
 
 
 def _default_submit_decisions(
@@ -1209,6 +1240,7 @@ def render_confirm_page_html(
     result: Mapping[str, Any],
     *,
     reschedule_action_url: str | None = None,
+    reschedule_token: str | None = None,
     offered_slots: Sequence[str] | None = None,
 ) -> str:
     """Vyrenderuje bezpečnou responzivní HTML5 stránku výsledku 1-klik potvrzení/přeplánování."""
@@ -1229,11 +1261,17 @@ def render_confirm_page_html(
             for s in slots
         )
         form_url = html.escape(reschedule_action_url or "/terminy/preplanovat", quote=True)
+        hidden_token_html = (
+            f"<input type='hidden' name='token' value='{html.escape(str(reschedule_token), quote=True)}'>"
+            if reschedule_token
+            else ""
+        )
         body_html = (
             f"<h1>Přeplánování termínu revize</h1>"
             f"<p class='meta'>Spis <strong>{case_id}</strong> · {obj_name}</p>"
             f"<p>Původně navržený termín: <strong>{proposed_term}</strong></p>"
             f"<form method='post' action='{form_url}'>"
+            f"{hidden_token_html}"
             f"<label for='requested_term'>Vyberte nový termín:</label>"
             + (
                 f"<select id='requested_term' name='requested_term'>{options_html}</select>"
@@ -1365,6 +1403,9 @@ def render_quote_page_html(
             f"<form method='post' action='{safe_action_url}'>"
             f"<input type='hidden' name='quote_id' value='{quote_id}'>"
             f"<input type='hidden' name='variant_code' value='{v_code}'>"
+            f"<label>Kontaktní osoba <input type='text' name='contact_name' value='{client_name}' required></label>"
+            f"<label>E-mail <input type='email' name='contact_email' required placeholder='kontakt@firma.cz'></label>"
+            f"<label>Telefon <input type='tel' name='contact_phone' placeholder='+420 ...'></label>"
             f"<button type='submit'>Zvolit variantu {v_label}</button>"
             f"</form>"
             f"</article>"
@@ -1414,6 +1455,7 @@ def create_http_handler(
     quote_service: MultiTierQuoteService | None = None,
     *,
     quotes_by_id: dict[str, dict[str, Any]] | None = None,
+    trust_proxy: bool = False,
 ) -> type[BaseHTTPRequestHandler]:
     """Vytvoří stdlib HTTP handler pro 1-klik potvrzení termínu (200/410/403) a výběr nabídky."""
     quote_store = quotes_by_id if quotes_by_id is not None else {}
@@ -1422,11 +1464,20 @@ def create_http_handler(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def _send_security_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            )
+
         def _send_html(self, status_code: int, html_body: str) -> None:
             raw = html_body.encode("utf-8")
             self.send_response(status_code)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -1436,17 +1487,19 @@ def create_http_handler(
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
 
         def _client_ip(self) -> str:
-            forwarded = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            if forwarded:
-                try:
-                    return _normalize_client_ip(forwarded)
-                except ValueError:
-                    pass
+            if trust_proxy:
+                forwarded = self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+                if forwarded:
+                    try:
+                        return _normalize_client_ip(forwarded)
+                    except ValueError:
+                        pass
             return _normalize_client_ip(self.client_address[0])
 
         def do_GET(self) -> None:  # noqa: N802
@@ -1485,7 +1538,11 @@ def create_http_handler(
                 else:
                     self._send_html(
                         int(res["http_status"]),
-                        render_confirm_page_html(res, reschedule_action_url=f"/terminy/preplanovat?{urlencode({'token': token})}"),
+                        render_confirm_page_html(
+                            res,
+                            reschedule_action_url="/terminy/preplanovat",
+                            reschedule_token=token,
+                        ),
                     )
                 return
 
@@ -1503,10 +1560,46 @@ def create_http_handler(
         def do_POST(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             qs = parse_qs(parsed.query)
-            length = int(self.headers.get("Content-Length") or 0)
-            raw_body = self.rfile.read(max(0, min(length, 65536))).decode("utf-8", errors="replace")
-            if "application/json" in self.headers.get("Content-Type", ""):
-                form = json.loads(raw_body) if raw_body.strip() else {}
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is not None and raw_cl.strip() != "":
+                try:
+                    length = int(raw_cl)
+                except ValueError:
+                    self._send_json(
+                        400,
+                        {"ok": False, "http_status": 400, "error_code": "INVALID_CONTENT_LENGTH", "message": "Neplatná hlavička Content-Length."},
+                    )
+                    return
+            else:
+                length = 0
+            if length < 0 or length > 65536:
+                self._send_json(
+                    400 if length < 0 else 413,
+                    {
+                        "ok": False,
+                        "http_status": 400 if length < 0 else 413,
+                        "error_code": "INVALID_CONTENT_LENGTH",
+                        "message": "Neplatná nebo příliš velká délka těla požadavku.",
+                    },
+                )
+                return
+
+            raw_body = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
+            if "application/json" in self.headers.get("Content-Type", "").lower():
+                try:
+                    form = json.loads(raw_body) if raw_body.strip() else {}
+                except (json.JSONDecodeError, ValueError):
+                    self._send_json(
+                        400,
+                        {"ok": False, "http_status": 400, "error_code": "INVALID_JSON", "message": "Neplatný JSON vstup."},
+                    )
+                    return
+                if not isinstance(form, dict):
+                    self._send_json(
+                        400,
+                        {"ok": False, "http_status": 400, "error_code": "INVALID_JSON", "message": "JSON tělo musí být objekt."},
+                    )
+                    return
             else:
                 form = {k: v[0] for k, v in parse_qs(raw_body).items() if v}
 
@@ -1530,17 +1623,43 @@ def create_http_handler(
                 if quote is None:
                     self._send_json(404, {"ok": False, "http_status": 404, "error_code": "QUOTE_NOT_FOUND"})
                     return
-                selection = quote_service.select_variant(
-                    quote,
-                    variant_code,
-                    client_contact={
-                        "name": str(form.get("contact_name") or quote["client_name"]),
-                        "email": str(form.get("contact_email") or "vybor@klient.example"),
-                        "phone": str(form.get("contact_phone") or "+420 777 000 111"),
-                    },
-                    client_ip=self._client_ip(),
-                    user_agent=self.headers.get("User-Agent", ""),
-                )
+                contact_name = str(form.get("contact_name") or "").strip()
+                contact_email = str(form.get("contact_email") or "").strip()
+                contact_phone = str(form.get("contact_phone") or "").strip()
+                if not contact_name or not contact_email:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "http_status": 400,
+                            "error_code": "MISSING_CONTACT",
+                            "message": "Chybí povinné kontaktní údaje (contact_name, contact_email).",
+                        },
+                    )
+                    return
+                try:
+                    selection = quote_service.select_variant(
+                        quote,
+                        variant_code,
+                        client_contact={
+                            "name": contact_name,
+                            "email": contact_email,
+                            "phone": contact_phone,
+                        },
+                        client_ip=self._client_ip(),
+                        user_agent=self.headers.get("User-Agent", ""),
+                    )
+                except ValueError as exc:
+                    self._send_json(
+                        400,
+                        {
+                            "ok": False,
+                            "http_status": 400,
+                            "error_code": "INVALID_SELECTION",
+                            "message": str(exc),
+                        },
+                    )
+                    return
                 self._send_json(200, selection)
                 return
 

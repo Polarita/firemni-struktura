@@ -484,6 +484,129 @@ class TestM15QrBookAndServiceRequests(unittest.TestCase):
         cli_json = json.loads(proc.stdout)
         self.assertTrue(cli_json["passed"])
 
+    def test_19_security_auth_bypass_qr_bool_lhutnik_url_and_switchboard(self) -> None:
+        router = svj.SvjPortalRouter(self.portal)
+        self.portal.register_session_token("tok-spravce-a-sec", self.sessions["spravce_a"])
+
+        # 1. Neplatný Bearer nesmí spadnout do fallbacku na X-Auth-* hlavičky
+        st_fb, _, body_fb = router.handle(
+            "GET",
+            "/portal/buildings/OBJ-A",
+            {
+                "Authorization": "Bearer spatny-token",
+                "X-Auth-Principal": "spravce.objA@alfa-facility.cz",
+                "X-Auth-Org-Id": "SPRAVCE-1",
+                "X-Auth-Realm": svj.CLIENT_REALM,
+                "X-Auth-Client-Id": svj.CLIENT_ID,
+                "X-Auth-Buildings": "OBJ-A",
+            },
+        )
+        self.assertEqual(st_fb, 401)
+        self.assertEqual(json.loads(body_fb.decode("utf-8"))["error_code"], "INVALID_SESSION_TOKEN")
+
+        # 2. Výchozí router nepřijme X-Auth-* hlavičky; router s proxy_shared_secret ano jen při shodě tajemství
+        st_no_trust, _, _ = router.handle(
+            "GET",
+            "/portal/buildings/OBJ-A",
+            {
+                "X-Auth-Principal": "spravce.objA@alfa-facility.cz",
+                "X-Auth-Org-Id": "SPRAVCE-1",
+                "X-Auth-Realm": svj.CLIENT_REALM,
+                "X-Auth-Client-Id": svj.CLIENT_ID,
+                "X-Auth-Buildings": "OBJ-A",
+            },
+        )
+        self.assertEqual(st_no_trust, 401)
+
+        trusted = svj.SvjPortalRouter(
+            self.portal,
+            trust_proxy_headers=True,
+            proxy_shared_secret="tajny-proxy-klic-123",
+        )
+        st_bad_sec, _, _ = trusted.handle(
+            "GET",
+            "/portal/buildings/OBJ-A",
+            {
+                "X-Polarita-Proxy-Secret": "spatny",
+                "X-Auth-Principal": "spravce.objA@alfa-facility.cz",
+                "X-Auth-Org-Id": "SPRAVCE-1",
+                "X-Auth-Realm": svj.CLIENT_REALM,
+                "X-Auth-Client-Id": svj.CLIENT_ID,
+                "X-Auth-Buildings": "OBJ-A",
+            },
+        )
+        self.assertEqual(st_bad_sec, 401)
+
+        # Nečíselný X-Auth-Expires-At musí vrátit 401
+        st_bad_exp, _, _ = trusted.handle(
+            "GET",
+            "/portal/buildings/OBJ-A",
+            {
+                "X-Polarita-Proxy-Secret": "tajny-proxy-klic-123",
+                "X-Auth-Principal": "spravce.objA@alfa-facility.cz",
+                "X-Auth-Org-Id": "SPRAVCE-1",
+                "X-Auth-Realm": svj.CLIENT_REALM,
+                "X-Auth-Client-Id": svj.CLIENT_ID,
+                "X-Auth-Buildings": "OBJ-A",
+                "X-Auth-Expires-At": "necislo",
+            },
+        )
+        self.assertEqual(st_bad_exp, 401)
+
+        # 3. QR token s exp=True (bool) musí být odmítnut
+        payload_b64 = svj._b64url_encode(
+            json.dumps({"bid": "OBJ-A", "swid": "ROZ-A1", "iat": 1000, "exp": True}).encode("utf-8")
+        )
+        import hmac as _hmac
+        import hashlib as _hashlib
+        sig_b64 = svj._b64url_encode(
+            _hmac.new(TEST_QR_SECRET.encode("utf-8"), f"v1.{payload_b64}".encode("ascii"), _hashlib.sha256).digest()
+        )
+        with self.assertRaises(svj.UnauthorizedSessionError):
+            svj.verify_qr_token(f"v1.{payload_b64}.{sig_b64}", secret=TEST_QR_SECRET, now=0)
+
+        # 4. lhutnik_url s nebezpečným schématem javascript: je v HTML zneškodněno
+        self.portal._buildings["OBJ-A"]["lhuty"].append(
+            {"typ": "XSS test", "platnost_do": "2027-01-01", "stav": "platna", "lhutnik_url": "javascript:alert(1)"}
+        )
+        html_out = svj.render_svj_portal_html(self.sessions["spravce_a"], building_id="OBJ-A", service=self.portal)
+        self.assertNotIn("javascript:alert(1)", html_out)
+
+        # 5. switchboard_id z jiné budovy je odmítnut
+        with self.assertRaises(svj.ForbiddenBuildingAclError):
+            self.portal.create_service_request(
+                self.sessions["spravce_a"],
+                building_id="OBJ-A",
+                title="Test",
+                description="Test cizího rozváděče",
+                switchboard_id="ROZ-B1",
+            )
+
+        # 6. HTTP Content-Length limity (400 nečíselný, 413 > 1 MiB)
+        server = svj.create_http_server(host="127.0.0.1", port=0, service=self.portal)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for cl_val, expected_code in (("abc", 400), (str(1_048_577), 413)):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/portal/service-request",
+                    data=b"{}",
+                    headers={
+                        "Authorization": "Bearer tok-spravce-a-sec",
+                        "Content-Type": "application/json",
+                        "Content-Length": cl_val,
+                    },
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as http_err:
+                    urllib.request.urlopen(req, timeout=3)
+                self.assertEqual(http_err.exception.code, expected_code)
+                http_err.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
