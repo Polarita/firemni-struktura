@@ -2,7 +2,7 @@
 """Verzované kusovníky rozváděčů (BOM) a vazba na výrobní pas CE (krok M-21).
 
 Čistý Python 3.10+ (pouze standardní knihovna), finanční výpočty v `Decimal`.
-Implementuje krok M-21 (`Polarita-4.2`, Vlna 4) pro `cad-urs-engine` napojený
+Implementuje krok M-21 (`Polarita-4.3`, Vlna 4) pro `cad-urs-engine` napojený
 na `Elektro WMS` (`MAIN-101`):
   1. Neměnné verze kusovníku rozváděče (`v1`, `v2`, `v3`, ...) se SHA-256 otiskem
      (`immutable_snapshot_sha256`): změna jediné komponenty (např. jističe)
@@ -40,7 +40,7 @@ import unicodedata
 from zoneinfo import ZoneInfo
 
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
-RELEASE_TAG = "Polarita-4.2"
+RELEASE_TAG = "Polarita-4.3"
 
 CENTRAL_WAREHOUSE_CODE = "MAIN-101"
 BRANCH_CODE = "CZ-101"

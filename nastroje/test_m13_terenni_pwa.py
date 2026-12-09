@@ -446,7 +446,7 @@ class TestM13TerenniPwa(unittest.TestCase):
         )
         data = json.loads(proc.stdout)
         self.assertEqual(data["module"], "M-13")
-        self.assertEqual(data["release"], "Polarita-4.2")
+        self.assertEqual(data["release"], "Polarita-4.3")
         self.assertTrue(data["airplane_mode_simulated"])
         self.assertTrue(data["idempotency_verified"])
         self.assertTrue(data["zero_duplicates_verified"])

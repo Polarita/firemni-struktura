@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Čtení a schvalované odesílání e-mailů pro ostrou schránku `info@polarita.cz` (Polarita-4.2).
+"""Čtení a schvalované odesílání e-mailů pro ostrou schránku `info@polarita.cz` (Polarita-4.3).
 
 Čistý Python 3.10+ stdlib (bez externích závislostí):
 - Přísně read-only IMAP synchronizace proti Forpsi (`imap.forpsi.com:993`, TLS):
@@ -46,7 +46,7 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
-RELEASE_TAG = "Polarita-4.2"
+RELEASE_TAG = "Polarita-4.3"
 DEFAULT_ENV_FILE = Path("/etc/polarita-mail-ocr/forpsi-info.env")
 DEFAULT_OCR_STATE_FILE = Path("/var/lib/polarita-mail-ocr/info-posta-ocr-state.json")
 DEFAULT_PG_VM = "postgres-test"
