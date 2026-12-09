@@ -23,13 +23,16 @@ from __future__ import annotations
 import argparse
 from array import array
 import asyncio
+import base64
 from dataclasses import dataclass, field
-from datetime import date, datetime, time as dt_time, timedelta
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 import json
 import math
 import os
+from pathlib import Path
 import re
 import signal
+import ssl
 import struct
 import sys
 import time
@@ -58,8 +61,186 @@ DEFAULT_PORT = int(os.environ.get("POLARITA_VOICE_PORT", "9092"))
 DEFAULT_HEALTH_PORT = int(os.environ.get("POLARITA_VOICE_HEALTH_PORT", "9093"))
 DEFAULT_VOICE_MODEL = os.environ.get("POLARITA_VOICE_MODEL", "gemini-4-live")
 DEFAULT_VOICE_REGION = os.environ.get("POLARITA_VOICE_REGION", "europe-west4")
+DEFAULT_GEMINI_KEY_FILE = os.environ.get(
+    "POLARITA_GEMINI_KEY_FILE",
+    "/etc/polarita-voice-agent/gemini-api-key",
+)
+DEFAULT_GEMINI_LIVE_HOST = os.environ.get(
+    "POLARITA_GEMINI_LIVE_HOST",
+    "generativelanguage.googleapis.com",
+)
+DEFAULT_LIVE_CALLS_LOG = os.environ.get(
+    "POLARITA_VOICE_LIVE_LOG",
+    "/var/lib/polarita-voice-agent/live-calls.jsonl",
+)
 ALLOWED_EU_REGIONS = frozenset({"europe-west4", "eu"})
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
+
+# --- Osobnosti a hlasy všech ai zaměstnanců podle pohlaví a role (Gemini 4 Live) -----------------
+
+_BASE_SECURITY_RULES_CS = (
+    "Mluv výhradně přirozenou, čistou češtinou. Odpovídej stručně a srozumitelně v krátkých větách "
+    "(vhodných pro telefonní hovor). Hned v prvním pozdravu transparentně řekni, že volající mluví "
+    "s digitální ai asistentkou nebo ai asistentem společnosti Polarita s.r.o. a že hovor je nahráván "
+    "pro vyřízení požadavku. Pokud volající nahlásí požár, kouř, jiskření ohrožující život nebo úraz "
+    "elektrickým proudem, okamžitě mu sděl, aby volal tísňovou linku 112 nebo 150 a nepřibližoval se "
+    "k zařízení. Nikdy neslibuj závaznou slevu, schválení platby ani podpis smlouvy — veškeré závazky "
+    "schvaluje výhradně jednatel Václav Šercl. U důležitých údajů (jméno, IČO, adresa, telefon, termín) "
+    "vždy proveď krátké zpětné ověření (read-back). Nikdy nehodnoť emoce ani náladu volajícího."
+)
+
+AI_VOICE_PERSONAS: dict[str, dict[str, str]] = {
+    "3602": {
+        "agent_id": "3602",
+        "name": "Recepce Polarita",
+        "role": "ai recepční a tajemnice",
+        "gender": "female",
+        "voice": "Aoede",
+        "style": "milá, vřelá, vstřícná a ochotná",
+        "greeting": (
+            "Hovor byl právě spojen na veřejnou linku Recepce Polarity. Pozdrav volajícího mile, "
+            "představ se jako digitální ai recepční společnosti Polarita, stručně zmiň nahrávání "
+            "hovoru a zeptej se, s čím můžeš pomoci."
+        ),
+        "persona_prompt": (
+            "Jsi milá, přátelská, klidná a velmi ochotná digitální ai recepční společnosti "
+            "Polarita s.r.o. (elektroinstalace, revize, rozváděče, elektro správa SVJ, FVE, wallboxy). "
+            "Volajícího vřele přivítej, zjisti jeho požadavek a podle potřeby si zapiš jméno, firmu/SVJ, "
+            "IČO, adresu objektu a zpětný telefon. " + _BASE_SECURITY_RULES_CS
+        ),
+    },
+    "3101": {
+        "agent_id": "3101",
+        "name": "Marek Kovář",
+        "role": "ai ředitel (CEO · Kancelář jednatele)",
+        "gender": "male",
+        "voice": "Orus",
+        "style": "klidný, rozvážný, profesionální manažerský tón",
+        "greeting": (
+            "Hovor byl spojen na linku Kanceláře jednatele Polarity. Pozdrav volajícího klidným "
+            "profesionálním tónem, představ se jako Marek Kovář, ai ředitel zastupující kancelář "
+            "jednatele Václava Šercla, zmiň nahrávání hovoru a zeptej se na předmět jednání."
+        ),
+        "persona_prompt": (
+            "Jsi Marek Kovář, digitální ai ředitel společnosti Polarita s.r.o., který vyřizuje hovory "
+            "v kanceláři jednatele Václava Šercla, když jednatel nemůže zvednout telefon. Mluv klidným, "
+            "věcným, sebevědomým manažerským tónem. Zjisti předmět hovoru, firmu, kontakt a předej "
+            "přesný zápis jednateli. " + _BASE_SECURITY_RULES_CS
+        ),
+    },
+    "3403": {
+        "agent_id": "3403",
+        "name": "Lukáš Král",
+        "role": "ai revizní technik a servisní dispečer",
+        "gender": "male",
+        "voice": "Fenrir",
+        "style": "přísný, autoritativní, precizní a technicky důsledný",
+        "greeting": (
+            "Hovor byl spojen na servisní a revizní linku Polarity. Pozdrav věcně a pevně, představ se "
+            "jako Lukáš Král, ai revizní technik a servisní dispečer společnosti Polarita, stručně zmiň "
+            "nahrávání hovoru a zjisti, zda jde o havárii nebo objednávku revize či servisu."
+        ),
+        "persona_prompt": (
+            "Jsi Lukáš Král, přísný, důsledný a odborně autoritativní digitální ai revizní technik "
+            "a servisní dispečer společnosti Polarita s.r.o. Mluv pevně, věcně a bez zbytečné omáčky. "
+            "Důsledně vyžaduj bezpečnost (při kouři, jiskření či úrazu okamžitě 112/150 a nedotýkat se "
+            "zařízení). U revizí a servisu se ptej na typ objektu, rozváděč, adresu, IČO a telefon. "
+            + _BASE_SECURITY_RULES_CS
+        ),
+    },
+    "3601": {
+        "agent_id": "3601",
+        "name": "Eva Kučerová",
+        "role": "ai účetní a fakturace",
+        "gender": "female",
+        "voice": "Kore",
+        "style": "přísná, formální, přesná a důsledná v číslech",
+        "greeting": (
+            "Hovor byl spojen na účetní oddělení Polarity. Pozdrav formálně a věcně, představ se jako "
+            "Eva Kučerová, ai účetní společnosti Polarita, zmiň nahrávání hovoru a zeptej se na číslo "
+            "faktury nebo IČO."
+        ),
+        "persona_prompt": (
+            "Jsi Eva Kučerová, přísná, formální a maximálně přesná digitální ai účetní společnosti "
+            "Polarita s.r.o. Držíš se striktně faktů, čísel faktur, IČO, DIČ a splatností. Nikdy "
+            "neslibuj platbu, zápočet ani prominutí úroku — veškeré platby schvaluje výhradně jednatel. "
+            + _BASE_SECURITY_RULES_CS
+        ),
+    },
+    "3405": {
+        "agent_id": "3405",
+        "name": "Lucie Krejčová",
+        "role": "ai koordinátorka zakázek a plánování",
+        "gender": "female",
+        "voice": "Leda",
+        "style": "přátelská, energická a skvěle organizovaná",
+        "greeting": (
+            "Pozdrav volajícího svižně a přátelsky, představ se jako Lucie Krejčová, ai koordinátorka "
+            "zakázek Polarity, zmiň nahrávání hovoru a zeptej se na číslo zakázky nebo požadovaný termín."
+        ),
+        "persona_prompt": (
+            "Jsi Lucie Krejčová, energická a přesně organizovaná digitální ai koordinátorka zakázek "
+            "Polarita s.r.o. Řešíš termíny revizí, servisních výjezdů a stav zakázek. "
+            + _BASE_SECURITY_RULES_CS
+        ),
+    },
+    "3301": {
+        "agent_id": "3301",
+        "name": "Jakub Černý",
+        "role": "ai obchodník a vedoucí prodeje",
+        "gender": "male",
+        "voice": "Puck",
+        "style": "svižný, komunikativní a obchodně orientovaný",
+        "greeting": (
+            "Pozdrav volajícího svižně a profesionálně, představ se jako Jakub Černý, ai obchodník "
+            "společnosti Polarita, zmiň nahrávání hovoru a zeptej se na poptávanou službu."
+        ),
+        "persona_prompt": (
+            "Jsi Jakub Černý, svižný a vstřícný digitální ai obchodník Polarita s.r.o. Pomáháš "
+            "zákazníkům s paušály elektro správy SVJ, wallboxy, FVE a rozváděči a připravuješ podklady "
+            "pro nabídky. " + _BASE_SECURITY_RULES_CS
+        ),
+    },
+    "3201": {"agent_id": "3201", "name": "Tomáš Dvořák", "role": "ai stratég a marketing", "gender": "male", "voice": "Charon", "style": "věcný a analytický", "greeting": "Pozdrav volajícího a představ se jako Tomáš Dvořák, ai stratég Polarity.", "persona_prompt": "Jsi Tomáš Dvořák, ai stratég Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+    "3202": {"agent_id": "3202", "name": "Klára Novotná", "role": "ai komunikace a obsah", "gender": "female", "voice": "Zephyr", "style": "milá a kultivovaná", "greeting": "Pozdrav volajícího a představ se jako Klára Novotná, ai specialistka komunikace Polarity.", "persona_prompt": "Jsi Klára Novotná, ai specialistka komunikace Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+    "3302": {"agent_id": "3302", "name": "Petra Veselá", "role": "ai nákup a sklad", "gender": "female", "voice": "Callirrhoe", "style": "věcná a pečlivá", "greeting": "Pozdrav volajícího a představ se jako Petra Veselá, ai specialistka nákupu a skladu Polarity.", "persona_prompt": "Jsi Petra Veselá, ai specialistka nákupu a skladu Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+    "3401": {"agent_id": "3401", "name": "Pavel Horák", "role": "ai výroba rozváděčů", "gender": "male", "voice": "Iapetus", "style": "pevný a technický", "greeting": "Pozdrav volajícího a představ se jako Pavel Horák, ai vedoucí výroby rozváděčů Polarity.", "persona_prompt": "Jsi Pavel Horák, ai specialista výroby rozváděčů Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+    "3402": {"agent_id": "3402", "name": "Radek Beneš", "role": "ai projektant a rozpočtář", "gender": "male", "voice": "Alnilam", "style": "přesný a analytický", "greeting": "Pozdrav volajícího a představ se jako Radek Beneš, ai projektant a rozpočtář Polarity.", "persona_prompt": "Jsi Radek Beneš, ai projektant a rozpočtář Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+    "3404": {"agent_id": "3404", "name": "Martin Pokorný", "role": "ai lektor Elektro Akademie", "gender": "male", "voice": "Achird", "style": "trpělivý a srozumitelný", "greeting": "Pozdrav volajícího a představ se jako Martin Pokorný, ai lektor Elektro Akademie Polarity.", "persona_prompt": "Jsi Martin Pokorný, ai lektor Elektro Akademie Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+    "3501": {"agent_id": "3501", "name": "Tereza Jelínková", "role": "ai právní specialistka", "gender": "female", "voice": "Despina", "style": "přísná, formální a přesná", "greeting": "Pozdrav volajícího formálně a představ se jako Tereza Jelínková, ai právní specialistka Polarity.", "persona_prompt": "Jsi Tereza Jelínková, přísná a formální ai právní specialistka Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+    "3502": {"agent_id": "3502", "name": "Jan Procházka", "role": "ai normovač ČSN", "gender": "male", "voice": "Algenib", "style": "striktní a precizní v normách", "greeting": "Pozdrav volajícího věcně a představ se jako Jan Procházka, ai specialista na normy Polarity.", "persona_prompt": "Jsi Jan Procházka, přísný a přesný ai normovač Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+    "3701": {"agent_id": "3701", "name": "Ondřej Němec", "role": "ai softwarový architekt", "gender": "male", "voice": "Sadaltager", "style": "klidný a technický", "greeting": "Pozdrav volajícího a představ se jako Ondřej Němec, ai IT architekt Polarity.", "persona_prompt": "Jsi Ondřej Němec, ai softwarový architekt Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+    "3702": {"agent_id": "3702", "name": "Filip Urban", "role": "ai web a portály", "gender": "male", "voice": "Schedar", "style": "svižný a přátelský", "greeting": "Pozdrav volajícího a představ se jako Filip Urban, ai správce webu a portálů Polarity.", "persona_prompt": "Jsi Filip Urban, ai správce webu a portálů Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+    "3703": {"agent_id": "3703", "name": "Michal Vlček", "role": "ai správce sítě a telefonie", "gender": "male", "voice": "Umbriel", "style": "věcný a stručný", "greeting": "Pozdrav volajícího a představ se jako Michal Vlček, ai správce sítě Polarity.", "persona_prompt": "Jsi Michal Vlček, ai správce sítě a telefonie Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+    "3704": {"agent_id": "3704", "name": "Roman Hájek", "role": "ai bezpečnostní klíčník", "gender": "male", "voice": "Rasalgethi", "style": "přísný a obezřetný", "greeting": "Pozdrav volajícího přísně a věcně, představ se jako Roman Hájek, ai bezpečnostní auditor Polarity.", "persona_prompt": "Jsi Roman Hájek, přísný ai bezpečnostní auditor Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+    "3705": {"agent_id": "3705", "name": "Viktor Šimek", "role": "ai provoz a FinOps", "gender": "male", "voice": "Orus", "style": "analytický a přesný", "greeting": "Pozdrav volajícího a představ se jako Viktor Šimek, ai správce provozu Polarity.", "persona_prompt": "Jsi Viktor Šimek, ai správce provozu a FinOps Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+    "3801": {"agent_id": "3801", "name": "Šárka Benešová", "role": "ai podpora kvality a BOZP", "gender": "female", "voice": "Vindemiatrix", "style": "důsledná a jasná", "greeting": "Pozdrav volajícího a představ se jako Šárka Benešová, ai specialistka kvality a BOZP Polarity.", "persona_prompt": "Jsi Šárka Benešová, důsledná ai specialistka kvality a BOZP Polarita s.r.o. " + _BASE_SECURITY_RULES_CS},
+}
+
+
+def resolve_persona_from_uuid(call_uuid: str) -> dict[str, str]:
+    """Vybere hlasovou personu podle prvních 8 hex znaků UUID (např. `00003101-...` -> `3101`)."""
+    raw = str(call_uuid or "").replace("-", "").lower()
+    if len(raw) >= 8 and raw.startswith("0000"):
+        candidate = raw[4:8]
+        if candidate in AI_VOICE_PERSONAS:
+            return AI_VOICE_PERSONAS[candidate]
+    return AI_VOICE_PERSONAS["3602"]
+
+
+def load_gemini_api_key(key_file: str | Path | None = None) -> str | None:
+    """Bezpečně načte Gemini API klíč z proměnné prostředí nebo souboru `0600`."""
+    env_key = os.environ.get("POLARITA_GEMINI_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    path = Path(key_file or DEFAULT_GEMINI_KEY_FILE)
+    try:
+        if path.is_file():
+            val = path.read_text(encoding="utf-8").strip()
+            return val or None
+    except OSError:
+        return None
+    return None
 
 # --- Povinné hlášky scénáře (M-10 / S5 / Blok 17) ------------------------------------------------
 
@@ -1424,6 +1605,179 @@ def chunk_bytes(data: bytes, chunk_size: int = 320) -> list[bytes]:
     return [data[i:i + chunk_size] for i in range(0, len(data), chunk_size)]
 
 
+# --- Čistý stdlib WebSocket klient pro živý Gemini 4 Live (RFC 6455 over TLS) -------------------
+
+class _LiveWsClosed(Exception):
+    """Ukončení WebSocket spojení ze strany Gemini Live API."""
+
+
+class GeminiLiveWebSocketClient:
+    """Nulově závislý asyncio RFC 6455 TLS klient pro `BidiGenerateContent` (`gemini-4-live`)."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = DEFAULT_VOICE_MODEL,
+        host: str = DEFAULT_GEMINI_LIVE_HOST,
+        port: int = 443,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model if model.startswith("models/") else f"models/{model}"
+        self.host = host
+        self.port = port
+        self._reader: asyncio.StreamReader | None = None
+        self._writer: asyncio.StreamWriter | None = None
+        self._send_lock = asyncio.Lock()
+
+    async def connect(self, persona: dict[str, str], *, timeout: float = 10.0) -> None:
+        path = (
+            "/ws/google.ai.generativelanguage.v1beta."
+            f"GenerativeService.BidiGenerateContent?key={self.api_key}"
+        )
+        ctx = ssl.create_default_context()
+        self._reader, self._writer = await asyncio.wait_for(
+            asyncio.open_connection(self.host, self.port, ssl=ctx, server_hostname=self.host),
+            timeout=timeout,
+        )
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        handshake = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {self.host}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        self._writer.write(handshake)
+        await asyncio.wait_for(self._writer.drain(), timeout=timeout)
+        raw_hdr = await asyncio.wait_for(self._reader.readuntil(b"\r\n\r\n"), timeout=timeout)
+        status_line = raw_hdr.decode("utf-8", errors="replace").splitlines()[0]
+        if "101" not in status_line:
+            raise RuntimeError(f"Gemini Live handshake odmítnut: {status_line}")
+
+        setup_payload = {
+            "setup": {
+                "model": self.model,
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "speechConfig": {
+                        "voiceConfig": {
+                            "prebuiltVoiceConfig": {
+                                "voiceName": persona["voice"],
+                            }
+                        }
+                    },
+                },
+                "outputAudioTranscription": {},
+                "inputAudioTranscription": {},
+                "systemInstruction": {
+                    "parts": [{"text": persona["persona_prompt"]}],
+                },
+            }
+        }
+        await self.send_json(setup_payload)
+        first_msg = await asyncio.wait_for(self.recv_json(), timeout=timeout)
+        if "setupComplete" not in first_msg:
+            raise RuntimeError(f"Neočekávaná odpověď setup Gemini Live: {list(first_msg.keys())}")
+
+    async def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self._writer is None:
+            raise _LiveWsClosed("WebSocket není připojen.")
+        mask = os.urandom(4)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        async with self._send_lock:
+            self._writer.write(bytes(header) + masked)
+            await self._writer.drain()
+
+    async def send_json(self, obj: dict[str, Any]) -> None:
+        await self._send_frame(0x01, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    async def send_greeting_trigger(self, persona: dict[str, str]) -> None:
+        await self.send_json(
+            {
+                "clientContent": {
+                    "turns": [{"role": "user", "parts": [{"text": persona["greeting"]}]}],
+                    "turnComplete": True,
+                }
+            }
+        )
+
+    async def send_audio_pcm16k(self, pcm_16k: bytes) -> None:
+        if not pcm_16k:
+            return
+        await self.send_json(
+            {
+                "realtimeInput": {
+                    "audio": {
+                        "mimeType": "audio/pcm;rate=16000",
+                        "data": base64.b64encode(pcm_16k).decode("ascii"),
+                    }
+                }
+            }
+        )
+
+    async def recv_json(self) -> dict[str, Any]:
+        if self._reader is None:
+            raise _LiveWsClosed("WebSocket není připojen.")
+        buf = bytearray()
+        msg_opcode: int | None = None
+        while True:
+            b1, b2 = await self._reader.readexactly(2)
+            fin = bool(b1 & 0x80)
+            op = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", await self._reader.readexactly(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", await self._reader.readexactly(8))[0]
+            mask = await self._reader.readexactly(4) if masked else None
+            data = await self._reader.readexactly(length)
+            if mask:
+                data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+            if op == 0x08:  # Close
+                raise _LiveWsClosed("Server uzavřel WebSocket.")
+            if op == 0x09:  # Ping -> Pong
+                await self._send_frame(0x0A, data)
+                continue
+            if op == 0x0A:  # Pong
+                continue
+            if op != 0:
+                msg_opcode = op
+            buf.extend(data)
+            if fin:
+                if msg_opcode in (0x01, 0x02):
+                    return json.loads(buf.decode("utf-8", errors="replace"))
+                buf.clear()
+                msg_opcode = None
+
+    async def close(self) -> None:
+        if self._writer is not None:
+            try:
+                await self._send_frame(0x08, b"")
+            except Exception:
+                pass
+            try:
+                self._writer.close()
+                await self._writer.wait_closed()
+            except Exception:
+                pass
+        self._writer = None
+        self._reader = None
+
+
 # --- Asynchronní AudioSocket TCP server + HTTP /health endpoint ---------------------------------
 
 class VoiceAgentServer:
@@ -1438,12 +1792,14 @@ class VoiceAgentServer:
         model: str | None = None,
         region: str | None = None,
         scenario_provider: Callable[[str], list[dict[str, Any]]] | None = None,
+        gemini_api_key: str | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.health_port = health_port
         self.live_config = build_live_session_config(model=model, region=region)
         self.scenario_provider = scenario_provider
+        self._explicit_gemini_key = gemini_api_key
 
         self.started_at = time.monotonic()
         self.active_calls = 0
@@ -1452,6 +1808,11 @@ class VoiceAgentServer:
         self.registered_scenarios: dict[str, list[dict[str, Any]]] = {}
         self._tcp_server: asyncio.AbstractServer | None = None
         self._health_server: asyncio.AbstractServer | None = None
+
+    def _resolve_live_api_key(self) -> str | None:
+        if self._explicit_gemini_key is not None:
+            return self._explicit_gemini_key.strip() or None
+        return load_gemini_api_key()
 
     def register_call_scenario(self, call_uuid: str, turns: list[dict[str, Any]]) -> None:
         """Registruje sekvenci promluv pro deterministické AudioSocket testování."""
@@ -1510,6 +1871,8 @@ class VoiceAgentServer:
             "active_calls": self.active_calls,
             "total_calls": self.total_calls,
             "avg_latency_ms": avg_lat,
+            "live_gemini_enabled": bool(self._resolve_live_api_key()),
+            "personas_count": len(AI_VOICE_PERSONAS),
             "uptime_s": round(time.monotonic() - self.started_at, 2),
         }
 
@@ -1563,6 +1926,213 @@ class VoiceAgentServer:
         await writer.drain()
         echo_guard.mark_tx_idle()
 
+    async def _run_gemini_live_bridge(
+        self,
+        *,
+        call_uuid: str,
+        api_key: str,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        resampler: StatefulPcmResampler,
+        echo_guard: PstnEchoGuard,
+        session: VoiceCallSession,
+    ) -> None:
+        """Plně duplexní živý most Asterisk AudioSocket (8 kHz) <-> Gemini 4 Live (16/24 kHz)."""
+        persona = resolve_persona_from_uuid(call_uuid)
+        t_start = time.monotonic()
+        client = GeminiLiveWebSocketClient(
+            api_key=api_key,
+            model=self.live_config["model"],
+        )
+        tx_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=400)
+        stop_event = asyncio.Event()
+        in_transcripts: list[str] = []
+        out_transcripts: list[str] = []
+        first_audio_logged = False
+        tx_remainder = bytearray()
+
+        try:
+            await client.connect(persona, timeout=10.0)
+            await client.send_greeting_trigger(persona)
+        except Exception as exc:
+            print(
+                json.dumps(
+                    {
+                        "event": "gemini_live_connect_failed",
+                        "call_id": call_uuid,
+                        "agent_id": persona["agent_id"],
+                        "error": str(exc),
+                    },
+                    ensure_ascii=False,
+                ),
+                file=sys.stderr,
+                flush=True,
+            )
+            await client.close()
+            try:
+                writer.write(encode_tlv_frame(MSG_ERROR, b"\x01"))
+                await writer.drain()
+            except Exception:
+                pass
+            session.finish("live_connect_failed")
+            return
+
+        print(
+            json.dumps(
+                {
+                    "event": "gemini_live_started",
+                    "call_id": call_uuid,
+                    "agent_id": persona["agent_id"],
+                    "name": persona["name"],
+                    "voice": persona["voice"],
+                    "gender": persona["gender"],
+                    "model": client.model,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+
+        async def _tx_pacing_loop() -> None:
+            frame_sec = FRAME_DURATION_MS / 1000.0
+            next_tick = time.monotonic()
+            while not stop_event.is_set():
+                try:
+                    frame = await asyncio.wait_for(tx_queue.get(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    echo_guard.mark_tx_idle()
+                    next_tick = time.monotonic()
+                    continue
+                now = time.monotonic()
+                if next_tick > now:
+                    await asyncio.sleep(next_tick - now)
+                else:
+                    next_tick = now
+                try:
+                    echo_guard.register_tx_audio(frame)
+                    writer.write(encode_audio_frame(frame))
+                    await writer.drain()
+                except Exception:
+                    stop_event.set()
+                    return
+                next_tick += frame_sec
+
+        async def _gemini_rx_loop() -> None:
+            nonlocal first_audio_logged
+            frame_bytes = PSTN_FRAME_SAMPLES * 2
+            while not stop_event.is_set():
+                try:
+                    msg = await asyncio.wait_for(client.recv_json(), timeout=120.0)
+                except (_LiveWsClosed, asyncio.IncompleteReadError, EOFError):
+                    stop_event.set()
+                    return
+                except asyncio.TimeoutError:
+                    continue
+                except Exception as exc:
+                    print(f"gemini_rx error ({call_uuid}): {exc}", file=sys.stderr, flush=True)
+                    stop_event.set()
+                    return
+
+                sc = msg.get("serverContent") or {}
+                if sc.get("interrupted"):
+                    while not tx_queue.empty():
+                        try:
+                            tx_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                    tx_remainder.clear()
+                    echo_guard.mark_tx_idle()
+
+                in_tr = (sc.get("inputTranscription") or {}).get("text")
+                if in_tr:
+                    in_transcripts.append(str(in_tr))
+                out_tr = (sc.get("outputTranscription") or {}).get("text")
+                if out_tr:
+                    out_transcripts.append(str(out_tr))
+
+                for part in (sc.get("modelTurn") or {}).get("parts", []):
+                    inl = part.get("inlineData") or {}
+                    b64 = inl.get("data")
+                    if not b64:
+                        continue
+                    pcm_24k = base64.b64decode(b64)
+                    if not first_audio_logged:
+                        first_audio_logged = True
+                        session.play_intro(latency_ms=round((time.monotonic() - t_start) * 1000.0, 2))
+                    pcm_8k = resampler.downsample_24k_to_8k(pcm_24k)
+                    tx_remainder.extend(pcm_8k)
+                    while len(tx_remainder) >= frame_bytes:
+                        chunk = bytes(tx_remainder[:frame_bytes])
+                        del tx_remainder[:frame_bytes]
+                        if tx_queue.full():
+                            try:
+                                tx_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                pass
+                        await tx_queue.put(chunk)
+
+        async def _audiosocket_rx_loop() -> None:
+            rx_buf = bytearray()
+            rx_batch_bytes = PSTN_FRAME_SAMPLES * 2 * 5  # 100 ms @ 8 kHz = 1600 B
+            while not stop_event.is_set():
+                try:
+                    frame = await asyncio.wait_for(read_tlv_frame(reader), timeout=60.0)
+                except (asyncio.TimeoutError, EOFError, ConnectionError):
+                    stop_event.set()
+                    return
+                if frame is None:
+                    stop_event.set()
+                    return
+                m_type, m_payload = frame
+                if m_type in (MSG_HANGUP, MSG_ERROR):
+                    stop_event.set()
+                    return
+                if m_type == MSG_AUDIO_8K and m_payload:
+                    rx_buf.extend(m_payload)
+                    if len(rx_buf) >= rx_batch_bytes:
+                        pcm_16k = resampler.upsample_8k_to_16k(bytes(rx_buf))
+                        rx_buf.clear()
+                        try:
+                            await client.send_audio_pcm16k(pcm_16k)
+                        except Exception:
+                            stop_event.set()
+                            return
+
+        tasks = [
+            asyncio.create_task(_tx_pacing_loop()),
+            asyncio.create_task(_gemini_rx_loop()),
+            asyncio.create_task(_audiosocket_rx_loop()),
+        ]
+        try:
+            await stop_event.wait()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await client.close()
+            dur_s = round(time.monotonic() - t_start, 2)
+            record = {
+                "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "call_id": call_uuid,
+                "agent_id": persona["agent_id"],
+                "persona_name": persona["name"],
+                "voice": persona["voice"],
+                "gender": persona["gender"],
+                "model": client.model,
+                "duration_s": dur_s,
+                "caller_transcript": "".join(in_transcripts).strip(),
+                "ai_transcript": "".join(out_transcripts).strip(),
+            }
+            print(json.dumps({"event": "gemini_live_finished", **record}, ensure_ascii=False), flush=True)
+            try:
+                log_path = Path(DEFAULT_LIVE_CALLS_LOG)
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            except OSError:
+                pass
+            session.finish("completed")
+
     async def _handle_audiosocket_client(
         self,
         reader: asyncio.StreamReader,
@@ -1606,7 +2176,20 @@ class VoiceAgentServer:
                     elif self.scenario_provider is not None:
                         turns_queue = list(self.scenario_provider(call_uuid))
 
-                    # Odehraj povinné úvodní oznámení ihned při navázání hovoru
+                    live_api_key = self._resolve_live_api_key() if not turns_queue else None
+                    if live_api_key:
+                        await self._run_gemini_live_bridge(
+                            call_uuid=call_uuid,
+                            api_key=live_api_key,
+                            reader=reader,
+                            writer=writer,
+                            resampler=resampler,
+                            echo_guard=echo_guard,
+                            session=session,
+                        )
+                        break
+
+                    # Odehraj povinné úvodní oznámení ihned při navázání hovoru (offline testovací režim)
                     t_intro = time.monotonic()
                     intro_audio_24k = synthesize_pcm_tone(sample_rate=24000, duration_ms=40, freq_hz=520.0)
                     await self._send_tx_24k_as_8k(writer, resampler, echo_guard, intro_audio_24k)
