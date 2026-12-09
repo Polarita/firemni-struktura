@@ -51,6 +51,8 @@ ZULIP_BASE_URL = "http://127.0.0.1:18465/api/v1"
 ZULIP_STREAM = "17-it-secops"
 ZULIP_TOPIC = "watchdog"
 AUDIO_SUFFIXES = {".wav", ".ogg", ".flac"}
+STATUS_UNKNOWN = "UNKNOWN"
+STATUS_UNKNOWN_LABEL = "nelze vyhodnotit"
 
 TELEGRAM_SERVICE_NAME = "Watchdog - polarita-hq"
 TELEGRAM_SERVICE_RE = re.compile(r"^[\w .:/()\-áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]{1,160}$")
@@ -648,16 +650,23 @@ def collect_infra_snapshot(
     http_targets: tuple[tuple[str, str], ...] = INFRA_HTTP_TARGETS,
 ) -> dict[str, Any]:
     """Nasbírá živý infrastrukturní snímek hostitele `polarita-hq`."""
+    load_error: str | None = None
     try:
         load_info = parse_loadavg(Path("/proc/loadavg").read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        l1, l5, l15 = os.getloadavg()
-        load_info = {"load_1m": round(l1, 2), "load_5m": round(l5, 2), "load_15m": round(l15, 2)}
+    except Exception as exc1:  # noqa: BLE001
+        try:
+            l1, l5, l15 = os.getloadavg()
+            load_info = {"load_1m": round(l1, 2), "load_5m": round(l5, 2), "load_15m": round(l15, 2)}
+        except Exception as exc2:  # noqa: BLE001
+            load_error = f"{type(exc1).__name__}: {exc1}; {type(exc2).__name__}: {exc2}"
+            load_info = {"load_1m": None, "load_5m": None, "load_15m": None}
 
+    mem_error: str | None = None
     try:
         mem_info = parse_meminfo(Path("/proc/meminfo").read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        mem_info = {"mem_total_mib": 0.0, "mem_available_mib": 0.0, "swap_total_mib": 0.0, "swap_used_pct": 0.0}
+    except Exception as exc:  # noqa: BLE001
+        mem_error = f"{type(exc).__name__}: {exc}"
+        mem_info = {"mem_total_mib": None, "mem_available_mib": None, "swap_total_mib": None, "swap_used_pct": None}
 
     sip_registered: int | None = None
     sip_error: str | None = None
@@ -680,6 +689,8 @@ def collect_infra_snapshot(
     return {
         **load_info,
         **mem_info,
+        "load_error": load_error,
+        "mem_error": mem_error,
         "sip_registered": sip_registered,
         "sip_error": sip_error,
         "http_probes": http_probes,
@@ -699,11 +710,15 @@ def check_infra_health(
 ) -> dict[str, Any]:
     """Hlídka 4: Zdraví infrastruktury (`load_5m`, RAM/swap, Odorik SIP, HTTP weby)."""
     alerts: list[dict[str, Any]] = []
+    unknown_fps: list[str] = []
     prev_active = prev_active_alerts if isinstance(prev_active_alerts, dict) else {}
 
     # 1. Load average 5m s hysterezí (> 10.0 alert, < 8.0 RESOLVED)
     load_5m = snapshot.get("load_5m")
-    if load_5m is not None:
+    if snapshot.get("load_error") or load_5m is None:
+        if snapshot.get("load_error"):
+            unknown_fps.append("infra-load-5m")
+    else:
         load_5m_val = float(load_5m)
         was_active = "infra-load-5m" in prev_active
         if load_5m_val > float(load_5m_crit) or (was_active and load_5m_val >= float(load_5m_recover)):
@@ -726,32 +741,35 @@ def check_infra_health(
 
     # 2. RAM < 400 MiB / Swap > 85 %
     mem_avail = snapshot.get("mem_available_mib")
-    if mem_avail is not None:
-        mem_val = float(mem_avail)
-        if mem_val < float(mem_min_mib):
-            alerts.append(
-                {
-                    "fingerprint": "infra-mem-low",
-                    "check": "infra_health",
-                    "severity": "critical",
-                    "summary": f"Nízká dostupná RAM polarita-hq: {mem_val:.0f} MiB (< {mem_min_mib:.0f} MiB)",
-                    "details": {"mem_available_mib": round(mem_val, 1), "min_mib": mem_min_mib},
-                }
-            )
+    if snapshot.get("mem_error"):
+        unknown_fps.extend(["infra-mem-low", "infra-swap-high"])
+    else:
+        if mem_avail is not None:
+            mem_val = float(mem_avail)
+            if mem_val < float(mem_min_mib):
+                alerts.append(
+                    {
+                        "fingerprint": "infra-mem-low",
+                        "check": "infra_health",
+                        "severity": "critical",
+                        "summary": f"Nízká dostupná RAM polarita-hq: {mem_val:.0f} MiB (< {mem_min_mib:.0f} MiB)",
+                        "details": {"mem_available_mib": round(mem_val, 1), "min_mib": mem_min_mib},
+                    }
+                )
 
-    swap_pct = snapshot.get("swap_used_pct")
-    if swap_pct is not None:
-        swap_val = float(swap_pct)
-        if swap_val > float(swap_max_pct):
-            alerts.append(
-                {
-                    "fingerprint": "infra-swap-high",
-                    "check": "infra_health",
-                    "severity": "critical",
-                    "summary": f"Vysoké využití swapu polarita-hq: {swap_val:.1f} % (> {swap_max_pct:.0f} %)",
-                    "details": {"swap_used_pct": round(swap_val, 1), "max_pct": swap_max_pct},
-                }
-            )
+        swap_pct = snapshot.get("swap_used_pct")
+        if swap_pct is not None:
+            swap_val = float(swap_pct)
+            if swap_val > float(swap_max_pct):
+                alerts.append(
+                    {
+                        "fingerprint": "infra-swap-high",
+                        "check": "infra_health",
+                        "severity": "critical",
+                        "summary": f"Vysoké využití swapu polarita-hq: {swap_val:.1f} % (> {swap_max_pct:.0f} %)",
+                        "details": {"swap_used_pct": round(swap_val, 1), "max_pct": swap_max_pct},
+                    }
+                )
 
     # 3. Odorik SIP registrace v asterisk-test (< 3 Registered)
     sip_error = snapshot.get("sip_error")
@@ -804,19 +822,63 @@ def check_infra_health(
                 }
             )
 
+    infra_status = STATUS_UNKNOWN if (unknown_fps and not alerts) else ("alert" if alerts else "ok")
     return {
         "check": "infra_health",
-        "status": "alert" if alerts else "ok",
+        "status": infra_status,
+        "status_label": STATUS_UNKNOWN_LABEL if unknown_fps else ("alert" if alerts else "ok"),
         "alerts": alerts,
+        "unknown_fingerprints": unknown_fps,
         "metrics": {
             "load_5m": snapshot.get("load_5m"),
             "mem_available_mib": snapshot.get("mem_available_mib"),
             "swap_used_pct": snapshot.get("swap_used_pct"),
             "sip_registered": snapshot.get("sip_registered"),
             "sip_error": snapshot.get("sip_error"),
+            "load_error": snapshot.get("load_error"),
+            "mem_error": snapshot.get("mem_error"),
             "http_probes": snapshot.get("http_probes") or [],
         },
     }
+
+
+def _ensure_channel_tracking(entry: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Zajistí samostatnou evidenci doručení pro kanály `zulip` a `telegram` (včetně migrace staršího state.json)."""
+    channels = entry.get("channels")
+    if isinstance(channels, dict):
+        out: dict[str, dict[str, Any]] = {}
+        for ch in ("zulip", "telegram"):
+            raw_ch = channels.get(ch)
+            if isinstance(raw_ch, dict):
+                out[ch] = {
+                    "last_sent_ts": raw_ch.get("last_sent_ts"),
+                    "last_error": raw_ch.get("last_error"),
+                }
+            else:
+                out[ch] = {"last_sent_ts": None, "last_error": None}
+        entry["channels"] = out
+        return out
+
+    legacy_ts = entry.get("last_sent_ts")
+    legacy_val = float(legacy_ts) if isinstance(legacy_ts, (int, float)) and float(legacy_ts) > 0.0 else None
+    out = {
+        "zulip": {"last_sent_ts": legacy_val, "last_error": None},
+        "telegram": {"last_sent_ts": legacy_val, "last_error": None},
+    }
+    entry["channels"] = out
+    return out
+
+
+def _channel_due(last_sent_ts: Any, now_ts: float, cooldown_sec: float) -> bool:
+    if last_sent_ts is None:
+        return True
+    try:
+        val = float(last_sent_ts)
+    except (TypeError, ValueError):
+        return True
+    if val <= 0.0:
+        return True
+    return (now_ts - val) >= cooldown_sec
 
 
 def reconcile_alert_state(
@@ -824,58 +886,205 @@ def reconcile_alert_state(
     current_alerts: list[dict[str, Any]],
     now_ts: float,
     cooldown_minutes: int = 30,
+    *,
+    unknown_checks: set[str] | frozenset[str] | list[str] | None = None,
+    unknown_fingerprints: set[str] | frozenset[str] | list[str] | None = None,
+    commit_sent: bool = True,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Deduplikuje alerty podle `fingerprint` + cooldownu a odhalí vyřešené (`RESOLVED`)."""
+    """Deduplikuje alerty podle `fingerprint` + per-channel cooldownu a odhalí vyřešené (`RESOLVED`).
+
+    Bezpečnostní pojistky (N27):
+    - Incidenty ze skupin kontrol ve stavu `UNKNOWN` („nelze vyhodnotit“) se NIKDY automaticky neuzavírají.
+    - Při `commit_sent=False` se `last_sent_ts` ani odstranění z `pending_resolved` nepotvrdí dříve,
+      než daný notifikační kanál (`zulip` / `telegram`) skutečně úspěšně doručí zprávu.
+    """
     prev_active = state.get("active_alerts") if isinstance(state, dict) else None
-    active: dict[str, dict[str, Any]] = {
-        str(k): dict(v) for k, v in (prev_active or {}).items() if isinstance(v, dict)
-    }
+    active: dict[str, dict[str, Any]] = {}
+    for k, v in (prev_active or {}).items():
+        if isinstance(v, dict):
+            copied = dict(v)
+            if isinstance(v.get("channels"), dict):
+                copied["channels"] = {
+                    str(ck): dict(cv) for ck, cv in v["channels"].items() if isinstance(cv, dict)
+                }
+            active[str(k)] = copied
+
+    prev_pending_resolved = state.get("pending_resolved") if isinstance(state, dict) else None
+    pending_resolved: dict[str, dict[str, Any]] = {}
+    for k, v in (prev_pending_resolved or {}).items():
+        if isinstance(v, dict) and isinstance(v.get("alert"), dict):
+            pending_resolved[str(k)] = {
+                "alert": dict(v["alert"]),
+                "pending_channels": [str(c) for c in (v.get("pending_channels") or []) if str(c)],
+            }
+
+    unk_checks = {str(c) for c in (unknown_checks or ())}
+    unk_fps = {str(f) for f in (unknown_fingerprints or ())}
     current_by_fp = {a["fingerprint"]: a for a in current_alerts}
     cooldown_sec = float(cooldown_minutes) * 60.0
+
+    # Pokud se dříve čekající RESOLVED incident znovu otevřel, zrušíme jeho pending_resolved záznam.
+    for fp in list(pending_resolved.keys()):
+        if fp in current_by_fp:
+            pending_resolved.pop(fp, None)
 
     resolved_alerts: list[dict[str, Any]] = []
     for fp in list(active.keys()):
         if fp not in current_by_fp:
-            prev = active.pop(fp)
-            resolved_alerts.append(
-                {
-                    "fingerprint": fp,
-                    "check": prev.get("check", ""),
-                    "severity": prev.get("severity", "warning"),
-                    "summary": prev.get("summary", fp),
-                    "first_seen_ts": prev.get("first_seen_ts"),
-                    "resolved_ts": now_ts,
+            prev = active[fp]
+            prev_check = str(prev.get("check") or "")
+            if prev_check in unk_checks or fp in unk_fps:
+                # Výpadek zdroje / sondy: ponecháme incident otevřený ve stavu UNKNOWN (nelze vyhodnotit).
+                prev["evaluation_status"] = STATUS_UNKNOWN
+                prev["evaluation_label"] = STATUS_UNKNOWN_LABEL
+                continue
+            active.pop(fp)
+            res_item = {
+                "fingerprint": fp,
+                "check": prev.get("check", ""),
+                "severity": prev.get("severity", "warning"),
+                "summary": prev.get("summary", fp),
+                "first_seen_ts": prev.get("first_seen_ts"),
+                "resolved_ts": now_ts,
+            }
+            resolved_alerts.append(res_item)
+            if not commit_sent:
+                req_channels = ["zulip", "telegram"] if res_item["severity"] == "critical" else ["zulip"]
+                pending_resolved[fp] = {
+                    "alert": dict(res_item),
+                    "pending_channels": req_channels,
                 }
-            )
 
     alerts_to_send: list[dict[str, Any]] = []
     for fp, alert in current_by_fp.items():
+        sev = str(alert.get("severity") or "warning")
         if fp not in active:
             alerts_to_send.append(alert)
-            active[fp] = {
+            entry: dict[str, Any] = {
                 "first_seen_ts": now_ts,
-                "last_sent_ts": now_ts,
+                "last_sent_ts": now_ts if commit_sent else None,
                 "last_seen_ts": now_ts,
-                "severity": alert.get("severity"),
+                "severity": sev,
                 "check": alert.get("check"),
                 "summary": alert.get("summary"),
+                "evaluation_status": "alert",
+                "channels": {
+                    "zulip": {"last_sent_ts": now_ts if commit_sent else None, "last_error": None},
+                    "telegram": {"last_sent_ts": (now_ts if (commit_sent and sev == "critical") else None), "last_error": None},
+                },
             }
+            active[fp] = entry
         else:
             entry = active[fp]
-            last_sent = float(entry.get("last_sent_ts", 0.0))
-            if (now_ts - last_sent) >= cooldown_sec:
+            channels = _ensure_channel_tracking(entry)
+            zulip_due = _channel_due(channels["zulip"].get("last_sent_ts"), now_ts, cooldown_sec)
+            telegram_due = sev == "critical" and _channel_due(
+                channels["telegram"].get("last_sent_ts"), now_ts, cooldown_sec
+            )
+            if zulip_due or telegram_due:
                 alerts_to_send.append(alert)
-                entry["last_sent_ts"] = now_ts
+                if commit_sent:
+                    if zulip_due:
+                        channels["zulip"]["last_sent_ts"] = now_ts
+                    if telegram_due:
+                        channels["telegram"]["last_sent_ts"] = now_ts
+                    entry["last_sent_ts"] = now_ts
             entry["last_seen_ts"] = now_ts
-            entry["severity"] = alert.get("severity")
+            entry["severity"] = sev
             entry["check"] = alert.get("check")
             entry["summary"] = alert.get("summary")
+            entry["evaluation_status"] = "alert"
 
     new_state = {
         "updated_at": datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat(timespec="seconds"),
         "active_alerts": active,
+        "pending_resolved": pending_resolved,
     }
     return new_state, alerts_to_send, resolved_alerts
+
+
+def select_channel_pending_notifications(
+    state: dict[str, Any],
+    current_alerts: list[dict[str, Any]],
+    now_ts: float,
+    cooldown_minutes: int = 30,
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """Určí nezávislé fronty alertů a RESOLVED zpráv pro každý kanál (`zulip`, `telegram`) dle jeho stavu doručení."""
+    active = state.get("active_alerts") if isinstance(state, dict) else {}
+    pending_resolved = state.get("pending_resolved") if isinstance(state, dict) else {}
+    cooldown_sec = float(cooldown_minutes) * 60.0
+
+    queues: dict[str, dict[str, list[dict[str, Any]]]] = {
+        "zulip": {"alerts": [], "resolved": []},
+        "telegram": {"alerts": [], "resolved": []},
+    }
+
+    for alert in current_alerts:
+        fp = alert["fingerprint"]
+        sev = str(alert.get("severity") or "warning")
+        entry = active.get(fp) if isinstance(active, dict) else None
+        channels = _ensure_channel_tracking(entry) if isinstance(entry, dict) else {
+            "zulip": {"last_sent_ts": None, "last_error": None},
+            "telegram": {"last_sent_ts": None, "last_error": None},
+        }
+        if _channel_due(channels["zulip"].get("last_sent_ts"), now_ts, cooldown_sec):
+            queues["zulip"]["alerts"].append(alert)
+        if sev == "critical" and _channel_due(channels["telegram"].get("last_sent_ts"), now_ts, cooldown_sec):
+            queues["telegram"]["alerts"].append(alert)
+
+    if isinstance(pending_resolved, dict):
+        for _fp, item in pending_resolved.items():
+            if not isinstance(item, dict) or not isinstance(item.get("alert"), dict):
+                continue
+            p_channels = set(str(c) for c in (item.get("pending_channels") or []))
+            res_alert = item["alert"]
+            if "zulip" in p_channels:
+                queues["zulip"]["resolved"].append(res_alert)
+            if "telegram" in p_channels and str(res_alert.get("severity") or "") == "critical":
+                queues["telegram"]["resolved"].append(res_alert)
+
+    return queues
+
+
+def record_channel_delivery_result(
+    state: dict[str, Any],
+    channel: str,
+    *,
+    sent_alert_fps: list[str] | tuple[str, ...] = (),
+    sent_resolved_fps: list[str] | tuple[str, ...] = (),
+    now_ts: float,
+    error: str | None = None,
+) -> None:
+    """Potvrdí doručení (nebo zaznamená chybu bez posunu cooldownu) nezávisle pro jeden kanál."""
+    active = state.setdefault("active_alerts", {})
+    pending_resolved = state.setdefault("pending_resolved", {})
+
+    for fp in sent_alert_fps:
+        entry = active.get(fp)
+        if not isinstance(entry, dict):
+            continue
+        channels = _ensure_channel_tracking(entry)
+        ch_state = channels.setdefault(channel, {"last_sent_ts": None, "last_error": None})
+        if error is None:
+            ch_state["last_sent_ts"] = now_ts
+            ch_state["last_error"] = None
+            sev = str(entry.get("severity") or "warning")
+            required_chs = ("zulip", "telegram") if sev == "critical" else ("zulip",)
+            if all(channels.get(c, {}).get("last_sent_ts") is not None for c in required_chs):
+                entry["last_sent_ts"] = now_ts
+        else:
+            ch_state["last_error"] = str(error)
+
+    if error is None:
+        for fp in sent_resolved_fps:
+            item = pending_resolved.get(fp)
+            if not isinstance(item, dict):
+                continue
+            rem = [c for c in (item.get("pending_channels") or []) if c != channel]
+            if rem:
+                item["pending_channels"] = rem
+            else:
+                pending_resolved.pop(fp, None)
 
 
 def select_zulip_bot(creds: dict[str, Any]) -> tuple[str, dict[str, str]]:
@@ -1083,6 +1292,8 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
 
     checks: dict[str, Any] = {}
     all_alerts: list[dict[str, Any]] = []
+    unknown_checks: set[str] = set()
+    unknown_fingerprints: set[str] = set()
 
     if pg_error is not None:
         pg_alert = {
@@ -1092,8 +1303,21 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
             "summary": f"Selhal read-only dotaz do PostgreSQL db_paperclip: {pg_error}",
             "details": {"error": pg_error},
         }
-        checks["stuck_agents"] = {"check": "stuck_agents", "status": "error", "error": pg_error, "alerts": []}
-        checks["finops_quota"] = {"check": "finops_quota", "status": "error", "error": pg_error, "alerts": []}
+        unknown_checks.update({"stuck_agents", "finops_quota"})
+        checks["stuck_agents"] = {
+            "check": "stuck_agents",
+            "status": STATUS_UNKNOWN,
+            "status_label": STATUS_UNKNOWN_LABEL,
+            "error": pg_error,
+            "alerts": [],
+        }
+        checks["finops_quota"] = {
+            "check": "finops_quota",
+            "status": STATUS_UNKNOWN,
+            "status_label": STATUS_UNKNOWN_LABEL,
+            "error": pg_error,
+            "alerts": [],
+        }
         all_alerts.append(pg_alert)
     else:
         stuck_res = check_stuck_agents(stuck_rows, now_dt, max_running_minutes=args.max_running_minutes)
@@ -1109,38 +1333,88 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
         all_alerts.extend(stuck_res["alerts"])
         all_alerts.extend(finops_res["alerts"])
 
-    trans_res = check_transcription_queue(
-        args.spool_dir,
-        max_age_minutes=args.transcription_max_age_minutes,
-        now_ts=now_ts,
-    )
-    checks["transcription_queue"] = trans_res
-    all_alerts.extend(trans_res["alerts"])
+    try:
+        trans_res = check_transcription_queue(
+            args.spool_dir,
+            max_age_minutes=args.transcription_max_age_minutes,
+            now_ts=now_ts,
+        )
+        checks["transcription_queue"] = trans_res
+        all_alerts.extend(trans_res["alerts"])
+    except Exception as exc:  # noqa: BLE001
+        trans_err = f"{type(exc).__name__}: {exc}"
+        unknown_checks.add("transcription_queue")
+        checks["transcription_queue"] = {
+            "check": "transcription_queue",
+            "status": STATUS_UNKNOWN,
+            "status_label": STATUS_UNKNOWN_LABEL,
+            "error": trans_err,
+            "alerts": [],
+        }
+        all_alerts.append(
+            {
+                "fingerprint": "watchdog-transcription-error",
+                "check": "watchdog_probe",
+                "severity": "critical",
+                "summary": f"Selhala kontrola fronty přepisů (nelze vyhodnotit): {trans_err}",
+                "details": {"error": trans_err},
+            }
+        )
 
     state_path = Path(args.state_file)
     prev_state = load_state(state_path)
     prev_active = prev_state.get("active_alerts") if isinstance(prev_state, dict) else {}
 
     if not getattr(args, "skip_infra", False):
-        infra_snapshot = collect_infra_snapshot(
-            asterisk_container=getattr(args, "asterisk_container", DEFAULT_ASTERISK_CONTAINER),
-            http_timeout=float(getattr(args, "http_timeout", 6.0)),
-        )
-        infra_res = check_infra_health(
-            infra_snapshot,
-            prev_active_alerts=prev_active if isinstance(prev_active, dict) else {},
-            load_5m_crit=float(getattr(args, "load_5m_crit", 10.0)),
-            load_5m_recover=float(getattr(args, "load_5m_recover", 8.0)),
-            mem_min_mib=float(getattr(args, "mem_min_mib", 400.0)),
-            swap_max_pct=float(getattr(args, "swap_max_pct", 85.0)),
-            sip_expected=int(getattr(args, "sip_expected", 3)),
-            http_timeout_s=float(getattr(args, "http_timeout", 6.0)),
-        )
-        checks["infra_health"] = infra_res
-        all_alerts.extend(infra_res["alerts"])
+        try:
+            infra_snapshot = collect_infra_snapshot(
+                asterisk_container=getattr(args, "asterisk_container", DEFAULT_ASTERISK_CONTAINER),
+                http_timeout=float(getattr(args, "http_timeout", 6.0)),
+            )
+            infra_res = check_infra_health(
+                infra_snapshot,
+                prev_active_alerts=prev_active if isinstance(prev_active, dict) else {},
+                load_5m_crit=float(getattr(args, "load_5m_crit", 10.0)),
+                load_5m_recover=float(getattr(args, "load_5m_recover", 8.0)),
+                mem_min_mib=float(getattr(args, "mem_min_mib", 400.0)),
+                swap_max_pct=float(getattr(args, "swap_max_pct", 85.0)),
+                sip_expected=int(getattr(args, "sip_expected", 3)),
+                http_timeout_s=float(getattr(args, "http_timeout", 6.0)),
+            )
+            checks["infra_health"] = infra_res
+            all_alerts.extend(infra_res["alerts"])
+            unknown_fingerprints.update(infra_res.get("unknown_fingerprints") or [])
+        except Exception as exc:  # noqa: BLE001
+            infra_err = f"{type(exc).__name__}: {exc}"
+            unknown_checks.add("infra_health")
+            checks["infra_health"] = {
+                "check": "infra_health",
+                "status": STATUS_UNKNOWN,
+                "status_label": STATUS_UNKNOWN_LABEL,
+                "error": infra_err,
+                "alerts": [],
+            }
+            all_alerts.append(
+                {
+                    "fingerprint": "watchdog-infra-error",
+                    "check": "watchdog_probe",
+                    "severity": "critical",
+                    "summary": f"Selhala infrastrukturní sonda (nelze vyhodnotit): {infra_err}",
+                    "details": {"error": infra_err},
+                }
+            )
 
     new_state, alerts_to_send, resolved_alerts = reconcile_alert_state(
         prev_state,
+        all_alerts,
+        now_ts=now_ts,
+        cooldown_minutes=args.cooldown_minutes,
+        unknown_checks=unknown_checks,
+        unknown_fingerprints=unknown_fingerprints,
+        commit_sent=False,
+    )
+    channel_queues = select_channel_pending_notifications(
+        new_state,
         all_alerts,
         now_ts=now_ts,
         cooldown_minutes=args.cooldown_minutes,
@@ -1151,56 +1425,94 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
     telegram_results: list[dict[str, Any]] = []
     telegram_errors: list[str] = []
 
-    critical_to_send = [a for a in alerts_to_send if a.get("severity") == "critical"]
-    critical_resolved = [r for r in resolved_alerts if r.get("severity") == "critical"]
+    zulip_alerts = channel_queues["zulip"]["alerts"]
+    zulip_resolved = channel_queues["zulip"]["resolved"]
+    telegram_alerts = channel_queues["telegram"]["alerts"]
+    telegram_resolved = channel_queues["telegram"]["resolved"]
     tg_bin = getattr(args, "telegram_bin", DEFAULT_TELEGRAM_BIN)
 
+    zulip_alerts_sent_fps: list[str] = []
+    zulip_resolved_sent_fps: list[str] = []
+    telegram_alerts_sent_fps: list[str] = []
+    telegram_resolved_sent_fps: list[str] = []
+
     if not args.dry_run:
-        if alerts_to_send:
+        if zulip_alerts:
+            z_fps = [a["fingerprint"] for a in zulip_alerts]
             try:
-                zulip_results.append(send_zulip_message(creds, format_alert_message(alerts_to_send, now_iso)))
+                zulip_results.append(send_zulip_message(creds, format_alert_message(zulip_alerts, now_iso)))
+                record_channel_delivery_result(new_state, "zulip", sent_alert_fps=z_fps, now_ts=now_ts)
+                zulip_alerts_sent_fps = z_fps
             except Exception as exc:  # noqa: BLE001
-                zulip_errors.append(f"alert: {type(exc).__name__}: {exc}")
-        if resolved_alerts:
+                err_msg = f"alert: {type(exc).__name__}: {exc}"
+                zulip_errors.append(err_msg)
+                record_channel_delivery_result(new_state, "zulip", sent_alert_fps=z_fps, now_ts=now_ts, error=err_msg)
+        if zulip_resolved:
+            zr_fps = [r["fingerprint"] for r in zulip_resolved]
             try:
-                zulip_results.append(send_zulip_message(creds, format_resolved_message(resolved_alerts, now_iso)))
+                zulip_results.append(send_zulip_message(creds, format_resolved_message(zulip_resolved, now_iso)))
+                record_channel_delivery_result(new_state, "zulip", sent_resolved_fps=zr_fps, now_ts=now_ts)
+                zulip_resolved_sent_fps = zr_fps
             except Exception as exc:  # noqa: BLE001
-                zulip_errors.append(f"resolved: {type(exc).__name__}: {exc}")
-        if critical_to_send:
+                err_msg = f"resolved: {type(exc).__name__}: {exc}"
+                zulip_errors.append(err_msg)
+                record_channel_delivery_result(new_state, "zulip", sent_resolved_fps=zr_fps, now_ts=now_ts, error=err_msg)
+        if telegram_alerts:
+            t_fps = [a["fingerprint"] for a in telegram_alerts]
             try:
                 telegram_results.append(
                     send_telegram_alert(
                         TELEGRAM_SERVICE_NAME,
                         "CRITICAL",
                         "PROBLEM",
-                        format_telegram_detail(critical_to_send, resolved=False),
+                        format_telegram_detail(telegram_alerts, resolved=False),
                         telegram_bin=tg_bin,
                     )
                 )
+                record_channel_delivery_result(new_state, "telegram", sent_alert_fps=t_fps, now_ts=now_ts)
+                telegram_alerts_sent_fps = t_fps
             except Exception as exc:  # noqa: BLE001
-                telegram_errors.append(f"alert: {type(exc).__name__}: {exc}")
-        if critical_resolved:
+                err_msg = f"alert: {type(exc).__name__}: {exc}"
+                telegram_errors.append(err_msg)
+                record_channel_delivery_result(new_state, "telegram", sent_alert_fps=t_fps, now_ts=now_ts, error=err_msg)
+        if telegram_resolved:
+            tr_fps = [r["fingerprint"] for r in telegram_resolved]
             try:
                 telegram_results.append(
                     send_telegram_alert(
                         TELEGRAM_SERVICE_NAME,
                         "OK",
                         "RECOVERY",
-                        format_telegram_detail(critical_resolved, resolved=True),
+                        format_telegram_detail(telegram_resolved, resolved=True),
                         telegram_bin=tg_bin,
                     )
                 )
+                record_channel_delivery_result(new_state, "telegram", sent_resolved_fps=tr_fps, now_ts=now_ts)
+                telegram_resolved_sent_fps = tr_fps
             except Exception as exc:  # noqa: BLE001
-                telegram_errors.append(f"resolved: {type(exc).__name__}: {exc}")
+                err_msg = f"resolved: {type(exc).__name__}: {exc}"
+                telegram_errors.append(err_msg)
+                record_channel_delivery_result(new_state, "telegram", sent_resolved_fps=tr_fps, now_ts=now_ts, error=err_msg)
         save_state(state_path, new_state)
 
-    overall_status = "alert" if all_alerts else "ok"
+    has_unknown = bool(unknown_checks or unknown_fingerprints)
+    if has_unknown:
+        overall_status = STATUS_UNKNOWN
+    elif all_alerts:
+        overall_status = "alert"
+    else:
+        overall_status = "ok"
+
+    delivered_alert_fps = sorted(set(zulip_alerts_sent_fps) | set(telegram_alerts_sent_fps))
     report = {
         "timestamp": now_iso,
         "status": overall_status,
+        "status_label": STATUS_UNKNOWN_LABEL if has_unknown else overall_status,
+        "unknown_checks": sorted(unknown_checks),
+        "unknown_fingerprints": sorted(unknown_fingerprints),
         "dry_run": bool(args.dry_run),
         "alerts_active_count": len(all_alerts),
-        "alerts_sent_count": len(alerts_to_send) if not args.dry_run else 0,
+        "alerts_sent_count": len(delivered_alert_fps) if not args.dry_run else 0,
         "alerts_would_send_count": len(alerts_to_send),
         "resolved_count": len(resolved_alerts),
         "alerts_to_send": alerts_to_send,
@@ -1210,6 +1522,18 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
         "zulip_errors": zulip_errors,
         "telegram_sent": telegram_results,
         "telegram_errors": telegram_errors,
+        "channel_delivery": {
+            "zulip": {
+                "alerts_sent": zulip_alerts_sent_fps,
+                "resolved_sent": zulip_resolved_sent_fps,
+                "errors": zulip_errors,
+            },
+            "telegram": {
+                "alerts_sent": telegram_alerts_sent_fps,
+                "resolved_sent": telegram_resolved_sent_fps,
+                "errors": telegram_errors,
+            },
+        },
     }
 
     if not args.dry_run:
@@ -1218,8 +1542,9 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
             {
                 "timestamp": now_iso,
                 "status": overall_status,
+                "unknown_checks": sorted(unknown_checks),
                 "alerts_active": [a["fingerprint"] for a in all_alerts],
-                "alerts_sent": [a["fingerprint"] for a in alerts_to_send],
+                "alerts_sent": delivered_alert_fps,
                 "resolved": [r["fingerprint"] for r in resolved_alerts],
                 "zulip_errors": zulip_errors,
                 "telegram_errors": telegram_errors,

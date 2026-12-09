@@ -25,6 +25,7 @@ if str(PROD_DIR) not in sys.path:
     sys.path.insert(0, str(PROD_DIR))
 
 import polarita_info_posta as info_posta  # noqa: E402
+import polarita_ocr_faktur as m19  # noqa: E402
 import polarita_vlna34_portal as portal  # noqa: E402
 
 
@@ -375,12 +376,18 @@ class TestReadOnlyImapAndClassification(unittest.TestCase):
             enable_ocr=True,
             imap_factory=lambda *a, **kw: fake_imap,
             ocr_store=ocr_store,
+            adis_client=m19.build_demo_adis_client(),
+            state_file=None,
         )
         self.assertEqual(report["ocr"]["invoice_emails_found"], 1)
         self.assertEqual(report["ocr"]["ingested"], 1)
         self.assertEqual(len(ocr_store.rows), 1)
+        self.assertIn("payload_json", ocr_store.rows[0])
+        self.assertEqual(ocr_store.rows[0]["payload_json"]["invoice_number"], "FA-2026-8841")
+        self.assertEqual(ocr_store.rows[0]["payload_json"]["supplier_bank_account"], "107-99887702/0100")
         saved_email = store.list_emails(filtr="faktury")[0]
         self.assertTrue(saved_email["ocr_invoice_id"].startswith("FAC-MAIL-"))
+        self.assertTrue(saved_email["ocr_zpracovano"])
 
     def test_reprocess_unlinked_invoices_tax_proforma_and_wrong_customer_guard(self) -> None:
         ocr_mod = _load_mail_ocr_mod()
@@ -494,11 +501,13 @@ class TestReadOnlyImapAndClassification(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "ocr-state.json"
+            demo_adis = m19.build_demo_adis_client()
             rep = info_posta.reprocess_unlinked_invoices(
                 config=cfg,
                 backend=store,
                 imap_factory=lambda *a, **kw: fake_imap,
                 ocr_store=ocr_store,
+                adis_client=demo_adis,
                 enable_live_adis=False,
                 state_file=state_path,
             )
@@ -532,12 +541,270 @@ class TestReadOnlyImapAndClassification(unittest.TestCase):
                 backend=store,
                 imap_factory=lambda *a, **kw: fake_imap2,
                 ocr_store=ocr_store,
+                adis_client=demo_adis,
                 enable_live_adis=False,
                 state_file=state_path,
             )
             self.assertEqual(rep2["candidates_checked"], 1)  # jen nepropojená 303
             self.assertEqual(rep2["ingested"], 0)
             self.assertEqual(len(ocr_store.rows), 2)
+
+    def test_n17_reprocess_filters_before_300_limit_and_picks_up_older_unprocessed(self) -> None:
+        """N17 (a): >300 fakturačních e-mailů — starší nezpracované se musí dohledat před uplatněním limitu 300."""
+        ocr_mod = _load_mail_ocr_mod()
+        sup_ico = "29103452"
+        sup_dic = f"CZ{sup_ico}"
+        store = info_posta.InMemoryInfoPostaBackend()
+
+        # 5 starších nezpracovaných e-mailů (UID 1..5) + 315 novějších již zpracovaných (UID 6..320)
+        raw_msgs: dict[int, bytes] = {}
+        batch_rows: list[dict] = []
+        for uid in range(1, 6):
+            inv_no = f"FA-OLD-{uid:03d}"
+            pdf = ocr_mod.build_minimal_text_pdf_bytes([
+                f"FAKTURA - DAŇOVÝ DOKLAD č.: {inv_no}",
+                f"Variabilní symbol: 202600{uid:02d}",
+                "Dodavatel: Kabelovna Vltava a.s.",
+                f"IČO: {sup_ico}",
+                f"DIČ: {sup_dic}",
+                "Bankovní účet: 107-99887702/0100",
+                "Odběratel: Polarita s.r.o.",
+                "Na Folimance 2155/15, 120 00 Praha 2",
+                "IČO: 14180324",
+                "DIČ: CZ14180324",
+                "Datum vystavení: 01.12.2026",
+                "DUZP: 01.12.2026",
+                "Datum splatnosti: 15.12.2026",
+                "Měna: CZK",
+                "Položka | Množství | Cena/j | DPH | Bez DPH | DPH | S DPH",
+                "Kabel CYKY | 5 m | 100,00 | 21 % | 500,00 | 105,00 | 605,00",
+                "Celkem bez DPH: 500,00 Kč",
+                "DPH celkem: 105,00 Kč",
+                "Celkem k úhradě: 605,00 Kč",
+            ])
+            raw_msgs[uid] = _make_raw_email(
+                sender="fakturace@dodavatel.example",
+                subject=f"Faktura {inv_no}",
+                message_id=f"<old-{uid}@example.cz>",
+                attachments=[(f"{inv_no}.pdf", "application/pdf", pdf)],
+            )
+            batch_rows.append({
+                "mailbox": "info@polarita.cz",
+                "imap_uid": uid,
+                "message_id": f"<old-{uid}@example.cz>",
+                "received_at": f"2026-12-01T00:{uid:02d}:00+00:00",
+                "from_addr": "fakturace@dodavatel.example",
+                "from_name": "Dodavatel",
+                "to_addr": "info@polarita.cz",
+                "subject": f"Faktura {inv_no}",
+                "body_preview": "Faktura v příloze.",
+                "body_text": "Faktura v příloze.",
+                "has_attachments": True,
+                "attachment_names": [f"{inv_no}.pdf"],
+                "category": "faktura_ocr",
+                "priority": "P2",
+                "target_agent_id": "3601",
+                "camel_flagged": False,
+                "ocr_invoice_id": "",
+                "ocr_zpracovano": False,
+                "ocr_attachments_state": {},
+                "status": "nova",
+            })
+
+        for uid in range(6, 321):
+            day = 2 + (uid // 40)
+            hour = uid % 24
+            minute = uid % 60
+            batch_rows.append({
+                "mailbox": "info@polarita.cz",
+                "imap_uid": uid,
+                "message_id": f"<done-{uid}@example.cz>",
+                "received_at": f"2026-12-{day:02d}T{hour:02d}:{minute:02d}:00+00:00",
+                "from_addr": "fakturace@dodavatel.example",
+                "from_name": "Dodavatel",
+                "to_addr": "info@polarita.cz",
+                "subject": f"Hotová faktura {uid}",
+                "body_preview": "Faktura v příloze.",
+                "body_text": "Faktura v příloze.",
+                "has_attachments": True,
+                "attachment_names": [f"done-{uid}.pdf"],
+                "category": "faktura_ocr",
+                "priority": "P2",
+                "target_agent_id": "3601",
+                "camel_flagged": False,
+                "ocr_invoice_id": f"FAC-DONE-{uid:03d}",
+                "ocr_zpracovano": True,
+                "ocr_attachments_state": {"sha": {"ok": True, "invoice_id": f"FAC-DONE-{uid:03d}"}},
+                "status": "nova",
+            })
+
+        store.save_emails_batch(batch_rows)
+        self.assertEqual(len(store.emails), 320)
+
+        cfg = info_posta.ForpsiMailConfig(user="info@polarita.cz", password="mock-password")
+        ocr_store = ocr_mod.InMemoryOcrIngestStore()
+        fake_imap = _FakeReadOnlyImap(raw_msgs)
+
+        rep = info_posta.reprocess_unlinked_invoices(
+            config=cfg,
+            backend=store,
+            imap_factory=lambda *a, **kw: fake_imap,
+            ocr_store=ocr_store,
+            adis_client=m19.build_demo_adis_client(),
+            enable_live_adis=False,
+            state_file=None,
+            batch_limit=300,
+        )
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["candidates_checked"], 5)
+        self.assertEqual(rep["ingested"], 5)
+        self.assertEqual(rep["fully_processed_emails"], 5)
+        self.assertEqual(len(ocr_store.rows), 5)
+
+        # Ověření, že PgInfoPostaBackend filtruje v SQL PŘED LIMIT
+        captured_sql: list[str] = []
+
+        def fake_psql(sql: str) -> str:
+            captured_sql.append(sql)
+            return "[]" if "json_agg" in sql else ""
+
+        pg_backend = info_posta.PgInfoPostaBackend(psql_runner=fake_psql)
+        pg_backend.list_unprocessed_invoice_emails(mailbox="info@polarita.cz", limit=300)
+        select_sql = next(s for s in captured_sql if "SELECT" in s and "info_posta" in s)
+        self.assertIn("ocr_zpracovano IS NOT TRUE", select_sql)
+        self.assertLess(select_sql.index("ocr_zpracovano IS NOT TRUE"), select_sql.index("LIMIT 300"))
+
+    def test_n17_two_attachments_partial_failure_retries_only_failed_without_duplicate(self) -> None:
+        """N17 (b): E-mail se 2 PDF přílohami — po výpadku přílohy #2 opravný běh zpracuje jen #2 bez duplikace #1."""
+        ocr_mod = _load_mail_ocr_mod()
+        sup1_ico = "29103452"  # Kabelovna Vltava
+        sup2_ico = "25678914"  # ElektroMateriál Praha
+
+        def _make_pdf(inv_no: str, vs: str, ico: str, name: str, acct: str) -> bytes:
+            return ocr_mod.build_minimal_text_pdf_bytes([
+                f"FAKTURA - DAŇOVÝ DOKLAD č.: {inv_no}",
+                f"Variabilní symbol: {vs}",
+                f"Dodavatel: {name}",
+                f"IČO: {ico}",
+                f"DIČ: CZ{ico}",
+                f"Bankovní účet: {acct}",
+                "Odběratel: Polarita s.r.o.",
+                "Na Folimance 2155/15, 120 00 Praha 2",
+                "IČO: 14180324",
+                "DIČ: CZ14180324",
+                "Datum vystavení: 09.12.2026",
+                "DUZP: 09.12.2026",
+                "Datum splatnosti: 23.12.2026",
+                "Měna: CZK",
+                "Položka | Množství | Cena/j | DPH | Bez DPH | DPH | S DPH",
+                "Elektromateriál | 1 ks | 1 000,00 | 21 % | 1 000,00 | 210,00 | 1 210,00",
+                "Celkem bez DPH: 1 000,00 Kč",
+                "DPH celkem: 210,00 Kč",
+                "Celkem k úhradě: 1 210,00 Kč",
+            ])
+
+        pdf1 = _make_pdf("FA-MULTI-001", "20261111", sup1_ico, "Kabelovna Vltava a.s.", "107-99887702/0100")
+        pdf2 = _make_pdf("FA-MULTI-002", "20262222", sup2_ico, "ElektroMateriál Praha a.s.", "19-12345601/0100")
+
+        raw_eml = _make_raw_email(
+            sender="uctarna@dodavatel.example",
+            subject="Faktury FA-MULTI-001 a FA-MULTI-002",
+            body="Zasíláme dvě faktury v jednom e-mailu.",
+            message_id="<multi-2att@example.cz>",
+            attachments=[
+                ("FA-MULTI-001.pdf", "application/pdf", pdf1),
+                ("FA-MULTI-002.pdf", "application/pdf", pdf2),
+            ],
+        )
+
+        # Sledování počtu volání insert_invoice_idempotent (příloha #1 se NESMÍ na retry volat znovu!)
+        insert_calls: list[str] = []
+        base_ocr_store = ocr_mod.InMemoryOcrIngestStore()
+
+        class _TrackingOcrStore:
+            def insert_invoice_idempotent(self, row):
+                insert_calls.append(str(row["cislo_faktury"]))
+                return base_ocr_store.insert_invoice_idempotent(row)
+
+        tracking_store = _TrackingOcrStore()
+        store = info_posta.InMemoryInfoPostaBackend()
+        cfg = info_posta.ForpsiMailConfig(user="info@polarita.cz", password="mock-password")
+
+        # Průchod 1 (sync): ADIS zná pouze dodavatele #1 -> příloha #1 uspěje, příloha #2 selže (ADIS_NEDOSTUPNY)
+        adis_partial = m19.LocalAdisRegistryClient()
+        adis_partial.register_record(
+            dic=f"CZ{sup1_ico}",
+            ico=sup1_ico,
+            nespolehlivy_platce=False,
+            zverejnene_ucty=["107-99887702/0100"],
+            source="manual_verified",
+        )
+        rep_sync = info_posta.sync_info_mailbox(
+            config=cfg,
+            backend=store,
+            since_date="01-Dec-2026",
+            enable_ocr=True,
+            imap_factory=lambda *a, **kw: _FakeReadOnlyImap({901: raw_eml}),
+            ocr_store=tracking_store,
+            adis_client=adis_partial,
+            state_file=None,
+        )
+        self.assertEqual(rep_sync["ocr"]["ingested"], 1)
+        self.assertEqual(rep_sync["ocr"]["rejected"], 1)
+        self.assertEqual(insert_calls, ["FA-MULTI-001"])
+
+        # E-mail má uložené ocr_invoice_id pro přílohu #1, ale NESMÍ být označen ocr_zpracovano=True!
+        saved_row = store.get_email(1)
+        self.assertTrue(saved_row["ocr_invoice_id"].startswith("FAC-MAIL-"))
+        self.assertFalse(saved_row["ocr_zpracovano"])
+        self.assertEqual(len(saved_row["ocr_attachments_state"]), 2)
+
+        # Průchod 2 (reprocess): dodavatel #2 je nyní dostupný v ADIS -> zpracuje se POUZE příloha #2!
+        adis_full = m19.LocalAdisRegistryClient()
+        adis_full.register_record(
+            dic=f"CZ{sup1_ico}",
+            ico=sup1_ico,
+            nespolehlivy_platce=False,
+            zverejnene_ucty=["107-99887702/0100"],
+            source="manual_verified",
+        )
+        adis_full.register_record(
+            dic=f"CZ{sup2_ico}",
+            ico=sup2_ico,
+            nespolehlivy_platce=False,
+            zverejnene_ucty=["19-12345601/0100"],
+            source="manual_verified",
+        )
+        rep_retry = info_posta.reprocess_unlinked_invoices(
+            config=cfg,
+            backend=store,
+            imap_factory=lambda *a, **kw: _FakeReadOnlyImap({901: raw_eml}),
+            ocr_store=tracking_store,
+            adis_client=adis_full,
+            enable_live_adis=False,
+            state_file=None,
+        )
+        self.assertEqual(rep_retry["candidates_checked"], 1)
+        self.assertEqual(rep_retry["ingested"], 1)
+        self.assertEqual(rep_retry["duplicates"], 1)
+        self.assertEqual(rep_retry["rejected"], 0)
+        self.assertEqual(rep_retry["fully_processed_emails"], 1)
+        # Příloha #1 nebyla podruhé vkládána — přeskočena dle per-attachment stavu!
+        self.assertEqual(insert_calls, ["FA-MULTI-001", "FA-MULTI-002"])
+        self.assertEqual(len(base_ocr_store.rows), 2)
+        self.assertTrue(store.get_email(1)["ocr_zpracovano"])
+
+        # Průchod 3: e-mail je plně vyřízený -> 0 kandidátů!
+        rep_done = info_posta.reprocess_unlinked_invoices(
+            config=cfg,
+            backend=store,
+            imap_factory=lambda *a, **kw: _FakeReadOnlyImap({901: raw_eml}),
+            ocr_store=tracking_store,
+            adis_client=adis_full,
+            enable_live_adis=False,
+            state_file=None,
+        )
+        self.assertEqual(rep_done["candidates_checked"], 0)
 
 
 class TestDraftApprovalModeAAndSmtp(unittest.TestCase):

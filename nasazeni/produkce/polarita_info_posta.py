@@ -735,12 +735,17 @@ def _save_ocr_state(state_file: Path | None, state: Mapping[str, Any]) -> None:
     tmp_path.replace(state_file)
 
 
-def _build_default_ocr_adis_client(*, enable_live_adis: bool = True) -> Any:
-    """Sestaví produkční ADIS klienta (lokální + důvěryhodní dodavatelé JSON + volitelný živý MFČR SOAP)."""
-    local_client = m19._default_adis_client()
-    if enable_live_adis:
-        return m19.HybridAdisRegistryClient(local_client=local_client, live_client=m19.LiveAdisSoapClient())
-    return local_client
+def _build_default_ocr_adis_client(
+    *,
+    enable_live_adis: bool = True,
+    ttl_seconds: int | None = None,
+) -> Any:
+    """Sestaví jednotného produkčního ADIS klienta přes `polarita_ocr_faktur.build_adis_client` (bez demo záznamů)."""
+    return m19.build_adis_client(
+        enable_live_adis=enable_live_adis,
+        ttl_seconds=ttl_seconds,
+        include_demo_suppliers=False,
+    )
 
 
 def forward_invoice_attachments_to_ocr(
@@ -754,16 +759,27 @@ def forward_invoice_attachments_to_ocr(
     pg_vm: str = DEFAULT_PG_VM,
     pg_database: str = DEFAULT_PG_DATABASE,
     state_file: Path | None = DEFAULT_OCR_STATE_FILE,
+    existing_attachments_state: Mapping[str, Any] | None = None,
+    fx_rates: Mapping[str, Any] | None = None,
+    allow_live_fx: bool = True,
+    ttl_seconds: int | None = None,
 ) -> dict[str, Any]:
-    """Předá PDF/ISDOC přílohy z fakturačního e-mailu do M-19 OCR s ToUnicode CMap, ADIS a idempotencí.
+    """Předá PDF/ISDOC přílohy z fakturačního e-mailu do M-19 OCR s evidencí výsledku po přílohách, ADIS a idempotencí.
 
     Tvrdé pojistky M-19 zůstávají beze změny:
     - `payment_executed` je vždy `False`,
     - cizí / osobní odběratel (`CHYBNY_ODBERATEL`), nespolehlivý plátce DPH (`ADIS_NESPOLEHLIVY_PLATCE`),
       nezveřejněný účet nad limitem (`ADIS_NEZVEREJNENY_UCET`) i chyba aritmetiky jsou vždy tvrdě blokovány,
     - proformy / zálohové výzvy se nikdy nezapisují jako řádný daňový doklad pro odpočet DPH
-      (nesou zřetelný příznak `PROFORMA-`, `adis_status='PROFORMA_OK'` a `decisions_ref='PROFORMA_NENI_DANOVY_DOKLAD'`).
+      (nesou zřetelný příznak `PROFORMA-`, `adis_status='PROFORMA_OK'` a `decisions_ref='PROFORMA_NENI_DANOVY_DOKLAD'`),
+    - e-mail je označen jako plně `ocr_zpracovano=True` teprve tehdy, když uspějí VŠECHNY fakturační přílohy.
     """
+    attachments_state: dict[str, dict[str, Any]] = {}
+    if isinstance(existing_attachments_state, Mapping):
+        for k, v in existing_attachments_state.items():
+            if isinstance(v, Mapping):
+                attachments_state[str(k)] = dict(v)
+
     if not parsed.attachments:
         return {
             "attempted": 0,
@@ -771,6 +787,9 @@ def forward_invoice_attachments_to_ocr(
             "duplicates": 0,
             "rejected": 0,
             "invoice_id": "",
+            "invoice_ids": [],
+            "all_attachments_processed": False,
+            "attachments_state": attachments_state,
             "payment_executed": False,
             "details": [],
         }
@@ -783,7 +802,11 @@ def forward_invoice_attachments_to_ocr(
     else:
         store = mod.PgLhutnikOcrStore(vm=pg_vm, database=pg_database)
 
-    effective_adis = adis_client if adis_client is not None else _build_default_ocr_adis_client(enable_live_adis=enable_live_adis)
+    effective_adis = (
+        adis_client
+        if adis_client is not None
+        else _build_default_ocr_adis_client(enable_live_adis=enable_live_adis, ttl_seconds=ttl_seconds)
+    )
     eff_state_file = None if dry_run else state_file
     state = _load_ocr_state(eff_state_file)
     state_dirty = False
@@ -793,6 +816,7 @@ def forward_invoice_attachments_to_ocr(
     duplicates = 0
     rejected = 0
     first_invoice_id = ""
+    invoice_ids: list[str] = []
     details: list[dict[str, Any]] = []
 
     for att in parsed.attachments:
@@ -804,15 +828,49 @@ def forward_invoice_attachments_to_ocr(
         else:
             continue
         attempted += 1
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        prev_att = attachments_state.get(att.sha256)
+        if isinstance(prev_att, Mapping) and bool(prev_att.get("ok")):
+            prev_id = str(prev_att.get("invoice_id") or "")
+            duplicates += 1
+            if prev_id:
+                if not first_invoice_id:
+                    first_invoice_id = prev_id
+                if prev_id not in invoice_ids:
+                    invoice_ids.append(prev_id)
+            details.append({
+                "filename": att.filename,
+                "sha256": att.sha256,
+                "status": "SKIPPED_ALREADY_PROCESSED",
+                "ok": True,
+                "invoice_id": prev_id,
+                "error_code": None,
+                "message": "Příloha již byla v tomto e-mailu úspěšně zpracována (per-attachment idempotence).",
+            })
+            continue
 
         if att.sha256 in state["processed_sha256"]:
             prev = state["processed_sha256"][att.sha256]
             prev_id = str(prev.get("invoice_id") or "")
             duplicates += 1
-            if not first_invoice_id and prev_id:
-                first_invoice_id = prev_id
+            if prev_id:
+                if not first_invoice_id:
+                    first_invoice_id = prev_id
+                if prev_id not in invoice_ids:
+                    invoice_ids.append(prev_id)
+            attachments_state[att.sha256] = {
+                "filename": att.filename,
+                "sha256": att.sha256,
+                "status": "SKIPPED_SEEN",
+                "ok": True,
+                "invoice_id": prev_id,
+                "error_code": None,
+                "updated_at_utc": now_iso,
+            }
             details.append({
                 "filename": att.filename,
+                "sha256": att.sha256,
                 "status": "SKIPPED_SEEN",
                 "ok": True,
                 "invoice_id": prev_id,
@@ -835,8 +893,19 @@ def forward_invoice_attachments_to_ocr(
                     extracted = m19.extract_invoice_fields(fallback_txt)
         except Exception as exc:
             rejected += 1
+            attachments_state[att.sha256] = {
+                "filename": att.filename,
+                "sha256": att.sha256,
+                "status": "EXTRACTION_FAILED",
+                "ok": False,
+                "invoice_id": "",
+                "error_code": "CHYBA_EXTRAKCE",
+                "message": str(exc),
+                "updated_at_utc": now_iso,
+            }
             details.append({
                 "filename": att.filename,
+                "sha256": att.sha256,
                 "status": "EXTRACTION_FAILED",
                 "ok": False,
                 "invoice_id": "",
@@ -845,20 +914,60 @@ def forward_invoice_attachments_to_ocr(
             })
             continue
 
-        validation = m19.validate_invoice_hard_guards(
-            extracted,
-            adis_client=effective_adis,
-            allow_proforma=allow_proforma,
-        )
-        if not validation.get("ok"):
+        try:
+            validation = m19.validate_invoice_hard_guards(
+                extracted,
+                adis_client=effective_adis,
+                allow_proforma=allow_proforma,
+                fx_rates=fx_rates,
+                allow_live_fx=allow_live_fx,
+                ttl_seconds=ttl_seconds,
+            )
+        except Exception as exc:
             rejected += 1
+            attachments_state[att.sha256] = {
+                "filename": att.filename,
+                "sha256": att.sha256,
+                "status": "VALIDATION_ERROR",
+                "ok": False,
+                "invoice_id": "",
+                "error_code": "CHYBA_VALIDACE",
+                "message": str(exc),
+                "updated_at_utc": now_iso,
+            }
             details.append({
                 "filename": att.filename,
+                "sha256": att.sha256,
+                "status": "VALIDATION_ERROR",
+                "ok": False,
+                "invoice_id": "",
+                "error_code": "CHYBA_VALIDACE",
+                "message": str(exc),
+            })
+            continue
+
+        if not validation.get("ok"):
+            rejected += 1
+            err_code = str(validation.get("error_code") or "GUARD_FAILED")
+            err_msg = str(validation.get("message") or "Tvrdá pojistka M-19 odmítla fakturu.")
+            attachments_state[att.sha256] = {
+                "filename": att.filename,
+                "sha256": att.sha256,
                 "status": "REJECTED_HARD_GUARD",
                 "ok": False,
                 "invoice_id": "",
-                "error_code": str(validation.get("error_code") or "GUARD_FAILED"),
-                "message": str(validation.get("message") or "Tvrdá pojistka M-19 odmítla fakturu."),
+                "error_code": err_code,
+                "message": err_msg,
+                "updated_at_utc": now_iso,
+            }
+            details.append({
+                "filename": att.filename,
+                "sha256": att.sha256,
+                "status": "REJECTED_HARD_GUARD",
+                "ok": False,
+                "invoice_id": "",
+                "error_code": err_code,
+                "message": err_msg,
                 "reasons": list(validation.get("reasons") or []),
             })
             continue
@@ -867,57 +976,103 @@ def forward_invoice_attachments_to_ocr(
         is_proforma = bool(validation.get("is_proforma") or fields.get("is_proforma"))
         uhrazeno_predem = bool(fields.get("uhrazeno_predem"))
 
-        # Zpětná kontrola validního ISDOC 6.0.1 XML pro ORG-UOL ještě před uložením.
-        uol_preview = m19.export_uol_xml(fields, validation_result=validation, prepared_by=m19.OWNER_UCETNI_PID)
+        try:
+            # Zpětná kontrola validního ISDOC 6.0.1 XML pro ORG-UOL ještě před uložením.
+            uol_preview = m19.export_uol_xml(fields, validation_result=validation, prepared_by=m19.OWNER_UCETNI_PID)
 
-        sup_ico = m19.normalize_ico(fields["dodavatel_ico"])
-        raw_inv_no = str(fields["cislo_faktury"]).strip()
-        stored_inv_no = (
-            raw_inv_no
-            if (not is_proforma or raw_inv_no.upper().startswith("PROFORMA"))
-            else f"PROFORMA-{raw_inv_no}"
-        )
-        invoice_id = mod.make_deterministic_invoice_id(sup_ico, stored_inv_no)
-        sup_name = str(fields.get("dodavatel_nazev") or f"Dodavatel {sup_ico}").strip()
-        cust_ico = m19.normalize_ico(fields["odberatel_ico"])
-        cust_dic = m19.normalize_dic(fields.get("odberatel_dic") or m19.COMPANY_DIC)
-        cust_psc = m19.normalize_psc(fields["odberatel_psc"])
-        net_val = m19.parse_czech_decimal(fields["celkem_bez_dph"])
-        gross_val = m19.parse_czech_decimal(fields["celkem_s_dph"])
+            sup_ico = m19.normalize_ico(fields["dodavatel_ico"])
+            raw_inv_no = str(fields["cislo_faktury"]).strip()
+            stored_inv_no = (
+                raw_inv_no
+                if (not is_proforma or raw_inv_no.upper().startswith("PROFORMA"))
+                else f"PROFORMA-{raw_inv_no}"
+            )
+            invoice_id = mod.make_deterministic_invoice_id(sup_ico, stored_inv_no)
+            sup_name = str(fields.get("dodavatel_nazev") or f"Dodavatel {sup_ico}").strip()
+            cust_ico = m19.normalize_ico(fields["odberatel_ico"])
+            cust_dic = m19.normalize_dic(fields.get("odberatel_dic") or m19.COMPANY_DIC)
+            cust_psc = m19.normalize_psc(fields["odberatel_psc"])
+            net_val = m19.parse_czech_decimal(fields["celkem_bez_dph"])
+            gross_val = m19.parse_czech_decimal(fields["celkem_s_dph"])
 
-        if is_proforma:
-            adis_status = "PROFORMA_OK"
-            decisions_ref = "PROFORMA_NENI_DANOVY_DOKLAD"
-        elif uhrazeno_predem:
-            adis_status = "OK"
-            decisions_ref = "UHRAZENO_PREDEM_NEPLATIT"
-        else:
-            adis_status = "OK"
-            decisions_ref = ""
+            if is_proforma:
+                adis_status = "PROFORMA_OK"
+                decisions_ref = "PROFORMA_NENI_DANOVY_DOKLAD"
+            elif uhrazeno_predem:
+                adis_status = "OK"
+                decisions_ref = "UHRAZENO_PREDEM_NEPLATIT"
+            else:
+                adis_status = "OK"
+                decisions_ref = ""
 
-        row = {
-            "invoice_id": invoice_id,
-            "dodavatel_ico": sup_ico,
-            "dodavatel_nazev": sup_name,
-            "cislo_faktury": stored_inv_no,
-            "odberatel_ico": cust_ico,
-            "odberatel_dic": cust_dic,
-            "odberatel_psc": cust_psc,
-            "celkem_bez_dph": str(net_val),
-            "celkem_s_dph": str(gross_val),
-            "adis_status": adis_status,
-            "substantive_status": "ceka_na_schvaleni",
-            "liquidity_status": "ceka_na_schvaleni",
-            "uol_xml_sha256": "",
-            "decisions_ref": decisions_ref,
-        }
-        inserted, persisted_id = store.insert_invoice_idempotent(row)
+            raw_isdoc_xml = (
+                att.payload.decode("utf-8", errors="replace")
+                if kind == "isdoc_xml"
+                else None
+            )
+            payload_json = m19.build_invoice_payload_json(
+                fields,
+                validation_result=validation,
+                raw_isdoc_xml=raw_isdoc_xml,
+                source_meta={
+                    "mailbox": parsed.mailbox,
+                    "imap_uid": parsed.imap_uid,
+                    "message_id": parsed.message_id,
+                    "from_addr": parsed.from_addr,
+                    "subject": parsed.subject,
+                    "filename": att.filename,
+                    "kind": kind,
+                    "sha256": att.sha256,
+                },
+            )
+
+            row = {
+                "invoice_id": invoice_id,
+                "dodavatel_ico": sup_ico,
+                "dodavatel_nazev": sup_name,
+                "cislo_faktury": stored_inv_no,
+                "odberatel_ico": cust_ico,
+                "odberatel_dic": cust_dic,
+                "odberatel_psc": cust_psc,
+                "celkem_bez_dph": str(net_val),
+                "celkem_s_dph": str(gross_val),
+                "adis_status": adis_status,
+                "substantive_status": "ceka_na_schvaleni",
+                "liquidity_status": "ceka_na_schvaleni",
+                "uol_xml_sha256": "",
+                "decisions_ref": decisions_ref,
+                "payload_json": payload_json,
+            }
+            inserted, persisted_id = store.insert_invoice_idempotent(row)
+        except Exception as exc:
+            rejected += 1
+            attachments_state[att.sha256] = {
+                "filename": att.filename,
+                "sha256": att.sha256,
+                "status": "PERSIST_FAILED",
+                "ok": False,
+                "invoice_id": "",
+                "error_code": "CHYBA_ULOZENI",
+                "message": str(exc),
+                "updated_at_utc": now_iso,
+            }
+            details.append({
+                "filename": att.filename,
+                "sha256": att.sha256,
+                "status": "PERSIST_FAILED",
+                "ok": False,
+                "invoice_id": "",
+                "error_code": "CHYBA_ULOZENI",
+                "message": str(exc),
+            })
+            continue
+
         state["processed_sha256"][att.sha256] = {
             "invoice_id": persisted_id,
             "cislo_faktury": stored_inv_no,
             "dodavatel_ico": sup_ico,
             "is_proforma": is_proforma,
-            "processed_at_utc": datetime.now(timezone.utc).isoformat(),
+            "processed_at_utc": now_iso,
         }
         state_dirty = True
 
@@ -926,14 +1081,29 @@ def forward_invoice_attachments_to_ocr(
             ingested += 1
         else:
             duplicates += 1
-        if not first_invoice_id and persisted_id:
-            first_invoice_id = str(persisted_id)
+        persisted_str = str(persisted_id or "")
+        if persisted_str:
+            if not first_invoice_id:
+                first_invoice_id = persisted_str
+            if persisted_str not in invoice_ids:
+                invoice_ids.append(persisted_str)
+
+        attachments_state[att.sha256] = {
+            "filename": att.filename,
+            "sha256": att.sha256,
+            "status": status_label,
+            "ok": True,
+            "invoice_id": persisted_str,
+            "error_code": None,
+            "updated_at_utc": now_iso,
+        }
 
         details.append({
             "filename": att.filename,
+            "sha256": att.sha256,
             "status": status_label,
             "ok": True,
-            "invoice_id": str(persisted_id),
+            "invoice_id": persisted_str,
             "cislo_faktury": stored_inv_no,
             "dodavatel_ico": sup_ico,
             "dodavatel_nazev": sup_name,
@@ -955,12 +1125,17 @@ def forward_invoice_attachments_to_ocr(
         except OSError:
             pass
 
+    all_attachments_processed = (attempted > 0) and (rejected == 0)
+
     return {
         "attempted": attempted,
         "ingested": ingested,
         "duplicates": duplicates,
         "rejected": rejected,
         "invoice_id": first_invoice_id,
+        "invoice_ids": invoice_ids,
+        "all_attachments_processed": all_attachments_processed,
+        "attachments_state": attachments_state,
         "payment_executed": False,
         "details": details,
     }
@@ -1494,10 +1669,38 @@ class InMemoryInfoPostaBackend:
             rec = dict(row)
             rec["id"] = self._next_email_id
             self._next_email_id += 1
+            rec.setdefault("ocr_zpracovano", False)
+            rec.setdefault("ocr_attachments_state", {})
             rec.setdefault("created_at", datetime.now(timezone.utc).isoformat())
             self.emails.append(rec)
             inserted += 1
         return inserted
+
+    def list_unprocessed_invoice_emails(
+        self,
+        *,
+        mailbox: str = DEFAULT_MAILBOX,
+        limit: int = 300,
+    ) -> list[dict[str, Any]]:
+        """Vyfiltruje nedokončené fakturační e-maily PŘED uplatněním dávkového limitu (N17)."""
+        out: list[dict[str, Any]] = []
+        for r in self.emails:
+            if str(r.get("mailbox") or DEFAULT_MAILBOX) != mailbox:
+                continue
+            if str(r.get("category") or "") != "faktura_ocr":
+                continue
+            if bool(r.get("camel_flagged")):
+                continue
+            if bool(r.get("ocr_zpracovano")):
+                continue
+            att_state = r.get("ocr_attachments_state")
+            has_att_state = isinstance(att_state, Mapping) and len(att_state) > 0
+            # Zpětná kompatibilita pro starší záznamy bez per-attachment mapy, které už mají uložené ocr_invoice_id
+            if str(r.get("ocr_invoice_id") or "").strip() and not has_att_state:
+                continue
+            out.append(deepcopy(r))
+        out.sort(key=lambda x: (str(x.get("received_at") or ""), int(x.get("id") or 0)))
+        return out[: max(1, int(limit))]
 
     def list_emails(
         self,
@@ -1547,6 +1750,25 @@ class InMemoryInfoPostaBackend:
         for r in self.emails:
             if int(r["id"]) == int(posta_id):
                 r["ocr_invoice_id"] = clean_id
+                return
+
+    def update_email_ocr_state(
+        self,
+        posta_id: int,
+        *,
+        ocr_invoice_id: str,
+        ocr_zpracovano: bool,
+        ocr_attachments_state: Mapping[str, Any],
+    ) -> None:
+        clean_id = (ocr_invoice_id or "").strip()
+        if clean_id and not _ID_RE.fullmatch(clean_id):
+            raise ValueError(f"Neplatné ocr_invoice_id: {clean_id!r}")
+        for r in self.emails:
+            if int(r["id"]) == int(posta_id):
+                if clean_id:
+                    r["ocr_invoice_id"] = clean_id
+                r["ocr_zpracovano"] = bool(ocr_zpracovano)
+                r["ocr_attachments_state"] = deepcopy(dict(ocr_attachments_state or {}))
                 return
 
     def get_stats(self) -> dict[str, int]:
@@ -1659,12 +1881,17 @@ class PgInfoPostaBackend:
         vm: str = DEFAULT_PG_VM,
         database: str = DEFAULT_PG_DATABASE,
         timeout: int = 45,
+        psql_runner: Callable[[str], str] | None = None,
     ) -> None:
         self.vm = vm
         self.database = database
         self.timeout = timeout
+        self._psql_runner = psql_runner
+        self._ocr_cols_ensured = False
 
     def _run_psql(self, sql: str) -> str:
+        if self._psql_runner is not None:
+            return self._psql_runner(sql)
         cmd = [
             "incus",
             "exec",
@@ -1687,6 +1914,17 @@ class PgInfoPostaBackend:
             detail = (done.stderr or done.stdout or "").strip()
             raise RuntimeError(f"PostgreSQL dotaz ({self.vm}/{self.database}) selhal: {detail}")
         return done.stdout.strip()
+
+    def _ensure_ocr_tracking_columns(self) -> None:
+        if self._ocr_cols_ensured:
+            return
+        self._run_psql(
+            "ALTER TABLE polarita_vlna34.info_posta "
+            "ADD COLUMN IF NOT EXISTS ocr_zpracovano BOOLEAN NOT NULL DEFAULT FALSE;\n"
+            "ALTER TABLE polarita_vlna34.info_posta "
+            "ADD COLUMN IF NOT EXISTS ocr_attachments_state JSONB NOT NULL DEFAULT '{}'::jsonb;"
+        )
+        self._ocr_cols_ensured = True
 
     def _query_json(self, inner_sql: str) -> list[dict[str, Any]]:
         wrapped = (
@@ -1712,6 +1950,7 @@ class PgInfoPostaBackend:
     def save_emails_batch(self, rows: Sequence[Mapping[str, Any]]) -> int:
         if not rows:
             return 0
+        self._ensure_ocr_tracking_columns()
         total_inserted = 0
         # Zapisujeme v dávkách po 40 záznamech v jedné transakci (rychlé a bezpečné i pro 600+ zpráv)
         for start in range(0, len(rows), 40):
@@ -1719,11 +1958,15 @@ class PgInfoPostaBackend:
             stmts: list[str] = ["BEGIN;"]
             for row in chunk:
                 att_names = list(row.get("attachment_names") or [])
+                att_state = row.get("ocr_attachments_state")
+                if not isinstance(att_state, Mapping):
+                    att_state = {}
                 stmts.append(
                     "INSERT INTO polarita_vlna34.info_posta ("
                     "mailbox, imap_uid, message_id, received_at, from_addr, from_name, to_addr, "
                     "subject, body_preview, body_text, has_attachments, attachment_names, "
-                    "category, priority, target_agent_id, camel_flagged, ocr_invoice_id, status"
+                    "category, priority, target_agent_id, camel_flagged, ocr_invoice_id, "
+                    "ocr_zpracovano, ocr_attachments_state, status"
                     ") VALUES ("
                     + ", ".join([
                         _sql_lit(row.get("mailbox") or DEFAULT_MAILBOX),
@@ -1743,6 +1986,8 @@ class PgInfoPostaBackend:
                         _sql_id(row.get("target_agent_id") or "3602"),
                         _sql_bool(row.get("camel_flagged")),
                         _sql_lit(row.get("ocr_invoice_id") or ""),
+                        _sql_bool(row.get("ocr_zpracovano")),
+                        _sql_json(dict(att_state)),
                         _sql_id(row.get("status") or "nova"),
                     ])
                     + ") ON CONFLICT (mailbox, imap_uid) DO NOTHING RETURNING id;"
@@ -1751,6 +1996,29 @@ class PgInfoPostaBackend:
             out = self._run_psql("\n".join(stmts))
             total_inserted += sum(1 for ln in out.splitlines() if ln.strip().isdigit())
         return total_inserted
+
+    def list_unprocessed_invoice_emails(
+        self,
+        *,
+        mailbox: str = DEFAULT_MAILBOX,
+        limit: int = 300,
+    ) -> list[dict[str, Any]]:
+        """Vyfiltruje nedokončené fakturační e-maily v SQL PŘED aplikací `LIMIT` (N17)."""
+        self._ensure_ocr_tracking_columns()
+        return self._query_json(
+            "SELECT id, mailbox, imap_uid, message_id, received_at, "
+            "from_addr, from_name, to_addr, subject, body_preview, body_text, "
+            "has_attachments, attachment_names, category, priority, target_agent_id, "
+            "camel_flagged, ocr_invoice_id, ocr_zpracovano, ocr_attachments_state, status, created_at "
+            "FROM polarita_vlna34.info_posta "
+            "WHERE mailbox = " + _sql_lit(mailbox) + " "
+            "AND category = 'faktura_ocr' "
+            "AND camel_flagged IS NOT TRUE "
+            "AND ocr_zpracovano IS NOT TRUE "
+            "AND NOT (ocr_invoice_id <> '' AND (ocr_attachments_state IS NULL OR ocr_attachments_state = '{}'::jsonb)) "
+            "ORDER BY received_at ASC, id ASC "
+            "LIMIT " + _sql_int(max(1, int(limit)))
+        )
 
     def list_emails(
         self,
@@ -1817,6 +2085,30 @@ class PgInfoPostaBackend:
         self._run_psql(
             "UPDATE polarita_vlna34.info_posta SET ocr_invoice_id = "
             + val_sql
+            + " WHERE id = "
+            + _sql_int(posta_id)
+            + ";"
+        )
+
+    def update_email_ocr_state(
+        self,
+        posta_id: int,
+        *,
+        ocr_invoice_id: str,
+        ocr_zpracovano: bool,
+        ocr_attachments_state: Mapping[str, Any],
+    ) -> None:
+        self._ensure_ocr_tracking_columns()
+        clean_id = (ocr_invoice_id or "").strip()
+        assignments = [
+            "ocr_zpracovano = " + _sql_bool(ocr_zpracovano),
+            "ocr_attachments_state = " + _sql_json(dict(ocr_attachments_state or {})),
+        ]
+        if clean_id:
+            assignments.append("ocr_invoice_id = " + _sql_id(clean_id))
+        self._run_psql(
+            "UPDATE polarita_vlna34.info_posta SET "
+            + ", ".join(assignments)
             + " WHERE id = "
             + _sql_int(posta_id)
             + ";"
@@ -1974,6 +2266,9 @@ def sync_info_mailbox(
     limit: int | None = None,
     imap_factory: Callable[..., Any] | None = None,
     ocr_store: Any = None,
+    adis_client: Any = None,
+    enable_live_adis: bool = True,
+    state_file: Path | None = DEFAULT_OCR_STATE_FILE,
     pg_vm: str = DEFAULT_PG_VM,
     pg_database: str = DEFAULT_PG_DATABASE,
 ) -> dict[str, Any]:
@@ -2012,23 +2307,32 @@ def sync_info_mailbox(
             camel_count += 1
 
         ocr_invoice_id = ""
+        ocr_zpracovano = False
+        ocr_attachments_state: dict[str, Any] = {}
         if enable_ocr and cls["is_invoice_candidate"] and not cls["camel_flagged"]:
             ocr_summary["invoice_emails_found"] += 1
             try:
                 ocr_res = forward_invoice_attachments_to_ocr(
                     parsed,
                     ocr_store=ocr_store,
+                    adis_client=adis_client,
+                    enable_live_adis=enable_live_adis,
                     dry_run=dry_run,
                     pg_vm=pg_vm,
                     pg_database=pg_database,
+                    state_file=state_file,
                 )
                 ocr_summary["attachments_attempted"] += int(ocr_res["attempted"])
                 ocr_summary["ingested"] += int(ocr_res["ingested"])
                 ocr_summary["duplicates"] += int(ocr_res["duplicates"])
                 ocr_summary["rejected"] += int(ocr_res["rejected"])
+                ocr_zpracovano = bool(ocr_res.get("all_attachments_processed"))
+                ocr_attachments_state = dict(ocr_res.get("attachments_state") or {})
                 if ocr_res.get("invoice_id"):
                     ocr_invoice_id = str(ocr_res["invoice_id"])
-                    ocr_summary["invoice_ids"].append(ocr_invoice_id)
+                    for inv_item_id in (ocr_res.get("invoice_ids") or [ocr_invoice_id]):
+                        if inv_item_id not in ocr_summary["invoice_ids"]:
+                            ocr_summary["invoice_ids"].append(str(inv_item_id))
             except Exception as exc:
                 fetched["errors"].append(f"OCR UID {parsed.imap_uid}: {exc}")
 
@@ -2050,6 +2354,8 @@ def sync_info_mailbox(
             "target_agent_id": cls["target_agent_id"],
             "camel_flagged": bool(cls["camel_flagged"]),
             "ocr_invoice_id": ocr_invoice_id,
+            "ocr_zpracovano": ocr_zpracovano,
+            "ocr_attachments_state": ocr_attachments_state,
             "status": "nova",
         })
 
@@ -2086,19 +2392,30 @@ def reprocess_unlinked_invoices(
     adis_client: Any = None,
     enable_live_adis: bool = True,
     allow_proforma: bool = True,
+    batch_limit: int = 300,
     pg_vm: str = DEFAULT_PG_VM,
     pg_database: str = DEFAULT_PG_DATABASE,
     state_file: Path | None = DEFAULT_OCR_STATE_FILE,
 ) -> dict[str, Any]:
-    """Idempotentně do-zpracuje fakturační e-maily (`category='faktura_ocr'`) bez `ocr_invoice_id` přes read-only IMAP."""
-    all_invoice_rows = backend.list_emails(filtr="faktury", limit=300)
-    candidates = [
-        row
-        for row in all_invoice_rows
-        if str(row.get("mailbox") or DEFAULT_MAILBOX) == config.user
-        and not str(row.get("ocr_invoice_id") or "").strip()
-        and not bool(row.get("camel_flagged"))
-    ]
+    """Idempotentně do-zpracuje fakturační e-maily (`category='faktura_ocr'`) s neúplným OCR přes read-only IMAP.
+
+    Filtrace vyřízených e-mailů probíhá v SQL PŘED dávkovým limitem (N17) a stav se eviduje po jednotlivých přílohách.
+    """
+    if hasattr(backend, "list_unprocessed_invoice_emails") and callable(backend.list_unprocessed_invoice_emails):
+        candidates = backend.list_unprocessed_invoice_emails(mailbox=config.user, limit=batch_limit)
+    else:
+        all_invoice_rows = backend.list_emails(filtr="faktury", limit=batch_limit)
+        candidates = [
+            row
+            for row in all_invoice_rows
+            if str(row.get("mailbox") or DEFAULT_MAILBOX) == config.user
+            and not bool(row.get("ocr_zpracovano"))
+            and not bool(row.get("camel_flagged"))
+            and (
+                not str(row.get("ocr_invoice_id") or "").strip()
+                or bool(row.get("ocr_attachments_state"))
+            )
+        ]
     uids = [int(r["imap_uid"]) for r in candidates if r.get("imap_uid")]
     fetched = fetch_forpsi_messages_by_uids(config, uids, imap_factory=imap_factory)
     msgs_by_uid = fetched["messages_by_uid"]
@@ -2108,6 +2425,7 @@ def reprocess_unlinked_invoices(
     duplicates_total = 0
     rejected_total = 0
     linked_emails = 0
+    fully_processed_emails = 0
     evaluated_items: list[dict[str, Any]] = []
 
     for row in candidates:
@@ -2117,6 +2435,7 @@ def reprocess_unlinked_invoices(
         if parsed is None:
             errors.append(f"UID {uid} (posta_id={posta_id}) nebylo na Forpsi IMAP nalezeno.")
             continue
+        existing_att_state = row.get("ocr_attachments_state")
         ocr_res = forward_invoice_attachments_to_ocr(
             parsed,
             ocr_store=ocr_store,
@@ -2127,21 +2446,37 @@ def reprocess_unlinked_invoices(
             pg_vm=pg_vm,
             pg_database=pg_database,
             state_file=state_file,
+            existing_attachments_state=existing_att_state if isinstance(existing_att_state, Mapping) else None,
         )
         ingested_total += int(ocr_res["ingested"])
         duplicates_total += int(ocr_res["duplicates"])
         rejected_total += int(ocr_res["rejected"])
-        inv_id = str(ocr_res.get("invoice_id") or "").strip()
-        if inv_id:
-            if not dry_run:
+        inv_id = str(ocr_res.get("invoice_id") or row.get("ocr_invoice_id") or "").strip()
+        all_ok = bool(ocr_res.get("all_attachments_processed"))
+        att_state = dict(ocr_res.get("attachments_state") or {})
+        if not dry_run:
+            if hasattr(backend, "update_email_ocr_state") and callable(backend.update_email_ocr_state):
+                backend.update_email_ocr_state(
+                    posta_id,
+                    ocr_invoice_id=inv_id,
+                    ocr_zpracovano=all_ok,
+                    ocr_attachments_state=att_state,
+                )
+            elif inv_id:
                 backend.update_email_ocr_invoice_id(posta_id, inv_id)
+        if inv_id:
             linked_emails += 1
+        if all_ok:
+            fully_processed_emails += 1
         evaluated_items.append({
             "posta_id": posta_id,
             "imap_uid": uid,
             "from_addr": parsed.from_addr,
             "subject": parsed.subject,
             "ocr_invoice_id": inv_id,
+            "ocr_invoice_ids": list(ocr_res.get("invoice_ids") or []),
+            "ocr_zpracovano": all_ok,
+            "ocr_attachments_state": att_state,
             "ingested": int(ocr_res["ingested"]),
             "duplicates": int(ocr_res["duplicates"]),
             "rejected": int(ocr_res["rejected"]),
@@ -2160,6 +2495,7 @@ def reprocess_unlinked_invoices(
         "duplicates": duplicates_total,
         "rejected": rejected_total,
         "linked_emails": linked_emails,
+        "fully_processed_emails": fully_processed_emails,
         "items": evaluated_items,
         "errors": errors,
     }

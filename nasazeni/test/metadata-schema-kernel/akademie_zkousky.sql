@@ -71,7 +71,7 @@ SELECT
     platnost_do,
     (platnost_do - current_date) AS zbyva_dnu,
     CASE
-        WHEN (platnost_do - current_date) < 0 THEN 'expirovano'
+        WHEN platnost_do IS NULL OR (platnost_do - current_date) < 0 THEN 'expirovano'
         WHEN (platnost_do - current_date) <= 7 THEN 't7'
         WHEN (platnost_do - current_date) <= 30 THEN 't30'
         WHEN (platnost_do - current_date) <= 90 THEN 't90'
@@ -80,7 +80,8 @@ SELECT
     pripominka_90_at,
     pripominka_30_at,
     pripominka_7_at,
-    pripominka_exp_at
+    pripominka_exp_at,
+    (stav = 'platne' AND platnost_do IS NOT NULL AND (platnost_do - current_date) >= 0) AS platne
 FROM polarita_test_lhutnik.zkousky;
 
 REVOKE ALL ON polarita_test_lhutnik.prehled_zkousek FROM PUBLIC;

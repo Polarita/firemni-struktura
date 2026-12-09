@@ -332,13 +332,39 @@ def _ensure_within_base(base: Path, target: Path) -> Path:
     return resolved_target
 
 
+def _fsync_dir(directory: Path) -> None:
+    """Provede `fsync` nad adresářem, aby bylo přejmenování souboru odolné vůči výpadku napájení."""
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(
         f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}"
     )
-    tmp_path.write_bytes(data)
-    os.replace(tmp_path, path)
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        _fsync_dir(path.parent)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -1111,7 +1137,11 @@ def render_mobile_html() -> str:
       }});
       const body = await res.json();
       results.push({{ http_status: res.status, body }});
-      if (res.ok && item.client_sync_id) {{
+      const confirmedDurable = Boolean(
+        res.ok && body && body.ok !== false && body.persisted !== false &&
+        (body.protocol_sha256 || (body.sync && (body.sync.protocol_sha256 || (body.sync.results && body.sync.results.length > 0))))
+      );
+      if (confirmedDurable && item.client_sync_id) {{
         await idbDelete("sync_queue", item.client_sync_id);
         if (item.client_sync_id === currentForm.client_sync_id) {{
           formDirty = false;
@@ -1343,6 +1373,7 @@ class FieldPwaEngine:
         self,
         storage_dir: Path | str | None = None,
         *,
+        paperless_consume_dir: Path | str | None = None,
         meters_catalog: Mapping[str, Mapping[str, Any]] | None = None,
         dispatches_catalog: Mapping[str, Mapping[str, Any]] | None = None,
         min_photos: int = MIN_PHOTOS_REQUIRED,
@@ -1357,7 +1388,13 @@ class FieldPwaEngine:
         self.min_photos = int(min_photos)
         self._lock = threading.RLock()
         self.spisy_dir = self.storage_dir / "spisy"
-        self.paperless_dir = self.storage_dir / "paperless_queue"
+        env_paperless = os.environ.get("POLARITA_PAPERLESS_CONSUME_DIR", "").strip()
+        if paperless_consume_dir is not None and str(paperless_consume_dir).strip():
+            self.paperless_dir = Path(paperless_consume_dir)
+        elif env_paperless:
+            self.paperless_dir = Path(env_paperless)
+        else:
+            self.paperless_dir = self.storage_dir / "paperless_queue"
         self.parakeet_dir = self.storage_dir / "parakeet_queue"
         self.state_path = self.storage_dir / "pwa_state.json"
 
@@ -1987,6 +2024,20 @@ class FieldPwaEngine:
             _atomic_write_bytes(spis_pdf_path, pdf_bytes)
             _atomic_write_bytes(paperless_pdf_path, pdf_bytes)
 
+            # Ověření integrity trvale uložených PDF souborů po fsync ještě před potvrzením klientovi.
+            if hashlib.sha256(spis_pdf_path.read_bytes()).hexdigest() != protocol_sha256:
+                raise FieldPwaError(
+                    500,
+                    "CHYBA_ULOZENI_PDF",
+                    f"Ověření SHA-256 trvale uloženého PDF '{spis_pdf_path.name}' selhalo.",
+                )
+            if hashlib.sha256(paperless_pdf_path.read_bytes()).hexdigest() != protocol_sha256:
+                raise FieldPwaError(
+                    500,
+                    "CHYBA_ULOZENI_PDF",
+                    f"Ověření SHA-256 archivního PDF '{paperless_pdf_path.name}' selhalo.",
+                )
+
             full_record = {
                 **protocol_doc,
                 "protocol_sha256": protocol_sha256,
@@ -2025,6 +2076,8 @@ class FieldPwaEngine:
             )
             with spis_stream_path.open("a", encoding="utf-8") as fh:
                 fh.write(stream_entry + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
 
             parakeet_queue_refs: list[str] = []
             for d, job_meta_path, job_audio_path in parakeet_targets:
@@ -2038,6 +2091,7 @@ class FieldPwaEngine:
 
             sync_result = {
                 "status": "ok",
+                "persisted": True,
                 "protocol_status": "LOCKED",
                 "deduplicated": False,
                 "client_sync_id": client_sync_id,

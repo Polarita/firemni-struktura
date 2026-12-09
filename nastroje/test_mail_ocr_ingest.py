@@ -12,6 +12,7 @@ Ověřuje živý řetězec:
 from __future__ import annotations
 
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from email.message import EmailMessage
 import importlib.util
 import io
@@ -143,7 +144,7 @@ class TestMailOcrIngest(unittest.TestCase):
     """Testy B4 příjmu faktur ze Stalwart Mail do OCR a `/ocr-faktur`."""
 
     def setUp(self) -> None:
-        self.adis = m19._default_adis_client()
+        self.adis = m19.build_demo_adis_client()
         self.store = ingest.InMemoryOcrIngestStore()
         self.pipeline = ingest.MailOcrIngestPipeline(
             store=self.store,
@@ -270,7 +271,7 @@ class TestMailOcrIngest(unittest.TestCase):
         self.assertEqual(len(self.store.list_invoices()), 0)
 
         # 2. Nespolehlivý plátce v ADIS
-        bad_adis = m19._default_adis_client()
+        bad_adis = m19.build_demo_adis_client()
         bad_adis.register_record(
             dic="CZ29103452",
             ico="29103452",
@@ -330,9 +331,19 @@ class TestMailOcrIngest(unittest.TestCase):
                     "primaryAccounts": {"urn:ietf:params:jmap:mail": "acc-fakturace"},
                 }).encode("utf-8")
             if url.endswith("/jmap"):
+                body = json.loads((req.data or b"{}").decode("utf-8"))
+                calls = body.get("methodCalls") or []
+                first_method = calls[0][0] if calls else ""
+                if first_method == "Mailbox/query":
+                    return json.dumps({
+                        "methodResponses": [
+                            ["Mailbox/query", {"ids": ["mb-inbox"]}, "mb0"],
+                        ]
+                    }).encode("utf-8")
                 return json.dumps({
                     "methodResponses": [
-                        ["Email/get", {"list": [{"id": "em-7", "blobId": "blob-7", "subject": "Faktura"}]}, "g0"]
+                        ["Email/query", {"ids": ["em-7"], "position": 0, "total": 1}, "q0"],
+                        ["Email/get", {"list": [{"id": "em-7", "blobId": "blob-7", "subject": "Faktura"}]}, "g0"],
                     ]
                 }).encode("utf-8")
             if "/dl/acc-fakturace/blob-7/" in url:
@@ -406,10 +417,29 @@ class TestMailOcrIngest(unittest.TestCase):
             bad_eml = spool_dir / "02-bad.eml"
             bad_eml.write_bytes(_build_eml(attachments=[("bad.pdf", "application/pdf", bad_pdf)]))
 
-            # CLI test --eml-file --dry-run --json
+            # CLI test --eml-file --dry-run --json s explicitním ADIS JSON registrem (produkce nemá demo záznamy)
+            adis_json = tmp_dir / "adis-test.json"
+            adis_json.write_text(
+                json.dumps({
+                    "dodavatele": [{
+                        "ico": "29103452",
+                        "dic": "CZ29103452",
+                        "nespolehlivy_platce": False,
+                        "zverejnene_ucty": ["107-99887702/0100"],
+                        "source": "manual_verified",
+                        "checked_at_utc": datetime.now(timezone.utc).isoformat(),
+                    }]
+                }),
+                encoding="utf-8",
+            )
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = ingest.main(["--eml-file", str(good_eml), "--dry-run", "--no-state", "--json"])
+                rc = ingest.main([
+                    "--eml-file", str(good_eml),
+                    "--adis-registry-json", str(adis_json),
+                    "--no-live-adis",
+                    "--dry-run", "--no-state", "--json",
+                ])
             self.assertEqual(rc, 0)
             payload = json.loads(buf.getvalue())
             self.assertTrue(payload["ok"])
@@ -432,6 +462,204 @@ class TestMailOcrIngest(unittest.TestCase):
             self.assertTrue((spool_dir / "processed" / "01-good.eml").is_file())
             self.assertTrue((spool_dir / "rejected" / "02-bad.eml").is_file())
             self.assertTrue(state_file.is_file())
+
+    def test_09_n16_jmap_filters_target_mailbox_and_paginates_over_50_messages(self) -> None:
+        """N16: >50 zpráv napříč dvěma složkami — JMAP čte jen cílovou složku a stránkuje přes position/total."""
+        inbox_msgs: dict[str, bytes] = {}
+        archive_msgs: dict[str, bytes] = {}
+        for idx in range(1, 66):  # 65 zpráv v cílové složce (> 50 = 2 stránky)
+            inv_no = f"FV-JMAP-P-{idx:03d}"
+            pdf = ingest.build_minimal_text_pdf_bytes(_sample_invoice_lines(cislo=inv_no, vs=f"20265{idx:03d}"))
+            inbox_msgs[f"em-in-{idx:03d}"] = _build_eml(
+                subject=f"Faktura {inv_no}",
+                attachments=[(f"{inv_no}.pdf", "application/pdf", pdf)],
+            )
+        for idx in range(1, 16):  # 15 zpráv v jiné složce (archive) — NESMÍ se stáhnout ani zpracovat
+            inv_no = f"FV-ARCHIVE-{idx:03d}"
+            pdf = ingest.build_minimal_text_pdf_bytes(_sample_invoice_lines(cislo=inv_no, vs=f"20269{idx:03d}"))
+            archive_msgs[f"em-ar-{idx:03d}"] = _build_eml(
+                subject=f"Archiv {inv_no}",
+                attachments=[(f"{inv_no}.pdf", "application/pdf", pdf)],
+            )
+
+        inbox_ids = list(inbox_msgs.keys())
+        archive_ids = list(archive_msgs.keys())
+        seen_query_filters: list[dict] = []
+        seen_positions: list[int] = []
+
+        def fake_jmap_opener(req, timeout, ctx) -> bytes:
+            url = req.full_url
+            if url.endswith("/.well-known/jmap"):
+                return json.dumps({
+                    "apiUrl": "https://mx.polarita.test/jmap",
+                    "downloadUrl": "https://mx.polarita.test/dl/{accountId}/{blobId}/{name}?type={type}",
+                    "primaryAccounts": {"urn:ietf:params:jmap:mail": "acc-fakturace"},
+                }).encode("utf-8")
+            if url.endswith("/jmap"):
+                body = json.loads((req.data or b"{}").decode("utf-8"))
+                calls = body.get("methodCalls") or []
+                first_method = calls[0][0]
+                if first_method == "Mailbox/query":
+                    flt = calls[0][1].get("filter") or {}
+                    role = flt.get("role") or flt.get("name")
+                    mb_map = {"inbox": ["mb-inbox-1"], "archive": ["mb-archive-2"]}
+                    return json.dumps({
+                        "methodResponses": [
+                            ["Mailbox/query", {"ids": mb_map.get(role, [])}, "mb0"]
+                        ]
+                    }).encode("utf-8")
+                if first_method == "Email/query":
+                    qargs = calls[0][1]
+                    flt = qargs.get("filter") or {}
+                    seen_query_filters.append(dict(flt))
+                    pos = int(qargs.get("position", 0))
+                    lim = int(qargs.get("limit", 50))
+                    seen_positions.append(pos)
+                    in_mb = flt.get("inMailbox")
+                    if in_mb == "mb-inbox-1":
+                        pool = inbox_ids
+                    elif in_mb == "mb-archive-2":
+                        pool = archive_ids
+                    else:
+                        pool = inbox_ids + archive_ids
+                    page_ids = pool[pos : pos + lim]
+                    items = [{"id": eid, "blobId": f"blob-{eid}", "subject": eid} for eid in page_ids]
+                    return json.dumps({
+                        "methodResponses": [
+                            ["Email/query", {"ids": page_ids, "position": pos, "total": len(pool)}, "q0"],
+                            ["Email/get", {"list": items}, "g0"],
+                        ]
+                    }).encode("utf-8")
+            if "/dl/acc-fakturace/blob-" in url:
+                blob_part = url.split("/dl/acc-fakturace/blob-", 1)[1].split("/", 1)[0]
+                if blob_part in inbox_msgs:
+                    return inbox_msgs[blob_part]
+                if blob_part in archive_msgs:
+                    raise AssertionError(f"JMAP stáhl zprávu z cizí složky archive: {blob_part}")
+            raise AssertionError(f"Nečekaná URL: {url}")
+
+        fetcher = ingest.JmapMailFetcher(
+            base_url="https://10.239.31.12:8443",
+            username="fakturace@polarita.cz",
+            password="test-password",
+            mailbox_role="inbox",
+            limit=50,
+            http_opener=fake_jmap_opener,
+        )
+        fetched = fetcher.fetch_messages()
+        self.assertEqual(len(fetched), 65)
+        self.assertEqual(seen_positions, [0, 50])
+        self.assertTrue(all(f == {"inMailbox": "mb-inbox-1"} for f in seen_query_filters))
+
+        # Simulace přerušeného importu (nejprve 40 zpráv, poté všech 65) -> každá faktura právě jednou
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "jmap-state.json"
+            store = ingest.InMemoryOcrIngestStore()
+            pipe1 = ingest.MailOcrIngestPipeline(
+                store=store,
+                adis_client=self.adis,
+                allow_pdftotext=False,
+                state_file=state_path,
+            )
+            outs_part1 = pipe1.process_fetched_messages(fetched[:40])
+            pipe1.flush_state()
+            self.assertEqual(len(store.list_invoices()), 40)
+            self.assertTrue(all(o["ok"] for o in outs_part1))
+
+            pipe2 = ingest.MailOcrIngestPipeline(
+                store=store,
+                adis_client=self.adis,
+                allow_pdftotext=False,
+                state_file=state_path,
+            )
+            outs_full = pipe2.process_fetched_messages(fetched)
+            pipe2.flush_state()
+            self.assertEqual(len(store.list_invoices()), 65)
+            statuses = [o["results"][0]["status"] for o in outs_full]
+            self.assertEqual(statuses[:40].count("SKIPPED_SEEN"), 40)
+            self.assertEqual(statuses[40:].count("INGESTED"), 25)
+            stored_numbers = {r["cislo_faktury"] for r in store.list_invoices()}
+            self.assertTrue(all(n.startswith("FV-JMAP-P-") for n in stored_numbers))
+
+    def test_10_n03_payload_json_populated_with_multi_vat_and_isdoc_xml(self) -> None:
+        """N03 ingest: `payload_json` obsahuje plná strukturovaná pole, dvě sazby DPH, cizí měnu a raw_isdoc_xml."""
+        sup_ico = "29103452"
+        sup_dic = f"CZ{sup_ico}"
+        custom_fields = {
+            "cislo_faktury": "FV-2026-EUR-MULTI",
+            "vs": "20269988",
+            "dodavatel_ico": sup_ico,
+            "dodavatel_dic": sup_dic,
+            "dodavatel_nazev": "Kabelovna Vltava a.s.",
+            "dodavatel_ucet": "107-99887702/0100",
+            "odberatel_ico": "14180324",
+            "odberatel_dic": "CZ14180324",
+            "odberatel_nazev": "Polarita s.r.o.",
+            "odberatel_psc": "12000",
+            "datum_vystaveni": "2026-12-03",
+            "duzp": "2026-12-04",
+            "datum_splatnosti": "2026-12-19",
+            "celkem_bez_dph": "1500.00",
+            "dph_celkem": "270.00",
+            "celkem_s_dph": "1770.00",
+            "mena": "EUR",
+            "polozky": [
+                {
+                    "nazev": "Rozváděč 21% sazba",
+                    "mnozstvi": "1",
+                    "jednotka": "ks",
+                    "cena_za_jednotku": "1000.00",
+                    "sazba_dph": "21",
+                    "celkem_bez_dph": "1000.00",
+                    "dph": "210.00",
+                    "celkem_s_dph": "1210.00",
+                },
+                {
+                    "nazev": "Montážní literatura 12% sazba",
+                    "mnozstvi": "2",
+                    "jednotka": "ks",
+                    "cena_za_jednotku": "250.00",
+                    "sazba_dph": "12",
+                    "celkem_bez_dph": "500.00",
+                    "dph": "60.00",
+                    "celkem_s_dph": "560.00",
+                },
+            ],
+        }
+        isdoc_out = m19.export_uol_xml(custom_fields, adis_client=self.adis)
+        xml_bytes = isdoc_out["xml"].encode("utf-8")
+        eml_bytes = _build_eml(
+            attachments=[("FV-2026-EUR-MULTI.isdoc", "application/xml", xml_bytes)],
+        )
+        res = self.pipeline.process_eml_bytes(eml_bytes, source_ref="n03-isdoc")
+        self.assertTrue(res["ok"], msg=res)
+        stored = self.store.list_invoices()[0]
+        self.assertIn("payload_json", stored)
+        pj = stored["payload_json"]
+        self.assertEqual(pj["supplier_name"], "Kabelovna Vltava a.s.")
+        self.assertEqual(pj["supplier_ico"], sup_ico)
+        self.assertEqual(pj["supplier_dic"], sup_dic)
+        self.assertEqual(pj["supplier_bank_account"], "107-99887702/0100")
+        self.assertEqual(pj["variable_symbol"], "20269988")
+        self.assertEqual(pj["invoice_number"], "FV-2026-EUR-MULTI")
+        self.assertEqual(pj["issue_date"], "2026-12-03")
+        self.assertEqual(pj["tax_date"], "2026-12-04")
+        self.assertEqual(pj["due_date"], "2026-12-19")
+        self.assertEqual(pj["currency"], "EUR")
+        self.assertEqual(pj["total_without_vat"], "1500.00")
+        self.assertEqual(pj["total_vat"], "270.00")
+        self.assertEqual(pj["total_with_vat"], "1770.00")
+        self.assertEqual(len(pj["lines"]), 2)
+        self.assertEqual({ln["vat_rate"] for ln in pj["lines"]}, {"12", "21"})
+        self.assertEqual(len(pj["vat_breakdown"]), 2)
+        self.assertIn("<Invoice", pj["raw_isdoc_xml"])
+
+        # PgLhutnikOcrStore SQL generuje bezpečný ADD COLUMN IF NOT EXISTS + payload_json JSONB
+        pg_store = ingest.PgLhutnikOcrStore(psql_runner=lambda _sql: stored["invoice_id"])
+        sql = pg_store.build_idempotent_insert_sql(stored)
+        self.assertIn("ADD COLUMN IF NOT EXISTS payload_json JSONB", sql)
+        self.assertIn("payload_json", sql)
+        self.assertIn("::jsonb", sql)
 
 
 if __name__ == "__main__":

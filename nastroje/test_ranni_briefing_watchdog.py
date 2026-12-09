@@ -502,6 +502,227 @@ class TestWatchdogInfraB3(unittest.TestCase):
                 self.assertEqual(len(tg_calls), 2)
                 self.assertEqual(tg_calls[1][1:3], ("OK", "RECOVERY"))
 
+    def test_n27_pg_outage_returns_unknown_and_never_auto_resolves_open_incidents(self) -> None:
+        """N27 (a): Výpadek PostgreSQL vrátí stav UNKNOWN („nelze vyhodnotit“) a neuzavře dříve otevřený incident."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            creds_file = tmp_path / "brana-creds.json"
+            creds_file.write_text(
+                json.dumps(
+                    {
+                        "pg_ro_host": "127.0.0.1",
+                        "pg_ro_password": "test",
+                        "zulip_bots": {"3701": {"email": "b@polarita.test", "api_key": "k"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_file = tmp_path / "state.json"
+            log_file = tmp_path / "watchdog.jsonl"
+            parser = self.wd.build_parser()
+            args = parser.parse_args(
+                [
+                    "--once",
+                    "--creds-file",
+                    str(creds_file),
+                    "--spool-dir",
+                    str(tmp_path / "no-spool"),
+                    "--state-file",
+                    str(state_file),
+                    "--log-file",
+                    str(log_file),
+                    "--cooldown-minutes",
+                    "30",
+                ]
+            )
+
+            t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+            t1 = t0 + timedelta(minutes=5)
+            t2 = t0 + timedelta(minutes=10)
+            stuck_row = [
+                {
+                    "kind": "heartbeat_run",
+                    "run_id": "run-42",
+                    "agent_pid": "3701",
+                    "agent_name": "Ondřej Němec",
+                    "status": "running",
+                    "started_at": (t0 - timedelta(minutes=40)).isoformat(),
+                }
+            ]
+            zulip_msgs: list[str] = []
+            tg_calls: list[tuple[str, str, str, str]] = []
+
+            def fake_zulip(_creds, content, **_kw):
+                zulip_msgs.append(content)
+                return {"ok": True}
+
+            def fake_tg(service, status, kind, detail, **_kw):
+                tg_calls.append((service, status, kind, detail))
+                return {"ok": True}
+
+            with (
+                patch.object(self.wd, "send_zulip_message", side_effect=fake_zulip),
+                patch.object(self.wd, "send_telegram_alert", side_effect=fake_tg),
+                patch.object(self.wd, "collect_infra_snapshot", return_value=self._healthy_snapshot()),
+            ):
+                # Běh 1 (t0): Otevře se incident stuck-run:run-42
+                with (
+                    patch.object(self.wd, "utc_now", return_value=t0),
+                    patch.object(self.wd, "fetch_db_snapshots", return_value=(stuck_row, [], [])),
+                ):
+                    rep1 = self.wd.run_once(args)
+                self.assertEqual(rep1["status"], "alert")
+                self.assertEqual([a["fingerprint"] for a in rep1["alerts_to_send"]], ["stuck-run:run-42"])
+
+                # Běh 2 (t1): Výpadek PostgreSQL -> UNKNOWN („nelze vyhodnotit“), stuck-run:run-42 NESMÍ být RESOLVED!
+                with (
+                    patch.object(self.wd, "utc_now", return_value=t1),
+                    patch.object(self.wd, "fetch_db_snapshots", side_effect=RuntimeError("PG connection refused")),
+                ):
+                    rep2 = self.wd.run_once(args)
+                self.assertEqual(rep2["status"], "UNKNOWN")
+                self.assertEqual(rep2["status_label"], "nelze vyhodnotit")
+                self.assertEqual(rep2["checks"]["stuck_agents"]["status"], "UNKNOWN")
+                self.assertEqual(rep2["checks"]["stuck_agents"]["status_label"], "nelze vyhodnotit")
+                self.assertEqual(rep2["checks"]["finops_quota"]["status"], "UNKNOWN")
+                self.assertEqual(rep2["resolved_alerts"], [])
+                saved_after_outage = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertIn("stuck-run:run-42", saved_after_outage["active_alerts"])
+                self.assertEqual(saved_after_outage["active_alerts"]["stuck-run:run-42"]["evaluation_status"], "UNKNOWN")
+                self.assertFalse(any("[RESOLVED]" in m for m in zulip_msgs))
+
+                # Běh 3 (t2): PG se obnoví a běh run-42 je skutečně ukončen -> teprve teď se oba incidenty uzavřou
+                with (
+                    patch.object(self.wd, "utc_now", return_value=t2),
+                    patch.object(self.wd, "fetch_db_snapshots", return_value=([], [], [])),
+                ):
+                    rep3 = self.wd.run_once(args)
+                self.assertEqual(rep3["status"], "ok")
+                resolved_fps = {r["fingerprint"] for r in rep3["resolved_alerts"]}
+                self.assertEqual(resolved_fps, {"stuck-run:run-42", "watchdog-pg-error"})
+                self.assertTrue(any("[RESOLVED]" in m and "stuck-run:run-42" in m for m in zulip_msgs))
+
+    def test_n27_per_channel_delivery_tracks_zulip_and_telegram_independently(self) -> None:
+        """N27 (b): Selhání Zulipu nesmí potlačit retry Zulipu ani při úspěchu Telegramu (a naopak)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            creds_file = tmp_path / "brana-creds.json"
+            creds_file.write_text(
+                json.dumps(
+                    {
+                        "pg_ro_host": "127.0.0.1",
+                        "pg_ro_password": "test",
+                        "zulip_bots": {"3701": {"email": "b@polarita.test", "api_key": "k"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_file = tmp_path / "state.json"
+            log_file = tmp_path / "watchdog.jsonl"
+            parser = self.wd.build_parser()
+            args = parser.parse_args(
+                [
+                    "--once",
+                    "--creds-file",
+                    str(creds_file),
+                    "--spool-dir",
+                    str(tmp_path / "no-spool"),
+                    "--state-file",
+                    str(state_file),
+                    "--log-file",
+                    str(log_file),
+                    "--cooldown-minutes",
+                    "30",
+                ]
+            )
+
+            snap_bad = self._healthy_snapshot()
+            snap_bad["load_5m"] = 13.0
+            snap_ok = self._healthy_snapshot()
+            snap_ok["load_5m"] = 4.0
+
+            t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+            t1 = t0 + timedelta(minutes=2)   # uvnitř 30min cooldownu!
+            t2 = t0 + timedelta(minutes=5)   # stále uvnitř cooldownu pro oba
+            t3 = t0 + timedelta(minutes=8)   # obnova — Telegram selže, Zulip projde
+            t4 = t0 + timedelta(minutes=10)  # retry recovery — Telegram projde, Zulip se neopakuje
+
+            zulip_sent: list[str] = []
+            tg_sent: list[tuple[str, str]] = []
+            fail_flags = {"zulip": True, "telegram": False}
+
+            def fake_zulip(_creds, content, **_kw):
+                if fail_flags["zulip"]:
+                    raise RuntimeError("Zulip HTTP 503")
+                zulip_sent.append(content)
+                return {"ok": True}
+
+            def fake_tg(_service, status, kind, _detail, **_kw):
+                if fail_flags["telegram"]:
+                    raise RuntimeError("Telegram timeout")
+                tg_sent.append((status, kind))
+                return {"ok": True}
+
+            with (
+                patch.object(self.wd, "fetch_db_snapshots", return_value=([], [], [])),
+                patch.object(self.wd, "send_zulip_message", side_effect=fake_zulip),
+                patch.object(self.wd, "send_telegram_alert", side_effect=fake_tg),
+            ):
+                # Běh 1 (t0): Zulip SELŽE, Telegram USPĚJE
+                with (
+                    patch.object(self.wd, "utc_now", return_value=t0),
+                    patch.object(self.wd, "collect_infra_snapshot", return_value=snap_bad),
+                ):
+                    rep1 = self.wd.run_once(args)
+                self.assertEqual(len(rep1["zulip_errors"]), 1)
+                self.assertEqual(rep1["telegram_errors"], [])
+                self.assertEqual(len(zulip_sent), 0)
+                self.assertEqual(tg_sent, [("CRITICAL", "PROBLEM")])
+
+                # Běh 2 (t0 + 2 min, uvnitř cooldownu): Zulip se zotavil -> MUSÍ retry, Telegram se NESMÍ duplikovat!
+                fail_flags["zulip"] = False
+                with (
+                    patch.object(self.wd, "utc_now", return_value=t1),
+                    patch.object(self.wd, "collect_infra_snapshot", return_value=snap_bad),
+                ):
+                    rep2 = self.wd.run_once(args)
+                self.assertEqual(rep2["zulip_errors"], [])
+                self.assertEqual(len(zulip_sent), 1)
+                self.assertIn("infra-load-5m", zulip_sent[0])
+                self.assertEqual(len(tg_sent), 1)  # Telegram stále v cooldownu -> 0 duplicit!
+
+                # Běh 3 (t0 + 5 min): oba kanály jsou v cooldownu -> 0 nových zpráv
+                with (
+                    patch.object(self.wd, "utc_now", return_value=t2),
+                    patch.object(self.wd, "collect_infra_snapshot", return_value=snap_bad),
+                ):
+                    self.wd.run_once(args)
+                self.assertEqual(len(zulip_sent), 1)
+                self.assertEqual(len(tg_sent), 1)
+
+                # Běh 4 (t0 + 8 min): obnova, Telegram SELŽE, Zulip USPĚJE
+                fail_flags["telegram"] = True
+                with (
+                    patch.object(self.wd, "utc_now", return_value=t3),
+                    patch.object(self.wd, "collect_infra_snapshot", return_value=snap_ok),
+                ):
+                    rep4 = self.wd.run_once(args)
+                self.assertEqual(len(zulip_sent), 2)
+                self.assertIn("[RESOLVED]", zulip_sent[1])
+                self.assertEqual(len(rep4["telegram_errors"]), 1)
+                self.assertEqual(len(tg_sent), 1)
+
+                # Běh 5 (t0 + 10 min): Telegram se zotavil -> doručí čekající RECOVERY bez opakování Zulipu!
+                fail_flags["telegram"] = False
+                with (
+                    patch.object(self.wd, "utc_now", return_value=t4),
+                    patch.object(self.wd, "collect_infra_snapshot", return_value=snap_ok),
+                ):
+                    rep5 = self.wd.run_once(args)
+                self.assertEqual(rep5["telegram_errors"], [])
+                self.assertEqual(len(zulip_sent), 2)  # Zulip už dostal RESOLVED -> nespamuje!
+                self.assertEqual(tg_sent, [("CRITICAL", "PROBLEM"), ("OK", "RECOVERY")])
+
 
 if __name__ == "__main__":
     unittest.main()

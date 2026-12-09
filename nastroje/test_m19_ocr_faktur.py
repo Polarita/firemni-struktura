@@ -11,11 +11,12 @@ from __future__ import annotations
 
 from contextlib import redirect_stdout
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -46,7 +47,7 @@ class TestM19OcrFaktur(unittest.TestCase):
     """Testy deterministického OCR extraktoru, tvrdých pojistek a 4-eyes workflow."""
 
     def setUp(self) -> None:
-        self.adis = m19._default_adis_client()
+        self.adis = m19.build_demo_adis_client()
         self.sample0 = copy.deepcopy(m19.SAMPLE_20_INVOICES[0])
         self.extracted0 = m19.extract_invoice_fields(self.sample0["ocr_document"])
         self.now_fixed = datetime(2026, 12, 10, 9, 15, 0, tzinfo=timezone.utc)
@@ -158,7 +159,7 @@ class TestM19OcrFaktur(unittest.TestCase):
         self.assertEqual(res["error_code"], "CHYBNE_ICO_DODAVATELE")
 
     def test_07_block_unreliable_vat_payer_in_adis(self) -> None:
-        bad_adis = m19._default_adis_client()
+        bad_adis = m19.build_demo_adis_client()
         bad_adis.register_record(
             dic=self.extracted0["fields"]["dodavatel_dic"],
             ico=self.extracted0["fields"]["dodavatel_ico"],
@@ -171,7 +172,7 @@ class TestM19OcrFaktur(unittest.TestCase):
         self.assertEqual(res["error_code"], "ADIS_NESPOLEHLIVY_PLATCE")
 
     def test_08_block_unpublished_bank_account_over_limit_and_fail_closed(self) -> None:
-        unpub_adis = m19._default_adis_client()
+        unpub_adis = m19.build_demo_adis_client()
         unpub_adis.register_record(
             dic=self.extracted0["fields"]["dodavatel_dic"],
             ico=self.extracted0["fields"]["dodavatel_ico"],
@@ -600,7 +601,8 @@ class TestM19OcrFaktur(unittest.TestCase):
         self.assertFalse(val_err["ok"])
         self.assertEqual(val_err["error_code"], "ADIS_NEDOSTUPNY")
 
-        # Načtení důvěryhodných dodavatelů z JSON overlay
+        # Načtení důvěryhodných dodavatelů z JSON overlay (s platným checked_at_utc)
+        now_iso = datetime.now(timezone.utc).isoformat()
         with tempfile.TemporaryDirectory() as tmp:
             jpath = Path(tmp) / "doveryhodni-dodavatele.json"
             jpath.write_text(
@@ -610,6 +612,8 @@ class TestM19OcrFaktur(unittest.TestCase):
                         "dic": sup_dic,
                         "nespolehlivy_platce": False,
                         "zverejnene_ucty": ["2900915491/2010"],
+                        "source": "manual_verified",
+                        "checked_at_utc": now_iso,
                     }]
                 }),
                 encoding="utf-8",
@@ -617,7 +621,213 @@ class TestM19OcrFaktur(unittest.TestCase):
             loc = m19.LocalAdisRegistryClient()
             loaded = m19.load_trusted_suppliers_into_client(loc, jpath)
             self.assertEqual(loaded, 1)
-            self.assertTrue(loc.lookup(dic=sup_dic, account="2900915491/2010")["ucet_zverejnen"])
+            rec = loc.lookup(dic=sup_dic, account="2900915491/2010")
+            self.assertTrue(rec["ucet_zverejnen"])
+            self.assertEqual(rec["source"], "manual_verified")
+            self.assertFalse(rec["expired"])
+
+    def test_22_n18_no_demo_suppliers_in_production_default(self) -> None:
+        # Produkční výchozí ADIS nesmí obsahovat ŽÁDNÉ vzorové dodavatele z SAMPLE_20_INVOICES
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_json = Path(tmp) / "neexistuje.json"
+            prod_local = m19._default_adis_client(trusted_suppliers_json=missing_json)
+            prod_factory = m19.build_adis_client(
+                enable_live_adis=False,
+                trusted_suppliers_json=missing_json,
+            )
+            for sample in m19.SAMPLE_20_INVOICES:
+                gt = sample["ground_truth"]
+                self.assertIsNone(
+                    prod_local.lookup(dic=gt["dodavatel_dic"], ico=gt["dodavatel_ico"], account=gt["dodavatel_ucet"]),
+                    msg=f"Demo dodavatel {gt['dodavatel_dic']} unikl do produkčního _default_adis_client!",
+                )
+                self.assertIsNone(
+                    prod_factory.lookup(dic=gt["dodavatel_dic"], ico=gt["dodavatel_ico"], account=gt["dodavatel_ucet"]),
+                    msg=f"Demo dodavatel {gt['dodavatel_dic']} unikl do produkčního build_adis_client!",
+                )
+
+            # Demo klient je explicitní a označený původem test_fixture
+            demo_client = m19.build_demo_adis_client()
+            sample_gt = m19.SAMPLE_20_INVOICES[0]["ground_truth"]
+            demo_rec = demo_client.lookup(
+                dic=sample_gt["dodavatel_dic"],
+                ico=sample_gt["dodavatel_ico"],
+                account=sample_gt["dodavatel_ucet"],
+            )
+            self.assertIsNotNone(demo_rec)
+            self.assertEqual(demo_rec["source"], "test_fixture")
+            self.assertTrue(bool(demo_rec["checked_at_utc"]))
+
+    def test_23_n18_adis_ttl_expiration_forces_live_refresh_or_fail_closed(self) -> None:
+        t_now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        t_stale = t_now - timedelta(hours=30)  # > 24h TTL
+        sup_ico = "24840572"
+        sup_dic = f"CZ{sup_ico}"
+
+        fields = copy.deepcopy(self.extracted0["fields"])
+        fields["dodavatel_ico"] = sup_ico
+        fields["dodavatel_dic"] = sup_dic
+        fields["dodavatel_ucet"] = "2900915491/2010"
+
+        # 1. Expirovaný lokální záznam bez živého klienta -> fail-closed ADIS_EXPIROVANO
+        stale_local = m19.LocalAdisRegistryClient(ttl_seconds=86400, now_fn=lambda: t_now)
+        stale_local.register_record(
+            dic=sup_dic,
+            ico=sup_ico,
+            nespolehlivy_platce=False,
+            zverejnene_ucty=["2900915491/2010"],
+            source="manual_verified",
+            checked_at_utc=t_stale,
+        )
+        res_expired = m19.check_adis_reliability(fields, adis_client=stale_local, now_utc=t_now, ttl_seconds=86400)
+        self.assertFalse(res_expired["ok"])
+        self.assertEqual(res_expired["error_code"], "ADIS_EXPIROVANO")
+        self.assertTrue(res_expired["requires_manual_verification"])
+        self.assertEqual(res_expired["source"], "manual_verified")
+        self.assertEqual(res_expired["checked_at_utc"], t_stale.isoformat())
+
+        # 2. Expirovaný lokální záznam v Hybrid klientu vynutí nový živý SOAP dotaz
+        soap_calls = {"count": 0}
+        soap_ok = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">'
+            '<soapenv:Body><StatusNespolehlivyPlatceRozsirenyResponse xmlns="http://adis.mfcr.cz/rozhraniCRPDPH/">'
+            '<status statusCode="0" statusText="OK"/>'
+            f'<statusPlatceDPH dic="{sup_ico}" nespolehlivyPlatce="NE">'
+            '<zverejneneUcty><ucet><standardniUcet cislo="2900915491" kodBanky="2010"/></ucet></zverejneneUcty>'
+            '</statusPlatceDPH></StatusNespolehlivyPlatceRozsirenyResponse></soapenv:Body></soapenv:Envelope>'
+        ).encode("utf-8")
+
+        def _live_opener(_req, _timeout):
+            soap_calls["count"] += 1
+            return soap_ok
+
+        live_client = m19.LiveAdisSoapClient(http_opener=_live_opener, ttl_seconds=86400, now_fn=lambda: t_now)
+        hybrid = m19.HybridAdisRegistryClient(local_client=stale_local, live_client=live_client, ttl_seconds=86400)
+        res_refreshed = m19.check_adis_reliability(fields, adis_client=hybrid, now_utc=t_now, ttl_seconds=86400)
+        self.assertTrue(res_refreshed["ok"], msg=res_refreshed)
+        self.assertEqual(soap_calls["count"], 1)
+        self.assertEqual(res_refreshed["source"], "live_adis_soap")
+        self.assertEqual(res_refreshed["checked_at_utc"], t_now.isoformat())
+
+        # 3. Expirovaný lokální záznam + nedostupný živý SOAP -> fail-closed ADIS_EXPIROVANO (nikdy nevěří starému cache!)
+        live_down = m19.LiveAdisSoapClient(http_opener=lambda _r, _t: (_ for _ in ()).throw(OSError("offline")))
+        hybrid_down = m19.HybridAdisRegistryClient(local_client=stale_local, live_client=live_down, ttl_seconds=86400)
+        res_down = m19.check_adis_reliability(fields, adis_client=hybrid_down, now_utc=t_now, ttl_seconds=86400)
+        self.assertFalse(res_down["ok"])
+        self.assertEqual(res_down["error_code"], "ADIS_EXPIROVANO")
+        self.assertTrue(res_down["requires_manual_verification"])
+
+        # 4. Záznam v JSON bez checked_at_utc je považován za expirovaný
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = Path(tmp) / "no-ts.json"
+            jpath.write_text(
+                json.dumps({"dodavatele": [{"ico": sup_ico, "dic": sup_dic, "zverejnene_ucty": ["2900915491/2010"]}]}),
+                encoding="utf-8",
+            )
+            loc_nots = m19.LocalAdisRegistryClient(ttl_seconds=86400, now_fn=lambda: t_now)
+            m19.load_trusted_suppliers_into_client(loc_nots, jpath)
+            res_nots = m19.check_adis_reliability(fields, adis_client=loc_nots, now_utc=t_now, ttl_seconds=86400)
+            self.assertFalse(res_nots["ok"])
+            self.assertEqual(res_nots["error_code"], "ADIS_EXPIROVANO")
+
+    def test_24_n18_foreign_currency_fx_conversion_triggers_czk_limit_and_fail_closed(self) -> None:
+        unpub_adis = m19.build_demo_adis_client()
+        unpub_adis.register_record(
+            dic=self.extracted0["fields"]["dodavatel_dic"],
+            ico=self.extracted0["fields"]["dodavatel_ico"],
+            nespolehlivy_platce=False,
+            zverejnene_ucty=["77777777/0800"],
+            source="manual_verified",
+        )
+
+        # 25 000 EUR * 25.00 CZK/EUR = 625 000 CZK > 540 000 CZK -> MUSÍ zablokovat ADIS_NEZVEREJNENY_UCET!
+        eur_over = copy.deepcopy(self.extracted0["fields"])
+        eur_over["mena"] = "EUR"
+        eur_over["celkem_bez_dph"] = Decimal("20661.16")
+        eur_over["dph_celkem"] = Decimal("4338.84")
+        eur_over["celkem_s_dph"] = Decimal("25000.00")
+        eur_over["polozky"] = [{
+            "nazev": "Rozváděč exportní EUR",
+            "mnozstvi": Decimal("1"),
+            "jednotka": "ks",
+            "cena_za_jednotku": Decimal("20661.16"),
+            "sazba_dph": Decimal("21"),
+            "celkem_bez_dph": Decimal("20661.16"),
+            "dph": Decimal("4338.84"),
+            "celkem_s_dph": Decimal("25000.00"),
+        }]
+        res_eur_over = m19.validate_invoice_hard_guards(
+            eur_over,
+            adis_client=unpub_adis,
+            fx_rates={"EUR": Decimal("25.00")},
+            allow_live_fx=False,
+        )
+        self.assertFalse(res_eur_over["ok"])
+        self.assertEqual(res_eur_over["error_code"], "ADIS_NEZVEREJNENY_UCET")
+        self.assertEqual(res_eur_over["currency"], "EUR")
+        self.assertEqual(res_eur_over["amount_czk"], Decimal("625000.00"))
+        self.assertEqual(res_eur_over["fx_rate"], Decimal("25.00"))
+
+        # 25 000 USD přes ČNB denní kurz (23.20 CZK/USD = 580 000 CZK > 540 000 CZK) -> MUSÍ zablokovat!
+        cnb_sample = (
+            "09.12.2026 #238\n"
+            "země|měna|množství|kód|kurz\n"
+            "EMU|euro|1|EUR|25,200\n"
+            "USA|dolar|1|USD|23,200\n"
+        )
+        cnb_rates = m19.parse_cnb_daily_rates(cnb_sample)
+        self.assertEqual(cnb_rates["EUR"], Decimal("25.200"))
+        self.assertEqual(cnb_rates["USD"], Decimal("23.200"))
+
+        usd_over = copy.deepcopy(eur_over)
+        usd_over["mena"] = "USD"
+        res_usd_over = m19.validate_invoice_hard_guards(
+            usd_over,
+            adis_client=unpub_adis,
+            cnb_fetcher=lambda _d: cnb_rates,
+            allow_live_fx=False,
+        )
+        self.assertFalse(res_usd_over["ok"])
+        self.assertEqual(res_usd_over["error_code"], "ADIS_NEZVEREJNENY_UCET")
+        self.assertEqual(res_usd_over["currency"], "USD")
+        self.assertEqual(res_usd_over["amount_czk"], Decimal("580000.00"))
+        self.assertEqual(res_usd_over["fx_source"], "cnb_daily_fx")
+
+        # 10 000 EUR * 25.00 = 250 000 CZK <= 540 000 CZK -> projde s varováním + uchová měnu a přepočet
+        eur_under = copy.deepcopy(eur_over)
+        eur_under["celkem_bez_dph"] = Decimal("8264.46")
+        eur_under["dph_celkem"] = Decimal("1735.54")
+        eur_under["celkem_s_dph"] = Decimal("10000.00")
+        eur_under["polozky"][0].update({
+            "cena_za_jednotku": Decimal("8264.46"),
+            "celkem_bez_dph": Decimal("8264.46"),
+            "dph": Decimal("1735.54"),
+            "celkem_s_dph": Decimal("10000.00"),
+        })
+        res_eur_under = m19.validate_invoice_hard_guards(
+            eur_under,
+            adis_client=unpub_adis,
+            fx_rates={"EUR": Decimal("25.00")},
+            allow_live_fx=False,
+        )
+        self.assertTrue(res_eur_under["ok"], msg=res_eur_under)
+        self.assertEqual(res_eur_under["checks"]["adis"]["currency"], "EUR")
+        self.assertEqual(res_eur_under["checks"]["adis"]["amount_czk"], Decimal("250000.00"))
+        self.assertTrue(any("250000.00 CZK" in w for w in res_eur_under["warnings"]))
+
+        # Neznámá měna bez kurzu (fail-closed -> ADIS_CHYBI_KURZ_MENY)
+        unknown_ccy = copy.deepcopy(eur_under)
+        unknown_ccy["mena"] = "XYZ"
+        res_missing_fx = m19.validate_invoice_hard_guards(
+            unknown_ccy,
+            adis_client=unpub_adis,
+            fx_rates={"EUR": Decimal("25.00")},
+            allow_live_fx=False,
+        )
+        self.assertFalse(res_missing_fx["ok"])
+        self.assertEqual(res_missing_fx["error_code"], "ADIS_CHYBI_KURZ_MENY")
+        self.assertTrue(res_missing_fx["requires_manual_verification"])
 
 
 if __name__ == "__main__":

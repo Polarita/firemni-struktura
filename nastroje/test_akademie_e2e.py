@@ -15,15 +15,20 @@ import json
 from pathlib import Path
 import re
 import sys
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 PROD_DIR = ROOT / "nasazeni" / "produkce"
+KERNEL_DIR = ROOT / "nasazeni" / "test" / "metadata-schema-kernel"
 
 DATA_JSON_PATH = PROD_DIR / "akademie-kurzy-data.json"
 DOKLADY_PATH = PROD_DIR / "akademie_doklady.py"
 ZAPIS_PATH = PROD_DIR / "akademie_zapis.py"
 BRIDGE_PATH = PROD_DIR / "polarita-akademie-bridge.py"
+KERNEL_SERVER_PATH = KERNEL_DIR / "server.py"
+AKADEMIE_ZKOUSKY_SQL_PATH = KERNEL_DIR / "akademie_zkousky.sql"
 
 EXPECTED_COURSES = (
     "AKAD-POUCENA",
@@ -49,6 +54,16 @@ def _load_module(name: str, path: Path):
 akademie_doklady = _load_module("akademie_doklady", DOKLADY_PATH)
 akademie_zapis = _load_module("akademie_zapis", ZAPIS_PATH)
 akademie_bridge = _load_module("polarita_akademie_bridge", BRIDGE_PATH)
+
+
+def _load_kernel_server():
+    kernel_dir_str = str(KERNEL_DIR)
+    if kernel_dir_str not in sys.path:
+        sys.path.insert(0, kernel_dir_str)
+    return _load_module("polarita_metadata_kernel_server", KERNEL_SERVER_PATH)
+
+
+kernel_server = _load_kernel_server()
 
 
 class TestAkademieKurzyData(unittest.TestCase):
@@ -369,6 +384,384 @@ class TestAkademieBridgeReminders(unittest.TestCase):
         passing = akademie_bridge.filter_passing_moodle_users(enrolled, grades)
         self.assertEqual([u["user_id"] for u in passing], [103, 101])
         self.assertEqual([u["score_pct"] for u in passing], [94.5, 80.0])
+
+
+class TestAkademieProtocolDraftN32(unittest.TestCase):
+    """N32: Návrh protokolu zkoušky nesmí předvyplnit nedoložené předpoklady ani kladný výsledek."""
+
+    def _base_draft_kwargs(self, **overrides: object) -> dict[str, object]:
+        base: dict[str, object] = {
+            "course": "AKAD-E2A-ELEKTRO",
+            "spis": "POL-2026-00201",
+            "cislo_osvedceni": "AKAD-2026-00201",
+            "jmeno": "Jan",
+            "prijmeni": "Novák",
+            "ucastnik_kod": "UC-2026-201",
+            "provedeno": "2026-06-15",
+            "skore_pct": 92.0,
+        }
+        base.update(overrides)
+        return base
+
+    def _base_cli_args(self, *extra: str) -> list[str]:
+        return [
+            "propose-certificate",
+            "--course",
+            "AKAD-E2A-ELEKTRO",
+            "--spis",
+            "POL-2026-00201",
+            "--cislo-osvedceni",
+            "AKAD-2026-00201",
+            "--jmeno",
+            "Jan",
+            "--prijmeni",
+            "Novák",
+            "--ucastnik-kod",
+            "UC-2026-201",
+            "--provedeno",
+            "2026-06-15",
+            "--skore-pct",
+            "92",
+            *extra,
+        ]
+
+    def test_draft_leaves_prerequisites_and_oral_verdict_unset(self) -> None:
+        draft = akademie_bridge.build_commission_protocol_draft(**self._base_draft_kwargs())
+
+        self.assertIsNone(draft["predpoklad_vzdelani"])
+        self.assertIsNone(draft["predpoklad_praxe"])
+        self.assertIsNone(draft["predpoklad_zdravotni"])
+        self.assertIsNone(draft["doklad_vzdelani"])
+        self.assertIsNone(draft["delka_praxe"])
+        self.assertIsNone(draft["lekar_posudek"])
+        self.assertIsNone(draft["ustni_vysledek"])
+        self.assertIsNone(draft["ustni_hodnoceni"])
+        self.assertIsNone(draft["celkovy_vyrok"])
+        self.assertIsNone(draft["platnost_do"])
+        self.assertIsNone(draft["overil_komisar"])
+        self.assertEqual(draft["ustni_okruhy"], [])
+        self.assertFalse(draft["muze_vydat_osvedceni"])
+        self.assertEqual(draft["stav_navrhu"], "ceka_na_podklady_komise")
+
+        for required_missing in (
+            "predpoklad_vzdelani",
+            "predpoklad_praxe",
+            "predpoklad_zdravotni",
+            "ustni_hodnoceni",
+            "celkovy_vyrok",
+            "overil_komisar",
+        ):
+            self.assertIn(required_missing, draft["chybejici_podklady"])
+
+        for val in draft.values():
+            if isinstance(val, str):
+                self.assertNotIn("prospěl", val.casefold())
+
+    def test_cli_draft_only_leaves_unverified_fields_blank(self) -> None:
+        args = akademie_bridge.build_parser().parse_args(self._base_cli_args("--draft-only"))
+        report = akademie_bridge.handle_propose_certificate(args)
+
+        self.assertEqual(report["status"], "draft")
+        self.assertFalse(report["muze_vydat_osvedceni"])
+        self.assertEqual(report["planned_pdfs"], {})
+        self.assertIsNone(report["platnost_do"])
+        draft = report["draft_protocol"]
+        self.assertIsNone(draft["predpoklad_vzdelani"])
+        self.assertIsNone(draft["predpoklad_praxe"])
+        self.assertIsNone(draft["predpoklad_zdravotni"])
+        self.assertIsNone(draft["ustni_vysledek"])
+        self.assertIsNone(draft["ustni_hodnoceni"])
+        self.assertIsNone(draft["celkovy_vyrok"])
+
+    def test_incomplete_exam_cannot_produce_passing_draft_or_certificate(self) -> None:
+        verified = {
+            "predpoklad_vzdelani": True,
+            "predpoklad_praxe": True,
+            "predpoklad_zdravotni": True,
+            "ustni_vysledek": "Prospěl",
+            "ustni_hodnoceni": "Prospěl — prokázal bezpečné postupy.",
+            "celkovy_vyrok": "PROSPĚL",
+            "overil_komisar": "Martin Pokorný (3404)",
+        }
+
+        for omitted_field in (
+            "predpoklad_vzdelani",
+            "predpoklad_praxe",
+            "predpoklad_zdravotni",
+            "ustni_vysledek",
+            "overil_komisar",
+        ):
+            with self.subTest(omitted=omitted_field):
+                payload = self._base_draft_kwargs(**verified)
+                payload[omitted_field] = None
+                if omitted_field == "ustni_vysledek":
+                    payload["ustni_hodnoceni"] = None
+                with self.assertRaises(ValueError):
+                    akademie_bridge.build_commission_protocol_draft(**payload)
+
+        with self.subTest(variant="unauthorized_examiner"):
+            payload = self._base_draft_kwargs(**{**verified, "overil_komisar": "Neoprávněná Osoba"})
+            with self.assertRaises(ValueError):
+                akademie_bridge.build_commission_protocol_draft(**payload)
+
+        with self.subTest(variant="propose_certificate_without_examiner_inputs"):
+            args = akademie_bridge.build_parser().parse_args(self._base_cli_args("--dry-run"))
+            with self.assertRaises(ValueError):
+                akademie_bridge.handle_propose_certificate(args)
+
+    def test_failed_exam_cannot_produce_passing_draft_or_certificate(self) -> None:
+        base_verified = {
+            "predpoklad_vzdelani": True,
+            "predpoklad_praxe": True,
+            "predpoklad_zdravotni": True,
+            "ustni_vysledek": "Prospěl",
+            "ustni_hodnoceni": "Prospěl u ústní zkoušky.",
+            "overil_komisar": "Martin Pokorný (3404)",
+        }
+        failure_cases = [
+            ("low_written_score", {"skore_pct": 79.5}),
+            ("missing_education", {"predpoklad_vzdelani": False}),
+            ("missing_experience", {"predpoklad_praxe": False}),
+            ("unfit_health", {"predpoklad_zdravotni": False}),
+            ("oral_failed_vysledek", {"ustni_vysledek": "Neprospěl", "ustni_hodnoceni": "Neprospěl z ochrany před úrazem."}),
+            ("oral_failed_hodnoceni", {"ustni_vysledek": None, "ustni_hodnoceni": "Nevyhověl při praktickém měření."}),
+        ]
+
+        for label, failure_override in failure_cases:
+            with self.subTest(case=label):
+                attempt_pass = self._base_draft_kwargs(**base_verified, celkovy_vyrok="PROSPĚL")
+                attempt_pass.update(failure_override)
+                with self.assertRaises(ValueError):
+                    akademie_bridge.build_commission_protocol_draft(**attempt_pass)
+
+                draft_failed_kwargs = self._base_draft_kwargs(**base_verified, celkovy_vyrok="NEPROSPĚL")
+                draft_failed_kwargs.update(failure_override)
+                draft_failed = akademie_bridge.build_commission_protocol_draft(**draft_failed_kwargs)
+                self.assertEqual(draft_failed["stav_navrhu"], "neprospel")
+                self.assertFalse(draft_failed["muze_vydat_osvedceni"])
+                self.assertIsNone(draft_failed["platnost_do"])
+                self.assertNotEqual(draft_failed["celkovy_vyrok"], "PROSPĚL")
+
+        with self.subTest(case="cli_failed_verdict_rejected"):
+            args = akademie_bridge.build_parser().parse_args(
+                self._base_cli_args(
+                    "--predpoklad-vzdelani", "ANO",
+                    "--predpoklad-praxe", "ANO",
+                    "--predpoklad-zdravotni", "ANO",
+                    "--ustni-vysledek", "Neprospěl",
+                    "--celkovy-vyrok", "NEPROSPĚL",
+                    "--overil-komisar", "Martin Pokorný (3404)",
+                    "--dry-run",
+                )
+            )
+            with self.assertRaises(ValueError):
+                akademie_bridge.handle_propose_certificate(args)
+
+    def test_complete_examiner_verified_exam_succeeds_in_dry_run(self) -> None:
+        args = akademie_bridge.build_parser().parse_args(
+            self._base_cli_args(
+                "--predpoklad-vzdelani", "ANO",
+                "--predpoklad-praxe", "ANO",
+                "--predpoklad-zdravotni", "ANO",
+                "--doklad-vzdelani", "Výuční list elektro č. 2018/44",
+                "--delka-praxe", "Potvrzení zaměstnavatele: 3 roky",
+                "--lekar-posudek", "Posudek pracovnělékařské služby ze dne 2026-05-10",
+                "--ustni-vysledek", "Prospěl",
+                "--ustni-hodnoceni", "Prospěl — prokázal znalost předpisů a měření.",
+                "--celkovy-vyrok", "PROSPĚL",
+                "--overil-komisar", "Martin Pokorný (3404)",
+                "--dry-run",
+            )
+        )
+        report = akademie_bridge.handle_propose_certificate(args)
+
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["platnost_do"], "2029-06-15")
+        self.assertIn("osvedceni", report["planned_pdfs"])
+        self.assertIn("protokol_komise", report["planned_pdfs"])
+        draft = report["draft_protocol"]
+        self.assertTrue(draft["muze_vydat_osvedceni"])
+        self.assertEqual(draft["stav_navrhu"], "pripraven_k_podpisu")
+        self.assertTrue(draft["predpoklad_vzdelani"])
+        self.assertTrue(draft["predpoklad_praxe"])
+        self.assertTrue(draft["predpoklad_zdravotni"])
+        self.assertEqual(draft["celkovy_vyrok"], "PROSPĚL")
+
+    def test_pouceni_requires_explicit_passing_verdict_and_blocks_failed_exam(self) -> None:
+        base_pouceni = [
+            "propose-certificate",
+            "--course", "AKAD-POUCENA",
+            "--spis", "POL-2026-00202",
+            "--cislo-osvedceni", "ZAP-2026-00202",
+            "--jmeno", "Petr",
+            "--prijmeni", "Svoboda",
+            "--ucastnik-kod", "UC-2026-202",
+            "--provedeno", "2026-06-15",
+            "--skore-pct", "88",
+        ]
+        draft_args = akademie_bridge.build_parser().parse_args([*base_pouceni, "--draft-only"])
+        draft_report = akademie_bridge.handle_propose_certificate(draft_args)
+        self.assertEqual(draft_report["status"], "draft")
+        self.assertIsNone(draft_report["draft_protocol"]["celkovy_vyrok"])
+        self.assertFalse(draft_report["muze_vydat_osvedceni"])
+
+        missing_verdict_args = akademie_bridge.build_parser().parse_args([*base_pouceni, "--dry-run"])
+        with self.assertRaises(ValueError):
+            akademie_bridge.handle_propose_certificate(missing_verdict_args)
+
+        ok_args = akademie_bridge.build_parser().parse_args(
+            [*base_pouceni, "--celkovy-vyrok", "PROSPĚL", "--dry-run"]
+        )
+        ok_report = akademie_bridge.handle_propose_certificate(ok_args)
+        self.assertEqual(ok_report["status"], "ok")
+        self.assertIn("zapis_pouceni", ok_report["planned_pdfs"])
+
+
+class TestCertificateExpiryBoundaryN33(unittest.TestCase):
+    """N33: Osvědčení je platné den před koncem i v poslední den platnosti (zbyva_dnu == 0), neplatné až den poté (-1) nebo při None."""
+
+    def _dispatch_get(self, path: str, query_result: object) -> tuple[int, object, str]:
+        captured: dict[str, object] = {}
+
+        handler = object.__new__(kernel_server.Handler)
+        handler.command = "GET"
+        handler.path = path
+        handler.headers = {}
+        handler.server = SimpleNamespace(data={"entity": "termin"}, directory=KERNEL_DIR)
+
+        def fake_reply(status, payload, mime="application/json", tag=None):
+            captured["status"] = status
+            captured["payload"] = payload
+            captured["mime"] = mime
+
+        handler.reply = fake_reply
+        with mock.patch.object(kernel_server, "query", return_value=query_result):
+            handler.dispatch()
+        return int(captured["status"]), captured["payload"], str(captured["mime"])
+
+    def _cert_row(self, zbyva_dnu: int | None, semafor: str, stav: str = "platne") -> dict[str, object]:
+        return {
+            "protokol": "00000000-0000-4000-8000-000000000001",
+            "spis": "POL-2026-00301",
+            "cislo_osvedceni": "AKAD-2026-00301",
+            "druh": "elektrotechnik",
+            "ucastnik_kod": "UC-2026-301",
+            "kurz_kod": "AKAD-E2A-ELEKTRO",
+            "skore_pct": 92,
+            "provedeno": "2023-06-15",
+            "platnost_do": "2026-06-15",
+            "stav": stav,
+            "zbyva_dnu": zbyva_dnu,
+            "semafor": semafor,
+            "overeni_kod": "POL-AK-1234-5678-9ABC",
+        }
+
+    def test_remaining_days_and_validity_helper_boundaries(self) -> None:
+        self.assertEqual(kernel_server.remaining_days_or_expired({"zbyva_dnu": 1}), 1)
+        self.assertEqual(kernel_server.remaining_days_or_expired({"zbyva_dnu": 0}), 0)
+        self.assertEqual(kernel_server.remaining_days_or_expired({"zbyva_dnu": -1}), -1)
+        self.assertEqual(kernel_server.remaining_days_or_expired({"zbyva_dnu": None}), -1)
+        self.assertEqual(kernel_server.remaining_days_or_expired({"zbyva_dnu": True}), -1)
+        self.assertEqual(kernel_server.remaining_days_or_expired({"zbyva_dnu": False}), -1)
+        self.assertEqual(kernel_server.remaining_days_or_expired({}), -1)
+
+        # Den před koncem (1), poslední den platnosti (0), den po konci (-1), chybějící hodnota (None)
+        self.assertTrue(kernel_server.je_osvedceni_platne({"stav": "platne", "zbyva_dnu": 1}))
+        self.assertTrue(kernel_server.je_osvedceni_platne({"stav": "platne", "zbyva_dnu": 0}))
+        self.assertFalse(kernel_server.je_osvedceni_platne({"stav": "platne", "zbyva_dnu": -1}))
+        self.assertFalse(kernel_server.je_osvedceni_platne({"stav": "platne", "zbyva_dnu": None}))
+        self.assertFalse(kernel_server.je_osvedceni_platne({"stav": "zneplatneno", "zbyva_dnu": 0}))
+        self.assertFalse(kernel_server.je_osvedceni_platne({"stav": "ceka_decisions", "zbyva_dnu": 1}))
+
+    def test_http_api_public_verify_and_registry_agree_on_all_boundary_dates(self) -> None:
+        code = "POL-AK-1234-5678-9ABC"
+        cases = [
+            ("day_before_expiry", 1, "t7", True, "(1 d)"),
+            ("last_day_of_validity", 0, "t7", True, "(0 d)"),
+            ("day_after_expiry", -1, "expirovano", False, "(-1 d)"),
+            ("missing_remaining_days", None, "expirovano", False, "(—)"),
+        ]
+
+        for label, days, semafor, expected_valid, expected_days_txt in cases:
+            with self.subTest(case=label, zbyva_dnu=days):
+                row_api = self._cert_row(days, semafor)
+                st_api, body_api, _ = self._dispatch_get(f"/api/overeni/{code}", dict(row_api))
+                self.assertEqual(st_api, 200)
+                self.assertIsInstance(body_api, dict)
+                self.assertTrue(body_api["nalezeno"])
+                self.assertIs(body_api["platne"], expected_valid)
+                self.assertEqual(body_api["zbyva_dnu"], days)
+
+                st_html, raw_html, _ = self._dispatch_get(f"/overeni?code={code}", dict(row_api))
+                self.assertEqual(st_html, 200)
+                html = raw_html.decode("utf-8") if isinstance(raw_html, bytes) else str(raw_html)
+                if expected_valid:
+                    self.assertIn("PLATNÉ OSVĚDČENÍ", html)
+                    self.assertNotIn("NEPLATNÉ / EXPIROVANÉ OSVĚDČENÍ", html)
+                else:
+                    self.assertIn("NEPLATNÉ / EXPIROVANÉ OSVĚDČENÍ", html)
+
+                st_reg_api, body_reg_api, _ = self._dispatch_get("/api/zkousky", [dict(row_api)])
+                self.assertEqual(st_reg_api, 200)
+                self.assertEqual(body_reg_api["pocet"], 1)
+                self.assertIs(body_reg_api["zkousky"][0]["platne"], expected_valid)
+
+                st_reg_html, raw_reg_html, _ = self._dispatch_get("/zkousky", [dict(row_api)])
+                self.assertEqual(st_reg_html, 200)
+                reg_html = raw_reg_html.decode("utf-8") if isinstance(raw_reg_html, bytes) else str(raw_reg_html)
+                self.assertIn(expected_days_txt, reg_html)
+                if expected_valid:
+                    self.assertNotIn("EXPIROVÁNO", reg_html)
+                else:
+                    self.assertIn("EXPIROVÁNO", reg_html)
+
+    def test_sql_view_and_reminder_horizon_match_last_day_valid_rule(self) -> None:
+        sql_text = AKADEMIE_ZKOUSKY_SQL_PATH.read_text(encoding="utf-8")
+        self.assertIn("(platnost_do - current_date) AS zbyva_dnu", sql_text)
+        self.assertIn("WHEN platnost_do IS NULL OR (platnost_do - current_date) < 0 THEN 'expirovano'", sql_text)
+        self.assertIn(
+            "(stav = 'platne' AND platnost_do IS NOT NULL AND (platnost_do - current_date) >= 0) AS platne",
+            sql_text,
+        )
+
+        server_text = KERNEL_SERVER_PATH.read_text(encoding="utf-8")
+        self.assertNotIn('row.get("zbyva_dnu") or -1', server_text)
+
+        today = "2026-06-15"
+        reminder_rows = [
+            {
+                "protokol": "00000000-0000-4000-8000-000000000101",
+                "spis": "POL-2026-00311",
+                "druh": "elektrotechnik",
+                "ucastnik_kod": "UC-311",
+                "stav": "platne",
+                "platnost_do": "2026-06-16",  # den před koncem (+1)
+            },
+            {
+                "protokol": "00000000-0000-4000-8000-000000000102",
+                "spis": "POL-2026-00312",
+                "druh": "elektrotechnik",
+                "ucastnik_kod": "UC-312",
+                "stav": "platne",
+                "platnost_do": "2026-06-15",  # poslední den platnosti (0)
+            },
+            {
+                "protokol": "00000000-0000-4000-8000-000000000103",
+                "spis": "POL-2026-00313",
+                "druh": "elektrotechnik",
+                "ucastnik_kod": "UC-313",
+                "stav": "platne",
+                "platnost_do": "2026-06-14",  # den po konci (-1)
+            },
+        ]
+        eval_res = akademie_bridge.evaluate_reminders(reminder_rows, today=today)
+        by_spis = {item["spis"]: item for item in eval_res["reminders"]}
+        self.assertEqual(by_spis["POL-2026-00311"]["zbyva_dnu"], 1)
+        self.assertEqual(by_spis["POL-2026-00311"]["semafor"], "t7")
+        self.assertEqual(by_spis["POL-2026-00312"]["zbyva_dnu"], 0)
+        self.assertEqual(by_spis["POL-2026-00312"]["semafor"], "t7")
+        self.assertEqual(by_spis["POL-2026-00313"]["zbyva_dnu"], -1)
+        self.assertEqual(by_spis["POL-2026-00313"]["semafor"], "expirovano")
 
 
 if __name__ == "__main__":

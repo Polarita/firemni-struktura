@@ -39,6 +39,26 @@ def pas_rozvadece(karta, serial, vydani="current"):
     return None
 
 
+def remaining_days_or_expired(row):
+    """Vrátí zbývající dny platnosti osvědčení bez falsy převodu nuly na -1."""
+    if not isinstance(row, dict):
+        return -1
+    days = row.get("zbyva_dnu")
+    if days is None or isinstance(days, bool):
+        return -1
+    try:
+        return int(days)
+    except (TypeError, ValueError):
+        return -1
+
+
+def je_osvedceni_platne(row):
+    """Jednotné vyhodnocení platnosti osvědčení včetně posledního dne (zbyva_dnu == 0)."""
+    if not isinstance(row, dict):
+        return False
+    return (row.get("stav") == "platne") and (remaining_days_or_expired(row) >= 0)
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, payload, mime="application/json", tag=None):
         if mime == "application/json":
@@ -84,6 +104,8 @@ class Handler(BaseHTTPRequestHandler):
                 (SELECT protokol, spis, druh, ucastnik_kod, cislo_osvedceni, overeni_kod, kurz_kod,
                         skore_pct, provedeno, platnost_do, stav, zbyva_dnu, semafor
                  FROM polarita_test_lhutnik.prehled_zkousek) r;""")
+            for item in rows:
+                item["platne"] = je_osvedceni_platne(item)
             self.reply(200, {"zkousky": rows, "pocet": len(rows)})
             return
         if self.command == "GET" and path == "/zkousky":
@@ -162,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
             if not row:
                 self.reply(404, {"nalezeno": False, "platne": False, "overeni_kod": code, "vydavatel": "Polarita s.r.o. (IČO 14180324)"})
                 return
-            is_valid = (row.get("stav") == "platne") and ((row.get("zbyva_dnu") or -1) >= 0)
+            is_valid = je_osvedceni_platne(row)
             row["nalezeno"] = True
             row["platne"] = is_valid
             row["vydavatel"] = "Polarita s.r.o. (IČO 14180324)"
@@ -184,7 +206,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not row:
                         card_html = f'<div style="padding:16px;border-radius:8px;background:#fce8e6;color:#c5221f"><strong>Osvědčení s kódem {escape(code)} nebylo nalezeno.</strong></div>'
                     else:
-                        is_valid = (row.get("stav") == "platne") and ((row.get("zbyva_dnu") or -1) >= 0)
+                        is_valid = je_osvedceni_platne(row)
                         druh_map = {
                             "pouceni": "Osoba poučená v elektrotechnice",
                             "elektrotechnik": "Elektrotechnik (E2A)",

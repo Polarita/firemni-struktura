@@ -27,6 +27,7 @@ Zajišťuje živý E2E průchod přijaté faktury:
 from __future__ import annotations
 
 import argparse
+import base64
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -130,6 +131,12 @@ def _sql_num(val: Any) -> str:
     if not dec.is_finite():
         raise ValueError("Číslo musí být konečné.")
     return str(dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _sql_json(val: Any) -> str:
+    raw = json.dumps(val, ensure_ascii=False, default=m19._json_default).encode("utf-8")
+    b64 = base64.b64encode(raw).decode("ascii")
+    return f"convert_from(decode({_sql_lit(b64)}, 'base64'), 'UTF8')::jsonb"
 
 
 def make_deterministic_invoice_id(supplier_ico: str, cislo_faktury: str) -> str:
@@ -441,9 +448,14 @@ def parse_isdoc_xml_bytes(xml_bytes: bytes) -> dict[str, Any]:
 
     bank_acct = _find_text(pay_details, "ID")
     bank_code = _find_text(pay_details, "BankCode")
+    iban_val = _find_text(pay_details, "IBAN")
     if bank_acct and bank_code and "/" not in bank_acct:
         bank_acct = f"{bank_acct}/{bank_code}"
+    if not bank_acct and iban_val:
+        bank_acct = iban_val
     put("dodavatel_ucet", m19.normalize_bank_account(bank_acct), 5)
+    if iban_val:
+        put("dodavatel_iban", m19.normalize_bank_account(iban_val), 5)
 
     put("odberatel_ico", m19.normalize_ico(_find_text(cust_party, "PartyIdentification", "ID")), 6)
     put("odberatel_dic", m19.normalize_dic(_find_text(cust_party, "PartyTaxScheme", "CompanyID")), 7)
@@ -460,9 +472,28 @@ def parse_isdoc_xml_bytes(xml_bytes: bytes) -> dict[str, Any]:
     if duzp_raw:
         put("duzp", m19.parse_czech_date(duzp_raw), 12)
 
-    net_raw = _find_text(monetary, "TaxExclusiveAmount")
-    vat_raw = _find_text(tax_total, "TaxAmount")
-    gross_raw = _find_text(monetary, "TaxInclusiveAmount") or _find_text(monetary, "PayableAmount")
+    foreign_curr = _find_text(root, "ForeignCurrencyCode")
+    local_curr = _find_text(root, "LocalCurrencyCode")
+    curr_raw = foreign_curr or local_curr or "CZK"
+    use_foreign_amounts = bool(foreign_curr and m19._normalize_currency(foreign_curr) != "CZK")
+
+    net_raw = (
+        (_find_text(monetary, "TaxExclusiveAmountCurr") if use_foreign_amounts else "")
+        or _find_text(monetary, "TaxExclusiveAmount")
+    )
+    vat_raw = (
+        (_find_text(tax_total, "TaxAmountCurr") if use_foreign_amounts else "")
+        or _find_text(tax_total, "TaxAmount")
+    )
+    gross_raw = (
+        (
+            _find_text(monetary, "TaxInclusiveAmountCurr") or _find_text(monetary, "PayableAmountCurr")
+            if use_foreign_amounts
+            else ""
+        )
+        or _find_text(monetary, "TaxInclusiveAmount")
+        or _find_text(monetary, "PayableAmount")
+    )
     if net_raw:
         put("celkem_bez_dph", m19.parse_czech_decimal(net_raw), 13)
     if vat_raw:
@@ -470,7 +501,6 @@ def parse_isdoc_xml_bytes(xml_bytes: bytes) -> dict[str, Any]:
     if gross_raw:
         put("celkem_s_dph", m19.parse_czech_decimal(gross_raw), 15)
 
-    curr_raw = _find_text(root, "LocalCurrencyCode") or _find_text(root, "ForeignCurrencyCode") or "CZK"
     put("mena", m19._normalize_currency(curr_raw), 16)
 
     polozky: list[dict[str, Any]] = []
@@ -823,6 +853,33 @@ class JmapMailFetcher:
             return target_url
         return urlunsplit((base.scheme, base.netloc, parsed.path, parsed.query, parsed.fragment))
 
+    def _jmap_call(self, api_url: str, method_calls: list[list[Any]]) -> dict[str, Any]:
+        req_body = {
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": method_calls,
+        }
+        return json.loads(
+            self._request_bytes(
+                api_url,
+                method="POST",
+                payload=json.dumps(req_body).encode("utf-8"),
+            ).decode("utf-8")
+        )
+
+    def _resolve_mailbox_id(self, api_url: str, account_id: str) -> str:
+        """Vyhledá přesné JMAP `mailbox_id` podle role (s fallbackem na název složky, fail-closed při nenalezení)."""
+        for mb_filter in ({"role": self.mailbox_role}, {"name": self.mailbox_role}):
+            resp = self._jmap_call(
+                api_url,
+                [["Mailbox/query", {"accountId": account_id, "filter": mb_filter}, "mb0"]],
+            )
+            for call in resp.get("methodResponses") or []:
+                if isinstance(call, list) and len(call) >= 2 and call[0] == "Mailbox/query":
+                    ids = list((call[1] or {}).get("ids") or [])
+                    if ids:
+                        return str(ids[0])
+        raise RuntimeError(f"JMAP schránka/složka '{self.mailbox_role}' nebyla nalezena.")
+
     def fetch_messages(self) -> list[FetchedMailMessage]:
         session_url = urljoin(self.base_url + "/", ".well-known/jmap")
         session = json.loads(self._request_bytes(session_url).decode("utf-8"))
@@ -836,42 +893,71 @@ class JmapMailFetcher:
         if not account_id:
             raise RuntimeError("JMAP session nevrátila žádný mailový accountId.")
 
-        query_req = {
-            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-            "methodCalls": [
-                ["Mailbox/query", {"accountId": account_id, "filter": {"role": self.mailbox_role}}, "mb0"],
-                [
-                    "Email/query",
-                    {
-                        "accountId": account_id,
-                        "filter": {"inMailbox": "#mb0"} if False else {},
-                        "sort": [{"property": "receivedAt", "isAscending": False}],
-                        "limit": self.limit,
-                    },
-                    "q0",
-                ],
-                [
-                    "Email/get",
-                    {
-                        "accountId": account_id,
-                        "#ids": {"resultOf": "q0", "name": "Email/query", "path": "/ids"},
-                        "properties": ["id", "blobId", "subject"],
-                    },
-                    "g0",
-                ],
-            ],
-        }
-        resp = json.loads(
-            self._request_bytes(
-                api_url,
-                method="POST",
-                payload=json.dumps(query_req).encode("utf-8"),
-            ).decode("utf-8")
-        )
+        mailbox_id = self._resolve_mailbox_id(api_url, account_id)
+        page_size = max(1, int(self.limit))
+
         email_items: list[dict[str, Any]] = []
-        for call in resp.get("methodResponses") or []:
-            if isinstance(call, list) and len(call) >= 2 and call[0] == "Email/get":
-                email_items = list((call[1] or {}).get("list") or [])
+        seen_email_ids: set[str] = set()
+        position = 0
+        max_pages = 1000
+
+        for _ in range(max_pages):
+            resp = self._jmap_call(
+                api_url,
+                [
+                    [
+                        "Email/query",
+                        {
+                            "accountId": account_id,
+                            "filter": {"inMailbox": mailbox_id},
+                            "sort": [{"property": "receivedAt", "isAscending": False}],
+                            "position": position,
+                            "limit": page_size,
+                            "calculateTotal": True,
+                        },
+                        "q0",
+                    ],
+                    [
+                        "Email/get",
+                        {
+                            "accountId": account_id,
+                            "#ids": {"resultOf": "q0", "name": "Email/query", "path": "/ids"},
+                            "properties": ["id", "blobId", "subject"],
+                        },
+                        "g0",
+                    ],
+                ],
+            )
+            query_data: dict[str, Any] = {}
+            page_items: list[dict[str, Any]] = []
+            for call in resp.get("methodResponses") or []:
+                if not isinstance(call, list) or len(call) < 2:
+                    continue
+                if call[0] == "Email/query" and isinstance(call[1], dict):
+                    query_data = call[1]
+                elif call[0] == "Email/get" and isinstance(call[1], dict):
+                    page_items = list(call[1].get("list") or [])
+
+            page_ids = list(query_data.get("ids") or [])
+            total_raw = query_data.get("total")
+            returned_pos = int(query_data.get("position", position))
+
+            for item in page_items:
+                eid = str(item.get("id") or "")
+                if eid and eid in seen_email_ids:
+                    continue
+                if eid:
+                    seen_email_ids.add(eid)
+                email_items.append(item)
+
+            step_count = len(page_ids) if query_data else len(page_items)
+            if step_count <= 0:
+                break
+            position = returned_pos + step_count
+            if total_raw is not None:
+                if position >= int(total_raw):
+                    break
+            elif step_count < page_size:
                 break
 
         messages: list[FetchedMailMessage] = []
@@ -891,7 +977,7 @@ class JmapMailFetcher:
                 messages.append(
                     FetchedMailMessage(
                         source_kind="jmap",
-                        source_ref=f"jmap://{account_id}/{email_id or blob_id}",
+                        source_ref=f"jmap://{account_id}/{mailbox_id}/{email_id or blob_id}",
                         raw_bytes=raw_msg,
                         file_kind="eml",
                         filename=f"jmap-{email_id or blob_id}.eml",
@@ -1012,7 +1098,7 @@ class PgLhutnikOcrStore:
         return done.stdout.strip()
 
     def build_idempotent_insert_sql(self, row: Mapping[str, Any]) -> str:
-        """Sestaví bezpečný idempotentní INSERT (chrání `invoice_id` i `(dodavatel_ico, cislo_faktury)`)."""
+        """Sestaví bezpečný idempotentní INSERT (chrání `invoice_id` i `(dodavatel_ico, cislo_faktury)`) včetně `payload_json`."""
         inv_id = _sql_id(row["invoice_id"])
         sup_ico = _sql_lit(row["dodavatel_ico"])
         sup_name = _sql_lit(row["dodavatel_nazev"])
@@ -1027,18 +1113,24 @@ class PgLhutnikOcrStore:
         liq_st = _sql_id(row.get("liquidity_status") or "ceka_na_schvaleni")
         uol_sha = _sql_lit(row.get("uol_xml_sha256") or "")
         dec_ref = _sql_lit(row.get("decisions_ref") or "")
+        payload_obj = row.get("payload_json")
+        if not isinstance(payload_obj, Mapping):
+            payload_obj = {}
+        payload_sql = _sql_json(payload_obj)
 
         return (
+            "ALTER TABLE polarita_vlna34.prijata_faktura_ocr "
+            "ADD COLUMN IF NOT EXISTS payload_json JSONB NOT NULL DEFAULT '{}'::jsonb;\n"
             "INSERT INTO polarita_vlna34.prijata_faktura_ocr ("
             "invoice_id, dodavatel_ico, dodavatel_nazev, cislo_faktury, "
             "odberatel_ico, odberatel_dic, odberatel_psc, "
             "celkem_bez_dph, celkem_s_dph, adis_status, "
-            "substantive_status, liquidity_status, uol_xml_sha256, decisions_ref"
+            "substantive_status, liquidity_status, uol_xml_sha256, decisions_ref, payload_json"
             ") SELECT "
             f"{inv_id}, {sup_ico}, {sup_name}, {inv_no}, "
             f"{cust_ico}, {cust_dic}, {cust_psc}, "
             f"{net_val}, {gross_val}, {adis_st}, "
-            f"{sub_st}, {liq_st}, {uol_sha}, {dec_ref} "
+            f"{sub_st}, {liq_st}, {uol_sha}, {dec_ref}, {payload_sql} "
             "WHERE NOT EXISTS ("
             "SELECT 1 FROM polarita_vlna34.prijata_faktura_ocr "
             f"WHERE dodavatel_ico = {sup_ico} AND cislo_faktury = {inv_no}"
@@ -1057,30 +1149,19 @@ class PgLhutnikOcrStore:
 # Stavový soubor (deduplikace SHA-256) a ADIS registr
 # =============================================================================
 
-def load_adis_client(registry_json_path: Path | None = None) -> m19.LocalAdisRegistryClient:
-    """Sestaví ADIS klienta (výchozí lokální registr + volitelný JSON overlay)."""
-    client = m19._default_adis_client()
-    if registry_json_path is not None and registry_json_path.is_file():
-        raw = json.loads(registry_json_path.read_text(encoding="utf-8"))
-        entries: Iterable[Mapping[str, Any]]
-        if isinstance(raw, Mapping):
-            entries = raw.values()
-        elif isinstance(raw, list):
-            entries = raw
-        else:
-            raise ValueError("ADIS registr JSON musí být objekt nebo pole záznamů.")
-        for rec in entries:
-            if not isinstance(rec, Mapping):
-                continue
-            client.register_record(
-                dic=str(rec.get("dic") or ""),
-                ico=str(rec.get("ico") or ""),
-                nespolehlivy_platce=rec.get("nespolehlivy_platce"),
-                zverejnene_ucty=rec.get("zverejnene_ucty") or (),
-                platce_dph=bool(rec.get("platce_dph", True)),
-                stav=str(rec.get("stav", "OK")),
-            )
-    return client
+def load_adis_client(
+    registry_json_path: Path | None = None,
+    *,
+    enable_live_adis: bool = True,
+    ttl_seconds: int | None = None,
+) -> m19.HybridAdisRegistryClient | m19.LocalAdisRegistryClient:
+    """Sestaví jednotného produkčního ADIS klienta přes `polarita_ocr_faktur.build_adis_client` (bez demo záznamů)."""
+    return m19.build_adis_client(
+        enable_live_adis=enable_live_adis,
+        extra_registry_json=registry_json_path,
+        ttl_seconds=ttl_seconds,
+        include_demo_suppliers=False,
+    )
 
 
 def _load_state(state_file: Path | None) -> dict[str, Any]:
@@ -1124,7 +1205,7 @@ class MailOcrIngestPipeline:
         state_file: Path | None = None,
     ) -> None:
         self.store = store
-        self.adis_client = adis_client if adis_client is not None else m19._default_adis_client()
+        self.adis_client = adis_client if adis_client is not None else m19.build_adis_client(enable_live_adis=True)
         self.expected_recipient = expected_recipient
         self.ignore_recipient_check = bool(ignore_recipient_check)
         self.allowed_psc = tuple(allowed_psc)
@@ -1211,6 +1292,26 @@ class MailOcrIngestPipeline:
         net_val = m19.parse_czech_decimal(fields["celkem_bez_dph"])
         gross_val = m19.parse_czech_decimal(fields["celkem_s_dph"])
 
+        raw_isdoc_xml = (
+            att.payload.decode("utf-8", errors="replace")
+            if att.kind == "isdoc_xml"
+            else None
+        )
+        payload_json = m19.build_invoice_payload_json(
+            fields,
+            validation_result=validation,
+            raw_isdoc_xml=raw_isdoc_xml,
+            source_meta={
+                "source_ref": att.source_ref,
+                "filename": att.filename,
+                "kind": att.kind,
+                "sha256": att.sha256,
+                "subject": att.subject,
+                "sender": att.sender,
+                "message_id": att.message_id,
+            },
+        )
+
         row = {
             "invoice_id": invoice_id,
             "dodavatel_ico": sup_ico,
@@ -1226,6 +1327,7 @@ class MailOcrIngestPipeline:
             "liquidity_status": "ceka_na_schvaleni",
             "uol_xml_sha256": "",
             "decisions_ref": "",
+            "payload_json": payload_json,
         }
         inserted, persisted_id = self.store.insert_invoice_idempotent(row)
         self._state["processed_sha256"][att.sha256] = {
@@ -1419,6 +1521,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--pg-vm", default=os.environ.get("POLARITA_PG_VM", DEFAULT_PG_VM), help=f"Incus instance PostgreSQL (výchozí {DEFAULT_PG_VM}).")
     p.add_argument("--pg-database", default=os.environ.get("POLARITA_PG_DATABASE", DEFAULT_PG_DATABASE), help=f"PostgreSQL databáze (výchozí {DEFAULT_PG_DATABASE}).")
     p.add_argument("--adis-registry-json", type=Path, default=None, help="Volitelný lokální JSON registr ADIS.")
+    p.add_argument("--no-live-adis", action="store_true", help="Vypne živé dotazy na MFČR ADIS SOAP (použije pouze lokální registr).")
+    p.add_argument("--adis-ttl-seconds", type=int, default=None, help="TTL pro lokální záznamy ADIS v sekundách (výchozí 86400 s).")
     p.add_argument("--strict-unpublished-account", action="store_true", help="Odmítne nezveřejněný bankovní účet i pod zákonným limitem.")
     p.add_argument("--state-file", type=Path, default=None, help=f"Stavový soubor deduplikace (při --auto: {DEFAULT_STATE_FILE}).")
     p.add_argument("--no-state", action="store_true", help="Nečte ani neukládá stavový soubor deduplikace.")
@@ -1452,7 +1556,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run
         else PgLhutnikOcrStore(vm=args.pg_vm, database=args.pg_database)
     )
-    adis_client = load_adis_client(args.adis_registry_json)
+    adis_client = load_adis_client(
+        args.adis_registry_json,
+        enable_live_adis=not args.no_live_adis,
+        ttl_seconds=args.adis_ttl_seconds,
+    )
     pipeline = MailOcrIngestPipeline(
         store=store,
         adis_client=adis_client,

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from sber import CA,WORK,TEST,pg,provoz,rest,rest_env
 def main():
     if os.geteuid() or socket.gethostname().split(".")[0]!="polarita-hq":
         raise RuntimeError("Obnova patří do firemní VM")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     os.umask(0o077)
     snap=(WORK/"posledni-otisk").read_text().strip()
     if not re.fullmatch(r"[0-9a-f]{64}",snap):
@@ -37,7 +39,7 @@ def main():
         if len(records)!=1 or records[0]["id"]!=snap:
             raise RuntimeError("Nejednoznačný snímek pro zkoušku")
         age = (datetime.now(timezone.utc)-datetime.fromisoformat(records[0]["time"])).total_seconds()
-        pg.run("incus","init",prepared,name,"-p","default","-p","sandbox_airgap","-c","limits.memory=384MiB")
+        pg.run("incus","init",prepared,name,"-p","default","-p","sandbox_airgap","-c","limits.memory=768MiB")
         stack.callback(pg.run,"incus","delete","--force",name)
         pg.run("incus","start",name)
         pg.start_restore_cluster(name)

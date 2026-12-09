@@ -76,9 +76,28 @@ DEFAULT_BRANA_SOCK = Path(os.environ.get("POLARITA_BRANA_SOCK", "/run/pol-agent-
 DEFAULT_TRUSTED_SUPPLIERS_JSON = Path(
     os.environ.get("POLARITA_ADIS_SUPPLIERS_JSON", "/etc/polarita-mail-ocr/doveryhodni-dodavatele.json")
 )
+DEFAULT_ADIS_TTL_SECONDS = 86400
 ADIS_SOAP_URL = "https://adisrws.mfcr.cz/dpr/axis2/services/rozhraniCRPDPH.rozhraniCRPDPHSOAP"
+CNB_DAILY_FX_URL = (
+    "https://www.cnb.cz/cs/financni-trhy/devizovy-trh/kurzy-devizoveho-trhu/"
+    "kurzy-devizoveho-trhu/denni_kurz.txt"
+)
 ISDOC_NAMESPACE = "http://isdoc.cz/namespace/2013"
 ISDOC_FORMAT_TAG = "ISDOC-6.0.1"
+_UNSET = object()
+
+
+def get_default_adis_ttl_seconds() -> int:
+    """Vrátí platný TTL (v sekundách) pro lokální ADIS záznamy z env `POLARITA_ADIS_TTL_SECONDS`."""
+    raw = os.environ.get("POLARITA_ADIS_TTL_SECONDS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_ADIS_TTL_SECONDS
 
 # Zákonný limit dvojnásobku limitu pro hotovostní platby při ručení za nezveřejněný účet v ADIS.
 ZAKONNY_LIMIT_NEZVEREJNENY_UCET_CZK = Decimal("540000.00")
@@ -1589,14 +1608,355 @@ def check_customer_identity(
     }
 
 
-class LocalAdisRegistryClient:
-    """Injektovatelný lokální/mock klient registru plátců DPH `ADIS` (ručení za DPH)."""
+def _parse_utc_iso(value: Any) -> datetime | None:
+    """Naparsuje ISO-8601 časovou značku nebo datetime na timezone-aware UTC datetime."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return None
 
-    def __init__(self, records: Mapping[str, Mapping[str, Any]] | None = None) -> None:
+
+def _evaluate_adis_ttl(
+    checked_at_utc: Any,
+    *,
+    now_utc: datetime,
+    ttl_seconds: int,
+) -> tuple[bool, float | None, str]:
+    """Vyhodnotí expiraci záznamu ADIS; chybějící nebo neplatný čas je vždy fail-closed expirovaný."""
+    dt = _parse_utc_iso(checked_at_utc)
+    if dt is None:
+        return True, None, ""
+    age_sec = (now_utc.astimezone(timezone.utc) - dt).total_seconds()
+    return (age_sec > float(ttl_seconds)), round(max(0.0, age_sec), 3), dt.isoformat()
+
+
+def parse_cnb_daily_rates(raw_text: str) -> dict[str, Decimal]:
+    """Vyparsuje denní kurzovní lístek ČNB (`země|měna|množství|kód|kurz`) na kurzy CZK za 1 jednotku měny."""
+    rates: dict[str, Decimal] = {"CZK": Decimal("1")}
+    for line in (raw_text or "").splitlines():
+        stripped = line.strip()
+        if not stripped or "|" not in stripped:
+            continue
+        parts = [p.strip() for p in stripped.split("|")]
+        if len(parts) < 5 or parts[3].lower() in {"kód", "code"}:
+            continue
+        code = parts[3].upper()
+        if not re.fullmatch(r"[A-Z]{3}", code):
+            continue
+        try:
+            amount_unit = Decimal(parts[2].replace(",", "."))
+            rate_val = Decimal(parts[4].replace(",", "."))
+        except InvalidOperation:
+            continue
+        if amount_unit <= 0 or rate_val <= 0:
+            continue
+        rates[code] = rate_val / amount_unit
+    return rates
+
+
+def fetch_cnb_fx_rates(
+    fx_date: str | None = None,
+    *,
+    timeout: float = 5.0,
+    http_opener: Callable[[Request, float], bytes] | None = None,
+) -> dict[str, Decimal]:
+    """Načte denní kurzy ČNB (volitelně pro konkrétní datum `YYYY-MM-DD` nebo `DD.MM.YYYY`)."""
+    url = CNB_DAILY_FX_URL
+    if fx_date:
+        try:
+            iso_d = parse_czech_date(fx_date)
+            dt_obj = date.fromisoformat(iso_d)
+            url = f"{CNB_DAILY_FX_URL}?date={dt_obj.strftime('%d.%m.%Y')}"
+        except ValueError:
+            pass
+    req = Request(url, headers={"User-Agent": "Polarita-OCR-M19/4.5"}, method="GET")
+    if http_opener is not None:
+        raw_bytes = http_opener(req, float(timeout))
+    else:
+        with urlopen(req, timeout=float(timeout)) as resp:
+            raw_bytes = resp.read()
+    return parse_cnb_daily_rates(raw_bytes.decode("utf-8", errors="replace"))
+
+
+def _load_env_fx_rates() -> dict[str, tuple[Decimal, str]]:
+    """Načte konfigurované kurzy z env (`POLARITA_FX_RATES_JSON` a `POLARITA_FX_RATE_<CCY>`)."""
+    out: dict[str, tuple[Decimal, str]] = {}
+    raw_json = os.environ.get("POLARITA_FX_RATES_JSON", "").strip()
+    if raw_json:
+        parsed_obj: Any = None
+        if raw_json.startswith("{"):
+            try:
+                parsed_obj = json.loads(raw_json)
+            except json.JSONDecodeError:
+                parsed_obj = None
+        else:
+            p = Path(raw_json)
+            if p.is_file():
+                try:
+                    parsed_obj = json.loads(p.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    parsed_obj = None
+        if isinstance(parsed_obj, Mapping):
+            for k, v in parsed_obj.items():
+                ccy = _normalize_currency(str(k))
+                try:
+                    dec = Decimal(str(v).replace(",", "."))
+                    if dec > 0:
+                        out[ccy] = (dec, "env_fx_json")
+                except InvalidOperation:
+                    continue
+    for key, val in os.environ.items():
+        if key.startswith("POLARITA_FX_RATE_") and val.strip():
+            ccy = _normalize_currency(key[len("POLARITA_FX_RATE_") :])
+            try:
+                dec = Decimal(val.strip().replace(",", "."))
+                if dec > 0:
+                    out[ccy] = (dec, f"env:{key}")
+            except InvalidOperation:
+                continue
+    return out
+
+
+def convert_amount_to_czk(
+    amount: Any,
+    currency: str | None,
+    *,
+    fx_rates: Mapping[str, Any] | None = None,
+    fx_date: str | None = None,
+    cnb_fetcher: Callable[[str | None], Mapping[str, Any]] | None = None,
+    allow_live_fx: bool = True,
+) -> dict[str, Any]:
+    """Převede částku v cizí měně na CZK podle dodaného / konfigurovaného / ČNB kurzu (fail-closed při chybějícím kurzu)."""
+    orig_amount = parse_czech_decimal(amount)
+    ccy = _normalize_currency(currency)
+    if ccy == "CZK":
+        return {
+            "ok": True,
+            "currency": "CZK",
+            "original_amount": orig_amount,
+            "amount_czk": orig_amount,
+            "fx_rate": Decimal("1"),
+            "fx_source": "native_czk",
+            "fx_date": fx_date or "",
+        }
+
+    rate_val: Decimal | None = None
+    rate_source = ""
+
+    # 1. Explicitně předaná mapa kurzů
+    if fx_rates:
+        for k, v in fx_rates.items():
+            if _normalize_currency(str(k)) == ccy:
+                try:
+                    cand = Decimal(str(v).replace(",", "."))
+                    if cand > 0:
+                        rate_val = cand
+                        rate_source = "configured_fx_rates"
+                        break
+                except InvalidOperation:
+                    pass
+
+    # 2. Konfigurace z proměnných prostředí
+    if rate_val is None:
+        env_rates = _load_env_fx_rates()
+        if ccy in env_rates:
+            rate_val, rate_source = env_rates[ccy]
+
+    # 3. ČNB kurzovní lístek (injektovaný nebo živý, pokud není vypnutý)
+    if rate_val is None and (cnb_fetcher is not None or (allow_live_fx and os.environ.get("POLARITA_DISABLE_LIVE_FX", "").strip() != "1")):
+        try:
+            fetched = cnb_fetcher(fx_date) if cnb_fetcher is not None else fetch_cnb_fx_rates(fx_date)
+            if isinstance(fetched, Mapping):
+                for k, v in fetched.items():
+                    if _normalize_currency(str(k)) == ccy:
+                        cand = Decimal(str(v).replace(",", "."))
+                        if cand > 0:
+                            rate_val = cand
+                            rate_source = "cnb_daily_fx"
+                            break
+        except Exception:
+            rate_val = None
+
+    if rate_val is None:
+        return {
+            "ok": False,
+            "currency": ccy,
+            "original_amount": orig_amount,
+            "amount_czk": None,
+            "fx_rate": None,
+            "fx_source": "missing",
+            "fx_date": fx_date or "",
+            "error": f"Chybí směnný kurz ČNB / konfigurace pro měnu '{ccy}'.",
+        }
+
+    amount_czk = (orig_amount * rate_val).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+    return {
+        "ok": True,
+        "currency": ccy,
+        "original_amount": orig_amount,
+        "amount_czk": amount_czk,
+        "fx_rate": rate_val,
+        "fx_source": rate_source,
+        "fx_date": fx_date or "",
+    }
+
+
+def build_invoice_payload_json(
+    fields: Mapping[str, Any],
+    *,
+    validation_result: Mapping[str, Any] | None = None,
+    raw_isdoc_xml: str | None = None,
+    source_meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Sestaví úplný strukturovaný JSON payload pro `polarita_vlna34.prijata_faktura_ocr.payload_json` (N03)."""
+    sup_ico = normalize_ico(fields.get("dodavatel_ico"))
+    sup_dic = normalize_dic(fields.get("dodavatel_dic") or (f"CZ{sup_ico}" if sup_ico else ""))
+    sup_name = str(fields.get("dodavatel_nazev") or (f"Dodavatel {sup_ico}" if sup_ico else "")).strip()
+    sup_acct = normalize_bank_account(fields.get("dodavatel_ucet"))
+    raw_iban = normalize_bank_account(fields.get("dodavatel_iban"))
+    if not raw_iban and re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}", sup_acct):
+        raw_iban = sup_acct
+
+    currency = _normalize_currency(str(fields.get("mena") or "CZK"))
+    net_total = parse_czech_decimal(fields.get("celkem_bez_dph", "0"))
+    vat_total = parse_czech_decimal(fields.get("dph_celkem", "0"))
+    gross_total = parse_czech_decimal(fields.get("celkem_s_dph", "0"))
+
+    lines_out: list[dict[str, Any]] = []
+    vat_buckets: dict[Decimal, dict[str, Decimal]] = {}
+    for idx, item in enumerate(fields.get("polozky") or (), 1):
+        if not isinstance(item, Mapping):
+            continue
+        qty = parse_czech_quantity(item.get("mnozstvi", "1"))
+        unit = str(item.get("jednotka") or "ks")
+        unit_price = parse_czech_decimal(item.get("cena_za_jednotku", "0"))
+        vat_rate = parse_czech_quantity(item.get("sazba_dph", "21"))
+        line_net = parse_czech_decimal(item.get("celkem_bez_dph", "0"))
+        line_vat = parse_czech_decimal(item.get("dph", "0"))
+        line_gross = parse_czech_decimal(item.get("celkem_s_dph", "0"))
+        desc = str(item.get("nazev") or f"Položka {idx}")
+
+        lines_out.append(
+            {
+                "line_no": idx,
+                "description": desc,
+                "quantity": str(qty),
+                "unit": unit,
+                "unit_price": str(unit_price),
+                "vat_rate": str(vat_rate),
+                "total_without_vat": str(line_net),
+                "vat_amount": str(line_vat),
+                "total_with_vat": str(line_gross),
+                "nazev": desc,
+                "mnozstvi": str(qty),
+                "jednotka": unit,
+                "cena_za_jednotku": str(unit_price),
+                "sazba_dph": str(vat_rate),
+                "celkem_bez_dph": str(line_net),
+                "dph": str(line_vat),
+                "celkem_s_dph": str(line_gross),
+            }
+        )
+        b = vat_buckets.setdefault(
+            vat_rate,
+            {"net": Decimal("0.00"), "vat": Decimal("0.00"), "gross": Decimal("0.00")},
+        )
+        b["net"] += line_net
+        b["vat"] += line_vat
+        b["gross"] += line_gross
+
+    vat_breakdown = [
+        {
+            "vat_rate": str(rate),
+            "taxable_amount": str(vat_buckets[rate]["net"]),
+            "vat_amount": str(vat_buckets[rate]["vat"]),
+            "gross_amount": str(vat_buckets[rate]["gross"]),
+        }
+        for rate in sorted(vat_buckets)
+    ]
+
+    adis_check = (
+        ((validation_result or {}).get("checks") or {}).get("adis")
+        if isinstance(validation_result, Mapping)
+        else None
+    )
+    adis_meta = None
+    if isinstance(adis_check, Mapping):
+        adis_meta = {
+            "source": adis_check.get("source") or "",
+            "checked_at_utc": adis_check.get("checked_at_utc") or "",
+            "currency": adis_check.get("currency") or currency,
+            "original_amount": str(adis_check.get("original_amount")) if adis_check.get("original_amount") is not None else str(gross_total),
+            "amount_czk": str(adis_check.get("amount_czk")) if adis_check.get("amount_czk") is not None else None,
+            "fx_rate": str(adis_check.get("fx_rate")) if adis_check.get("fx_rate") is not None else None,
+            "fx_source": adis_check.get("fx_source") or "",
+            "nespolehlivy_platce": adis_check.get("nespolehlivy_platce"),
+            "ucet_zverejnen": adis_check.get("ucet_zverejnen"),
+        }
+
+    payload: dict[str, Any] = {
+        "schema": "polarita.ocr-invoice-payload.v1",
+        "supplier_name": sup_name,
+        "supplier_ico": sup_ico,
+        "supplier_dic": sup_dic,
+        "supplier_bank_account": sup_acct,
+        "supplier_iban": raw_iban,
+        "variable_symbol": str(fields.get("vs") or "").strip(),
+        "invoice_number": str(fields.get("cislo_faktury") or "").strip(),
+        "issue_date": str(fields.get("datum_vystaveni") or "").strip(),
+        "due_date": str(fields.get("datum_splatnosti") or "").strip(),
+        "tax_date": str(fields.get("duzp") or "").strip(),
+        "currency": currency,
+        "total_without_vat": str(net_total),
+        "total_vat": str(vat_total),
+        "total_with_vat": str(gross_total),
+        "customer_name": str(fields.get("odberatel_nazev") or COMPANY_NAME).strip(),
+        "customer_ico": normalize_ico(fields.get("odberatel_ico") or COMPANY_ICO),
+        "customer_dic": normalize_dic(fields.get("odberatel_dic") or COMPANY_DIC),
+        "customer_psc": normalize_psc(fields.get("odberatel_psc") or COMPANY_PSC),
+        "is_proforma": bool(fields.get("is_proforma")),
+        "uhrazeno_predem": bool(fields.get("uhrazeno_predem")),
+        "lines": lines_out,
+        "vat_breakdown": vat_breakdown,
+    }
+    if raw_isdoc_xml:
+        payload["raw_isdoc_xml"] = raw_isdoc_xml
+    if adis_meta is not None:
+        payload["adis_decision"] = adis_meta
+    if source_meta:
+        payload["source_meta"] = dict(source_meta)
+    return payload
+
+
+class LocalAdisRegistryClient:
+    """Injektovatelný lokální/mock klient registru plátců DPH `ADIS` (ručení za DPH, s původem a TTL)."""
+
+    def __init__(
+        self,
+        records: Mapping[str, Mapping[str, Any]] | None = None,
+        *,
+        ttl_seconds: int | None = None,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
         self._by_dic: dict[str, dict[str, Any]] = {}
         self._by_ico: dict[str, dict[str, Any]] = {}
+        self.ttl_seconds = int(ttl_seconds) if ttl_seconds is not None else None
+        self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         if records:
             for key, rec in records.items():
+                checked_val = rec.get("checked_at_utc", _UNSET) if "checked_at_utc" in rec else _UNSET
                 self.register_record(
                     dic=str(rec.get("dic") or key),
                     ico=str(rec.get("ico") or ""),
@@ -1604,7 +1964,20 @@ class LocalAdisRegistryClient:
                     zverejnene_ucty=rec.get("zverejnene_ucty") or (),
                     platce_dph=bool(rec.get("platce_dph", True)),
                     stav=str(rec.get("stav", "OK")),
+                    source=str(rec.get("source") or rec.get("zdroj") or "manual_verified"),
+                    checked_at_utc=checked_val,
                 )
+
+    def _now_utc(self) -> datetime:
+        dt = self._now_fn()
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+    def _effective_ttl(self, ttl_seconds: int | None = None) -> int:
+        if ttl_seconds is not None:
+            return int(ttl_seconds)
+        if self.ttl_seconds is not None:
+            return int(self.ttl_seconds)
+        return get_default_adis_ttl_seconds()
 
     def register_record(
         self,
@@ -1615,11 +1988,19 @@ class LocalAdisRegistryClient:
         zverejnene_ucty: Iterable[str] = (),
         platce_dph: bool = True,
         stav: str = "OK",
+        source: str = "manual_verified",
+        checked_at_utc: Any = _UNSET,
     ) -> None:
-        """Zaregistruje záznam dodavatele do lokálního mock `ADIS`."""
+        """Zaregistruje záznam dodavatele do lokálního registru `ADIS` včetně původu a času ověření."""
         clean_dic = normalize_dic(dic)
         clean_ico = normalize_ico(ico) or (clean_dic[2:] if clean_dic.startswith("CZ") else "")
         norm_accounts = [normalize_bank_account(acc) for acc in zverejnene_ucty if normalize_bank_account(acc)]
+        if checked_at_utc is _UNSET:
+            checked_iso = self._now_utc().isoformat()
+        else:
+            parsed_dt = _parse_utc_iso(checked_at_utc)
+            checked_iso = parsed_dt.isoformat() if parsed_dt is not None else ""
+        clean_source = str(source or "manual_verified").strip() or "manual_verified"
         payload = {
             "stav": stav,
             "dic": clean_dic,
@@ -1627,6 +2008,9 @@ class LocalAdisRegistryClient:
             "platce_dph": platce_dph,
             "nespolehlivy_platce": nespolehlivy_platce,
             "zverejnene_ucty": norm_accounts,
+            "source": clean_source,
+            "zdroj": clean_source,
+            "checked_at_utc": checked_iso,
         }
         if clean_dic:
             self._by_dic[clean_dic] = payload
@@ -1639,17 +2023,26 @@ class LocalAdisRegistryClient:
         dic: str,
         ico: str | None = None,
         account: str | None = None,
+        now_utc: datetime | None = None,
+        ttl_seconds: int | None = None,
     ) -> dict[str, Any] | None:
-        """Vyhledá subjekt v registru `ADIS` a vrátí stav spolehlivosti a zveřejnění účtu."""
+        """Vyhledá subjekt v registru `ADIS` a vrátí stav spolehlivosti, zveřejnění účtu, původ a TTL."""
         clean_dic = normalize_dic(dic)
         clean_ico = normalize_ico(ico)
         rec = self._by_dic.get(clean_dic) or (self._by_ico.get(clean_ico) if clean_ico else None)
         if rec is None:
             return None
+        eff_now = (now_utc.astimezone(timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=timezone.utc)) if now_utc is not None else self._now_utc()
+        eff_ttl = self._effective_ttl(ttl_seconds)
+        expired, age_sec, checked_iso = _evaluate_adis_ttl(
+            rec.get("checked_at_utc"),
+            now_utc=eff_now,
+            ttl_seconds=eff_ttl,
+        )
         norm_account = normalize_bank_account(account) if account else ""
         published = norm_account in rec["zverejnene_ucty"] if norm_account else False
         return {
-            "stav": rec["stav"],
+            "stav": "EXPIRED" if expired else rec["stav"],
             "dic": rec["dic"],
             "ico": rec["ico"],
             "platce_dph": rec["platce_dph"],
@@ -1657,6 +2050,12 @@ class LocalAdisRegistryClient:
             "zverejnene_ucty": list(rec["zverejnene_ucty"]),
             "ucet_zverejnen": published,
             "overeny_ucet": norm_account,
+            "source": rec.get("source") or "manual_verified",
+            "zdroj": rec.get("source") or "manual_verified",
+            "checked_at_utc": checked_iso,
+            "ttl_seconds": eff_ttl,
+            "age_seconds": age_sec,
+            "expired": expired,
         }
 
 
@@ -1665,6 +2064,7 @@ class LiveAdisSoapClient:
 
     Bezpečnost: při výpadku sítě, timeoutu nebo `NENALEZEN` vrací `None` (fail-closed -> `ADIS_NEDOSTUPNY`).
     Při `nespolehlivyPlatce="ANO"` vrací `nespolehlivy_platce=True` (tvrdá blokace `ADIS_NESPOLEHLIVY_PLATCE`).
+    Cache v paměti respektuje TTL a po expiraci vynutí nový živý dotaz.
     """
 
     def __init__(
@@ -1673,14 +2073,37 @@ class LiveAdisSoapClient:
         endpoint: str = ADIS_SOAP_URL,
         timeout: float = 8.0,
         http_opener: Callable[[Request, float], bytes] | None = None,
+        ttl_seconds: int | None = None,
+        now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.endpoint = endpoint
         self.timeout = float(timeout)
         self._http_opener = http_opener
-        self._cache: dict[str, dict[str, Any] | None] = {}
+        self.ttl_seconds = int(ttl_seconds) if ttl_seconds is not None else None
+        self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self._cache: dict[str, dict[str, Any]] = {}
+
+    def _now_utc(self) -> datetime:
+        dt = self._now_fn()
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+    def _effective_ttl(self, ttl_seconds: int | None = None) -> int:
+        if ttl_seconds is not None:
+            return int(ttl_seconds)
+        if self.ttl_seconds is not None:
+            return int(self.ttl_seconds)
+        return get_default_adis_ttl_seconds()
 
     @staticmethod
-    def _parse_soap_response(xml_bytes: bytes, *, dic: str, ico: str, norm_account: str) -> dict[str, Any] | None:
+    def _parse_soap_response(
+        xml_bytes: bytes,
+        *,
+        dic: str,
+        ico: str,
+        norm_account: str,
+        checked_at_utc: str = "",
+        ttl_seconds: int = DEFAULT_ADIS_TTL_SECONDS,
+    ) -> dict[str, Any] | None:
         try:
             root = ET.fromstring(xml_bytes)
         except ET.ParseError:
@@ -1722,7 +2145,12 @@ class LiveAdisSoapClient:
             "zverejnene_ucty": accounts,
             "ucet_zverejnen": bool(norm_account) and norm_account in accounts,
             "overeny_ucet": norm_account,
-            "zdroj": "adis_mfcr_live",
+            "source": "live_adis_soap",
+            "zdroj": "live_adis_soap",
+            "checked_at_utc": checked_at_utc or datetime.now(timezone.utc).isoformat(),
+            "ttl_seconds": int(ttl_seconds),
+            "age_seconds": 0.0,
+            "expired": False,
         }
 
     def lookup(
@@ -1731,21 +2159,33 @@ class LiveAdisSoapClient:
         dic: str,
         ico: str | None = None,
         account: str | None = None,
+        now_utc: datetime | None = None,
+        ttl_seconds: int | None = None,
     ) -> dict[str, Any] | None:
         clean_dic = normalize_dic(dic)
         clean_ico = normalize_ico(ico) or (clean_dic[2:] if clean_dic.startswith("CZ") else "")
         norm_account = normalize_bank_account(account) if account else ""
         if not clean_dic.startswith("CZ") or not re.fullmatch(r"\d{8,10}", clean_dic[2:]):
             return None
+        eff_now = (now_utc.astimezone(timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=timezone.utc)) if now_utc is not None else self._now_utc()
+        eff_ttl = self._effective_ttl(ttl_seconds)
         dic_digits = clean_dic[2:]
         if dic_digits in self._cache:
             cached = self._cache[dic_digits]
-            if cached is None:
-                return None
-            out = dict(cached)
-            out["overeny_ucet"] = norm_account
-            out["ucet_zverejnen"] = bool(norm_account) and norm_account in out["zverejnene_ucty"]
-            return out
+            expired, age_sec, _ = _evaluate_adis_ttl(
+                cached.get("checked_at_utc"),
+                now_utc=eff_now,
+                ttl_seconds=eff_ttl,
+            )
+            if not expired:
+                out = dict(cached)
+                out["overeny_ucet"] = norm_account
+                out["ucet_zverejnen"] = bool(norm_account) and norm_account in out["zverejnene_ucty"]
+                out["age_seconds"] = age_sec
+                out["ttl_seconds"] = eff_ttl
+                out["expired"] = False
+                return out
+            del self._cache[dic_digits]
 
         envelope = (
             '<?xml version="1.0" encoding="UTF-8"?>'
@@ -1772,21 +2212,34 @@ class LiveAdisSoapClient:
         except (HTTPError, URLError, OSError, TimeoutError):
             return None
 
-        parsed = self._parse_soap_response(raw_resp, dic=clean_dic, ico=clean_ico, norm_account=norm_account)
-        self._cache[dic_digits] = parsed
+        parsed = self._parse_soap_response(
+            raw_resp,
+            dic=clean_dic,
+            ico=clean_ico,
+            norm_account=norm_account,
+            checked_at_utc=eff_now.isoformat(),
+            ttl_seconds=eff_ttl,
+        )
+        if parsed is not None:
+            self._cache[dic_digits] = dict(parsed)
         return dict(parsed) if parsed is not None else None
 
 
 class HybridAdisRegistryClient:
-    """Kombinovaný klient `ADIS`: nejprve lokální registr/overlay, při nenalezení živý MFČR SOAP."""
+    """Kombinovaný klient `ADIS`: lokální registr s kontrolou TTL, po expiraci nebo nenalezení živý MFČR SOAP."""
 
     def __init__(
         self,
         local_client: LocalAdisRegistryClient,
         live_client: LiveAdisSoapClient | None = None,
+        *,
+        ttl_seconds: int | None = None,
+        now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.local_client = local_client
         self.live_client = live_client
+        self.ttl_seconds = int(ttl_seconds) if ttl_seconds is not None else None
+        self._now_fn = now_fn
 
     def lookup(
         self,
@@ -1794,12 +2247,25 @@ class HybridAdisRegistryClient:
         dic: str,
         ico: str | None = None,
         account: str | None = None,
+        now_utc: datetime | None = None,
+        ttl_seconds: int | None = None,
     ) -> dict[str, Any] | None:
-        rec = self.local_client.lookup(dic=dic, ico=ico, account=account)
-        if rec is not None:
+        eff_ttl = ttl_seconds if ttl_seconds is not None else self.ttl_seconds
+        eff_now = now_utc if now_utc is not None else (self._now_fn() if self._now_fn is not None else None)
+        rec = self.local_client.lookup(dic=dic, ico=ico, account=account, now_utc=eff_now, ttl_seconds=eff_ttl)
+        if rec is not None and rec.get("stav") == "OK" and not rec.get("expired"):
             return rec
         if self.live_client is not None:
-            return self.live_client.lookup(dic=dic, ico=ico, account=account)
+            try:
+                live_rec = self.live_client.lookup(dic=dic, ico=ico, account=account, now_utc=eff_now, ttl_seconds=eff_ttl)
+            except TypeError:
+                live_rec = self.live_client.lookup(dic=dic, ico=ico, account=account)
+            if live_rec is not None:
+                return live_rec
+        if rec is not None and rec.get("expired"):
+            expired_out = dict(rec)
+            expired_out["live_refresh_failed"] = self.live_client is not None
+            return expired_out
         return None
 
 
@@ -1807,7 +2273,11 @@ def load_trusted_suppliers_into_client(
     client: LocalAdisRegistryClient,
     json_path: Path | str | None = DEFAULT_TRUSTED_SUPPLIERS_JSON,
 ) -> int:
-    """Načte ověřené dodavatele z lokálního JSON registru (`/etc/polarita-mail-ocr/doveryhodni-dodavatele.json`)."""
+    """Načte ověřené dodavatele z lokálního JSON registru (`/etc/polarita-mail-ocr/doveryhodni-dodavatele.json`).
+
+    Záznamy bez platného `checked_at_utc` zůstávají označené bez časového razítka, takže při TTL kontrole
+    vynutí čerstvý živý dotaz do ADIS nebo fail-closed ruční ověření.
+    """
     if json_path is None:
         return 0
     path = Path(json_path)
@@ -1833,6 +2303,8 @@ def load_trusted_suppliers_into_client(
         ico_val = str(rec.get("ico") or "").strip()
         if not dic_val and not ico_val:
             continue
+        checked_at = rec.get("checked_at_utc") or rec.get("verified_at_utc") or None
+        source = str(rec.get("source") or rec.get("zdroj") or "trusted_suppliers_json").strip()
         client.register_record(
             dic=dic_val or f"CZ{normalize_ico(ico_val)}",
             ico=ico_val,
@@ -1840,14 +2312,20 @@ def load_trusted_suppliers_into_client(
             zverejnene_ucty=rec.get("zverejnene_ucty") or (),
             platce_dph=bool(rec.get("platce_dph", True)),
             stav=str(rec.get("stav", "OK")),
+            source=source,
+            checked_at_utc=checked_at,
         )
         count += 1
     return count
 
 
-def _default_adis_client() -> LocalAdisRegistryClient:
-    """Sestaví výchozí lokální `ADIS` registr pro vzorové i lokálně ověřené dodavatele."""
-    client = LocalAdisRegistryClient()
+def build_demo_adis_client(
+    *,
+    ttl_seconds: int | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+) -> LocalAdisRegistryClient:
+    """Explicitní testovací/demo ADIS registr pro 20 vzorových faktur (NIKDY nepoužívat v produkci!)."""
+    client = LocalAdisRegistryClient(ttl_seconds=ttl_seconds, now_fn=now_fn)
     for inv in SAMPLE_20_INVOICES:
         gt = inv["ground_truth"]
         client.register_record(
@@ -1857,8 +2335,55 @@ def _default_adis_client() -> LocalAdisRegistryClient:
             zverejnene_ucty=[gt["dodavatel_ucet"]],
             platce_dph=True,
             stav="OK",
+            source="test_fixture",
         )
-    load_trusted_suppliers_into_client(client, DEFAULT_TRUSTED_SUPPLIERS_JSON)
+    return client
+
+
+def build_adis_client(
+    *,
+    enable_live_adis: bool = True,
+    trusted_suppliers_json: Path | str | None = DEFAULT_TRUSTED_SUPPLIERS_JSON,
+    extra_registry_json: Path | str | None = None,
+    ttl_seconds: int | None = None,
+    live_client: LiveAdisSoapClient | None = None,
+    include_demo_suppliers: bool = False,
+    now_fn: Callable[[], datetime] | None = None,
+) -> HybridAdisRegistryClient | LocalAdisRegistryClient:
+    """Jednotná produkční továrna ADIS klienta sdílená mezi CLI ingestem i `polarita_info_posta`.
+
+    Výchozí produkční registr neobsahuje žádné vzorové/demo dodavatele (`include_demo_suppliers=False`).
+    """
+    eff_ttl = int(ttl_seconds) if ttl_seconds is not None else get_default_adis_ttl_seconds()
+    local_client = (
+        build_demo_adis_client(ttl_seconds=eff_ttl, now_fn=now_fn)
+        if include_demo_suppliers
+        else LocalAdisRegistryClient(ttl_seconds=eff_ttl, now_fn=now_fn)
+    )
+    if trusted_suppliers_json is not None:
+        load_trusted_suppliers_into_client(local_client, trusted_suppliers_json)
+    if extra_registry_json is not None:
+        load_trusted_suppliers_into_client(local_client, extra_registry_json)
+    if enable_live_adis:
+        eff_live = live_client if live_client is not None else LiveAdisSoapClient(ttl_seconds=eff_ttl, now_fn=now_fn)
+        return HybridAdisRegistryClient(
+            local_client=local_client,
+            live_client=eff_live,
+            ttl_seconds=eff_ttl,
+            now_fn=now_fn,
+        )
+    return local_client
+
+
+def _default_adis_client(
+    *,
+    trusted_suppliers_json: Path | str | None = DEFAULT_TRUSTED_SUPPLIERS_JSON,
+    ttl_seconds: int | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+) -> LocalAdisRegistryClient:
+    """Výchozí produkční lokální `ADIS` registr (BEZ vzorových/demo položek — pouze ověřený JSON overlay)."""
+    client = LocalAdisRegistryClient(ttl_seconds=ttl_seconds, now_fn=now_fn)
+    load_trusted_suppliers_into_client(client, trusted_suppliers_json)
     return client
 
 
@@ -1868,30 +2393,88 @@ def check_adis_reliability(
     adis_client: Any = None,
     unpublished_account_limit_czk: Decimal = ZAKONNY_LIMIT_NEZVEREJNENY_UCET_CZK,
     strict_unpublished_account: bool = False,
+    ttl_seconds: int | None = None,
+    now_utc: datetime | None = None,
+    fx_rates: Mapping[str, Any] | None = None,
+    cnb_fetcher: Callable[[str | None], Mapping[str, Any]] | None = None,
+    allow_live_fx: bool = True,
 ) -> dict[str, Any]:
-    """Ověří v `ADIS`, zda dodavatel není nespolehlivý plátce a zda je bankovní účet zveřejněný."""
+    """Ověří v `ADIS`, zda dodavatel není nespolehlivý plátce, zda je účet zveřejněný (s převodem měny na CZK) a zda záznam neexpiroval."""
     fields, _ = _unwrap_fields(invoice_or_extracted)
     dic = normalize_dic(fields.get("dodavatel_dic"))
     ico = normalize_ico(fields.get("dodavatel_ico"))
     account = normalize_bank_account(fields.get("dodavatel_ucet"))
     gross_amount = parse_czech_decimal(fields.get("celkem_s_dph", "0"))
+    currency = _normalize_currency(str(fields.get("mena") or "CZK"))
+    fx_date = str(fields.get("duzp") or fields.get("datum_vystaveni") or "").strip() or None
     limit = parse_czech_decimal(unpublished_account_limit_czk)
+    eff_now = (
+        (now_utc.astimezone(timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=timezone.utc))
+        if now_utc is not None
+        else datetime.now(timezone.utc)
+    )
+    eff_ttl = int(ttl_seconds) if ttl_seconds is not None else get_default_adis_ttl_seconds()
 
-    client = adis_client if adis_client is not None else _default_adis_client()
+    client = adis_client if adis_client is not None else build_adis_client(enable_live_adis=True, ttl_seconds=eff_ttl)
     if hasattr(client, "lookup") and callable(client.lookup):
-        adis_resp = client.lookup(dic=dic, ico=ico, account=account)
+        try:
+            adis_resp = client.lookup(dic=dic, ico=ico, account=account, now_utc=eff_now, ttl_seconds=eff_ttl)
+        except TypeError:
+            adis_resp = client.lookup(dic=dic, ico=ico, account=account)
     elif callable(client):
         adis_resp = client(dic=dic, ico=ico, account=account)
     else:
         raise TypeError("adis_client musí implementovat metodu lookup(...) nebo být volatelný.")
 
-    if not isinstance(adis_resp, Mapping) or adis_resp.get("stav") != "OK":
+    if not isinstance(adis_resp, Mapping):
         return {
             "ok": False,
             "http_status": int(HTTPStatus.UNPROCESSABLE_ENTITY.value),
             "error_code": "ADIS_NEDOSTUPNY",
             "message": f"Registr ADIS nevrátil platnou odpověď pro DIČ '{dic}' (fail-closed).",
+            "currency": currency,
+            "original_amount": gross_amount,
+            "requires_manual_verification": True,
             "adis_response": adis_resp,
+        }
+
+    adis_source = str(adis_resp.get("source") or adis_resp.get("zdroj") or "unknown").strip()
+    adis_checked_at = str(adis_resp.get("checked_at_utc") or "").strip()
+    is_expired = bool(adis_resp.get("expired")) or adis_resp.get("stav") == "EXPIRED"
+    if not is_expired and adis_checked_at:
+        exp_flag, _, norm_checked = _evaluate_adis_ttl(adis_checked_at, now_utc=eff_now, ttl_seconds=eff_ttl)
+        adis_checked_at = norm_checked
+        is_expired = exp_flag
+
+    if is_expired:
+        return {
+            "ok": False,
+            "http_status": int(HTTPStatus.UNPROCESSABLE_ENTITY.value),
+            "error_code": "ADIS_EXPIROVANO",
+            "message": (
+                f"Lokální ADIS záznam pro DIČ '{dic}' (zdroj '{adis_source}', ověřeno '{adis_checked_at or 'neznámo'}') "
+                f"expiroval nad TTL {eff_ttl} s a nelze jej obnovit — vyžadováno ruční ověření (fail-closed)."
+            ),
+            "source": adis_source,
+            "checked_at_utc": adis_checked_at,
+            "currency": currency,
+            "original_amount": gross_amount,
+            "requires_manual_verification": True,
+            "adis_response": dict(adis_resp),
+        }
+
+    if adis_resp.get("stav") != "OK":
+        return {
+            "ok": False,
+            "http_status": int(HTTPStatus.UNPROCESSABLE_ENTITY.value),
+            "error_code": "ADIS_NEDOSTUPNY",
+            "message": f"Registr ADIS nevrátil platnou odpověď pro DIČ '{dic}' (fail-closed).",
+            "source": adis_source,
+            "checked_at_utc": adis_checked_at,
+            "currency": currency,
+            "original_amount": gross_amount,
+            "requires_manual_verification": True,
+            "adis_response": dict(adis_resp),
         }
 
     unreliable = adis_resp.get("nespolehlivy_platce")
@@ -1901,6 +2484,11 @@ def check_adis_reliability(
             "http_status": int(HTTPStatus.UNPROCESSABLE_ENTITY.value),
             "error_code": "ADIS_NEDOSTUPNY",
             "message": "Stav spolehlivosti plátce v ADIS není jednoznačně znám (fail-closed).",
+            "source": adis_source,
+            "checked_at_utc": adis_checked_at,
+            "currency": currency,
+            "original_amount": gross_amount,
+            "requires_manual_verification": True,
             "adis_response": dict(adis_resp),
         }
 
@@ -1910,6 +2498,10 @@ def check_adis_reliability(
             "http_status": int(HTTPStatus.UNPROCESSABLE_ENTITY.value),
             "error_code": "ADIS_NESPOLEHLIVY_PLATCE",
             "message": f"Dodavatel {dic} je v registru ADIS označen jako nespolehlivý plátce DPH.",
+            "source": adis_source,
+            "checked_at_utc": adis_checked_at,
+            "currency": currency,
+            "original_amount": gross_amount,
             "adis_response": dict(adis_resp),
         }
 
@@ -1920,21 +2512,77 @@ def check_adis_reliability(
         published_set = {normalize_bank_account(u) for u in adis_resp.get("zverejnene_ucty", [])}
         account_published = bool(account) and account in published_set
 
+    fx_info = convert_amount_to_czk(
+        gross_amount,
+        currency,
+        fx_rates=fx_rates,
+        fx_date=fx_date,
+        cnb_fetcher=cnb_fetcher,
+        allow_live_fx=allow_live_fx if (currency != "CZK" and is_vat_payer and not account_published) else False,
+    )
+    amount_czk: Decimal | None = fx_info["amount_czk"]
+
     warnings: list[str] = []
     if is_vat_payer and not account_published:
-        if strict_unpublished_account or gross_amount > limit:
+        if strict_unpublished_account:
             return {
                 "ok": False,
                 "http_status": int(HTTPStatus.UNPROCESSABLE_ENTITY.value),
                 "error_code": "ADIS_NEZVEREJNENY_UCET",
                 "message": (
                     f"Bankovní účet '{account}' dodavatele '{dic}' není zveřejněn v ADIS "
-                    f"(částka {gross_amount} Kč překračuje limit {limit} Kč nebo je zapnut přísný režim)."
+                    f"(zapnut přísný režim; částka {gross_amount} {currency})."
                 ),
+                "source": adis_source,
+                "checked_at_utc": adis_checked_at,
+                "currency": currency,
+                "original_amount": gross_amount,
+                "amount_czk": amount_czk,
+                "fx_rate": fx_info.get("fx_rate"),
+                "fx_source": fx_info.get("fx_source"),
                 "adis_response": dict(adis_resp),
             }
+        if not fx_info["ok"] or amount_czk is None:
+            return {
+                "ok": False,
+                "http_status": int(HTTPStatus.UNPROCESSABLE_ENTITY.value),
+                "error_code": "ADIS_CHYBI_KURZ_MENY",
+                "message": (
+                    f"Účet '{account}' dodavatele '{dic}' není zveřejněn v ADIS a pro měnu '{currency}' "
+                    f"není dostupný směnný kurz pro přepočet na CZK limit {limit} Kč — vyžadováno ruční ověření (fail-closed)."
+                ),
+                "source": adis_source,
+                "checked_at_utc": adis_checked_at,
+                "currency": currency,
+                "original_amount": gross_amount,
+                "amount_czk": None,
+                "fx_rate": None,
+                "fx_source": fx_info.get("fx_source"),
+                "requires_manual_verification": True,
+                "adis_response": dict(adis_resp),
+            }
+        if amount_czk > limit:
+            fx_desc = f" ({gross_amount} {currency} @ {fx_info['fx_rate']} = {amount_czk} CZK)" if currency != "CZK" else f" ({amount_czk} Kč)"
+            return {
+                "ok": False,
+                "http_status": int(HTTPStatus.UNPROCESSABLE_ENTITY.value),
+                "error_code": "ADIS_NEZVEREJNENY_UCET",
+                "message": (
+                    f"Bankovní účet '{account}' dodavatele '{dic}' není zveřejněn v ADIS "
+                    f"(částka{fx_desc} překračuje zákonný limit {limit} Kč)."
+                ),
+                "source": adis_source,
+                "checked_at_utc": adis_checked_at,
+                "currency": currency,
+                "original_amount": gross_amount,
+                "amount_czk": amount_czk,
+                "fx_rate": fx_info.get("fx_rate"),
+                "fx_source": fx_info.get("fx_source"),
+                "adis_response": dict(adis_resp),
+            }
+        fx_warn = f" ({gross_amount} {currency} = {amount_czk} CZK)" if currency != "CZK" else f" {amount_czk} Kč"
         warnings.append(
-            f"ADIS_UCET_NEZVEREJNEN_POD_LIMIT: účet '{account}' není v ADIS zveřejněn, částka {gross_amount} Kč <= {limit} Kč."
+            f"ADIS_UCET_NEZVEREJNEN_POD_LIMIT: účet '{account}' není v ADIS zveřejněn, částka{fx_warn} <= {limit} Kč."
         )
 
     return {
@@ -1945,6 +2593,13 @@ def check_adis_reliability(
         "account": account,
         "nespolehlivy_platce": False,
         "ucet_zverejnen": account_published,
+        "source": adis_source,
+        "checked_at_utc": adis_checked_at,
+        "currency": currency,
+        "original_amount": gross_amount,
+        "amount_czk": amount_czk,
+        "fx_rate": fx_info.get("fx_rate"),
+        "fx_source": fx_info.get("fx_source"),
         "warnings": warnings,
         "adis_response": dict(adis_resp),
     }
@@ -2066,6 +2721,11 @@ def validate_invoice_hard_guards(
     unpublished_account_limit_czk: Decimal = ZAKONNY_LIMIT_NEZVEREJNENY_UCET_CZK,
     strict_unpublished_account: bool = False,
     allow_proforma: bool = False,
+    ttl_seconds: int | None = None,
+    now_utc: datetime | None = None,
+    fx_rates: Mapping[str, Any] | None = None,
+    cnb_fetcher: Callable[[str | None], Mapping[str, Any]] | None = None,
+    allow_live_fx: bool = True,
 ) -> dict[str, Any]:
     """Spustí všechny tvrdé pojistky M-19: odběratele, povinná pole, IČO mod-11, aritmetiku, proformu i `ADIS`."""
     fields, source_bbox = _unwrap_fields(invoice_or_extracted)
@@ -2150,6 +2810,11 @@ def validate_invoice_hard_guards(
         adis_client=adis_client,
         unpublished_account_limit_czk=unpublished_account_limit_czk,
         strict_unpublished_account=strict_unpublished_account,
+        ttl_seconds=ttl_seconds,
+        now_utc=now_utc,
+        fx_rates=fx_rates,
+        cnb_fetcher=cnb_fetcher,
+        allow_live_fx=allow_live_fx,
     )
     if not adis_res["ok"]:
         return adis_res
@@ -3094,7 +3759,7 @@ def _compare_field_value(field_name: str, extracted_val: Any, expected_val: Any)
 
 def run_demo_20_invoices() -> dict[str, Any]:
     """Spustí ověření brány M-19 nad 20 vzorovými fakturami a negativními scénáři."""
-    adis = _default_adis_client()
+    adis = build_demo_adis_client()
     total_checks = 0
     matched_checks = 0
     passed_validation = 0
@@ -3137,7 +3802,7 @@ def run_demo_20_invoices() -> dict[str, Any]:
     bad_customer["odberatel_psc"] = "60200"
     res_bad_customer = validate_invoice_hard_guards(bad_customer, adis_client=adis)
 
-    unreliable_adis = _default_adis_client()
+    unreliable_adis = build_demo_adis_client()
     unreliable_adis.register_record(
         dic=extracted_samples[0]["fields"]["dodavatel_dic"],
         ico=extracted_samples[0]["fields"]["dodavatel_ico"],
@@ -3146,7 +3811,7 @@ def run_demo_20_invoices() -> dict[str, Any]:
     )
     res_unreliable = validate_invoice_hard_guards(extracted_samples[0], adis_client=unreliable_adis)
 
-    unpub_adis = _default_adis_client()
+    unpub_adis = build_demo_adis_client()
     unpub_invoice = dict(extracted_samples[1]["fields"])
     unpub_invoice["celkem_bez_dph"] = Decimal("500000.00")
     unpub_invoice["dph_celkem"] = Decimal("105000.00")

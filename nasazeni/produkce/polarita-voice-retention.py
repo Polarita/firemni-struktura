@@ -57,13 +57,25 @@ def _extract_record_ts(rec: dict[str, Any], fallback_ts: float) -> float:
     return fallback_ts
 
 
-def _extract_legal_hold(rec: dict[str, Any]) -> bool:
-    if "legal_hold" in rec:
-        return bool(rec["legal_hold"])
+def _extract_legal_hold_explicit(rec: dict[str, Any]) -> tuple[bool, bool | None]:
+    """Vrátí `(has_explicit_bool, value)` pro příznak `legal_hold` (nikdy nedomýšlí False z chybějících dat)."""
+    found_bools: list[bool] = []
+    if "legal_hold" in rec and isinstance(rec["legal_hold"], bool):
+        found_bools.append(rec["legal_hold"])
     c_sec = rec.get("C")
-    if isinstance(c_sec, dict) and "legal_hold" in c_sec:
-        return bool(c_sec["legal_hold"])
-    return False
+    if isinstance(c_sec, dict) and "legal_hold" in c_sec and isinstance(c_sec["legal_hold"], bool):
+        found_bools.append(c_sec["legal_hold"])
+    if not found_bools:
+        return False, None
+    return True, any(found_bools)
+
+
+def _extract_legal_hold(rec: dict[str, Any]) -> bool:
+    has_explicit, val = _extract_legal_hold_explicit(rec)
+    if has_explicit and val is not None:
+        return val
+    # Fail-closed: neznámý stav legal_hold nikdy nepovažujeme za bezpečný ke smazání.
+    return True
 
 
 def plan_retention_actions(
@@ -71,7 +83,7 @@ def plan_retention_actions(
     now_ts: float | int | datetime,
     retention_days: int | float = 90,
 ) -> dict[str, Any]:
-    """Čistě testovatelná plánovací funkce retenčního cyklu (90 dnů / LEGAL_HOLD)."""
+    """Čistě testovatelná plánovací funkce retenčního cyklu (90 dnů / LEGAL_HOLD / fail-closed při vadných metadatech)."""
     if retention_days < 0:
         raise ValueError("Parametr retention_days nesmí být záporný.")
 
@@ -80,10 +92,12 @@ def plan_retention_actions(
     cutoff_ts = now_epoch - retention_sec
 
     actions: list[dict[str, Any]] = []
+    alerts: list[dict[str, Any]] = []
     counts = {
         "total": 0,
         "archive_legal_hold": 0,
         "keep_legal_hold": 0,
+        "hold_metadata_error": 0,
         "delete_expired": 0,
         "keep_active": 0,
     }
@@ -99,14 +113,39 @@ def plan_retention_actions(
         rec_ts = _extract_record_ts(rec, now_epoch)
         age_sec = max(0.0, now_epoch - rec_ts)
         age_days = round(age_sec / 86400.0, 2)
-        legal_hold = _extract_legal_hold(rec)
+        has_explicit_lh, explicit_lh = _extract_legal_hold_explicit(rec)
+        metadata_error = str(rec.get("metadata_error") or "").strip() or None
+        metadata_ok_flag = rec.get("metadata_ok")
+        is_metadata_unverified = (
+            bool(metadata_error)
+            or (metadata_ok_flag is False)
+            or (not has_explicit_lh)
+        )
+        metadata_ok = not is_metadata_unverified
+        legal_hold = bool(explicit_lh) if has_explicit_lh else True
+
         archived = bool(rec.get("archived", False))
         year_val = rec.get("year")
         if year_val is None:
             year_val = datetime.fromtimestamp(rec_ts, tz=timezone.utc).year
         files = [str(p) for p in (rec.get("files") or [])]
 
-        if legal_hold:
+        if is_metadata_unverified:
+            action_name = "hold_metadata_error"
+            err_detail = metadata_error or "chybějící nebo neúplná metadata (nelze ověřit legal_hold)"
+            reason = f"FAIL-CLOSED zadrženo: {err_detail}"
+            alerts.append(
+                {
+                    "severity": "critical",
+                    "code": "METADATA_UNREADABLE_HOLD",
+                    "call_id": call_id,
+                    "age_days": age_days,
+                    "reason": reason,
+                    "metadata_error": err_detail,
+                    "files": files,
+                }
+            )
+        elif legal_hold:
             if not archived:
                 action_name = "archive_legal_hold"
                 reason = "legal_hold=true: vyžaduje neměnnou archivaci (chmod 0444 + SHA256SUMS)"
@@ -126,6 +165,8 @@ def plan_retention_actions(
                 "call_id": call_id,
                 "action": action_name,
                 "legal_hold": legal_hold,
+                "metadata_ok": metadata_ok,
+                "metadata_error": metadata_error if is_metadata_unverified else None,
                 "archived": archived,
                 "age_days": age_days,
                 "created_ts": rec_ts,
@@ -142,6 +183,7 @@ def plan_retention_actions(
         "retention_days": retention_days,
         "cutoff_ts": cutoff_ts,
         "summary": counts,
+        "alerts": alerts,
         "actions": actions,
     }
 
@@ -165,7 +207,10 @@ def collect_call_records(
         if cid not in by_call:
             by_call[cid] = {
                 "call_id": cid,
-                "legal_hold": False,
+                "legal_hold": None,
+                "metadata_ok": False,
+                "metadata_error": None,
+                "metadata_errors": [],
                 "case_id": None,
                 "category": None,
                 "created_at": None,
@@ -189,24 +234,50 @@ def collect_call_records(
             if entry["mtime"] is None or mtime < entry["mtime"]:
                 entry["mtime"] = mtime
 
-            if path.name.endswith((".fect3d.json", ".json")) and directory == transcripts_dir:
+            is_meta_candidate = (
+                path.name.endswith((".fect3d.json", ".meta.json"))
+                or (path.name.endswith(".json") and directory == transcripts_dir)
+            )
+            if is_meta_candidate:
                 try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    data = None
-                if isinstance(data, dict) and ("F" in data or "C" in data or "legal_hold" in data):
-                    entry["fect3d_path"] = str(path)
-                    c_sec = data.get("C") if isinstance(data.get("C"), dict) else {}
-                    f_sec = data.get("F") if isinstance(data.get("F"), dict) else {}
-                    entry["legal_hold"] = bool(data.get("legal_hold") or c_sec.get("legal_hold"))
-                    entry["case_id"] = f_sec.get("case_id") or data.get("case_id")
-                    entry["category"] = f_sec.get("category") or data.get("category")
-                    if data.get("generated_at"):
-                        entry["created_at"] = data["generated_at"]
+                    raw_text = path.read_text(encoding="utf-8")
+                    data = json.loads(raw_text)
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    entry["metadata_errors"].append(f"Nečitelná/poškozená metadata {path.name}: {exc}")
+                    continue
+                if not isinstance(data, dict):
+                    entry["metadata_errors"].append(
+                        f"Neplatný kořenový typ metadat {path.name}: očekáván JSON objekt"
+                    )
+                    continue
+                has_explicit_lh, lh_val = _extract_legal_hold_explicit(data)
+                if not has_explicit_lh:
+                    entry["metadata_errors"].append(
+                        f"Neúplná metadata {path.name}: chybí explicitní booleovský příznak legal_hold"
+                    )
+                    continue
+                entry["fect3d_path"] = str(path)
+                c_sec = data.get("C") if isinstance(data.get("C"), dict) else {}
+                f_sec = data.get("F") if isinstance(data.get("F"), dict) else {}
+                prev_lh = entry["legal_hold"]
+                entry["legal_hold"] = bool(prev_lh) or bool(lh_val) if prev_lh is not None else bool(lh_val)
+                entry["metadata_ok"] = True
+                entry["case_id"] = f_sec.get("case_id") or data.get("case_id") or entry["case_id"]
+                entry["category"] = f_sec.get("category") or data.get("category") or entry["category"]
+                if data.get("generated_at"):
+                    entry["created_at"] = data["generated_at"]
 
     records: list[dict[str, Any]] = []
     for cid in sorted(by_call):
         entry = by_call[cid]
+        if entry["metadata_errors"]:
+            entry["metadata_ok"] = False
+            entry["metadata_error"] = "; ".join(entry["metadata_errors"])
+            entry["legal_hold"] = None
+        elif not entry["metadata_ok"] or not isinstance(entry["legal_hold"], bool):
+            entry["metadata_ok"] = False
+            entry["metadata_error"] = "Chybí ověřitelný soubor metadat hovoru (nelze potvrdit legal_hold=false)"
+            entry["legal_hold"] = None
         ref_ts = _extract_record_ts(entry, float(entry["mtime"] or 0.0))
         year = datetime.fromtimestamp(ref_ts, tz=timezone.utc).year
         entry["year"] = year
@@ -381,6 +452,9 @@ def run_retention(
                 )
                 archived_manifests.append(manifest)
             elif item["action"] == "delete_expired":
+                # Obrana do hloubky: nikdy nemažeme bez ověřených metadat a explicitního legal_hold=False.
+                if item.get("legal_hold") is not False or item.get("metadata_ok") is not True or item.get("metadata_error"):
+                    continue
                 for raw_path in item["files"]:
                     fpath = Path(raw_path)
                     if fpath.is_file():
@@ -392,14 +466,18 @@ def run_retention(
             if idx is not None:
                 index_manifest = str(idx)
 
+    alerts = list(plan.get("alerts") or [])
     return {
         "dry_run": dry_run,
         "spool_dir": str(spool_dir),
         "transcripts_dir": str(transcripts_dir),
         "legal_archive_dir": str(legal_archive_dir),
         "plan": plan,
+        "alerts": alerts,
+        "hold_errors_count": len(alerts),
         "executed": {
             "archived_count": len(archived_manifests),
+            "held_metadata_error_count": len(alerts),
             "deleted_files_count": len(deleted_files),
             "deleted_files": deleted_files,
             "offsite_index_manifest": index_manifest,
@@ -439,6 +517,12 @@ def main(argv: list[str] | None = None) -> int:
         garage_bucket=args.garage_bucket,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    if report.get("hold_errors_count", 0) > 0:
+        print(
+            f"VAROVÁNÍ: {report['hold_errors_count']} hovorů zadrženo FAIL-CLOSED kvůli nečitelným/neúplným metadatům.",
+            file=sys.stderr,
+        )
+        return 2
     return 0
 
 

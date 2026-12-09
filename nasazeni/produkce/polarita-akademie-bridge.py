@@ -29,6 +29,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import unicodedata
 import uuid
 from zoneinfo import ZoneInfo
 from typing import Any
@@ -887,12 +888,265 @@ def record_stream_and_refresh_index(
     return st_resp, idx_resp
 
 
+def _strip_diacritics_lower(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
+
+
+def _normalize_optional_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _parse_optional_bool_flag(value: Any, field_name: str) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = value.strip().upper()
+        if not norm:
+            return None
+        if norm in {"ANO", "YES", "TRUE", "1"}:
+            return True
+        if norm in {"NE", "NO", "FALSE", "0"}:
+            return False
+    raise ValueError(f"Neplatná hodnota předpokladu '{field_name}': {value!r} (očekáváno ANO/NE nebo bool).")
+
+
+def _normalize_verdict(value: Any) -> str | None:
+    raw = _normalize_optional_text(value)
+    if raw is None:
+        return None
+    folded = _strip_diacritics_lower(raw)
+    if folded == "prospel":
+        return "PROSPĚL"
+    if folded == "neprospel":
+        return "NEPROSPĚL"
+    raise ValueError(f"Neplatný celkový výrok '{raw}'. Povoleno: PROSPĚL, NEPROSPĚL.")
+
+
+_ORAL_NEGATIVE_RE = re.compile(
+    r"\b(?:neprospel\w*|nevyhovel\w*|nesplnil\w*|nezpusobil\w*|nedostatecn\w*|nedokonc\w*|fail\w*|ne)\b"
+)
+_ORAL_POSITIVE_RE = re.compile(r"\b(?:prospel\w*|vyhovel\w*|splnil\w*|pass\w*)\b")
+
+
+def _classify_oral_result(ustni_vysledek: str | None, ustni_hodnoceni: str | None) -> str:
+    vysledek = _normalize_optional_text(ustni_vysledek)
+    hodnoceni = _normalize_optional_text(ustni_hodnoceni)
+    if vysledek is None and hodnoceni is None:
+        return "incomplete"
+    for text in (vysledek, hodnoceni):
+        if text is not None and _ORAL_NEGATIVE_RE.search(_strip_diacritics_lower(text)):
+            return "failed"
+    primary = vysledek if vysledek is not None else hodnoceni
+    assert primary is not None
+    if _ORAL_POSITIVE_RE.search(_strip_diacritics_lower(primary)):
+        return "passed"
+    return "incomplete"
+
+
+def _is_authorized_examiner(examiner: str, authorized_people: Sequence[str]) -> bool:
+    examiner_norm = akademie_doklady._normalize_person_identity(examiner)
+    allowed = {
+        akademie_doklady._normalize_person_identity(person)
+        for person in authorized_people
+        if person and person.strip()
+    }
+    return bool(examiner_norm) and examiner_norm in allowed
+
+
+def build_commission_protocol_draft(
+    *,
+    course: str,
+    spis: str,
+    cislo_osvedceni: str,
+    jmeno: str,
+    prijmeni: str,
+    ucastnik_kod: str,
+    provedeno: str,
+    skore_pct: float,
+    predseda: str | None = None,
+    clen_1: str | None = None,
+    clen_2: str | None = None,
+    platnost_do: str | None = None,
+    misto_zkousky: str | None = None,
+    datum_narozeni: str | None = None,
+    predpoklad_vzdelani: bool | str | None = None,
+    predpoklad_praxe: bool | str | None = None,
+    predpoklad_zdravotni: bool | str | None = None,
+    doklad_vzdelani: str | None = None,
+    delka_praxe: str | None = None,
+    lekar_posudek: str | None = None,
+    ustni_okruhy: Sequence[Any] | None = None,
+    ustni_vysledek: str | None = None,
+    ustni_hodnoceni: str | None = None,
+    celkovy_vyrok: str | None = None,
+    overil_komisar: str | None = None,
+) -> dict[str, Any]:
+    """Sestaví návrh komisionálního protokolu bez předvyplnění nedoložených předpokladů a kladného výroku."""
+    course_code = course.strip().upper()
+    if course_code not in COURSE_CONFIG:
+        raise ValueError(f"Neznámý kurz: {course!r}.")
+    cfg = COURSE_CONFIG[course_code]
+    druh = cfg["druh"]
+    if druh not in ("elektrotechnik", "vedouci"):
+        raise ValueError(f"Komisionální protokol je určen pouze pro elektrotechnik/vedouci (zjištěno {druh!r}).")
+
+    spis_val = spis.strip().upper()
+    if not SPIS_RE.fullmatch(spis_val):
+        raise ValueError(f"Neplatný formát spisu '{spis_val}' (očekáváno POL-RRRR-NNNNN).")
+
+    cert_no = cislo_osvedceni.strip()
+    if not CERT_NO_RE.fullmatch(cert_no):
+        raise ValueError(f"Neplatné číslo osvědčení/zápisu '{cert_no}'.")
+
+    participant = ucastnik_kod.strip()
+    if not PARTICIPANT_CODE_RE.fullmatch(participant):
+        raise ValueError(f"Neplatný pseudokód účastníka '{participant}'.")
+
+    first_name = jmeno.strip()
+    last_name = prijmeni.strip()
+    if not first_name or not last_name:
+        raise ValueError("Jméno a příjmení nesmí být prázdné.")
+
+    exam_date = akademie_doklady.parse_iso_date(provedeno, "provedeno")
+    provedeno_iso = exam_date.isoformat()
+
+    try:
+        raw_score = float(skore_pct)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Neplatné skóre '{skore_pct}'.") from exc
+    if raw_score < 0.0 or raw_score > 100.0:
+        raise ValueError(f"Skóre musí být v rozsahu 0 až 100 % (zjištěno {raw_score}).")
+
+    predseda_val = _normalize_optional_text(predseda) or DEFAULT_PREDS
+    clen_1_val = _normalize_optional_text(clen_1) or DEFAULT_CLEN_1
+    clen_2_val = _normalize_optional_text(clen_2) or DEFAULT_CLEN_2
+
+    vzdelani_flag = _parse_optional_bool_flag(predpoklad_vzdelani, "predpoklad_vzdelani")
+    praxe_flag = _parse_optional_bool_flag(predpoklad_praxe, "predpoklad_praxe")
+    zdravotni_flag = _parse_optional_bool_flag(predpoklad_zdravotni, "predpoklad_zdravotni")
+
+    doklad_vzdelani_val = _normalize_optional_text(doklad_vzdelani)
+    delka_praxe_val = _normalize_optional_text(delka_praxe)
+    lekar_posudek_val = _normalize_optional_text(lekar_posudek)
+    ustni_vysledek_val = _normalize_optional_text(ustni_vysledek)
+    ustni_hodnoceni_val = _normalize_optional_text(ustni_hodnoceni)
+    verdict_val = _normalize_verdict(celkovy_vyrok)
+    overil_val = _normalize_optional_text(overil_komisar)
+    okruhy_val = [str(item).strip() if not isinstance(item, Mapping) else dict(item) for item in (ustni_okruhy or [])]
+    okruhy_val = [item for item in okruhy_val if item]
+
+    if overil_val is not None and not _is_authorized_examiner(overil_val, (predseda_val, clen_1_val, clen_2_val)):
+        raise ValueError(f"Hodnotitel '{overil_val}' není pověřeným členem zkušební komise.")
+
+    oral_status = _classify_oral_result(ustni_vysledek_val, ustni_hodnoceni_val)
+    written_passed = raw_score >= PASSING_SCORE_PCT
+
+    chybejici_podklady: list[str] = []
+    if vzdelani_flag is None:
+        chybejici_podklady.append("predpoklad_vzdelani")
+    if praxe_flag is None:
+        chybejici_podklady.append("predpoklad_praxe")
+    if zdravotni_flag is None:
+        chybejici_podklady.append("predpoklad_zdravotni")
+    if oral_status == "incomplete":
+        chybejici_podklady.append("ustni_hodnoceni")
+    if verdict_val is None:
+        chybejici_podklady.append("celkovy_vyrok")
+    if overil_val is None:
+        chybejici_podklady.append("overil_komisar")
+
+    nesplnene_podminky: list[str] = []
+    if not written_passed:
+        nesplnene_podminky.append("pisemny_test")
+    if vzdelani_flag is False:
+        nesplnene_podminky.append("predpoklad_vzdelani")
+    if praxe_flag is False:
+        nesplnene_podminky.append("predpoklad_praxe")
+    if zdravotni_flag is False:
+        nesplnene_podminky.append("predpoklad_zdravotni")
+    if oral_status == "failed":
+        nesplnene_podminky.append("ustni_cast")
+    if verdict_val == "NEPROSPĚL":
+        nesplnene_podminky.append("celkovy_vyrok")
+
+    if verdict_val == "PROSPĚL" and (nesplnene_podminky or chybejici_podklady):
+        reasons: list[str] = []
+        if nesplnene_podminky:
+            reasons.append("nesplněné podmínky: " + ", ".join(nesplnene_podminky))
+        if chybejici_podklady:
+            reasons.append("chybějící podklady komise: " + ", ".join(chybejici_podklady))
+        raise ValueError(
+            "Nelze vystavit kladný návrh protokolu (PROSPĚL) pro neúspěšnou nebo nedokončenou zkoušku "
+            f"({'; '.join(reasons)})."
+        )
+
+    if nesplnene_podminky:
+        stav_navrhu = "neprospel"
+        muze_vydat_osvedceni = False
+        effective_platnost = None
+    elif chybejici_podklady:
+        stav_navrhu = "ceka_na_podklady_komise"
+        muze_vydat_osvedceni = False
+        effective_platnost = None
+    else:
+        stav_navrhu = "pripraven_k_podpisu"
+        muze_vydat_osvedceni = True
+        if platnost_do:
+            effective_platnost = akademie_doklady.parse_iso_date(platnost_do, "platnost_do").isoformat()
+        else:
+            effective_platnost = akademie_doklady.add_three_years(exam_date).isoformat()
+
+    draft: dict[str, Any] = {
+        "druh": druh,
+        "kurz": cfg["kurz"],
+        "spis": spis_val,
+        "cislo_protokolu": f"PROT-{cert_no}",
+        "cislo_osvedceni": cert_no,
+        "jmeno": first_name,
+        "prijmeni": last_name,
+        "ucastnik_kod": participant,
+        "provedeno": provedeno_iso,
+        "skore_pct": raw_score,
+        "predseda": predseda_val,
+        "clen_1": clen_1_val,
+        "clen_2": clen_2_val,
+        "predpoklad_vzdelani": vzdelani_flag,
+        "predpoklad_praxe": praxe_flag,
+        "predpoklad_zdravotni": zdravotni_flag,
+        "doklad_vzdelani": doklad_vzdelani_val,
+        "delka_praxe": delka_praxe_val,
+        "lekar_posudek": lekar_posudek_val,
+        "ustni_okruhy": okruhy_val,
+        "ustni_vysledek": ustni_vysledek_val,
+        "ustni_hodnoceni": ustni_hodnoceni_val,
+        "celkovy_vyrok": verdict_val,
+        "platnost_do": effective_platnost,
+        "overil_komisar": overil_val,
+        "stav_navrhu": stav_navrhu,
+        "muze_vydat_osvedceni": muze_vydat_osvedceni,
+        "chybejici_podklady": chybejici_podklady,
+        "nesplnene_podminky": nesplnene_podminky,
+    }
+    if _normalize_optional_text(misto_zkousky):
+        draft["misto_zkousky"] = _normalize_optional_text(misto_zkousky)
+    if _normalize_optional_text(datum_narozeni):
+        draft["datum_narozeni"] = akademie_doklady.parse_iso_date(datum_narozeni, "datum_narozeni").isoformat()
+    return draft
+
+
 def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
     course = args.course.strip().upper()
     if course not in COURSE_CONFIG:
         raise ValueError(f"Neznámý kurz: {course!r}.")
     cfg = COURSE_CONFIG[course]
     druh = cfg["druh"]
+    draft_only = bool(getattr(args, "draft_only", False))
 
     spis = args.spis.strip().upper()
     if not SPIS_RE.fullmatch(spis):
@@ -920,7 +1174,7 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(f"Neplatné skóre '{args.skore_pct}'.") from exc
     if raw_score < 0.0 or raw_score > 100.0:
         raise ValueError(f"Skóre musí být v rozsahu 0 až 100 % (zjištěno {raw_score}).")
-    if raw_score < PASSING_SCORE_PCT:
+    if not draft_only and raw_score < PASSING_SCORE_PCT:
         raise ValueError(f"Účastník nedosáhl minimální hranice {PASSING_SCORE_PCT:.0f} % (zjištěno {raw_score} %).")
 
     out_dir = Path(args.output_dir) if args.output_dir else (DEFAULT_OUTPUT_ROOT / spis / cislo_osvedceni)
@@ -944,18 +1198,83 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
     if args.datum_narozeni:
         base_payload["datum_narozeni"] = args.datum_narozeni
 
+    draft_protocol: dict[str, Any] | None = None
     contexts_to_render: list[tuple[str, str, str, dict[str, Any]]] = []
     if druh in ("elektrotechnik", "vedouci"):
-        predseda = (args.predseda or DEFAULT_PREDS).strip()
-        clen_1 = (args.clen_1 or DEFAULT_CLEN_1).strip()
-        clen_2 = (args.clen_2 or DEFAULT_CLEN_2).strip()
+        draft_protocol = build_commission_protocol_draft(
+            course=course,
+            spis=spis,
+            cislo_osvedceni=cislo_osvedceni,
+            jmeno=jmeno,
+            prijmeni=prijmeni,
+            ucastnik_kod=ucastnik_kod,
+            provedeno=provedeno_iso,
+            skore_pct=raw_score,
+            predseda=getattr(args, "predseda", None),
+            clen_1=getattr(args, "clen_1", None),
+            clen_2=getattr(args, "clen_2", None),
+            platnost_do=getattr(args, "platnost_do", None),
+            misto_zkousky=getattr(args, "misto_zkousky", None),
+            datum_narozeni=getattr(args, "datum_narozeni", None),
+            predpoklad_vzdelani=getattr(args, "predpoklad_vzdelani", None),
+            predpoklad_praxe=getattr(args, "predpoklad_praxe", None),
+            predpoklad_zdravotni=getattr(args, "predpoklad_zdravotni", None),
+            doklad_vzdelani=getattr(args, "doklad_vzdelani", None),
+            delka_praxe=getattr(args, "delka_praxe", None),
+            lekar_posudek=getattr(args, "lekar_posudek", None),
+            ustni_okruhy=getattr(args, "ustni_okruhy", None),
+            ustni_vysledek=getattr(args, "ustni_vysledek", None),
+            ustni_hodnoceni=getattr(args, "ustni_hodnoceni", None),
+            celkovy_vyrok=getattr(args, "celkovy_vyrok", None),
+            overil_komisar=getattr(args, "overil_komisar", None),
+        )
+        if draft_only:
+            return {
+                "command": "propose-certificate",
+                "status": "draft",
+                "dry_run": True,
+                "draft_only": True,
+                "course": course,
+                "druh": druh,
+                "spis": spis,
+                "cislo_osvedceni": cislo_osvedceni,
+                "ucastnik_kod": ucastnik_kod,
+                "provedeno": provedeno_iso,
+                "platnost_do": draft_protocol["platnost_do"],
+                "skore_pct": raw_score,
+                "stav": draft_protocol["stav_navrhu"],
+                "muze_vydat_osvedceni": draft_protocol["muze_vydat_osvedceni"],
+                "chybejici_podklady": draft_protocol["chybejici_podklady"],
+                "nesplnene_podminky": draft_protocol["nesplnene_podminky"],
+                "draft_protocol": draft_protocol,
+                "planned_pdfs": {},
+                "pdf_paths": {},
+                "sha256": {},
+                "approval_id": None,
+                "lhutnik_recorded": False,
+                "lhutnik_row": None,
+                "stream_recorded": False,
+                "search_index_refreshed": False,
+            }
+        if not draft_protocol["muze_vydat_osvedceni"]:
+            details: list[str] = []
+            if draft_protocol["nesplnene_podminky"]:
+                details.append("nesplněné podmínky: " + ", ".join(draft_protocol["nesplnene_podminky"]))
+            if draft_protocol["chybejici_podklady"]:
+                details.append("chybějící podklady od pověřeného člena komise: " + ", ".join(draft_protocol["chybejici_podklady"]))
+            raise ValueError(
+                "Nelze vydat návrh osvědčení a kladný protokol bez úplných ověřených podkladů komise "
+                f"({'; '.join(details)})."
+            )
 
+        verified_oral_summary = draft_protocol["ustni_vysledek"] or draft_protocol["ustni_hodnoceni"]
+        verified_oral_detail = draft_protocol["ustni_hodnoceni"] or draft_protocol["ustni_vysledek"]
         osv_payload = {
             **base_payload,
-            "predseda": predseda,
-            "clen_1": clen_1,
-            "clen_2": clen_2,
-            "ustni_vysledek": "Prospěl",
+            "predseda": draft_protocol["predseda"],
+            "clen_1": draft_protocol["clen_1"],
+            "clen_2": draft_protocol["clen_2"],
+            "ustni_vysledek": verified_oral_summary,
         }
         osv_ctx = akademie_doklady.build_document_context(
             osv_payload,
@@ -963,19 +1282,22 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
             qr_svg_path=qr_svg_path,
         )
 
-        prot_payload = {
+        prot_payload: dict[str, Any] = {
             **base_payload,
-            "cislo_protokolu": f"PROT-{cislo_osvedceni}",
-            "predseda": predseda,
-            "clen_1": clen_1,
-            "clen_2": clen_2,
-            "predpoklad_vzdelani": True,
-            "predpoklad_praxe": True,
-            "predpoklad_zdravotni": True,
-            "ustni_okruhy": DEFAULT_USTNI_OKRUHY,
-            "ustni_hodnoceni": "Prospěl",
-            "celkovy_vyrok": "PROSPĚL",
+            "cislo_protokolu": draft_protocol["cislo_protokolu"],
+            "predseda": draft_protocol["predseda"],
+            "clen_1": draft_protocol["clen_1"],
+            "clen_2": draft_protocol["clen_2"],
+            "predpoklad_vzdelani": draft_protocol["predpoklad_vzdelani"],
+            "predpoklad_praxe": draft_protocol["predpoklad_praxe"],
+            "predpoklad_zdravotni": draft_protocol["predpoklad_zdravotni"],
+            "ustni_okruhy": draft_protocol["ustni_okruhy"] or list(DEFAULT_USTNI_OKRUHY),
+            "ustni_hodnoceni": verified_oral_detail,
+            "celkovy_vyrok": draft_protocol["celkovy_vyrok"],
         }
+        for evidence_key in ("doklad_vzdelani", "delka_praxe", "lekar_posudek"):
+            if draft_protocol.get(evidence_key):
+                prot_payload[evidence_key] = draft_protocol[evidence_key]
         prot_ctx = akademie_doklady.build_document_context(
             prot_payload,
             template_kind="protokol",
@@ -984,12 +1306,77 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
         contexts_to_render.append(("osvedceni", "osvedceni_zpusobilost.typ", "osvedceni.pdf", osv_ctx))
         contexts_to_render.append(("protokol_komise", "protokol_komise.typ", "protokol_komise.pdf", prot_ctx))
     else:
-        skolitel = (args.skolitel or DEFAULT_SKOLITEL).strip()
+        skolitel = (_normalize_optional_text(getattr(args, "skolitel", None)) or DEFAULT_SKOLITEL).strip()
+        verdict_val = _normalize_verdict(getattr(args, "celkovy_vyrok", None))
+        overil_val = _normalize_optional_text(getattr(args, "overil_komisar", None))
+        if overil_val is not None and not _is_authorized_examiner(overil_val, (skolitel,)):
+            raise ValueError(f"Hodnotitel '{overil_val}' neodpovídá pověřenému školiteli '{skolitel}'.")
+        if verdict_val == "PROSPĚL" and raw_score < PASSING_SCORE_PCT:
+            raise ValueError(
+                f"Nelze vystavit kladný zápis poučení (PROSPĚL) při skóre {raw_score} % pod hranicí {PASSING_SCORE_PCT:.0f} %."
+            )
+        if draft_only:
+            pouceni_missing: list[str] = []
+            if verdict_val is None:
+                pouceni_missing.append("celkovy_vyrok")
+            pouceni_failed: list[str] = []
+            if raw_score < PASSING_SCORE_PCT:
+                pouceni_failed.append("pisemny_test")
+            if verdict_val == "NEPROSPĚL":
+                pouceni_failed.append("celkovy_vyrok")
+            can_issue = (not pouceni_failed) and (not pouceni_missing) and verdict_val == "PROSPĚL"
+            pouceni_draft = {
+                **base_payload,
+                "cislo_zapisu": cislo_osvedceni,
+                "skolitel": skolitel,
+                "celkovy_vyrok": verdict_val,
+                "overil_komisar": overil_val,
+                "platnost_do": (
+                    akademie_doklady.parse_iso_date(args.platnost_do, "platnost_do").isoformat()
+                    if (can_issue and args.platnost_do)
+                    else (akademie_doklady.add_three_years(exam_date).isoformat() if can_issue else None)
+                ),
+                "stav_navrhu": "neprospel" if pouceni_failed else ("pripraven_k_podpisu" if can_issue else "ceka_na_podklady_komise"),
+                "muze_vydat_osvedceni": can_issue,
+                "chybejici_podklady": pouceni_missing,
+                "nesplnene_podminky": pouceni_failed,
+            }
+            return {
+                "command": "propose-certificate",
+                "status": "draft",
+                "dry_run": True,
+                "draft_only": True,
+                "course": course,
+                "druh": druh,
+                "spis": spis,
+                "cislo_osvedceni": cislo_osvedceni,
+                "ucastnik_kod": ucastnik_kod,
+                "provedeno": provedeno_iso,
+                "platnost_do": pouceni_draft["platnost_do"],
+                "skore_pct": raw_score,
+                "stav": pouceni_draft["stav_navrhu"],
+                "muze_vydat_osvedceni": can_issue,
+                "chybejici_podklady": pouceni_missing,
+                "nesplnene_podminky": pouceni_failed,
+                "draft_protocol": pouceni_draft,
+                "planned_pdfs": {},
+                "pdf_paths": {},
+                "sha256": {},
+                "approval_id": None,
+                "lhutnik_recorded": False,
+                "lhutnik_row": None,
+                "stream_recorded": False,
+                "search_index_refreshed": False,
+            }
+        if verdict_val != "PROSPĚL":
+            raise ValueError(
+                "Pro vydání zápisu o poučení je vyžadován explicitní kladný výrok školitele (--celkovy-vyrok PROSPĚL)."
+            )
         zapis_payload = {
             **base_payload,
             "cislo_zapisu": cislo_osvedceni,
             "skolitel": skolitel,
-            "celkovy_vyrok": "PROSPĚL",
+            "celkovy_vyrok": verdict_val,
         }
         zapis_ctx = akademie_doklady.build_document_context(
             zapis_payload,
@@ -1093,6 +1480,7 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
         "planned_pdfs": planned_pdfs,
         "pdf_paths": pdf_paths,
         "sha256": sha256_map,
+        "draft_protocol": draft_protocol,
         "approval_id": approval_id,
         "lhutnik_recorded": lhutnik_recorded,
         "lhutnik_row": lhutnik_row,
@@ -1263,6 +1651,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_prop.add_argument("--platnost-do", default=None, help="Volitelné datum platnosti YYYY-MM-DD.")
     p_prop.add_argument("--misto-zkousky", default=None)
     p_prop.add_argument("--datum-narozeni", default=None)
+    p_prop.add_argument("--predpoklad-vzdelani", default=None, help="Explicitní ověření vzdělání komisí (ANO/NE).")
+    p_prop.add_argument("--predpoklad-praxe", default=None, help="Explicitní ověření praxe komisí (ANO/NE).")
+    p_prop.add_argument("--predpoklad-zdravotni", default=None, help="Explicitní ověření zdravotní způsobilosti komisí (ANO/NE).")
+    p_prop.add_argument("--doklad-vzdelani", default=None, help="Reference na doložený doklad o vzdělání.")
+    p_prop.add_argument("--delka-praxe", default=None, help="Reference na doloženou odbornou praxi.")
+    p_prop.add_argument("--lekar-posudek", default=None, help="Reference na doložený lékařský posudek.")
+    p_prop.add_argument("--ustni-okruh", action="append", dest="ustni_okruhy", default=None, help="Prozkoušený okruh ústní části.")
+    p_prop.add_argument("--ustni-vysledek", default=None, help="Explicitní výsledek ústní části zkoušky od komise.")
+    p_prop.add_argument("--ustni-hodnoceni", default=None, help="Explicitní hodnocení ústní části zkoušky od komise.")
+    p_prop.add_argument("--celkovy-vyrok", default=None, help="Explicitní celkový výrok komise (PROSPĚL / NEPROSPĚL).")
+    p_prop.add_argument("--overil-komisar", default=None, help="Pověřený člen komise / školitel, který podklady a výsledek vložil.")
+    p_prop.add_argument("--draft-only", action="store_true", help="Vytvoří jen rozpracovaný návrh bez předvyplnění předpokladů a kladného výroku.")
     p_prop.add_argument("--output-dir", default=None)
     p_prop.add_argument("--submit-decisions", action="store_true", help="Založí pending žádost v Paperclip Decisions.")
     p_prop.add_argument("--record-lhutnik", action="store_true", help="Zapíše do /zkousky, 360° Streamu a obnoví Cmd+K.")

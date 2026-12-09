@@ -2,6 +2,13 @@
 
 const el = (id) => document.getElementById(id);
 const cartStorageName = "polarita-obchod-v2";
+const emailPlaceholder = "jmeno@firma.cz";
+const forbiddenDefaultEmails = new Set([
+    "objednavka@polarita.cz",
+    "info@polarita.cz",
+    "servis@polarita.cz",
+    "noreply@polarita.cz",
+]);
 const courseOrder = {
     "AKAD-POUCENA": 1,
     "AKAD-E2A-ELEKTRO": 2,
@@ -13,6 +20,50 @@ let config = null;
 let catalog = [];
 let cart = null;
 let busy = false;
+
+function normalizeEmail(raw) {
+    return String(raw || "").trim().toLowerCase();
+}
+
+function isForbiddenDefaultEmail(raw) {
+    const normalized = normalizeEmail(raw);
+    if (!normalized) return false;
+    if (forbiddenDefaultEmails.has(normalized)) return true;
+    if (normalized.endsWith("@polarita.test")) return true;
+    return false;
+}
+
+function isValidBuyerEmail(raw) {
+    const normalized = normalizeEmail(raw);
+    if (!normalized || isForbiddenDefaultEmail(normalized)) return false;
+    return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(normalized);
+}
+
+function isCartPermanentlyGoneError(err) {
+    if (!err) return false;
+    const status = Number(err.status || 0);
+    if (status === 404 || status === 410) {
+        return true;
+    }
+    if (status >= 400 && status < 500) {
+        const parts = [
+            err.message || "",
+            err.payload && err.payload.message ? err.payload.message : "",
+            err.payload && err.payload.type ? err.payload.type : "",
+            err.payload && err.payload.code ? err.payload.code : "",
+        ];
+        const combined = parts.join(" ").toLowerCase();
+        if (
+            combined.includes("cart is already completed") ||
+            combined.includes("cart already completed") ||
+            combined.includes("completed cart") ||
+            combined.includes("cart_not_found")
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
 
 function money(amount, code) {
     const currency = (code || "czk").toUpperCase();
@@ -41,22 +92,36 @@ async function store(path, body, method) {
     const headers = { "x-publishable-api-key": config.publishable };
     const httpMethod = method || (body !== undefined ? "POST" : "GET");
     if (body !== undefined) headers["Content-Type"] = "application/json";
-    const response = await fetch("/store/" + path, {
-        method: httpMethod,
-        credentials: "omit",
-        cache: "no-store",
-        headers,
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
+    let response;
+    try {
+        response = await fetch("/store/" + path, {
+            method: httpMethod,
+            credentials: "omit",
+            cache: "no-store",
+            headers,
+            body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+    } catch (networkErr) {
+        const err = new Error("Obchod je dočasně nedostupný. Uložený košík zůstal zachován, zkuste akci prosím opakovat.");
+        err.status = 0;
+        err.transient = true;
+        err.cause = networkErr;
+        throw err;
+    }
     if (!response.ok) {
         let detail = "";
+        let payload = null;
         try {
-            const payload = await response.json();
+            payload = await response.json();
             if (payload && payload.message) detail = " (" + payload.message + ")";
         } catch (_err) {
             detail = "";
         }
-        throw new Error("Obchod vrátil HTTP " + response.status + detail + ".");
+        const err = new Error("Obchod vrátil HTTP " + response.status + detail + ".");
+        err.status = response.status;
+        err.payload = payload;
+        err.transient = response.status >= 500 || response.status === 408 || response.status === 429;
+        throw err;
     }
     if (response.status === 204) return {};
     return response.json();
@@ -253,8 +318,16 @@ function renderCart() {
     el("celkem").textContent = money(cart.total, cart.currency_code);
 
     const emailInput = el("zakaznik-email");
-    if (emailInput && !emailInput.value && cart.email && !cart.email.endsWith("@polarita.test")) {
-        emailInput.value = cart.email;
+    if (emailInput) {
+        if (!emailInput.placeholder) {
+            emailInput.placeholder = emailPlaceholder;
+        }
+        if (emailInput.value && isForbiddenDefaultEmail(emailInput.value)) {
+            emailInput.value = "";
+        }
+        if (!emailInput.value && cart.email && isValidBuyerEmail(cart.email)) {
+            emailInput.value = cart.email;
+        }
     }
 
     section.hidden = false;
@@ -278,27 +351,41 @@ async function syncCart() {
     if (!state().cart) {
         cart = null;
         renderCart();
-        return;
+        return null;
     }
+    let loadedCart = null;
     try {
-        cart = await readCurrentCart();
-    } catch (_err) {
-        save({});
-        cart = null;
-        renderCart();
-        return;
+        loadedCart = await readCurrentCart();
+    } catch (err) {
+        if (isCartPermanentlyGoneError(err)) {
+            save({});
+            cart = null;
+            renderCart();
+            return null;
+        }
+        const retryErr = new Error(
+            "Košík se nepodařilo načíst kvůli dočasné nedostupnosti obchodu. Uložený košík zůstal zachován, zkuste akci prosím opakovat."
+        );
+        retryErr.status = err && err.status ? err.status : 0;
+        retryErr.transient = true;
+        retryErr.cause = err;
+        throw retryErr;
     }
-    if (!cart) {
-        save({});
-        renderCart();
-        return;
+    if (!loadedCart) {
+        const retryErr = new Error(
+            "Obchod vrátil neúplnou odpověď pro košík. Uložený košík zůstal zachován, zkuste akci prosím opakovat."
+        );
+        retryErr.transient = true;
+        throw retryErr;
     }
+    cart = loadedCart;
     if (cart.completed_at) {
         await confirmCart();
-        return;
+        return null;
     }
     await ensureShippingIfNeeded();
     renderCart();
+    return cart;
 }
 
 async function addToCart(variantId, productTitle, feedbackEl) {
@@ -306,7 +393,7 @@ async function addToCart(variantId, productTitle, feedbackEl) {
     clearCheckoutMessages();
     const existingCartId = state().cart;
     if (!existingCartId) {
-        const emailVal = (el("zakaznik-email") && el("zakaznik-email").value.trim()) || "objednavka@polarita.cz";
+        const rawEmail = el("zakaznik-email") ? el("zakaznik-email").value.trim() : "";
         const address = {
             first_name: "Zákazník",
             last_name: "Polarita",
@@ -315,21 +402,40 @@ async function addToCart(variantId, productTitle, feedbackEl) {
             postal_code: "30100",
             country_code: "cz",
         };
-        const result = await store("carts", {
+        const cartPayload = {
             region_id: config.region_id,
-            email: emailVal,
             shipping_address: address,
             billing_address: address,
             items: [{ variant_id: variantId, quantity: 1 }],
-        });
+        };
+        if (isValidBuyerEmail(rawEmail)) {
+            cartPayload.email = rawEmail;
+        }
+        const result = await store("carts", cartPayload);
+        if (!result || !result.cart || !result.cart.id) {
+            throw new Error("Obchod nepotvrdil založení košíku. Zkuste akci prosím opakovat.");
+        }
         save({ cart: result.cart.id });
     } else {
-        await store("carts/" + existingCartId + "/line-items", {
-            variant_id: variantId,
-            quantity: 1,
-        });
+        try {
+            await store("carts/" + existingCartId + "/line-items", {
+                variant_id: variantId,
+                quantity: 1,
+            });
+        } catch (err) {
+            if (isCartPermanentlyGoneError(err)) {
+                save({});
+                cart = null;
+                renderCart();
+                throw new Error("Předchozí košík již neexistuje. Klikněte prosím znovu na Přidat do košíku.");
+            }
+            throw err;
+        }
     }
-    await syncCart();
+    const synced = await syncCart();
+    if (!synced || !synced.id) {
+        throw new Error("Přidání kurzu se nepodařilo potvrdit. Zkuste akci prosím opakovat.");
+    }
     if (feedbackEl) {
         feedbackEl.textContent = "Kurz „" + (productTitle || "Akademie Polarita") + "“ byl přidán do košíku.";
         feedbackEl.hidden = false;
@@ -346,13 +452,33 @@ async function updateQuantity(lineItemId, newQty) {
         await removeItem(lineItemId);
         return;
     }
-    await store("carts/" + state().cart + "/line-items/" + lineItemId, { quantity: newQty });
+    try {
+        await store("carts/" + state().cart + "/line-items/" + lineItemId, { quantity: newQty });
+    } catch (err) {
+        if (isCartPermanentlyGoneError(err)) {
+            save({});
+            cart = null;
+            renderCart();
+            throw new Error("Košík již neexistuje nebo byl dokončen. Vyberte prosím kurz znovu.");
+        }
+        throw err;
+    }
     await syncCart();
 }
 
 async function removeItem(lineItemId) {
     if (!state().cart) return;
-    await store("carts/" + state().cart + "/line-items/" + lineItemId, undefined, "DELETE");
+    try {
+        await store("carts/" + state().cart + "/line-items/" + lineItemId, undefined, "DELETE");
+    } catch (err) {
+        if (isCartPermanentlyGoneError(err)) {
+            save({});
+            cart = null;
+            renderCart();
+            throw new Error("Košík již neexistuje nebo byl dokončen.");
+        }
+        throw err;
+    }
     await syncCart();
 }
 
@@ -406,8 +532,20 @@ async function checkout() {
     const email = emailInput ? emailInput.value.trim() : "";
     const jmeno = jmenoInput ? jmenoInput.value.trim() : "";
 
-    if (emailInput && (!email || !email.includes("@") || !email.includes("."))) {
-        emailInput.focus();
+    if (!email) {
+        if (emailInput) emailInput.focus();
+        const err = new Error("Vyplňte prosím svůj e-mail pro doručení přístupu do Akademie Polarita.");
+        err.validation = true;
+        throw err;
+    }
+    if (isForbiddenDefaultEmail(email)) {
+        if (emailInput) emailInput.focus();
+        const err = new Error("Zadejte prosím vlastní e-mail kupujícího, nikoli výchozí firemní adresu Polarita.");
+        err.validation = true;
+        throw err;
+    }
+    if (!isValidBuyerEmail(email)) {
+        if (emailInput) emailInput.focus();
         const err = new Error("Vyplňte prosím platný e-mail pro doručení přístupu do Akademie Polarita.");
         err.validation = true;
         throw err;
@@ -425,18 +563,26 @@ async function checkout() {
         country_code: "cz",
     };
 
-    if (email) {
+    try {
         await store("carts/" + state().cart, {
             email,
             billing_address: address,
             shipping_address: address,
         });
-    }
 
-    const fields = new URLSearchParams({
-        fields: "id,completed_at,payment_collection.id,payment_collection.payment_sessions.provider_id",
-    });
-    cart = (await store("carts/" + state().cart + "?" + fields)).cart;
+        const fields = new URLSearchParams({
+            fields: "id,completed_at,payment_collection.id,payment_collection.payment_sessions.provider_id",
+        });
+        cart = (await store("carts/" + state().cart + "?" + fields)).cart;
+    } catch (err) {
+        if (isCartPermanentlyGoneError(err)) {
+            save({});
+            cart = null;
+            renderCart();
+            throw new Error("Košík již neexistuje nebo byl dokončen. Přidejte prosím kurz znovu.");
+        }
+        throw err;
+    }
     if (!cart.completed_at) {
         const collection = cart.payment_collection || (await store("payment-collections", { cart_id: cart.id })).payment_collection;
         if (!(collection.payment_sessions || []).some((s) => s.provider_id === "pp_system_default")) {
@@ -500,25 +646,33 @@ async function perform(action, options) {
     }
 }
 
-const emailField = el("zakaznik-email");
-if (emailField) {
-    emailField.addEventListener("input", clearCheckoutMessages);
-}
+if (typeof document !== "undefined" && el("odeslat")) {
+    const emailField = el("zakaznik-email");
+    if (emailField) {
+        if (!emailField.placeholder) {
+            emailField.placeholder = emailPlaceholder;
+        }
+        if (emailField.value && isForbiddenDefaultEmail(emailField.value)) {
+            emailField.value = "";
+        }
+        emailField.addEventListener("input", clearCheckoutMessages);
+    }
 
-el("odeslat").onclick = () => perform(checkout, {
-    pendingText: "Dokončuji objednávku…",
-    doneText: "Objednávka byla úspěšně přijata.",
-    triggerBtn: el("odeslat"),
-    triggerBusyLabel: "Dokončuji objednávku…",
-    statusEl: el("odeslat-stav"),
-    errorEl: el("odeslat-chyba"),
-});
-el("novy").onclick = () => perform(async () => {
-    save({});
-    cart = null;
-    clearCheckoutMessages();
-    el("potvrzeno").hidden = true;
-    await load();
-}, { pendingText: "Připravuji nový nákup…" });
-el("opakovat").onclick = () => perform(load, { pendingText: "Načítám katalog kurzů…" });
-perform(load, { pendingText: "Načítám katalog kurzů…" });
+    el("odeslat").onclick = () => perform(checkout, {
+        pendingText: "Dokončuji objednávku…",
+        doneText: "Objednávka byla úspěšně přijata.",
+        triggerBtn: el("odeslat"),
+        triggerBusyLabel: "Dokončuji objednávku…",
+        statusEl: el("odeslat-stav"),
+        errorEl: el("odeslat-chyba"),
+    });
+    el("novy").onclick = () => perform(async () => {
+        save({});
+        cart = null;
+        clearCheckoutMessages();
+        el("potvrzeno").hidden = true;
+        await load();
+    }, { pendingText: "Připravuji nový nákup…" });
+    el("opakovat").onclick = () => perform(load, { pendingText: "Načítám katalog kurzů…" });
+    perform(load, { pendingText: "Načítám katalog kurzů…" });
+}

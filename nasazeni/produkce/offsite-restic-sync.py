@@ -3,17 +3,27 @@
 
 Čte výhradně necitlivou konfiguraci z /etc/polarita/restic-offsite/config.json a tajemství
 dešifruje za běhu z TPM2 systemd-creds obálek do paměti (nikdy je netiskne ani neukládá v čitelné podobě).
+
+Tvrdé kontroly integrity a čerstvosti (N26):
+- Vzdálený repozitář nesmí mít prázdný seznam snímků.
+- Nejnovější vzdálený snímek nesmí být starší než limit čerstvosti (výchozí 36 h).
+- Nejnovější lokální snapshot ID musí být po `restic copy` přítomno mezi vzdálenými snímky (`id` nebo `original`).
+- Rozsah nejnovějšího vzdáleného snímku musí pokrývat kritické cesty souhlasů a auditní evidence portálu.
 """
 from __future__ import annotations
 
+import argparse
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import datetime as dt
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+from typing import Any
 import urllib.parse
 
 CONFIG_PATH = Path("/etc/polarita/restic-offsite/config.json")
@@ -23,6 +33,12 @@ LOCAL_USER = "polarita-test"
 LOCAL_CA = "/srv/polarita/infra/restic-test/server.crt"
 LOCK_FILE = Path("/srv/polarita/infra/restic-test/.offsite-sync.lock")
 RECEIPT_FILE = Path("/srv/polarita/infra/restic-test/posledni-offsite-zaloha.json")
+
+DEFAULT_MAX_SNAPSHOT_AGE_HOURS = 36.0
+DEFAULT_REQUIRED_SCOPE_PATHS: tuple[str, ...] = (
+    "/var/lib/polarita-muj-profil/state.db",
+    "/var/lib/polarita-muj-profil/audit.jsonl",
+)
 
 
 def decrypt_cred(name: str, path: Path) -> str:
@@ -43,7 +59,403 @@ def run_restic(ca_file: str, env: dict[str, str], args: list[str], check: bool =
     return subprocess.run(cmd, env=env, text=True, capture_output=True, check=check)
 
 
-def main() -> int:
+def parse_restic_timestamp(raw_time: Any) -> dt.datetime | None:
+    """Naparsuje RFC3339 časovou značku Restic (včetně nanosekund a `Z`) na UTC datetime."""
+    if isinstance(raw_time, dt.datetime):
+        return raw_time.replace(tzinfo=dt.timezone.utc) if raw_time.tzinfo is None else raw_time.astimezone(dt.timezone.utc)
+    if not isinstance(raw_time, str):
+        return None
+    text = raw_time.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    # Oříznutí nanosekund (>6 desetinných míst) na mikrosekundy pro Python fromisoformat
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _normalize_posix_path(path_str: str) -> str:
+    cleaned = str(path_str or "").strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    if cleaned != "/":
+        cleaned = cleaned.rstrip("/")
+    return cleaned
+
+
+def _path_satisfies_requirement(candidate_path: str, required_path: str) -> bool:
+    """Ověří, zda zálohovaná cesta nebo položka snímku pokrývá požadovanou cestu souhlasů/auditu."""
+    cand = _normalize_posix_path(candidate_path)
+    req = _normalize_posix_path(required_path)
+    if not cand or not req:
+        return False
+    if cand == req:
+        return True
+    # Rodičovský adresář v snapshot.paths (např. /var/lib/polarita-muj-profil pokryje .../state.db i .../audit.jsonl)
+    # Zabraňujeme příliš obecnému matchi kořene '/' nebo '/var'.
+    cand_parts = [p for p in cand.split("/") if p]
+    if len(cand_parts) >= 2 and req.startswith(cand + "/"):
+        return True
+    # Položka uvnitř snapshotu (např. při staging sběru /muj-profil/audit.jsonl nebo /polarita-muj-profil/state.db)
+    req_parts = [p for p in req.split("/") if p]
+    if len(req_parts) >= 2:
+        tail_two = "/".join(req_parts[-2:])
+        if cand.endswith("/" + tail_two) or cand == tail_two:
+            return True
+    elif len(req_parts) == 1:
+        if cand.endswith("/" + req_parts[0]) or cand == req_parts[0]:
+            return True
+    return False
+
+
+def parse_restic_ls_json_paths(raw_stdout: str) -> list[str]:
+    """Vytáhne cesty souborů/adresářů z výstupu `restic ls --json` (JSON Lines)."""
+    paths: list[str] = []
+    for line in (raw_stdout or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, Mapping) and obj.get("struct_type") == "node":
+            p = str(obj.get("path") or "").strip()
+            if p:
+                paths.append(p)
+    return paths
+
+
+def _snapshot_sort_key(snap: Mapping[str, Any]) -> tuple[float, str]:
+    parsed = parse_restic_timestamp(snap.get("time"))
+    ts = parsed.timestamp() if parsed is not None else -1.0
+    return (ts, str(snap.get("id") or ""))
+
+
+def _local_snapshot_present_in_remote(
+    local_snap: Mapping[str, Any],
+    remote_snaps: Sequence[Mapping[str, Any]],
+) -> bool:
+    local_id = str(local_snap.get("id") or "").strip()
+    local_short = str(local_snap.get("short_id") or "").strip()
+    if not local_id and not local_short:
+        return False
+    for rsnap in remote_snaps:
+        rid = str(rsnap.get("id") or "").strip()
+        rorig = str(rsnap.get("original") or "").strip()
+        rshort = str(rsnap.get("short_id") or "").strip()
+        if local_id and local_id in {rid, rorig}:
+            return True
+        if local_id and len(local_id) >= 8 and (rid.startswith(local_id) or rorig.startswith(local_id)):
+            return True
+        if local_short and (local_short == rshort or (rorig and rorig.startswith(local_short))):
+            return True
+    return False
+
+
+def resolve_required_scope_paths(
+    *,
+    cli_paths: Sequence[str] | None = None,
+    cfg: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Určí seznam povinných cest souhlasů a auditní evidence pro kontrolu rozsahu zálohy."""
+    if cli_paths:
+        cleaned = tuple(p.strip() for p in cli_paths if p and p.strip())
+        if cleaned:
+            return cleaned
+    env = os.environ if environ is None else environ
+    env_raw = str(env.get("POLARITA_OFFSITE_REQUIRED_PATHS") or "").strip()
+    if env_raw:
+        cleaned = tuple(p.strip() for p in env_raw.split(",") if p.strip())
+        if cleaned:
+            return cleaned
+    if isinstance(cfg, Mapping) and isinstance(cfg.get("required_paths"), list):
+        cleaned = tuple(str(p).strip() for p in cfg["required_paths"] if str(p).strip())
+        if cleaned:
+            return cleaned
+    return DEFAULT_REQUIRED_SCOPE_PATHS
+
+
+def resolve_max_age_hours(
+    *,
+    cli_max_age: float | None = None,
+    cfg: Mapping[str, Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> float:
+    """Určí maximální povolené stáří nejnovějšího vzdáleného snímku v hodinách (výchozí 36 h)."""
+    if cli_max_age is not None:
+        return float(cli_max_age)
+    env = os.environ if environ is None else environ
+    env_raw = str(env.get("POLARITA_OFFSITE_MAX_AGE_HOURS") or "").strip()
+    if env_raw:
+        return float(env_raw)
+    if isinstance(cfg, Mapping) and cfg.get("max_age_hours") is not None:
+        return float(cfg["max_age_hours"])
+    return DEFAULT_MAX_SNAPSHOT_AGE_HOURS
+
+
+def verify_offsite_sync_state(
+    remote_snapshots: Sequence[Mapping[str, Any]],
+    local_snapshots: Sequence[Mapping[str, Any]],
+    *,
+    now_utc: dt.datetime | None = None,
+    max_age_hours: float = DEFAULT_MAX_SNAPSHOT_AGE_HOURS,
+    required_paths: Iterable[str] = DEFAULT_REQUIRED_SCOPE_PATHS,
+    snapshot_entries: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Ověří čerstvost off-site zálohy, přítomnost nejnovějšího lokálního snímku a rozsah souhlasů/auditu (N26)."""
+    eff_now = (
+        (now_utc.astimezone(dt.timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=dt.timezone.utc))
+        if now_utc is not None
+        else dt.datetime.now(dt.timezone.utc)
+    )
+    req_paths = tuple(str(p).strip() for p in required_paths if str(p).strip())
+    errors: list[dict[str, str]] = []
+
+    remote_sorted = sorted((dict(s) for s in remote_snapshots if isinstance(s, Mapping)), key=_snapshot_sort_key)
+    local_sorted = sorted((dict(s) for s in local_snapshots if isinstance(s, Mapping)), key=_snapshot_sort_key)
+
+    latest_remote = remote_sorted[-1] if remote_sorted else {}
+    latest_local = local_sorted[-1] if local_sorted else {}
+
+    latest_remote_id = str(latest_remote.get("id") or "")
+    latest_remote_time = str(latest_remote.get("time") or "")
+    latest_local_id = str(latest_local.get("id") or "")
+    latest_remote_age_hours: float | None = None
+
+    # 1. Vzdálený seznam snímků nesmí být prázdný
+    if not remote_sorted:
+        errors.append(
+            {
+                "code": "REMOTE_SNAPSHOTS_EMPTY",
+                "message": "Vzdálený off-site Restic repozitář neobsahuje žádný snapshot.",
+            }
+        )
+    else:
+        # 2. Čerstvost nejnovějšího vzdáleného snímku (výchozí <= 36 h)
+        latest_dt = parse_restic_timestamp(latest_remote_time)
+        if latest_dt is None:
+            errors.append(
+                {
+                    "code": "REMOTE_SNAPSHOT_TIME_INVALID",
+                    "message": f"Nejnovější vzdálený snapshot '{latest_remote_id}' nemá platnou časovou značku ({latest_remote_time!r}).",
+                }
+            )
+        else:
+            age_hours = (eff_now - latest_dt).total_seconds() / 3600.0
+            latest_remote_age_hours = round(age_hours, 2)
+            if age_hours > float(max_age_hours):
+                errors.append(
+                    {
+                        "code": "REMOTE_SNAPSHOT_STALE",
+                        "message": (
+                            f"Nejnovější vzdálený snapshot '{latest_remote_id}' je starý {latest_remote_age_hours:.2f} h "
+                            f"(překračuje limit čerstvosti {float(max_age_hours):.1f} h)."
+                        ),
+                    }
+                )
+
+    # 3. Nejnovější lokální snapshot musí existovat a být replikován na vzdálený server
+    latest_local_replicated = False
+    if not local_sorted:
+        errors.append(
+            {
+                "code": "LOCAL_SNAPSHOTS_EMPTY",
+                "message": "Lokální Restic repozitář neobsahuje žádný snapshot k replikaci.",
+            }
+        )
+    else:
+        latest_local_replicated = _local_snapshot_present_in_remote(latest_local, remote_sorted)
+        if not latest_local_replicated:
+            errors.append(
+                {
+                    "code": "LATEST_LOCAL_SNAPSHOT_MISSING_ON_REMOTE",
+                    "message": (
+                        f"Nejnovější lokální snapshot '{latest_local_id}' chybí na vzdáleném off-site serveru "
+                        f"po dokončení replikace."
+                    ),
+                }
+            )
+
+    # 4. Ověření rozsahu zálohy — musí obsahovat cesty souhlasů s nahráváním a auditní evidence portálu
+    remote_paths = [str(p) for p in (latest_remote.get("paths") or []) if str(p).strip()]
+    all_candidates = list(remote_paths) + [str(p) for p in (snapshot_entries or ()) if str(p).strip()]
+    missing_paths: list[str] = []
+    if req_paths:
+        for req_p in req_paths:
+            if not any(_path_satisfies_requirement(cand, req_p) for cand in all_candidates):
+                missing_paths.append(req_p)
+        if missing_paths:
+            errors.append(
+                {
+                    "code": "MISSING_REQUIRED_BACKUP_PATHS",
+                    "message": (
+                        "Nejnovější vzdálený snapshot nepokrývá povinné cesty souhlasů/auditu: "
+                        + ", ".join(missing_paths)
+                    ),
+                }
+            )
+
+    ok = len(errors) == 0
+    return {
+        "ok": ok,
+        "status": "OK" if ok else "FAILED",
+        "errors": errors,
+        "remote_snapshot_count": len(remote_sorted),
+        "local_snapshot_count": len(local_sorted),
+        "latest_remote_id": latest_remote_id,
+        "latest_remote_time": latest_remote_time,
+        "latest_remote_age_hours": latest_remote_age_hours,
+        "max_age_hours": float(max_age_hours),
+        "latest_local_id": latest_local_id,
+        "latest_local_replicated": latest_local_replicated,
+        "remote_paths": remote_paths,
+        "required_paths": list(req_paths),
+        "missing_paths": missing_paths,
+        "scope_verified": len(missing_paths) == 0 and bool(remote_sorted),
+    }
+
+
+def run_offsite_sync(
+    *,
+    combined_ca: str,
+    remote_env: dict[str, str],
+    local_env: dict[str, str],
+    copy_env: dict[str, str],
+    cert_sha: str,
+    receipt_file: Path | None = RECEIPT_FILE,
+    max_age_hours: float = DEFAULT_MAX_SNAPSHOT_AGE_HOURS,
+    required_paths: Iterable[str] = DEFAULT_REQUIRED_SCOPE_PATHS,
+    now_utc: dt.datetime | None = None,
+    restic_runner: Callable[[str, dict[str, str], list[str], bool], subprocess.CompletedProcess[str]] = run_restic,
+) -> tuple[int, dict[str, Any]]:
+    """Spustí off-site `restic copy`, ověří čerstvost/přítomnost lokálního snímku/rozsah a zapíše potvrzení jen při úspěchu."""
+    eff_now = (
+        (now_utc.astimezone(dt.timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=dt.timezone.utc))
+        if now_utc is not None
+        else dt.datetime.now(dt.timezone.utc)
+    )
+
+    # 1. Zkontroluj / inicializuj vzdálený repozitář se shodnými chunker parametry
+    probe = restic_runner(combined_ca, remote_env, ["snapshots", "--no-lock", "--json"], False)
+    if probe.returncode == 10:
+        init_res = restic_runner(
+            combined_ca,
+            copy_env,
+            ["init", "--repository-version", "2", "--copy-chunker-params"],
+            False,
+        )
+        if init_res.returncode != 0:
+            raise RuntimeError(f"Inicializace off-site repozitáře selhala ({init_res.returncode}): {init_res.stderr.strip()}")
+    elif probe.returncode != 0:
+        raise RuntimeError(f"Ověření off-site repozitáře selhalo ({probe.returncode}): {probe.stderr.strip()}")
+
+    # 2. Zkopíruj všechny nové šifrované snímky
+    copy_res = restic_runner(combined_ca, copy_env, ["copy"], False)
+    if copy_res.returncode != 0:
+        raise RuntimeError(f"Off-site restic copy selhalo ({copy_res.returncode}): {copy_res.stderr.strip()}")
+
+    # 3. Načti lokální i vzdálené snímky po replikaci
+    local_snaps_res = restic_runner(combined_ca, local_env, ["snapshots", "--no-lock", "--json"], True)
+    local_snaps = json.loads(local_snaps_res.stdout or "[]")
+    if not isinstance(local_snaps, list):
+        local_snaps = []
+
+    remote_snaps_res = restic_runner(combined_ca, remote_env, ["snapshots", "--no-lock", "--json"], True)
+    remote_snaps = json.loads(remote_snaps_res.stdout or "[]")
+    if not isinstance(remote_snaps, list):
+        remote_snaps = []
+
+    # Předběžná kontrola rozsahu dle snapshot["paths"]; při nenalezení zkusíme obsah snapshotu přes `restic ls --json`
+    req_tuple = tuple(str(p).strip() for p in required_paths if str(p).strip())
+    snapshot_entries: list[str] | None = None
+    pre_check = verify_offsite_sync_state(
+        remote_snaps,
+        local_snaps,
+        now_utc=eff_now,
+        max_age_hours=max_age_hours,
+        required_paths=req_tuple,
+    )
+    if pre_check["missing_paths"] and pre_check["latest_remote_id"]:
+        ls_res = restic_runner(
+            combined_ca,
+            remote_env,
+            ["ls", "--no-lock", "--json", pre_check["latest_remote_id"]],
+            False,
+        )
+        if ls_res.returncode == 0 and ls_res.stdout:
+            snapshot_entries = parse_restic_ls_json_paths(ls_res.stdout)
+
+    verification = verify_offsite_sync_state(
+        remote_snaps,
+        local_snaps,
+        now_utc=eff_now,
+        max_age_hours=max_age_hours,
+        required_paths=req_tuple,
+        snapshot_entries=snapshot_entries,
+    )
+
+    receipt: dict[str, Any] = {
+        "ok": verification["ok"],
+        "status": verification["status"],
+        "cas_utc": eff_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "pocet_snimku": verification["remote_snapshot_count"],
+        "posledni_snimek_id": verification["latest_remote_id"],
+        "posledni_snimek_cas": verification["latest_remote_time"],
+        "posledni_lokalni_snimek_id": verification["latest_local_id"],
+        "lokalni_snimek_replikovan": verification["latest_local_replicated"],
+        "stari_snimku_hodin": verification["latest_remote_age_hours"],
+        "max_stari_hodin": verification["max_age_hours"],
+        "scope_verified": verification["scope_verified"],
+        "required_paths": verification["required_paths"],
+        "missing_paths": verification["missing_paths"],
+        "errors": verification["errors"],
+        "ca_pem_sha256": cert_sha,
+        "rezim": "append-only-rest-tls",
+    }
+
+    if not verification["ok"]:
+        return 1, receipt
+
+    if receipt_file is not None:
+        receipt_file.parent.mkdir(parents=True, exist_ok=True)
+        receipt_file.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(receipt_file, 0o600)
+    return 0, receipt
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Šifrovaná off-site replikace Restic záloh Polarita s kontrolou čerstvosti a rozsahu (N26)."
+    )
+    p.add_argument(
+        "--max-age-hours",
+        type=float,
+        default=None,
+        help=f"Maximální povolené stáří nejnovějšího vzdáleného snímku v hodinách (výchozí {DEFAULT_MAX_SNAPSHOT_AGE_HOURS}).",
+    )
+    p.add_argument(
+        "--required-path",
+        action="append",
+        dest="required_paths",
+        default=None,
+        help="Povinná cesta souhlasů/auditu v záloze (lze uvést opakovaně).",
+    )
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(list(argv) if argv is not None else [])
+
     if os.geteuid() != 0:
         raise RuntimeError("Vyžaduje práva root uvnitř polarita-hq.")
     cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -55,6 +467,9 @@ def main() -> int:
 
     local_http = decrypt_cred("restic-http", LOCAL_PRISTUP_ROOT / "restic-http.cred")
     local_pass = decrypt_cred("restic-repozitar", LOCAL_PRISTUP_ROOT / "restic-repozitar.cred")
+
+    max_age_hours = resolve_max_age_hours(cli_max_age=args.max_age_hours, cfg=cfg)
+    required_paths = resolve_required_scope_paths(cli_paths=args.required_paths, cfg=cfg)
 
     LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
     with LOCK_FILE.open("w") as lf:
@@ -81,6 +496,15 @@ def main() -> int:
                 "GOMAXPROCS": "2",
                 "GOMEMLIMIT": "256MiB",
             }
+            local_env = {
+                **os.environ,
+                "RESTIC_REPOSITORY": LOCAL_REPO,
+                "RESTIC_REST_USERNAME": LOCAL_USER,
+                "RESTIC_REST_PASSWORD": local_http,
+                "RESTIC_PASSWORD": local_pass,
+                "GOMAXPROCS": "2",
+                "GOMEMLIMIT": "256MiB",
+            }
             copy_env = {
                 **remote_env,
                 "RESTIC_FROM_REPOSITORY": LOCAL_REPO.replace(
@@ -90,48 +514,28 @@ def main() -> int:
                 ),
                 "RESTIC_FROM_PASSWORD": local_pass,
             }
-
-            # 1. Zkontroluj / inicializuj vzdálený repozitář se shodnými chunker parametry
-            probe = run_restic(str(combined_ca), remote_env, ["snapshots", "--no-lock", "--json"], check=False)
-            if probe.returncode == 10:
-                init_res = run_restic(
-                    str(combined_ca),
-                    copy_env,
-                    ["init", "--repository-version", "2", "--copy-chunker-params"],
-                    check=False,
-                )
-                if init_res.returncode != 0:
-                    raise RuntimeError(f"Inicializace off-site repozitáře selhala ({init_res.returncode}): {init_res.stderr.strip()}")
-            elif probe.returncode != 0:
-                raise RuntimeError(f"Ověření off-site repozitáře selhalo ({probe.returncode}): {probe.stderr.strip()}")
-
-            # 2. Zkopíruj všechny nové šifrované snímky (--no-lock na append-only repozitáři není nutné, ale copy tvoří nový snapshot)
-            copy_res = run_restic(str(combined_ca), copy_env, ["copy"], check=False)
-            if copy_res.returncode != 0:
-                raise RuntimeError(f"Off-site restic copy selhalo ({copy_res.returncode}): {copy_res.stderr.strip()}")
-
-            # 3. Ověř seznam snímků na off-site straně a zapiš necitlivé potvrzení
-            snaps_res = run_restic(str(combined_ca), remote_env, ["snapshots", "--no-lock", "--json"], check=True)
-            snaps = json.loads(snaps_res.stdout or "[]")
-            snaps.sort(key=lambda s: s.get("time", ""))
-            latest = snaps[-1] if snaps else {}
             cert_sha = hashlib.sha256(Path(remote_ca).read_bytes()).hexdigest()
-
-            receipt = {
-                "cas_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "pocet_snimku": len(snaps),
-                "posledni_snimek_id": latest.get("id", ""),
-                "posledni_snimek_cas": latest.get("time", ""),
-                "ca_pem_sha256": cert_sha,
-                "rezim": "append-only-rest-tls",
-            }
-            RECEIPT_FILE.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.chmod(RECEIPT_FILE, 0o600)
+            rc, receipt = run_offsite_sync(
+                combined_ca=str(combined_ca),
+                remote_env=remote_env,
+                local_env=local_env,
+                copy_env=copy_env,
+                cert_sha=cert_sha,
+                receipt_file=RECEIPT_FILE,
+                max_age_hours=max_age_hours,
+                required_paths=required_paths,
+            )
             print(json.dumps(receipt, ensure_ascii=False))
+            if rc != 0:
+                print(
+                    "CHYBA off-site replikace Restic: "
+                    + "; ".join(e["message"] for e in receipt.get("errors") or []),
+                    file=sys.stderr,
+                )
+            return rc
         finally:
             if combined_ca.exists():
                 combined_ca.unlink()
-    return 0
 
 
 if __name__ == "__main__":

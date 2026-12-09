@@ -13,10 +13,13 @@ CREATE TABLE IF NOT EXISTS polarita_vlna34.pwa_protokol (
     meter_evidencni_cislo TEXT NOT NULL,
     photos_count          INTEGER NOT NULL DEFAULT 0,
     protocol_sha256       TEXT NOT NULL,
+    pdf_path              TEXT NOT NULL DEFAULT '',
     status                TEXT NOT NULL DEFAULT 'SYNCED',
     payload               JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE polarita_vlna34.pwa_protokol
+    ADD COLUMN IF NOT EXISTS pdf_path TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_pwa_protokol_spis ON polarita_vlna34.pwa_protokol (spis_id);
 
 -- 2. M-14: Sklad ve vozidle (VAN-01) a pohyby na zakázku
@@ -55,9 +58,18 @@ CREATE TABLE IF NOT EXISTS polarita_vlna34.dilna_overeni (
     points_checked     INTEGER NOT NULL DEFAULT 0,
     verdict            TEXT NOT NULL DEFAULT 'PASSED',
     protocol_sha256    TEXT NOT NULL,
-    declaration_status TEXT NOT NULL DEFAULT 'SIGNED',
+    declaration_status TEXT NOT NULL DEFAULT 'DRAFT',
+    verifier_id        TEXT NOT NULL DEFAULT '',
+    instrument_code    TEXT NOT NULL DEFAULT '',
+    payload_json       JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE polarita_vlna34.dilna_overeni
+    ADD COLUMN IF NOT EXISTS verifier_id TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS instrument_code TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS payload_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+CREATE EXTENSION IF NOT EXISTS btree_gist;
 
 CREATE TABLE IF NOT EXISTS polarita_vlna34.pujcovna_rezervace (
     reservation_id  TEXT PRIMARY KEY,
@@ -67,10 +79,33 @@ CREATE TABLE IF NOT EXISTS polarita_vlna34.pujcovna_rezervace (
     date_to         DATE NOT NULL,
     status          TEXT NOT NULL DEFAULT 'ACTIVE',
     handover_sha256 TEXT NOT NULL DEFAULT '',
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CHECK (date_to > date_from)
+);
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'excl_pujcovna_rezervace_no_overlap'
+    ) THEN
+        ALTER TABLE polarita_vlna34.pujcovna_rezervace
+            ADD CONSTRAINT excl_pujcovna_rezervace_no_overlap
+            EXCLUDE USING gist (
+                asset_code WITH =,
+                daterange(date_from, date_to, '[)') WITH &&
+            ) WHERE (status IN ('ACTIVE', 'CONFIRMED', 'HELD'));
+    END IF;
+END $$;
+
+-- 4. M-15: SVJ klientský portál — digitální kniha objektu, ACL oprávnění a požadavky
+CREATE TABLE IF NOT EXISTS polarita_vlna34.svj_opravneni (
+    user_email   TEXT NOT NULL,
+    org_id       TEXT NOT NULL,
+    building_id  TEXT NOT NULL,
+    role         TEXT NOT NULL DEFAULT 'svj-vybor',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_email, org_id, building_id)
 );
 
--- 4. M-15: SVJ klientský portál — digitální kniha objektu a požadavky
 CREATE TABLE IF NOT EXISTS polarita_vlna34.svj_pozadavek (
     request_id   TEXT PRIMARY KEY,
     building_id  TEXT NOT NULL,
@@ -114,24 +149,76 @@ CREATE TABLE IF NOT EXISTS polarita_vlna34.nabidka_vyber (
 
 -- 6. M-19: Přijaté faktury OCR, ADIS/4-eyes schvalování a ISDOC XML předávka
 CREATE TABLE IF NOT EXISTS polarita_vlna34.prijata_faktura_ocr (
-    invoice_id         TEXT PRIMARY KEY,
-    dodavatel_ico      TEXT NOT NULL,
-    dodavatel_nazev    TEXT NOT NULL,
-    cislo_faktury      TEXT NOT NULL,
-    odberatel_ico      TEXT NOT NULL,
-    odberatel_dic      TEXT NOT NULL,
-    odberatel_psc      TEXT NOT NULL,
-    celkem_bez_dph     NUMERIC(12,2) NOT NULL,
-    celkem_s_dph       NUMERIC(12,2) NOT NULL,
-    adis_status        TEXT NOT NULL DEFAULT 'OK',
-    substantive_status TEXT NOT NULL DEFAULT 'ceka_na_schvaleni',
-    liquidity_status   TEXT NOT NULL DEFAULT 'ceka_na_schvaleni',
-    uol_xml_sha256     TEXT NOT NULL DEFAULT '',
-    decisions_ref      TEXT NOT NULL DEFAULT '',
-    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    invoice_id                TEXT PRIMARY KEY,
+    dodavatel_ico             TEXT NOT NULL,
+    dodavatel_nazev           TEXT NOT NULL,
+    cislo_faktury             TEXT NOT NULL,
+    odberatel_ico             TEXT NOT NULL,
+    odberatel_dic             TEXT NOT NULL,
+    odberatel_psc             TEXT NOT NULL,
+    celkem_bez_dph            NUMERIC(12,2) NOT NULL,
+    celkem_s_dph              NUMERIC(12,2) NOT NULL,
+    adis_status               TEXT NOT NULL DEFAULT 'OK',
+    substantive_status        TEXT NOT NULL DEFAULT 'ceka_na_schvaleni',
+    liquidity_status          TEXT NOT NULL DEFAULT 'ceka_na_schvaleni',
+    uol_xml_sha256            TEXT NOT NULL DEFAULT '',
+    decisions_ref             TEXT NOT NULL DEFAULT '',
+    payload_json              JSONB NOT NULL DEFAULT '{}'::jsonb,
+    substantive_actor         TEXT NOT NULL DEFAULT '',
+    substantive_at            TIMESTAMPTZ,
+    substantive_decisions_ref TEXT NOT NULL DEFAULT '',
+    liquidity_actor           TEXT NOT NULL DEFAULT '',
+    liquidity_at              TIMESTAMPTZ,
+    liquidity_decisions_ref   TEXT NOT NULL DEFAULT '',
+    created_at                TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE polarita_vlna34.prijata_faktura_ocr
+    ADD COLUMN IF NOT EXISTS payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    ADD COLUMN IF NOT EXISTS substantive_actor TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS substantive_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS substantive_decisions_ref TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS liquidity_actor TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS liquidity_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS liquidity_decisions_ref TEXT NOT NULL DEFAULT '';
 
--- 7. M-20: 4-osé sledování spisů (obchodní, technická, fakturační, revizní/záruční)
+CREATE TABLE IF NOT EXISTS polarita_vlna34.ocr_rozhodnuti (
+    decision_id   TEXT PRIMARY KEY,
+    invoice_id    TEXT NOT NULL,
+    step          TEXT NOT NULL,
+    decision      TEXT NOT NULL,
+    actor_id      TEXT NOT NULL,
+    note          TEXT NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ocr_rozhodnuti_inv
+    ON polarita_vlna34.ocr_rozhodnuti (invoice_id, created_at DESC);
+
+-- 7. M-20: 4-osé sledování spisů (obchodní, technická, fakturační, revizní/záruční) a účetní zdroje cash-flow
+CREATE TABLE IF NOT EXISTS polarita_vlna34.ucetni_zustatek (
+    id               BIGSERIAL PRIMARY KEY,
+    balance_czk      NUMERIC(12,2) NOT NULL,
+    min_reserve_czk  NUMERIC(12,2) NOT NULL DEFAULT 250000.00,
+    source_name      TEXT NOT NULL,
+    as_of            TIMESTAMPTZ NOT NULL,
+    verified         BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_ucetni_zustatek_as_of
+    ON polarita_vlna34.ucetni_zustatek (as_of DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS polarita_vlna34.vydana_faktura (
+    invoice_id   TEXT PRIMARY KEY,
+    spis_id      TEXT NOT NULL,
+    client_name  TEXT NOT NULL,
+    due_date     DATE NOT NULL,
+    amount_czk   NUMERIC(12,2) NOT NULL,
+    paid_czk     NUMERIC(12,2) NOT NULL DEFAULT 0,
+    status       TEXT NOT NULL DEFAULT 'vystavena',
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_vydana_faktura_due
+    ON polarita_vlna34.vydana_faktura (due_date ASC);
+
 CREATE TABLE IF NOT EXISTS polarita_vlna34.spis_ctyri_osy (
     spis_id            TEXT PRIMARY KEY,
     klient_nazev       TEXT NOT NULL,
@@ -239,6 +326,13 @@ INSERT INTO polarita_vlna34.pujcovna_rezervace (
     ('RES-2026-002', 'MER-E2A-002', 'SVJ Sluneční 14', CURRENT_DATE - 10, CURRENT_DATE - 7, 'RETURNED', 'f6a7b8c9d0e15263748f90123456789abcdef0123456789abcdef55667788')
 ON CONFLICT (reservation_id) DO NOTHING;
 
+INSERT INTO polarita_vlna34.svj_opravneni (
+    user_email, org_id, building_id, role
+) VALUES
+    ('vybor@slunecni14.example', 'ORG-SVJ-SLUNECNI', 'BLD-SLUNECNI-14', 'svj-vybor'),
+    ('spravce@lipova8.example',  'ORG-SVJ-LIPOVA',   'BLD-LIPOVA-8',    'spravce-objektu')
+ON CONFLICT (user_email, org_id, building_id) DO NOTHING;
+
 INSERT INTO polarita_vlna34.svj_pozadavek (
     request_id, building_id, org_id, spis_id, title, description, priority, status, created_by
 ) VALUES
@@ -262,11 +356,35 @@ ON CONFLICT (selection_id) DO NOTHING;
 INSERT INTO polarita_vlna34.prijata_faktura_ocr (
     invoice_id, dodavatel_ico, dodavatel_nazev, cislo_faktury,
     odberatel_ico, odberatel_dic, odberatel_psc,
-    celkem_bez_dph, celkem_s_dph, adis_status, substantive_status, liquidity_status, uol_xml_sha256, decisions_ref
+    celkem_bez_dph, celkem_s_dph, adis_status, substantive_status, liquidity_status,
+    uol_xml_sha256, decisions_ref, payload_json,
+    substantive_actor, substantive_at, substantive_decisions_ref,
+    liquidity_actor, liquidity_at, liquidity_decisions_ref
 ) VALUES
-    ('FAC-2026-001', '25678914', 'ElektroMateriál Praha a.s.', 'FA-2026-0101', '14180324', 'CZ14180324', '12000', 2450.00, 2964.50, 'OK', 'ceka_na_schvaleni', 'ceka_na_schvaleni', '', ''),
-    ('FAC-2026-002', '27123456', 'Rozvaděče Bohemia s.r.o.', 'FA-2026-0102', '14180324', 'CZ14180324', '12000', 20740.00, 25095.40, 'OK', 'schvalit_k_uhrade', 'uvolnit_k_uhrade', '9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b', 'DEC-2026-F002'),
-    ('FAC-2026-003', '28456122', 'Měřicí Technika Morava s.r.o.', 'FA-2026-0103', '14180324', 'CZ14180324', '12000', 4900.00, 5929.00, 'OK', 'schvalit_k_uhrade', 'odlozit_kvuli_cashflow', '', 'DEC-2026-F003')
+    (
+        'FAC-2026-001', '25678914', 'ElektroMateriál Praha a.s.', 'FA-2026-0101',
+        '14180324', 'CZ14180324', '12000', 2450.00, 2964.50, 'OK',
+        'ceka_na_schvaleni', 'ceka_na_schvaleni', '', '',
+        '{"supplier_name":"ElektroMateriál Praha a.s.","supplier_ico":"25678914","supplier_dic":"CZ25678914","supplier_bank_account":"19-12345601/0100","supplier_iban":"","variable_symbol":"20260101","invoice_number":"FA-2026-0101","issue_date":"2026-12-01","due_date":"2026-12-15","tax_date":"2026-12-01","currency":"CZK","total_without_vat":"2450.00","total_vat":"514.50","total_with_vat":"2964.50","lines":[{"description":"Kabel CYKY-J 3x2,5 100m","quantity":"1","unit":"ks","unit_price":"2450.00","vat_rate":"21","total_without_vat":"2450.00","vat_amount":"514.50","total_with_vat":"2964.50"}],"vat_breakdown":[{"vat_rate":"21","taxable_amount":"2450.00","vat_amount":"514.50","total_with_vat":"2964.50"}]}'::jsonb,
+        '', NULL, '', '', NULL, ''
+    ),
+    (
+        'FAC-2026-002', '27123456', 'Rozvaděče Bohemia s.r.o.', 'FA-2026-0102',
+        '14180324', 'CZ14180324', '12000', 20740.00, 25095.40, 'OK',
+        'schvalit_k_uhrade', 'uvolnit_k_uhrade',
+        '9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b', 'DEC-2026-F002-LIQ',
+        '{"supplier_name":"Rozvaděče Bohemia s.r.o.","supplier_ico":"27123456","supplier_dic":"CZ27123456","supplier_bank_account":"27-22345602/0300","supplier_iban":"","variable_symbol":"20260102","invoice_number":"FA-2026-0102","issue_date":"2026-12-02","due_date":"2026-12-16","tax_date":"2026-12-02","currency":"CZK","total_without_vat":"20740.00","total_vat":"4355.40","total_with_vat":"25095.40","lines":[{"description":"Rozváděčová skříň RH-36M","quantity":"1","unit":"ks","unit_price":"20740.00","vat_rate":"21","total_without_vat":"20740.00","vat_amount":"4355.40","total_with_vat":"25095.40"}],"vat_breakdown":[{"vat_rate":"21","taxable_amount":"20740.00","vat_amount":"4355.40","total_with_vat":"25095.40"}]}'::jsonb,
+        '3701', '2026-12-08T09:10:00+00:00', 'DEC-2026-F002-SUB',
+        '1001', '2026-12-08T09:45:00+00:00', 'DEC-2026-F002-LIQ'
+    ),
+    (
+        'FAC-2026-003', '28456122', 'Měřicí Technika Morava s.r.o.', 'FA-2026-0103',
+        '14180324', 'CZ14180324', '12000', 4900.00, 5929.00, 'OK',
+        'schvalit_k_uhrade', 'odlozit_kvuli_cashflow', '', 'DEC-2026-F003-LIQ',
+        '{"supplier_name":"Měřicí Technika Morava s.r.o.","supplier_ico":"28456122","supplier_dic":"CZ28456122","supplier_bank_account":"35-32345603/0800","supplier_iban":"","variable_symbol":"20260103","invoice_number":"FA-2026-0103","issue_date":"2026-12-03","due_date":"2026-12-17","tax_date":"2026-12-03","currency":"CZK","total_without_vat":"4900.00","total_vat":"1029.00","total_with_vat":"5929.00","lines":[{"description":"Kalibrace měřiče impedance","quantity":"1","unit":"ks","unit_price":"4900.00","vat_rate":"21","total_without_vat":"4900.00","vat_amount":"1029.00","total_with_vat":"5929.00"}],"vat_breakdown":[{"vat_rate":"21","taxable_amount":"4900.00","vat_amount":"1029.00","total_with_vat":"5929.00"}]}'::jsonb,
+        '3701', '2026-12-08T10:10:00+00:00', 'DEC-2026-F003-SUB',
+        '1001', '2026-12-08T10:30:00+00:00', 'DEC-2026-F003-LIQ'
+    )
 ON CONFLICT (invoice_id) DO NOTHING;
 
 INSERT INTO polarita_vlna34.spis_ctyri_osy (

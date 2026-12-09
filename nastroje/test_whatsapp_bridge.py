@@ -423,24 +423,33 @@ class TestDraftApprovalGuardAndBranaSocket(unittest.TestCase):
     def test_brana_unix_socket_notification(self) -> None:
         sock_path = self.tmp / "brana.sock"
         received: list[dict] = []
+        ready_event = threading.Event()
+        server_errors: list[BaseException] = []
 
         def run_mock_brana() -> None:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
-                srv.bind(str(sock_path))
-                srv.listen(1)
-                conn, _ = srv.accept()
-                with conn:
-                    raw = conn.recv(65536).decode("utf-8")
-                    received.append(json.loads(raw))
-                    conn.sendall(b'{"ok":true,"data":{"result":"success","id":77}}\n')
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                    srv.settimeout(5.0)
+                    srv.bind(str(sock_path))
+                    srv.listen(1)
+                    ready_event.set()
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.settimeout(5.0)
+                        raw = conn.recv(65536).decode("utf-8")
+                        received.append(json.loads(raw))
+                        conn.sendall(b'{"ok":true,"data":{"result":"success","id":77}}\n')
+            except BaseException as exc:  # pragma: no cover - diagnostika vlákna
+                server_errors.append(exc)
+                ready_event.set()
 
         t = threading.Thread(target=run_mock_brana, daemon=True)
         t.start()
-        # Počkej, až soket vznikne
-        for _ in range(50):
-            if sock_path.exists():
-                break
-            threading.Event().wait(0.02)
+        self.assertTrue(
+            ready_event.wait(timeout=5.0),
+            "Lokální mock brana.sock nebyl včas připraven po listen().",
+        )
+        self.assertEqual(server_errors, [])
 
         resp = wa.notify_zulip_via_brana(
             sock_path,
@@ -448,7 +457,9 @@ class TestDraftApprovalGuardAndBranaSocket(unittest.TestCase):
             topic="WhatsApp test",
             content="Testovací zpráva z bridge.",
         )
-        t.join(timeout=3)
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive(), "Vlákno mock brana.sock neskončilo včas.")
+        self.assertEqual(server_errors, [])
         self.assertTrue(resp["ok"])
         self.assertEqual(len(received), 1)
         self.assertEqual(received[0]["app"], "zulip")

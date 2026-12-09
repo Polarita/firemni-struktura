@@ -9,10 +9,13 @@ Spouští se na `polarita-hq` jako root:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 HERE = Path(__file__).resolve().parent
@@ -36,6 +39,20 @@ VLNA34_MODULES: tuple[str, ...] = (
     "polarita_bom_rozvadece.py",
     "polarita_skoleni_scriberr.py",
     "polarita_manual_builder_s6.py",
+    "polarita_info_posta.py",
+)
+
+_SILENT_IMPORT_BLOCK = """try:
+    import polarita_vlna34_portal  # type: ignore  # noqa: E402
+except ImportError:
+    polarita_vlna34_portal = None"""
+_STRICT_IMPORT_LINE = "import polarita_vlna34_portal  # noqa: E402"
+_OLD_HEALTH_LINE = 'self.send_json({"ok": True, "service": "polarita-muj-profil"})'
+_STRICT_HEALTH_LINE = (
+    'self.send_json({"ok": polarita_vlna34_portal is not None, '
+    '"service": "polarita-muj-profil", '
+    '"vlna34_portal_loaded": polarita_vlna34_portal is not None, '
+    '"vlna34_routes_count": len(polarita_vlna34_portal._GET_ROUTES) if polarita_vlna34_portal is not None else 0})'
 )
 
 _IMPORT_MARKER = "import polarita_vlna34_portal"
@@ -74,7 +91,9 @@ def patch_muj_profil_py(src: str) -> str:
     """Čistě a idempotentně napojí `polarita_vlna34_portal` do `polarita-muj-profil.py`."""
     out = src
 
-    # 1. Import polarita_vlna34_portal
+    # 1. Striktní import polarita_vlna34_portal (nikdy tiše nepotlačovat ImportError!)
+    if _SILENT_IMPORT_BLOCK in out:
+        out = out.replace(_SILENT_IMPORT_BLOCK, _STRICT_IMPORT_LINE, 1)
     if _IMPORT_MARKER not in out:
         import_block = (
             "import sys as _sys_vlna34\n"
@@ -95,6 +114,10 @@ def patch_muj_profil_py(src: str) -> str:
             out = out.replace(anchor, import_block + "\n" + anchor, 1)
         else:
             raise RuntimeError("V polarita-muj-profil.py nebyl nalezen anchor pro import polarita_vlna34_portal.")
+
+    # 1b. Rozšíření `/health` o ověření načteného routeru Vlny 3+4
+    if _OLD_HEALTH_LINE in out:
+        out = out.replace(_OLD_HEALTH_LINE, _STRICT_HEALTH_LINE, 1)
 
     # 2. Dispatch v do_GET před `if path == "/api/kpi":`
     if _GET_MARKER not in out:
@@ -194,34 +217,117 @@ def patch_muj_profil_py(src: str) -> str:
     return out
 
 
-def sync_portal_modules(target_dir: Path = PORTAL_DIR) -> list[Path]:
-    """Zkopíruje `polarita_vlna34_portal.py` a moduly Vlny 3+4 do `/usr/local/lib/polarita-portal`."""
+def sync_portal_modules(target_dir: Path = PORTAL_DIR, *, source_dir: Path = HERE) -> list[Path]:
+    """Zkopíruje `polarita_vlna34_portal.py` a VŠECHNY povinné moduly Vlny 3+4 do cílového adresáře."""
     target_dir.mkdir(parents=True, exist_ok=True)
+    missing = [fname for fname in VLNA34_MODULES if not (source_dir / fname).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"V instalačním zdroji {source_dir} chybí povinné moduly portálu: {', '.join(missing)}"
+        )
     copied: list[Path] = []
     for fname in VLNA34_MODULES:
-        src = HERE / fname
-        if src.is_file():
-            dst = target_dir / fname
-            if src.resolve() != dst.resolve():
-                shutil.copy2(src, dst)
-            copied.append(dst)
+        src = source_dir / fname
+        dst = target_dir / fname
+        if src.resolve() != dst.resolve():
+            shutil.copy2(src, dst)
+        copied.append(dst)
     return copied
 
 
-def verify_health(url: str = HEALTH_URL) -> str:
-    """Ověří lokální endpoint `/health` po restartu `polarita-muj-profil.service`."""
+def verify_portal_imports(target_dir: Path = PORTAL_DIR) -> dict[str, object]:
+    """V izolovaném Python procesu (pouze `target_dir` na sys.path) ověří čistý import všech modulů a rout."""
+    module_names = [Path(fname).stem for fname in VLNA34_MODULES]
+    probe_code = (
+        "import importlib, json, sys\n"
+        f"target = {str(target_dir.resolve())!r}\n"
+        "sys.path = [target] + [p for p in sys.path if p and p != '' and p != target]\n"
+        f"mods = {module_names!r}\n"
+        "for m in mods:\n"
+        "    importlib.import_module(m)\n"
+        "portal = importlib.import_module('polarita_vlna34_portal')\n"
+        "required_get = ['/teren', '/teren/manifest.webmanifest', '/van-wms', '/dilna', '/svj', '/jednoklik/potvrdit', '/ocr-faktur', '/ocr-faktur/xml', '/cashflow', '/bom', '/skoleni', '/prirucka', '/posta']\n"
+        "required_post = ['/api/teren/sync', '/van-wms/vydat', '/dilna/zkouska', '/dilna/pujcovna', '/svj/pozadavek', '/jednoklik/potvrdit', '/ocr-faktur/vecne-schvaleni', '/ocr-faktur/likvidita', '/skoleni/waitlist']\n"
+        "missing_get = [r for r in required_get if not portal.handles_get(r)]\n"
+        "missing_post = [r for r in required_post if not portal.handles_post(r)]\n"
+        "if missing_get or missing_post:\n"
+        "    raise SystemExit(f'Missing routes: get={missing_get}, post={missing_post}')\n"
+        "print(json.dumps({'ok': True, 'imported_modules': len(mods), 'get_routes': len(portal._GET_ROUTES), 'post_routes': len(portal._POST_ROUTES)}))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", probe_code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or "").strip()
+        raise RuntimeError(f"Ověření importu portálových modulů v {target_dir} selhalo: {detail}")
+    return json.loads(done.stdout.strip())
+
+
+def verify_health(
+    url: str = HEALTH_URL,
+    *,
+    required_public_routes: tuple[str, ...] = ("/teren/manifest.webmanifest", "/teren/offline"),
+    required_protected_routes: tuple[str, ...] = ("/dilna", "/posta", "/ocr-faktur"),
+) -> str:
+    """Ověří `/health` (včetně načtení routeru Vlny 3+4) i reálnou dostupnost rout po restartu."""
     import time
+    parsed = urlsplit(url)
+    base_url = f"{parsed.scheme}://{parsed.netloc}"
+
     last_err: Exception | None = None
+    health_body = ""
     for _ in range(10):
         try:
             with urlopen(url, timeout=10) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"Endpoint {url} vrátil HTTP {resp.status}.")
-                return resp.read().decode("utf-8", errors="replace")
+                health_body = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(health_body)
+            if not isinstance(data, dict) or not data.get("ok"):
+                raise RuntimeError(f"Endpoint {url} hlásí neúspěšný stav: {health_body}")
+            if data.get("vlna34_portal_loaded") is not True:
+                raise RuntimeError(
+                    f"Router polarita_vlna34_portal není v běžící službě načten (/health={health_body})."
+                )
+            if int(data.get("vlna34_routes_count") or 0) <= 0:
+                raise RuntimeError(f"Router nemá registrovány žádné GET routy (/health={health_body}).")
+            break
         except Exception as exc:
             last_err = exc
             time.sleep(0.6)
-    raise RuntimeError(f"Endpoint {url} neodpověděl po restartu: {last_err}")
+    else:
+        raise RuntimeError(f"Endpoint {url} selhal po restartu: {last_err}")
+
+    # Ověření dostupnosti reálných rout routeru (veřejné manifest/offline musí vrátit HTTP 200).
+    for route in required_public_routes:
+        r_url = f"{base_url}{route}"
+        with urlopen(r_url, timeout=10) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Veřejná routa {route} vrátila HTTP {resp.status}.")
+            payload = resp.read().decode("utf-8", errors="replace")
+            if route.endswith(".webmanifest"):
+                manifest = json.loads(payload)
+                if not manifest.get("name"):
+                    raise RuntimeError(f"Routa {route} nevrátila platný PWA manifest.")
+
+    # Ověření, že přihlášené routy jsou registrovány v routeru (nesmí vrátit 404 ani 500).
+    for route in required_protected_routes:
+        r_url = f"{base_url}{route}"
+        try:
+            with urlopen(r_url, timeout=10) as resp:
+                if resp.status not in (200, 302, 401, 403):
+                    raise RuntimeError(f"Routa {route} vrátila nečekaný stav HTTP {resp.status}.")
+        except HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code in (401, 403):
+                continue
+            raise RuntimeError(f"Routa {route} selhala s HTTP {code} (očekáváno 200/401/403, nikoli 404/500).") from exc
+
+    return health_body
 
 
 def main() -> int:
@@ -230,6 +336,9 @@ def main() -> int:
 
     copied = sync_portal_modules()
     print(f"[Vlna34] Zkopírováno {len(copied)} modulů do {PORTAL_DIR}")
+
+    import_report = verify_portal_imports(PORTAL_DIR)
+    print(f"[Vlna34] Čistý import modulů ověřen: {import_report}")
 
     src = PROFIL_PY.read_text(encoding="utf-8")
     patched = patch_muj_profil_py(src)
@@ -240,10 +349,8 @@ def main() -> int:
         print("[Vlna34] polarita-muj-profil.py už obsahuje routy Vlny 3+4")
 
     subprocess.run([sys.executable, "-m", "py_compile", str(PROFIL_PY)], check=True)
-    subprocess.run(
-        [sys.executable, "-m", "py_compile", str(PORTAL_DIR / "polarita_vlna34_portal.py")],
-        check=True,
-    )
+    for mod_path in copied:
+        subprocess.run([sys.executable, "-m", "py_compile", str(mod_path)], check=True)
     subprocess.run(["systemctl", "restart", "polarita-muj-profil.service"], check=True)
     subprocess.run(["systemctl", "is-active", "--quiet", "polarita-muj-profil.service"], check=True)
     health_body = verify_health()
