@@ -1,0 +1,90 @@
+# Polarita s.r.o. — Úplný technický a obchodní profil (llms-full.txt)
+
+## 1. Identifikace společnosti
+- Obchodní firma: Polarita s.r.o.
+- IČO: 14180324
+- DIČ: CZ14180324
+- Datová schránka: w9bbdva
+- Působnost: Česká republika (centrála CZ-101)
+- Oprávnění: TIČR E2A — vyhrazená elektrická zařízení do 1000 V (včetně ochrany před bleskem) podle platných předpisů o bezpečnosti vyhrazených technických zařízení a odborné způsobilosti v elektrotechnice.
+- Oficiální web: https://www.polarita.cz/
+- Vzdělávací portál Akademie: https://akademie.polarita.cz/
+- Online e-shop kurzů: https://www.polarita.cz/obchod/
+
+## 2. Transparentní kontakt 24/7 a princip lidské odpovědnosti
+- Recepce 24/7: +420 217 217 314, info@polarita.cz (Anna Sedláčková, ai)
+- Servis & Revize 24/7: +420 217 217 315, servis@polarita.cz (Lukáš Král, ai)
+- Webchat na www.polarita.cz využívá označenou ai asistenci v souladu s předpisy EU o umělé inteligenci.
+- Každý návrh odpovědi od ai vzniká jako soukromý návrh (private=true) pro kontrolu odpovědného člověka.
+- Veškeré revizní zprávy, projektové výpočty, smlouvy a závazná stanoviska kontroluje a podepisuje oprávněný pracovník Polarita s.r.o.
+
+## 3. Pět pilířů služeb Polarita s.r.o.
+
+### Pilíř 1: Paušální elektro správa objektů pro SVJ a firmy (https://www.polarita.cz/#cenik)
+Schválené měsíční tarify za jeden objekt (ceny bez DPH):
+1. **Start SVJ — 1 490 Kč / měsíc** (další vchod 490 Kč / měsíc, odezva následující pracovní den)
+   - 48h digitální převzetí starých šanonů
+   - Hlídání všech lhůt v Centrálním Lhůtníku
+   - Digitální kniha objektu pod QR kódem na rozváděči
+   - Pravidelné revize společných prostor a hromosvodu LPS v ceně
+   - Neomezený počet členů výboru SVJ v portálu
+2. **Standard Objekt — 2 990 Kč / měsíc** (další vchod 790 Kč / měsíc, odezva do 8 pracovních hodin)
+   - Vše z tarifu Start SVJ
+   - Termovizní diagnostika hlavních rozváděčů
+   - Prioritní servisní SLA odezva přes Helpdesk
+   - Vzdálený Read-Only dohled EV wallboxů (OCPP) a FVE střídačů
+   - Roční souhrnná zpráva pro pojišťovnu
+   - Sleva 5 % na hodinovou sazbu montérů
+3. **Maxi Areál / B2B — 6 900 Kč / měsíc** (další vchod 1 490 Kč / měsíc, garantovaná pohotovost do 4 hodin)
+   - Vše z tarifu Standard Objekt
+   - Garantovaná pohotovostní SLA lhůta
+   - Preventivní údržba trafostanic, kompenzací a nouzového osvětlení
+   - Sleva 10 % na hodinovou sazbu montérů
+   - Prioritní dispečink a koordinace zakázek
+
+### Pilíř 2: Projekce a revize TIČR E2A (https://www.polarita.cz/projekce-a-revize/)
+- Výchozí, pravidelné a mimořádné elektrorevize do 1000 V a revize hromosvodů LPS.
+- Projektová dokumentace rekonstrukcí stoupaček, hlavních elektroměrových rozváděčů, přípojek, wallboxů a průmyslových rozvodů.
+- Termovizní diagnostika hlavních rozváděčů a zpracování protokolu určení vnějších vlivů.
+
+### Pilíř 3: Výroba rozváděčů s Výrobním pasem a štítkem CE (https://www.polarita.cz/rozvadece/)
+- Zakázková výroba elektroměrových (HER), bytových, průmyslových a nabíjecích rozváděčů nízkého napětí v souladu s platnou normou pro rozváděče nízkého napětí.
+- Každý rozváděč obsahuje typový štítek CE, prohlášení o shodě, oteplovací ověření, protokol o kusové zkoušce, jednopólové schéma a QR kód napojený na Digitální knihu objektu.
+
+### Pilíř 4: Elektromobilita, wallboxy & dynamické řízení výkonu DLM (https://www.polarita.cz/elektromobilita-dlm/)
+- Návrh a realizace nabíjecích stanic pro podzemní garáže SVJ a firemní parkoviště.
+- Dynamické řízení výkonu (DLM) brání přetížení hlavního jističe bez nutnosti okamžitého navyšování rezervovaného příkonu.
+- Koordinace požárně bezpečnostního řešení v souladu s předpisy o požární bezpečnosti staveb a metodickým doporučením HZS ČR „Elektromobilita“, včetně centrálního vypínání (TOTAL STOP), požárních ucpávek a výchozí revize.
+- Podružné měření, RFID autorizace a Read-Only OCPP dohled pro férové rozúčtování spotřeby.
+
+### Pilíř 5: Akademie Polarita & E-shop kurzů (https://www.polarita.cz/akademie/ · https://www.polarita.cz/obchod/)
+Online vzdělávací portál https://akademie.polarita.cz/ se 4 programy objednatelnými v e-shopu:
+1. Školení osob poučených v elektrotechnice
+2. Příprava ke zkoušce elektrotechnika (E2A)
+3. Příprava ke zkoušce vedoucího elektrotechnika
+4. Zkušební trenažér revizního technika TIČR
+
+## 4. Orientační jednorázové zakázky na klíč (bez DPH)
+- Chytrý EV Wallbox pro garáž SVJ / rodinný dům: 38 000 až 95 000 Kč / ks (wallbox, jištění a chránič, DLM, OCPP dohled, výchozí revize).
+- Modernizace stoupaček a hlavního elektroměrového rozváděče SVJ: 180 000 až 950 000 Kč / vchod (projekt, nové stoupací vedení, HER s Výrobním pasem CE, stavební přípomoce, výchozí revize).
+- Komunitní a firemní FVE + BESS: 450 000 až 3 500 000 Kč / instalace (projekt, FVE a bateriové úložiště, registrace EDC, bezpečná instalace, revize).
+
+## 5. Právní přesnost k revizím a odpovědnosti
+- Pokuty od Státního úřadu inspekce práce (SÚIP) až do výše 2 000 000 Kč platí pro zaměstnavatele a podnikatele.
+- U SVJ bez zaměstnanců jde především o odpovědnost za škodu na zdraví a majetku, riziko krácení pojistného plnění pojišťovnou a osobní odpovědnost členů výboru za porušení péče řádného hospodáře.
+
+## 6. Veřejné URL stránek
+- https://www.polarita.cz/
+- https://www.polarita.cz/sluzby/
+- https://www.polarita.cz/projekce-a-revize/
+- https://www.polarita.cz/rozvadece/
+- https://www.polarita.cz/elektromobilita-dlm/
+- https://www.polarita.cz/akademie/
+- https://www.polarita.cz/o-nas/
+- https://www.polarita.cz/faq/
+- https://www.polarita.cz/kalkulacka-svj/
+- https://www.polarita.cz/prevzeti-sanonu/
+- https://www.polarita.cz/obchod/
+- https://www.polarita.cz/clanky/
+- https://www.polarita.cz/clanky/wallboxy-svj-dlm/
+- https://www.polarita.cz/clanky/revize-svj-odpovednost/

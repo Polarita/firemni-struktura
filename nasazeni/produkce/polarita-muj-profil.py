@@ -45,6 +45,65 @@ IAM_CLIENT = "polarita-iam-sprava"
 ASTERISK_CT = "asterisk-test"
 TS_IP = "100.111.119.111"
 PORTAL_SOCK = "/var/lib/polarita-portal-oidc/portal.sock"
+METADATA_SOCK = "/srv/polarita/infra/metadata-test/api.sock"
+CMDK_JS_FILE = Path("/usr/local/lib/polarita-portal/kokpit-cmdk.js")
+HLAS_JS_FILE = Path("/usr/local/lib/polarita-portal/kokpit-hlas.js")
+HLAS_WORKLET_FILE = Path("/usr/local/lib/polarita-portal/kokpit-hlas-worklet.js")
+BRAND_LOGO_FILE = Path("/usr/local/lib/polarita-portal/brand/polarita-logo.jpg")
+
+import sys as _sys_portal
+
+if "/usr/local/lib/polarita-portal" not in _sys_portal.path:
+    _sys_portal.path.insert(0, "/usr/local/lib/polarita-portal")
+try:
+    import kokpit_hlas  # type: ignore  # noqa: E402
+except ImportError:
+    kokpit_hlas = None
+try:
+    import polarita_vlna34_portal  # type: ignore  # noqa: E402
+except ImportError:
+    polarita_vlna34_portal = None
+
+
+class _UnixHTTPConnection(HTTPConnection):
+    def __init__(self, sock_path: str, timeout: float = 2.5) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._sock_path = sock_path
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self._sock_path)
+
+
+def metadata_api_json(path: str, method: str = "GET", body: Any = None) -> tuple[int, Any]:
+    conn = _UnixHTTPConnection(METADATA_SOCK, timeout=2.5)
+    try:
+        headers = {"Accept": "application/json"}
+        raw = None
+        if body is not None:
+            raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=raw, headers=headers)
+        res = conn.getresponse()
+        data = res.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(data) if data.strip() else {}
+        except Exception:
+            parsed = {"raw": data[:300]}
+        return res.status, parsed
+    finally:
+        conn.close()
+
+
+def get_business_kpi(profile: dict[str, Any]) -> dict[str, Any] | None:
+    offices = ",".join(profile.get("offices") or [])
+    is_exec = "1" if profile.get("is_executive") else "0"
+    try:
+        st, data = metadata_api_json(f"/api/kpi?offices={offices}&exec={is_exec}")
+        return data if st == 200 and isinstance(data, dict) else None
+    except Exception:
+        return None
 
 STATE_DIR = Path(os.environ.get("POLARITA_PROFIL_STATE", "/var/lib/polarita-muj-profil"))
 DB_PATH = STATE_DIR / "state.db"
@@ -58,7 +117,7 @@ SIP_LOCK = threading.Lock()
 
 # Katalog aplikací dostupných zaměstnancům dle kanceláře / typu
 APPS_CATALOG: dict[str, dict[str, str]] = {
-    "reditelstvi": {"title": "Ředitelství (rozcestník)", "url": f"{PORTAL_ORIGIN}/prehled", "desc": "Klasický rozcestník jednatele"},
+    "reditelstvi": {"title": "Ředitelství (přehled)", "url": "/prehled", "desc": "Přehled vedení společnosti (/prehled)"},
     "decisions": {"title": "Schvalování (Decisions)", "url": f"https://{TAILNET_HOST}:8445/POL/approvals", "desc": "Fronta návrhů ke schválení jednatelem (mutation_confirm)"},
     "zulip": {"title": "Týmový chat (Zulip)", "url": f"https://{TAILNET_HOST}:8444/", "desc": "Firemní komunikace podle kanceláří a spisů"},
     "paperclip": {"title": "Řízení firmy (Paperclip)", "url": f"https://{TAILNET_HOST}:8445/", "desc": "Úkoly, hlídky a spolupráce s 20 ai kolegy"},
@@ -66,31 +125,48 @@ APPS_CATALOG: dict[str, dict[str, str]] = {
     "vikunja": {"title": "Úkolovník (Vikunja)", "url": f"https://{TAILNET_HOST}:8447/", "desc": "Osobní i týmové úkoly a termíny"},
     "paperless": {"title": "Archiv dokumentů (Paperless)", "url": f"https://{TAILNET_HOST}:8448/", "desc": "Faktury, smlouvy, protokoly a doklady"},
     "umami": {"title": "Webová analytika (Umami)", "url": f"https://{TAILNET_HOST}:8449/", "desc": "Návštěvnost a konverze firemních webů"},
-    "medusa": {"title": "E-shop administrace & WMS", "url": f"https://{TAILNET_HOST}:8450/app/", "desc": "Objednávky, katalog, kabelové bubny a ceníky"},
-    "eshop_web": {"title": "E-shop (zákaznický pohled)", "url": "https://www.polarita.eu/", "desc": "Veřejný obchod Polarita pro zákazníky (Cloudflare)"},
-    "web_cenik": {"title": "Firemní web a ceník", "url": "https://www.polarita.cz/", "desc": "Veřejná prezentace, kalkulačka SVJ a ceník služeb"},
+    "medusa": {"title": "E-shop administrace (Medusa)", "url": f"https://{TAILNET_HOST}:8450/app/", "desc": "Objednávky, katalog, skladové položky a ceníky"},
+    "eshop_web": {"title": "E-shop (polarita.eu)", "url": "https://www.polarita.eu/", "desc": "Veřejný obchod Polarita pro zákazníky (Cloudflare)"},
+    "web_cenik": {"title": "Firemní web (polarita.cz)", "url": "https://www.polarita.cz/", "desc": "Veřejná prezentace, kalkulačka SVJ a ceník služeb"},
     "konfigurator": {"title": "Konfigurátor Elektro Správa", "url": "/konfigurator", "desc": "Kalkulace měsíčního paušálu pro SVJ a firmy"},
     "spisy": {"title": "Spisy zakázek", "url": "/spisy", "desc": "Evidence firemních spisů POL-RRRR-NNNNN"},
     "lhutnik": {"title": "Lhůtník & revize", "url": "/lhutnik/", "desc": "Hlídání termínů revizí, kalibrací a kontrol"},
     "dohled": {"title": "Stav firemních služeb", "url": "/dohled", "desc": "Živý dohled serveru a kontejnerů (Checkmk)"},
-    "moodle": {"title": "Akademie Polarita (Moodle)", "url": f"https://{TAILNET_HOST}:8451/my/", "desc": "Školení BOZP, odborné kurzy a zkoušky"},
+    "moodle": {"title": "Akademie Polarita (Moodle)", "url": "https://akademie.polarita.cz/my/", "desc": "Školení BOZP, odborné kurzy a zkoušky"},
     "chatwoot": {"title": "Zákaznická podpora (Chatwoot)", "url": f"https://{TAILNET_HOST}:8453/", "desc": "Dotazy zákazníků a příchozí požadavky"},
     "traccar": {"title": "GPS flotila (Traccar)", "url": f"https://{TAILNET_HOST}:8454/", "desc": "Sledování firemních vozidel a kniha jízd"},
     "gitea": {"title": "Firemní Git (Gitea)", "url": f"https://{TAILNET_HOST}/git/user/oauth2/keycloak", "desc": "Zdrojové kódy, konfigurace a dokumentace"},
     "kc_account": {"title": "Můj účet (Keycloak)", "url": f"{AUTH_ORIGIN}/identita/realms/{REALM}/account/", "desc": "Správa Passkey, YubiKey a aktivních relací"},
     "kc_admin": {"title": "Správa uživatelů (Keycloak Admin)", "url": f"{AUTH_ORIGIN}/identita/admin/{REALM}/console/", "desc": "Administrace rolí, skupin a kanceláří"},
     "hesla": {"title": "Správce hesel (Vaultwarden)", "url": "/hesla/", "desc": "Trezor pro běžná hesla k externím portálům"},
-    "telefon_web": {"title": "Telefonní seznam (4místný)", "url": "/telefon", "desc": "Živý seznam lidí, kanceláří a 20 ai kolegů"},
+    "telefon_web": {"title": "Telefonní seznam", "url": "/telefon", "desc": "Živý 4místný seznam lidí, kanceláří a 20 ai kolegů (včetně tiskového PDF)"},
     "telefon_pdf": {"title": "Telefonní seznam (PDF)", "url": "/telefon.pdf", "desc": "Tiskový 2stránkový A4 přehled"},
     "posta": {"title": "Pošta info@polarita.cz", "url": "/posta", "desc": "Ostrá schránka Forpsi (read-only IMAP) a schvalované odesílání v Režimu A"},
+    "hovory": {"title": "Živé hovory & záznamník", "url": "/hovory", "desc": "Poslech WAV nahrávek, živé přepisy ai a adresář volajících"},
+    "ocr_faktur": {"title": "Přijaté faktury OCR", "url": "/ocr-faktur", "desc": "Kontrola ADIS/IČO, 4-eyes schvalování a export ISDOC XML"},
+    "cashflow": {"title": "Cash-flow & 4 osy", "url": "/cashflow", "desc": "13týdenní predikce likvidity a detekce nevyfakturovaných spisů"},
+    "svj": {"title": "SVJ Portál", "url": "/svj", "desc": "Digitální kniha objektu, požadavky výboru a správa domů"},
+    "van_wms": {"title": "Sklad & dodávka (VAN-WMS)", "url": "/van-wms", "desc": "Příjem a výdej materiálu a kabelových bubnů (mm) na zakázku"},
+    "bom_ce": {"title": "Kusovníky & CE", "url": "/bom-ce", "desc": "Verzované kusovníky rozváděčů a generování výrobního pasu CE (PDF)"},
 }
 
-EXEC_APP_GROUPS: list[tuple[str, list[str]]] = [
-    ("Řízení, lidé a komunikace", ["posta", "decisions", "paperclip", "zulip", "vikunja", "telefon_web", "telefon_pdf"]),
-    ("Zakázky, provoz a archiv", ["spisy", "lhutnik", "paperless", "vault", "traccar", "konfigurator"]),
-    ("Obchod, weby a zákazníci", ["web_cenik", "eshop_web", "medusa", "moodle", "chatwoot", "umami"]),
-    ("IT, identita a bezpečnost", ["dohled", "hesla", "kc_account", "kc_admin", "gitea"]),
+EXEC_APP_GROUPS: list[tuple[str, str, list[str]]] = [
+    ("11", "Oddělení 11 — Vedení a strategie", ["reditelstvi"]),
+    ("12", "Oddělení 12 — Marketing, obsah a GEO", ["web_cenik", "umami"]),
+    ("13", "Oddělení 13 — E-shop a nákup", ["eshop_web", "medusa"]),
+    ("14", "Oddělení 14 — Elektro zakázky, revize, sklad a Akademie", ["spisy", "lhutnik", "svj", "van_wms", "bom_ce", "konfigurator", "moodle"]),
+    ("15", "Oddělení 15 — Právo, normy a dokumenty", ["paperless", "vault"]),
+    ("16", "Oddělení 16 — Finance, pošta a kancelář", ["posta", "ocr_faktur", "cashflow", "zulip", "chatwoot", "telefon_web", "vikunja"]),
+    ("17", "Oddělení 17 — IT, bezpečnost a dohled", ["gitea", "hesla", "kc_admin"]),
+    ("18", "Oddělení 18 — HR, flotila a terén", ["traccar"]),
 ]
+
+EXEC_DEPT_NOTES: dict[str, str] = {
+    "11": "KPI nahoře: Schvalování (Decisions), ai oddělení (Paperclip)",
+    "16": "KPI nahoře: Živé hovory & záznamník (/hovory)",
+    "17": "KPI nahoře: Stav služeb (Checkmk /dohled)",
+    "18": "Sbalitelná sekce dole: Správa zaměstnanců a partnerů",
+}
 
 PAPERCLIP_COMPANY = "13f88077-751a-43e1-9b84-3f49b02242a3"
 
@@ -932,6 +1008,22 @@ select, input[type=text], input[type=email] { padding:8px 10px; border:1px solid
 .fgrid label { display:block; font-size:12.5px; font-weight:600; color:var(--muted); margin-bottom:4px; }
 hr.sep { border:0; border-top:1px solid var(--line); margin:18px 0; }
 code { background:#edf2f7; padding:2px 6px; border-radius:5px; font-size:13px; }
+.kpi-stat { display:block; padding:12px 14px; border:1px solid var(--line); border-radius:10px; color:var(--ink); background:#fbfdff; }
+.kpi-stat strong { display:block; font-size:22px; margin:2px 0; }
+.kpi-stat span { font-size:12px; color:var(--muted); }
+.dept-head { margin:18px 0 8px; padding-top:12px; border-top:1px solid var(--line); }
+.dept-head:first-of-type { margin-top:8px; padding-top:0; border-top:0; }
+.dept-head h3 { margin:0; font-size:15px; color:#1e3a8a; }
+.dept-sub { margin:3px 0 0; font-size:12.5px; color:var(--muted); }
+.dept-sub code { font-size:11.5px; padding:1px 5px; }
+details.acc { padding:0; }
+details.acc > summary { list-style:none; cursor:pointer; padding:16px 20px; font-size:16px; font-weight:700; display:flex; justify-content:space-between; align-items:center; gap:10px; user-select:none; }
+details.acc > summary::-webkit-details-marker { display:none; }
+details.acc > summary::after { content:"▾"; font-size:16px; color:var(--muted); transition:transform .15s ease; }
+details.acc[open] > summary::after { transform:rotate(180deg); }
+details.acc > summary:hover { background:#f8fafc; border-radius:14px; }
+details.acc[open] > summary { border-bottom:1px solid var(--line); border-radius:14px 14px 0 0; }
+details.acc > .acc-body { padding:16px 20px 18px; }
 """
 
 
@@ -960,20 +1052,27 @@ def render_profile_page(
     invite_info: dict[str, str] | None = None,
     directive_info: dict[str, str] | None = None,
     show_vm_pin: str = "",
+    open_section: str = "",
 ) -> str:
     esc = html.escape
     emp_id = profile["employee_id"] or "—"
     slug = user_slug(profile)
     p = prefix.rstrip("/")
+    prehled_url = f"{p}/prehled" if p else "/prehled"
     phone_web_url = f"{p}/telefon/seznam" if p else "/telefon"
-    phone_pdf_url = f"{p}/telefon/seznam.pdf" if p else "/telefon.pdf"
     dohled_url = f"{p}/dohled" if p else "/dohled"
     posta_url = f"{p}/posta" if p else "/posta"
+    hovory_url = f"{p}/hovory" if p else "/hovory"
+    ocr_faktur_url = f"{p}/ocr-faktur" if p else "/ocr-faktur"
+    cashflow_url = f"{p}/cashflow" if p else "/cashflow"
+    svj_url = f"{p}/svj" if p else "/svj"
+    van_wms_url = f"{p}/van-wms" if p else "/van-wms"
+    bom_ce_url = f"{p}/bom-ce" if p else "/bom-ce"
     signout_url = f"{p}/oauth2/sign_out?rd=/odhlaseno"
     consent_ts = get_consent(emp_id) if emp_id != "—" else None
     app_keys = visible_apps_for(profile)
     app_tiles = "".join(
-        f'<a class="app-tile" href="{esc(APPS_CATALOG[k]["url"])}" target="_blank" rel="noopener">'
+        f'<a class="app-tile" href="{esc(APPS_CATALOG[k]["url"])}" target="_blank" rel="noopener noreferrer">'
         f'<strong>{esc(APPS_CATALOG[k]["title"])}</strong><span>{esc(APPS_CATALOG[k]["desc"])}</span></a>'
         for k in app_keys if k in APPS_CATALOG
     )
@@ -983,7 +1082,7 @@ def render_profile_page(
         flash_html += (
             f'<div class="alert alert-ok">Pokyn byl úspěšně zadán jako úkol <strong><code>{esc(directive_info["identifier"])}</code></strong> '
             f'pro <code>{esc(directive_info["assignee"])}</code> a agent byl probuzen. '
-            f'<a href="{esc(directive_info["url"])}" target="_blank" rel="noopener"><strong>Otevřít úkol v Paperclipu →</strong></a></div>'
+            f'<a href="{esc(directive_info["url"])}" target="_blank" rel="noopener noreferrer"><strong>Otevřít úkol v Paperclipu →</strong></a></div>'
         )
     webauthn_badge = (
         '<span class="badge badge-ok">YubiKey / Passkey aktivní</span>'
@@ -991,7 +1090,21 @@ def render_profile_page(
         else '<span class="badge badge-warn">Doporučeno přidat Passkey / YubiKey</span>'
     )
 
-    # Sekce Telefon (Linphone QR)
+    flash_low = flash.lower()
+    phone_open = bool(
+        qr_url
+        or qr_svg_html
+        or show_vm_pin
+        or open_section == "phone"
+        or (flash and any(w in flash_low for w in ("linphone", "sip", "qr", "hovor")))
+    )
+    exec_open = bool(
+        invite_info
+        or open_section == "exec"
+        or (flash and any(w in flash_low for w in ("účet", "pozvánk", "deaktiv", "zaměstn")))
+    )
+
+    # Sekce Telefon (Linphone QR — bez duplicitních tlačítek na telefonní seznam)
     if not re.fullmatch(r"[1-9][0-9]{3}", emp_id):
         phone_section = '<p>Váš účet zatím nemá přidělené 4místné osobní číslo (klapku). Kontaktujte jednatele.</p>'
     elif not consent_ts:
@@ -1027,8 +1140,6 @@ def render_profile_page(
         <div class="row">
           <form method="post" action="{p}/telefon/qr"><button class="btn" type="submit">Vygenerovat jednorázový QR kód pro Linphone</button></form>
           <form method="post" action="{p}/telefon/pin"><button class="btn btn-sec" type="submit">Zobrazit PIN schránky</button></form>
-          <a class="btn btn-sec" href="{phone_web_url}" target="_blank" rel="noopener noreferrer">Telefonní seznam (web)</a>
-          <a class="btn btn-sec" href="{phone_pdf_url}" target="_blank" rel="noopener">Telefonní seznam (PDF)</a>
           <form method="post" action="{p}/telefon/rotovat" onsubmit="return confirm('Opravdu otočit SIP heslo? Starý telefon přestane volat, dokud nenaskenujete nový QR kód.');">
             <button class="btn btn-danger" type="submit">Ztracený telefon — otočit SIP heslo</button>
           </form>
@@ -1074,44 +1185,92 @@ def render_profile_page(
             </form>
             """
         exec_section = f"""
-        <div class="card">
-          <h2>5. Přijmout nového zaměstnance nebo partnera (jen vedení)</h2>
-          <p>Jedním kliknutím založí centrální účet v Keycloaku (s povinným Passkey/YubiKey), účet v Zulipu (u zaměstnanců), aktivní telefonní klapku v Asterisku a rovnou vygeneruje 48h nástupní pozvánku do E-mailu i SMS.</p>
-          <form method="post" action="{p}/vedeni/prijmout">
-            <div class="fgrid">
-              <div><label for="jmeno">Jméno</label><input id="jmeno" name="jmeno" type="text" required placeholder="Jan"></div>
-              <div><label for="prijmeni">Příjmení</label><input id="prijmeni" name="prijmeni" type="text" required placeholder="Novák"></div>
-              <div><label for="cislo">Osobní číslo / SIP klapka</label><input id="cislo" name="cislo" type="text" required value="{esc(next_cislo)}" pattern="[1-9][0-9]{{3}}"></div>
-              <div><label for="typ">Typ spolupráce</label>
-                <select id="typ" name="typ">
-                  <option value="EMP">EMP — kmenový zaměstnanec (HPP)</option>
-                  <option value="BRI">BRI — brigádník (DPP / DPČ)</option>
-                  <option value="SUB">SUB — externí partner / OSVČ (jen Moodle + telefon)</option>
-                </select>
+        <details class="card acc"{' open' if exec_open else ''}>
+          <summary>Správa zaměstnanců a partnerů (nábor / deaktivace)</summary>
+          <div class="acc-body">
+            <p>Jedním kliknutím založí centrální účet v Keycloaku (s povinným Passkey/YubiKey), účet v Zulipu (u zaměstnanců), aktivní telefonní klapku v Asterisku a rovnou vygeneruje 48h nástupní pozvánku do E-mailu i SMS.</p>
+            <form method="post" action="{p}/vedeni/prijmout">
+              <div class="fgrid">
+                <div><label for="jmeno">Jméno</label><input id="jmeno" name="jmeno" type="text" required placeholder="Jan"></div>
+                <div><label for="prijmeni">Příjmení</label><input id="prijmeni" name="prijmeni" type="text" required placeholder="Novák"></div>
+                <div><label for="cislo">Osobní číslo / SIP klapka</label><input id="cislo" name="cislo" type="text" required value="{esc(next_cislo)}" pattern="[1-9][0-9]{{3}}"></div>
+                <div><label for="typ">Typ spolupráce</label>
+                  <select id="typ" name="typ">
+                    <option value="EMP">EMP — kmenový zaměstnanec (HPP)</option>
+                    <option value="BRI">BRI — brigádník (DPP / DPČ)</option>
+                    <option value="SUB">SUB — externí partner / OSVČ (jen Moodle + telefon)</option>
+                  </select>
+                </div>
+                <div><label for="kancelar">Kancelář / oddělení</label><select id="kancelar" name="kancelar">{office_opts}</select></div>
+                <div><label for="pobocka">Pobočka</label><input id="pobocka" name="pobocka" type="text" required value="CZ-101" pattern="[A-Z]{{2}}-[1-9][0-9]{{2}}"></div>
+                <div><label for="email_custom">Vlastní e-mail (nepovinné — 1. osoba dostane jmeno.prijmeni@polarita.cz, shoda jména automaticky s osobním číslem)</label><input id="email_custom" name="email" type="email" placeholder="ponechte prázdné pro automatický firemní"></div>
               </div>
-              <div><label for="kancelar">Kancelář / oddělení</label><select id="kancelar" name="kancelar">{office_opts}</select></div>
-              <div><label for="pobocka">Pobočka</label><input id="pobocka" name="pobocka" type="text" required value="CZ-101" pattern="[A-Z]{{2}}-[1-9][0-9]{{2}}"></div>
-              <div><label for="email_custom">Vlastní e-mail (nepovinné — 1. osoba dostane jmeno.prijmeni@polarita.cz, shoda jména automaticky s osobním číslem)</label><input id="email_custom" name="email" type="email" placeholder="ponechte prázdné pro automatický firemní"></div>
-            </div>
-            <button class="btn" type="submit">Přijmout a vystavit pozvánku (Keycloak + Zulip + Asterisk + QR)</button>
-          </form>
+              <button class="btn" type="submit">Přijmout a vystavit pozvánku (Keycloak + Zulip + Asterisk + QR)</button>
+            </form>
 
-          <hr class="sep">
-          <h3 style="margin:0 0 8px;font-size:15px">Znovu vystavit 48h pozvánku existující osobě</h3>
-          <form method="post" action="{p}/pozvanka/vytvorit" class="row">
-            <select name="email" style="max-width:440px">{opts}</select>
-            <button class="btn btn-sec" type="submit">Vystavit pozvánku (E-mail + SMS)</button>
-          </form>
-          {inv_block}
-          {leaver_block}
-        </div>
+            <hr class="sep">
+            <h3 style="margin:0 0 8px;font-size:15px">Znovu vystavit 48h pozvánku existující osobě</h3>
+            <form method="post" action="{p}/pozvanka/vytvorit" class="row">
+              <select name="email" style="max-width:440px">{opts}</select>
+              <button class="btn btn-sec" type="submit">Vystavit pozvánku (E-mail + SMS)</button>
+            </form>
+            {inv_block}
+            {leaver_block}
+          </div>
+        </details>
         """
+
+    # Kompaktní obchodní KPI lišta (živé přehledové hodnoty bez duplicitních odkazů;
+    # moduly Vlny 3+4 jsou přímo v 8 odděleních EXEC_APP_GROUPS bez duplicitního
+    # polarita_vlna34_portal.render_kokpit_vlna34_cards(prefix=prefix))
+    business_kpi_html = ""
+    bkpi = get_business_kpi(profile)
+    if bkpi:
+        fmt_kc = lambda n: f"{int(n or 0):,}".replace(",", " ") + " Kč"
+        kpi_boxes = []
+        if bkpi.get("rozsah_opravneni") == "plny":
+            mrr_czk = fmt_kc(bkpi.get("aktivni_mrr_czk", 0))
+            mrr_n = int(bkpi.get("aktivni_mrr_pocet", 0))
+            due_n = int(bkpi.get("po_splatnosti_pocet", 0))
+            due_czk = fmt_kc(bkpi.get("po_splatnosti_czk", 0))
+            due_style = "border-color:#fca5a5;background:#fef2f2" if due_n > 0 else "border-color:#86efac;background:#f0fdf4"
+            kpi_boxes.append(
+                f'<a class="app-tile" href="{esc(APPS_CATALOG["spisy"]["url"])}?pohled=pausaly" target="_blank" rel="noopener noreferrer" style="border-color:#86efac;background:#f0fdf4">'
+                f'<span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#166534">Aktivní MRR paušály</span>'
+                f'<strong style="font-size:20px;margin:2px 0;color:#166534">{esc(mrr_czk)} / měs.</strong>'
+                f'<span>Aktivních smluv: {mrr_n} · klientů: {int(bkpi.get("klienti_pocet", 0))} →</span></a>'
+            )
+            kpi_boxes.append(
+                f'<a class="app-tile" href="{esc(cashflow_url)}#po-splatnosti" target="_blank" rel="noopener noreferrer" style="{due_style}">'
+                f'<span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#475569">Faktury po splatnosti</span>'
+                f'<strong style="font-size:20px;margin:2px 0;color:{"#991b1b" if due_n > 0 else "#166534"}">{due_n} · {esc(due_czk)}</strong>'
+                f'<span>{"Vyžaduje kontrolu (3601 / ORG-UOL) →" if due_n > 0 else "Vše v termínu splatnosti →"}</span></a>'
+            )
+        rev30 = int(bkpi.get("revize_do_30_dnu", 0))
+        rev_late = int(bkpi.get("revize_po_lhute", 0))
+        rev_style = "border-color:#fcd34d;background:#fffbeb" if rev30 > 0 else "border-color:#86efac;background:#f0fdf4"
+        kpi_boxes.append(
+            f'<a class="app-tile" href="{esc(APPS_CATALOG["lhutnik"]["url"])}?filtr=do-30-dnu" target="_blank" rel="noopener noreferrer" style="{rev_style}">'
+            f'<span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#475569">Revize končící ≤ 30 dnů</span>'
+            f'<strong style="font-size:20px;margin:2px 0;color:{"#92400e" if rev30 > 0 else "#166534"}">{rev30}</strong>'
+            f'<span>Po lhůtě: {rev_late} · spisů celkem: {int(bkpi.get("spisy_celkem", 0))} →</span></a>'
+        )
+        business_kpi_html = (
+            '<div class="card" style="padding:14px 16px;margin-bottom:16px">'
+            '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">'
+            '<strong style="font-size:13px;text-transform:uppercase;letter-spacing:.3px;color:#334155">Obchodní a provozní přehled (živá data z db_erp_lhutnik)</strong>'
+            f'<span style="font-size:12px;color:#64748b">Oprávnění: {esc(bkpi.get("rozsah_opravneni", ""))} · {bkpi.get("query_ms", 0)} ms</span>'
+            '</div>'
+            f'<div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(205px,1fr));margin-bottom:0">{"".join(kpi_boxes)}</div>'
+            '</div>'
+        )
 
     # Kokpit jednatele (horní sekce pouze pro STAT-1001 / Vedení 11)
     cockpit_top = ""
+    directive_card_html = ""
     apps_card_html = f"""
     <div class="card">
-      <h2>3. Moje firemní aplikace (podle vaší role)</h2>
+      <h2>Moje firemní aplikace (podle vaší role)</h2>
       <p>Všechny níže uvedené systémy používají vaše jednotné přihlášení Polarita — žádné samostatné heslo nepotřebujete.</p>
       <div class="apps">{app_tiles}</div>
     </div>
@@ -1135,35 +1294,31 @@ def render_profile_page(
 
         cockpit_top = f"""
         <div class="card" style="background:linear-gradient(135deg,#0f172a 0%,#1e3a8a 100%);color:#fff;border:0">
-          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:14px">
             <div>
               <div style="font-size:12px;color:#bfdbfe;font-weight:600;letter-spacing:.3px">KOKPIT JEDNATELE · POLARITA s.r.o.</div>
               <h1 style="margin:2px 0 0;color:#fff">{esc(profile['full_name'])} <span class="badge" style="background:#dbeafe;color:#1e3a8a">{esc(profile['employment_type'])}-{esc(emp_id)}</span></h1>
               <div style="font-size:12.5px;color:#cbd5e1;margin-top:4px">Osobní adresa: <code style="background:rgba(255,255,255,.15);color:#fff">/{esc(slug)}</code> · klapka <code style="background:rgba(255,255,255,.15);color:#fff">{esc(emp_id)}</code> · {esc(profile['email'])}</div>
             </div>
-            <div class="row" style="margin:0">
-              <a class="btn" style="background:#0f766e" href="{posta_url}" target="_blank" rel="noopener noreferrer">Pošta info@polarita.cz</a>
-              <a class="btn" style="background:#2563eb" href="{phone_web_url}" target="_blank" rel="noopener noreferrer">Telefonní seznam</a>
-              <a class="btn" style="background:rgba(255,255,255,.15)" href="{phone_pdf_url}" target="_blank" rel="noopener noreferrer">Seznam PDF</a>
-            </div>
+            <img src="{p}/brand/polarita-logo.jpg" alt="Polarita s.r.o." style="height:50px;width:auto;background:#fff;padding:4px 10px;border-radius:8px;object-fit:contain;display:block">
           </div>
         </div>
 
         <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(205px,1fr))">
-          <a class="app-tile" href="{esc(APPS_CATALOG['decisions']['url'])}" target="_blank" rel="noopener" style="{dec_style}">
+          <a class="app-tile" href="{esc(APPS_CATALOG['decisions']['url'])}" target="_blank" rel="noopener noreferrer" style="{dec_style}">
             <span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#475569">Ke schválení (Decisions)</span>
             <strong style="font-size:24px;margin:2px 0">{esc(dec_val)}</strong>
             <span>{"Čeká na podpis jednatele" if (dec_n or 0) > 0 else "Fronta je čistá"}</span>
           </a>
-          <a class="app-tile" href="{esc(APPS_CATALOG['paperclip']['url'])}" target="_blank" rel="noopener" style="border-color:#93c5fd;background:#eff6ff">
+          <a class="app-tile" href="{esc(APPS_CATALOG['paperclip']['url'])}" target="_blank" rel="noopener noreferrer" style="border-color:#93c5fd;background:#eff6ff">
             <span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#1e3a8a">ai oddělení (Paperclip)</span>
             <strong style="font-size:24px;margin:2px 0;color:#1d4ed8">{m['ai_live']}/{m['ai_total']} LIVE</strong>
             <span>Právě pracuje: {m['ai_running']} · aktivní hlídky: {m['routines_active']}</span>
           </a>
-          <a class="app-tile" href="{phone_web_url}" target="_blank" rel="noopener noreferrer" style="{vm_style}">
-            <span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#475569">Telefon &amp; záznamník 9999</span>
+          <a class="app-tile" href="{hovory_url}" target="_blank" rel="noopener noreferrer" style="{vm_style}">
+            <span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#475569">Živé hovory &amp; záznamník</span>
             <strong style="font-size:24px;margin:2px 0">{m['vm9999_msgs']} zpráv</strong>
-            <span>Připojených telefonů: {m['sip_avail']} · poslech na 9002</span>
+            <span>Připojených telefonů: {m['sip_avail']} · nahrávky a přepisy</span>
           </a>
           <a class="app-tile" href="{dohled_url}" target="_blank" rel="noopener noreferrer" style="{chk_style}">
             <span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#475569">Stav služeb (Checkmk)</span>
@@ -1171,9 +1326,11 @@ def render_profile_page(
             <span>Upozornění: {m['chk_warn']} · výpadky: {m['chk_down']}</span>
           </a>
         </div>
+        """
 
+        directive_card_html = f"""
         <div class="card" style="border-color:#93c5fd">
-          <h2>Zadat pokyn firmě (okamžité spuštění v Paperclipu)</h2>
+          <h2>Zadat pokyn firmě (Paperclip)</h2>
           <p>Napište požadavek normálně česky. <strong>ai Marek Kovář (3101)</strong> jej automaticky rozpadne a deleguje příslušným kancelářím (<code>3201–3801</code>), případně můžete vybrat přímo konkrétního specialistu.</p>
           <form method="post" action="{p}/vedeni/ukol">
             <div class="fgrid">
@@ -1193,35 +1350,49 @@ def render_profile_page(
         </div>
         """
 
+        route_overrides = {
+            "reditelstvi": prehled_url,
+            "telefon_web": phone_web_url,
+            "dohled": dohled_url,
+            "posta": posta_url,
+            "hovory": hovory_url,
+            "ocr_faktur": ocr_faktur_url,
+            "cashflow": cashflow_url,
+            "svj": svj_url,
+            "van_wms": van_wms_url,
+            "bom_ce": bom_ce_url,
+        }
         grouped_sections = []
-        for g_title, keys in EXEC_APP_GROUPS:
+        for dept_code, g_title, keys in EXEC_APP_GROUPS:
             g_tiles = []
             for k in keys:
                 if k not in APPS_CATALOG:
                     continue
-                if k == "telefon_web":
-                    href = phone_web_url
-                elif k == "telefon_pdf":
-                    href = phone_pdf_url
-                elif k == "dohled":
-                    href = dohled_url
-                elif k == "posta":
-                    href = posta_url
-                else:
-                    href = APPS_CATALOG[k]["url"]
-                blank = ' target="_blank" rel="noopener noreferrer"'
+                href = route_overrides.get(k, APPS_CATALOG[k]["url"])
                 g_tiles.append(
-                    f'<a class="app-tile" href="{esc(href)}"{blank}>'
+                    f'<a class="app-tile" href="{esc(href)}" target="_blank" rel="noopener noreferrer">'
                     f'<strong>{esc(APPS_CATALOG[k]["title"])}</strong><span>{esc(APPS_CATALOG[k]["desc"])}</span></a>'
                 )
+            dept_agents = [
+                f'<code>{esc(ext)}</code> ai {esc(name)} ({esc(role)})'
+                for ext, name, _sysid, role, dept in AI_DIRECTORY
+                if dept == dept_code
+            ]
+            sub_parts = []
+            if dept_agents:
+                sub_parts.append("ai kolegové: " + " · ".join(dept_agents))
+            dept_note = EXEC_DEPT_NOTES.get(dept_code)
+            if dept_note:
+                sub_parts.append(f"<em>{esc(dept_note)}</em>")
+            sub_html = f'<div class="dept-sub">{" — ".join(sub_parts)}</div>' if sub_parts else ""
             grouped_sections.append(
-                f'<h3 style="margin:14px 0 8px;font-size:14px;color:#1e3a8a">{esc(g_title)}</h3>'
+                f'<div class="dept-head"><h3>{esc(g_title)}</h3>{sub_html}</div>'
                 f'<div class="apps">{"".join(g_tiles)}</div>'
             )
         apps_card_html = f"""
         <div class="card">
-          <h2>Firemní systémy a aplikace</h2>
-          <p>Jednotné přihlášení přes Keycloak SSO — všechny ostré nástroje Polarity rozdělené podle oblasti.</p>
+          <h2>Firemní systémy a aplikace podle 8 oddělení (11–18)</h2>
+          <p>Jednotné přihlášení přes Keycloak SSO — všechny ostré nástroje Polarity rozdělené podle kanonických oddělení a jejich ai kolegů (každý systém přesně 1×).</p>
           {''.join(grouped_sections)}
         </div>
         """
@@ -1240,52 +1411,80 @@ def render_profile_page(
       </dl>
     </div>
     """
+    top_right_extra = (
+        ""
+        if profile["is_executive"]
+        else f'<a class="btn btn-sec" href="{phone_web_url}" target="_blank" rel="noopener noreferrer">Telefonní seznam</a>'
+    )
     return f"""<!doctype html>
 <html lang="cs">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{esc(profile['full_name'])} ({esc(emp_id)}) · Polarita s.r.o.</title>
+  <link rel="icon" type="image/jpeg" href="{p}/brand/polarita-logo.jpg">
   <style>{CSS}</style>
 </head>
 <body>
   <div class="wrap">
     <div class="top">
-      <div>
-        <div class="brand">Polarita s.r.o. · {"Kokpit jednatele &amp; osobní profil" if profile["is_executive"] else "Osobní profil a aplikace"}</div>
-        <p style="margin:2px 0 0;font-size:13px">Jednotný personalizovaný firemní portál (Keycloak SSO · 4místná číselná soustava)</p>
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <img src="{p}/brand/polarita-logo.jpg" alt="Polarita s.r.o." style="height:44px;width:auto;background:#fff;padding:3px 9px;border-radius:8px;border:1px solid var(--line);object-fit:contain;display:block">
+        <div>
+          <div class="brand">Polarita s.r.o. · {"Kokpit jednatele &amp; osobní profil" if profile["is_executive"] else "Osobní profil a aplikace"}</div>
+          <p style="margin:2px 0 0;font-size:13px">Jednotný personalizovaný firemní portál (Keycloak SSO · 4místná číselná soustava)</p>
+        </div>
       </div>
       <div class="row" style="margin:0">
-        {f'<a class="btn btn-sec" href="{esc(PORTAL_ORIGIN)}/prehled" target="_blank" rel="noopener noreferrer">Ředitelství</a>' if profile["is_executive"] else f'<a class="btn btn-sec" href="{phone_web_url}" target="_blank" rel="noopener noreferrer">Telefonní seznam</a>'}
+        <button type="button" id="cmdk-open" class="btn btn-sec" style="background:#eef6ff;border-color:#93c5fd;color:#1e3a8a">🔍 Hledat vše (⌘K / Ctrl+K)</button>
+        {top_right_extra}
         <a class="btn btn-sec" href="{signout_url}">Odhlásit se</a>
       </div>
     </div>
 
     {flash_html}
     {cockpit_top}
+    {business_kpi_html}
     {personal_card_html}
     {apps_card_html}
+    {directive_card_html}
 
-    <div class="card">
-      <h2>Firemní telefon (Linphone — nastavení 1 QR kódem)</h2>
-      {phone_section}
-    </div>
+    <details class="card acc"{' open' if phone_open else ''}>
+      <summary>Firemní telefon (Linphone — nastavení 1 QR kódem)</summary>
+      <div class="acc-body">
+        {phone_section}
+      </div>
+    </details>
 
-    <div class="card">
-      <h2>Centrální identita, pošta a zabezpečení (Keycloak SSO)</h2>
-      <dl class="kv" style="margin-bottom:12px">
-        <dt>Osobní adresa</dt><dd><code>/{esc(slug)}</code></dd>
-        <dt>Firemní e-mail</dt><dd><code>{esc(profile['email'])}</code></dd>
-        <dt>Osobní číslo / klapka</dt><dd><code>{esc(emp_id)}</code> · pobočka {esc(profile['branch_id'])}</dd>
-        <dt>Kancelář / role IAM</dt><dd>{esc(groups_text)}</dd>
-        <dt>Zabezpečení účtu</dt><dd>{webauthn_badge}</dd>
-        <dt>Správce běžných hesel</dt><dd><a href="{esc(PORTAL_ORIGIN)}/hesla/" target="_blank" rel="noopener">Otevřít firemní Vaultwarden</a></dd>
-      </dl>
-      <a class="btn btn-sec" href="{esc(AUTH_ORIGIN)}/identita/realms/{REALM}/account/" target="_blank" rel="noopener">Otevřít správu mého účtu / Passkey v Keycloaku</a>
-    </div>
+    <details class="card acc">
+      <summary>Můj účet, identita a zabezpečení (Keycloak SSO / Passkey)</summary>
+      <div class="acc-body">
+        <dl class="kv" style="margin-bottom:12px">
+          <dt>Osobní adresa</dt><dd><code>/{esc(slug)}</code></dd>
+          <dt>Firemní e-mail</dt><dd><code>{esc(profile['email'])}</code></dd>
+          <dt>Osobní číslo / klapka</dt><dd><code>{esc(emp_id)}</code> · pobočka {esc(profile['branch_id'])}</dd>
+          <dt>Kancelář / role IAM</dt><dd>{esc(groups_text)}</dd>
+          <dt>Zabezpečení účtu</dt><dd>{webauthn_badge}</dd>
+        </dl>
+        <a class="btn btn-sec" href="{esc(APPS_CATALOG['kc_account']['url'])}" target="_blank" rel="noopener noreferrer">Otevřít správu mého účtu / Passkey v Keycloaku</a>
+      </div>
+    </details>
 
     {exec_section}
   </div>
+  <div id="cmdk-overlay" data-tailnet="{esc(TAILNET_HOST)}" data-api-base="{p}/api/hledat" hidden style="position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:9999;display:none;align-items:flex-start;justify-content:center;padding-top:10vh">
+    <div style="width:min(680px,92vw);background:#fff;border-radius:12px;box-shadow:0 20px 50px rgba(0,0,0,.28);overflow:hidden;border:1px solid #cbd5e1">
+      <div style="padding:12px 14px;border-bottom:1px solid #e2e8f0;display:flex;gap:8px;align-items:center">
+        <span style="font-size:16px">🔍</span>
+        <input id="cmdk-input" type="search" autocomplete="off" placeholder="Hledat klienty/SVJ, objekty, spisy POL-..., IČO, faktury, lhůty i Vault…" style="border:0;outline:0;width:100%;font-size:15px;padding:4px">
+        <kbd style="font-size:11px;padding:2px 6px;border:1px solid #cbd5e1;border-radius:4px;color:#64748b">Esc</kbd><button id="cmdk-close" type="button" aria-label="Zavřít vyhledávání" style="border:0;background:transparent;font-size:18px;line-height:1;padding:2px 6px;color:#64748b;cursor:pointer">✕</button>
+      </div>
+      <div id="cmdk-results" style="max-height:55vh;overflow-y:auto"></div>
+      <div id="cmdk-meta" style="padding:8px 14px;font-size:12px;color:#64748b;background:#f8fafc;border-top:1px solid #e2e8f0"></div>
+    </div>
+  </div>
+  <script src="{p}/kokpit-cmdk.js" defer></script>
+  <script src="{p}/kokpit-hlas.js" data-api-base="{p}/api/hlas" data-worklet-url="{p}/kokpit-hlas-worklet.js" defer></script>
 </body>
 </html>
 """
@@ -1713,7 +1912,7 @@ class ProfilHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store, private")
         self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' wss://generativelanguage.googleapis.com; media-src 'self' blob:; worker-src 'self' blob:; frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -1850,6 +2049,113 @@ class ProfilHandler(BaseHTTPRequestHandler):
 
         if path == "/health":
             self.send_json({"ok": True, "service": "polarita-muj-profil"})
+            return
+
+        if path == "/brand/polarita-logo.jpg":
+            if BRAND_LOGO_FILE.is_file():
+                raw = BRAND_LOGO_FILE.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            else:
+                self.send_json({"error": "Logo nebylo nalezeno."}, status=404)
+            return
+
+        if path in ("/kokpit-hlas.js", "/kokpit-hlas-worklet.js"):
+            try:
+                self.current_profile()
+                js_path = HLAS_JS_FILE if path == "/kokpit-hlas.js" else HLAS_WORKLET_FILE
+                raw = js_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/javascript; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, private")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except PermissionError as exc:
+                self.send_json({"error": str(exc)}, status=403)
+            except Exception as exc:
+                self.send_json({"error": str(exc)}, status=500)
+            return
+
+        if path == "/kokpit-cmdk.js":
+            try:
+                self.current_profile()
+                raw = CMDK_JS_FILE.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/javascript; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, private")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except PermissionError as exc:
+                self.send_json({"error": str(exc)}, status=403)
+            except Exception as exc:
+                self.send_json({"error": str(exc)}, status=500)
+            return
+
+        if path == "/api/hledat":
+            try:
+                profile = self.current_profile()
+                qs = parse_qs(parsed.query)
+                q = (qs.get("q") or [""])[0]
+                lim = (qs.get("limit") or ["20"])[0]
+                offices = ",".join(profile.get("offices") or [])
+                is_exec = "1" if profile.get("is_executive") else "0"
+                params = urlencode({"q": q, "offices": offices, "exec": is_exec, "limit": lim})
+                st, data = metadata_api_json(f"/api/hledat?{params}")
+                self.send_json(data, status=st)
+            except PermissionError as exc:
+                self.send_json({"error": str(exc)}, status=403)
+            except Exception as exc:
+                self.send_json({"error": f"Vyhledávání je dočasně nedostupné: {exc}"}, status=503)
+            return
+
+        if path == "/bom-ce":
+            path = "/bom"
+
+        if polarita_vlna34_portal is not None:
+            if polarita_vlna34_portal.handles_get(path):
+                try:
+                    try:
+                        profile = self.current_profile()
+                    except PermissionError:
+                        if path in ("/jednoklik/potvrdit", "/teren/offline", "/teren/manifest.webmanifest", "/teren/sw.js"):
+                            profile = {"uid": "public", "email": "", "full_name": "Veřejný přístup", "employee_id": "", "offices": [], "groups": [], "is_executive": False, "is_partner": False}
+                        else:
+                            raise
+                    query = parse_qs(parsed.query)
+                    st, ct, body_bytes = polarita_vlna34_portal.dispatch_get(path, query, profile, prefix=prefix)
+                    self.send_response(st)
+                    self.send_header("Content-Type", ct)
+                    for hk, hv in polarita_vlna34_portal.response_headers(path, ct).items():
+                        self.send_header(hk, hv)
+                    self.send_header("Content-Length", str(len(body_bytes)))
+                    self.end_headers()
+                    self.wfile.write(body_bytes)
+                except PermissionError as exc:
+                    self.send_html(f"<h1>Přístup odepřen</h1><p>{html.escape(str(exc))}</p>", status=403)
+                except Exception as exc:
+                    self.send_html(f"<h1>Chyba modulu Vlny 3+4</h1><p>{html.escape(str(exc))}</p>", status=500)
+                return
+
+        if path == "/api/kpi":
+            try:
+                profile = self.current_profile()
+                offices = ",".join(profile.get("offices") or [])
+                is_exec = "1" if profile.get("is_executive") else "0"
+                st, data = metadata_api_json(f"/api/kpi?offices={offices}&exec={is_exec}")
+                self.send_json(data, status=st)
+            except PermissionError as exc:
+                self.send_json({"error": str(exc)}, status=403)
+            except Exception as exc:
+                self.send_json({"error": f"KPI jsou dočasně nedostupné: {exc}"}, status=503)
             return
 
         if path == "/prehled":
@@ -2031,6 +2337,62 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 self.send_html(f"<h1>Chyba odeslání do firemního modulu</h1><p>{html.escape(str(exc))}</p>", status=502)
             return
 
+        if polarita_vlna34_portal is not None:
+            if polarita_vlna34_portal.handles_post(path):
+                try:
+                    clen = int(self.headers.get("Content-Length") or "0")
+                    raw_bytes = self.rfile.read(min(max(clen, 0), 2 * 1024 * 1024)) if clen > 0 else b""
+                    req_ct = self.headers.get("Content-Type") or "application/x-www-form-urlencoded"
+                    client_ip = (self.headers.get("X-Forwarded-For") or (self.client_address[0] if self.client_address else "127.0.0.1")).split(",")[0].strip()
+                    st, ct, body_bytes = polarita_vlna34_portal.dispatch_post(
+                        path, raw_bytes, req_ct, profile, prefix=prefix, client_ip=client_ip
+                    )
+                    self.send_response(st)
+                    self.send_header("Content-Type", ct)
+                    for hk, hv in polarita_vlna34_portal.response_headers(path, ct).items():
+                        self.send_header(hk, hv)
+                    self.send_header("Content-Length", str(len(body_bytes)))
+                    self.end_headers()
+                    self.wfile.write(body_bytes)
+                except PermissionError as exc:
+                    self.send_html(f"<h1>Přístup odepřen</h1><p>{html.escape(str(exc))}</p>", status=403)
+                except Exception as exc:
+                    self.send_html(f"<h1>Chyba modulu Vlny 3+4</h1><p>{html.escape(str(exc))}</p>", status=500)
+                return
+
+        if path in ("/api/hlas/token", "/api/hlas/tool"):
+            try:
+                if kokpit_hlas is None:
+                    self.send_json({"ok": False, "error": "Hlasový modul není načten.", "code": "ERROR"}, status=503)
+                    return
+                clen = int(self.headers.get("Content-Length") or "0")
+                raw_json = self.rfile.read(min(max(clen, 0), 65536)).decode("utf-8", errors="replace")
+                body = json.loads(raw_json) if raw_json.strip() else {}
+                if not isinstance(body, dict):
+                    self.send_json({"ok": False, "error": "Očekáván JSON objekt."}, status=400)
+                    return
+                user_ctx = {
+                    "offices": list(profile.get("offices") or []),
+                    "is_exec": bool(profile.get("is_executive")),
+                    "user_name": str(profile.get("full_name") or profile.get("email") or ""),
+                    "employee_id": str(profile.get("employee_id") or ""),
+                }
+                persona = str(body.get("persona") or "3602").strip()
+                if path == "/api/hlas/token":
+                    res = kokpit_hlas.mint_ephemeral_token(persona, user_ctx)
+                    self.send_json(res, status=200 if res.get("ok") else 403)
+                else:
+                    tool_name = str(body.get("name") or "").strip()
+                    tool_args = body.get("args") or {}
+                    res = kokpit_hlas.execute_voice_tool(persona, tool_name, tool_args, user_ctx)
+                    status_code = 200 if res.get("ok") else (403 if res.get("code") in ("FORBIDDEN", "KANAL_R_FORBIDDEN") else 400)
+                    self.send_json(res, status=status_code)
+            except PermissionError as exc:
+                self.send_json({"ok": False, "error": str(exc), "code": "FORBIDDEN"}, status=403)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc), "code": "ERROR"}, status=502)
+            return
+
         clen = int(self.headers.get("Content-Length") or "0")
         raw_body = self.rfile.read(min(clen, 16384)).decode("utf-8", errors="replace")
         form = {k: v[0] for k, v in parse_qs(raw_body).items()}
@@ -2038,23 +2400,23 @@ class ProfilHandler(BaseHTTPRequestHandler):
         try:
             if path == "/souhlas-hovory":
                 save_consent(profile["employee_id"], profile["email"])
-                self.send_html(render_profile_page(profile, prefix=prefix, flash="Seznámení s nahráváním firemních hovorů bylo zapsáno. Nyní si můžete vygenerovat jednorázový QR kód pro Linphone."))
+                self.send_html(render_profile_page(profile, prefix=prefix, flash="Seznámení s nahráváním firemních hovorů bylo zapsáno. Nyní si můžete vygenerovat jednorázový QR kód pro Linphone.", open_section="phone"))
                 return
 
             if path == "/telefon/qr":
                 if not get_consent(profile["employee_id"]):
-                    self.send_html(render_profile_page(profile, prefix=prefix, flash="Nejprve potvrďte seznámení s nahráváním firemních hovorů."), status=400)
+                    self.send_html(render_profile_page(profile, prefix=prefix, flash="Nejprve potvrďte seznámení s nahráváním firemních hovorů.", open_section="phone"), status=400)
                     return
                 tok, _ = create_sip_qr_token(profile)
                 url = f"{origin}{prefix}/telefon/provision/{tok}.xml"
                 svg = qr_svg(url)
-                self.send_html(render_profile_page(profile, prefix=prefix, qr_url=url, qr_svg_html=svg))
+                self.send_html(render_profile_page(profile, prefix=prefix, qr_url=url, qr_svg_html=svg, open_section="phone"))
                 return
 
             if path == "/telefon/pin":
                 ext_info = ensure_sip_extension(profile["employee_id"], profile["full_name"], rotate=False)
                 pin = load_sip_store().get("vm_1000_pin", ext_info["vm_pin"]) if profile["employee_id"] == "1001" else ext_info["vm_pin"]
-                self.send_html(render_profile_page(profile, prefix=prefix, show_vm_pin=pin))
+                self.send_html(render_profile_page(profile, prefix=prefix, show_vm_pin=pin, open_section="phone"))
                 return
 
             if path == "/telefon/rotovat":
@@ -2068,7 +2430,7 @@ class ProfilHandler(BaseHTTPRequestHandler):
                     finally:
                         con.close()
                 audit_log({"event": "sip_password_rotated", "employee_id": profile["employee_id"], "email": profile["email"]})
-                self.send_html(render_profile_page(profile, prefix=prefix, flash="SIP heslo vaší klapky bylo okamžitě otočeno v Asterisku a staré QR odkazy byly zneplatněny. Pro nové zařízení vygenerujte čerstvý QR kód."))
+                self.send_html(render_profile_page(profile, prefix=prefix, flash="SIP heslo vaší klapky bylo okamžitě otočeno v Asterisku a staré QR odkazy byly zneplatněny. Pro nové zařízení vygenerujte čerstvý QR kód.", open_section="phone"))
                 return
 
             if path == "/vedeni/ukol":
@@ -2143,6 +2505,7 @@ class ProfilHandler(BaseHTTPRequestHandler):
                     prefix=prefix,
                     flash=f"Účet {typ}-{cislo} ({jmeno} {prijmeni}) byl úspěšně založen v Keycloaku, Zulipu i Asterisku. Níže je připravená pozvánka.",
                     invite_info=info,
+                    open_section="exec",
                 ))
                 return
 
@@ -2167,6 +2530,7 @@ class ProfilHandler(BaseHTTPRequestHandler):
                     profile,
                     prefix=prefix,
                     flash=f"Účet {target['full_name']} ({target_email}, klapka {target['employee_id']}) byl bezpečně deaktivován v Keycloaku, Zulipu i Asterisku a všechny aktivní relace i tokeny byly zneplatněny.",
+                    open_section="exec",
                 ))
                 return
 
@@ -2180,7 +2544,7 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 tok, _ = create_onboarding_invite(target, created_by=profile["email"])
                 inv_url = f"{origin}{prefix}/pozvanka/{tok}"
                 info = build_invite_texts(target, inv_url)
-                self.send_html(render_profile_page(profile, prefix=prefix, invite_info=info))
+                self.send_html(render_profile_page(profile, prefix=prefix, invite_info=info, open_section="exec"))
                 return
 
             self.send_html("<h1>404 Nenalezeno</h1>", status=404)

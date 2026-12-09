@@ -1,0 +1,100 @@
+---
+import Web from "../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+
+const schema = [
+  {
+    "@type": "Service",
+    "name": "Projekce a revize vyhrazených elektrických zařízení TIČR E2A",
+    "provider": { "@id": "https://www.polarita.cz/#firma" },
+    "areaServed": "CZ",
+    "serviceType": "Elektrotechnická projekce a revize do 1000 V"
+  }
+];
+---
+<Web
+  title="Projekce a revize TIČR E2A pro SVJ a firmy"
+  description="Výchozí, pravidelné a mimořádné elektrorevize do 1000 V, revize hromosvodů, projektová dokumentace elektroinstalací a termovize od Polarita s.r.o. s oprávněním TIČR E2A."
+  canonicalPath="/projekce-a-revize/"
+  schema={schema}
+>
+  <nav class="breadcrumbs" aria-label="Drobečková navigace">
+    <a href={base}>Úvod</a> / <a href={base + "sluzby/"}>Služby</a> / <span>Projekce a revize TIČR E2A</span>
+  </nav>
+
+  <section class="page-hero">
+    <p class="eyebrow eyebrow-light">Pilíř 02 · Projekce &amp; revize elektro</p>
+    <h1>Projekce a revize elektrických zařízení do 1000 V</h1>
+    <p>Přesná projektová dokumentace a normově bezchybné revizní zprávy pro bytové domy SVJ, komerční objekty, výrobní haly i modernizace stoupaček a společných prostor.</p>
+    <div class="cta-row">
+      <a class="cta" href="#kontakt-24-7">Objednat revizi nebo projekt</a>
+      <a class="btn-secondary" href={base + "kalkulacka-svj/"}>Zkontrolovat rizika revizí SVJ</a>
+    </div>
+  </section>
+
+  <section>
+    <div class="geo-summary">
+      <p><strong>Stručně:</strong> Polarita s.r.o. (IČO 14180324) je držitelem oprávnění TIČR E2A pro vyhrazená elektrická zařízení do 1000 V. Provádíme výchozí, pravidelné i mimořádné revize elektrických instalací a hromosvodů, termovizní diagnostiku a kompletní projektovou dokumentaci pro SVJ i průmyslové firmy.</p>
+    </div>
+
+    <h2>Co v rámci projekce a revizí zajišťujeme</h2>
+    <div class="grid-3">
+      <article class="card">
+        <h3>Výchozí a pravidelné revize</h3>
+        <p>Revize společných prostor bytových domů, hlavních domových vedení, kancelářských a výrobních prostor, elektrických přípojek a technologií. Výstupem je digitálně podepsaná revizní zpráva s jasnou klasifikací závad.</p>
+      </article>
+      <article class="card">
+        <h3>Revize hromosvodů (LPS)</h3>
+        <p>Kontrola vnější i vnitřní ochrany před bleskem, měření zemních odporů, kontrola přepěťových ochran a vyhodnocení rizik po stavebních úpravách střechy či instalaci fotovoltaiky.</p>
+      </article>
+      <article class="card">
+        <h3>Projektová dokumentace</h3>
+        <p>Projekty rekonstrukcí stoupaček a hlavních elektroměrových rozváděčů, projekty wallboxů v garážích SVJ, průmyslových rozvodů a podklady pro vyjádření provozovatele distribuční soustavy.</p>
+      </article>
+    </div>
+  </section>
+
+  <section>
+    <h2>Právní odpovědnost a lhůty revizí v praxi</h2>
+    <div class="callout callout-amber">
+      <p><strong>Přesné rozlišení sankcí a odpovědnosti:</strong> Za neprovedení zákonných revizí vyhrazených elektrických zařízení hrozí podle platných předpisů o bezpečnosti práce u <strong>zaměstnavatelů a podnikatelů</strong> pokuta od Státního úřadu inspekce práce (SÚIP) až <strong>2 000 000 Kč</strong>. U <strong>SVJ bez zaměstnanců</strong> se tato zaměstnavatelská sankce zpravidla neuplatňuje, ale hlavním rizikem je <strong>odpovědnost za škodu na zdraví a majetku, výrazné krácení pojistného plnění pojišťovnou a osobní odpovědnost členů výboru za péči řádného hospodáře</strong>.</p>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Typ zařízení / prostředí</th>
+            <th>Obvyklá doporučená periodicita</th>
+            <th>Co sledujeme v rámci spisu Polarita</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Společné prostory bytových domů a běžné kanceláře (vnější vlivy normální)</td>
+            <td>Každých 5 let</td>
+            <td>Hlídání termínu v Centrálním Lhůtníku, kontrola odstranění závad z minulé zprávy</td>
+          </tr>
+          <tr>
+            <td>Prostory se zvýšeným rizikem (kotelny, garáže, vlhké a venkovní prostory)</td>
+            <td>Každé 2 až 3 roky dle protokolu vnějších vlivů</td>
+            <td>Zpracování a aktualizace protokolu určení vnějších vlivů před revizí</td>
+          </tr>
+          <tr>
+            <td>Systémy ochrany před bleskem (hromosvody LPS)</td>
+            <td>Vizuální kontrola každé 2 roky, úplná revize každé 4 roky (u kritických tříd častěji)</td>
+            <td>Měření zemních odporů, kontrola po bouřce a po úpravách střechy</td>
+          </tr>
+          <tr>
+            <td>Termovizní diagnostika hlavních rozváděčů</td>
+            <td>Ročně v rámci tarifu Standard Objekt a Maxi Areál / B2B</td>
+            <td>Odhalení přechodových odporů a uvolněných spojů dříve, než dojde k zahoření</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p>Podrobný rozbor legislativy a postup při převzetí zanedbané dokumentace najdete v článku <a href={base + "clanky/revize-svj-odpovednost/"}>Lhůty elektrorevizí pro SVJ a firmy</a>.</p>
+  </section>
+</Web>

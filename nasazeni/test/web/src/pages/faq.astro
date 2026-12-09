@@ -1,0 +1,114 @@
+---
+import Web from "../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+
+const faqs = [
+  {
+    kategorie: "SVJ a bytové domy",
+    q: "Jaké sankce a rizika hrozí při propadlé elektrorevizi u firmy a u SVJ?",
+    a: "U zaměstnavatelů a podnikatelů hrozí za porušení povinností při provozu vyhrazených elektrických zařízení pokuta od Státního úřadu inspekce práce (SÚIP) až 2 000 000 Kč. U SVJ bez zaměstnanců se zaměstnavatelské pokuty SÚIP zpravidla neuplatňují, ale dům a členové výboru čelí odpovědnosti za škodu na majetku a zdraví, krácení pojistného plnění ze strany pojišťovny a osobní odpovědnosti členů výboru za porušení péče řádného hospodáře."
+  },
+  {
+    kategorie: "SVJ a bytové domy",
+    q: "Jak často se musí provádět pravidelná revize společných prostor bytového domu?",
+    a: "V běžných společných prostorách bytového domu s normálními vnějšími vlivy se pravidelná revize provádí obvykle jednou za 5 let. V prostorách se zvýšeným rizikem (například kotelny, garáže, vlhké sklepy nebo venkovní prostory) bývá lhůta kratší, zpravidla 2 až 3 roky podle protokolu určení vnějších vlivů. U hromosvodu (LPS) se doporučuje vizuální kontrola každé 2 roky a úplná revize každé 4 roky."
+  },
+  {
+    kategorie: "SVJ a bytové domy",
+    q: "Co obnáší služba Digitální převzetí šanonů do 48 hodin?",
+    a: "Převzetí šanonů zbaví výbor SVJ nebo správce budovy chaosu v papírových revizních zprávách a výkresech. Skeny v PDF nahrajete k přidělenému spisu a do 48 hodin od potvrzeného převzetí je zkontrolujeme, roztřídíme, převedeme do čitelného digitálního archivu a nastavíme všechny zákonné lhůty v Centrálním Lhůtníku."
+  },
+  {
+    kategorie: "SVJ a bytové domy",
+    q: "Co je Digitální kniha objektu pod QR kódem?",
+    a: "Na hlavní rozváděč objektu umístíme odolný QR štítek. Oprávněný člen výboru, správce i servisní technik po načtení okamžitě vidí platné revizní zprávy, jednopólové schéma rozváděče, termíny příštích kontrol a historii servisních zásahů."
+  },
+  {
+    kategorie: "Elektromobilita a DLM",
+    q: "Lze instalovat wallboxy v podzemních garážích SVJ bez navyšování hlavního jističe?",
+    a: "Ve většině bytových domů ano — pomocí dynamického řízení výkonu (DLM). Systém DLM průběžně měří okamžité zatížení domu a rozděluje volný příkon mezi připojené elektromobily. V noci, kdy spotřeba bytů klesá, využívají wallboxy dostupnou rezervu bez rizika vybavení hlavního jističe."
+  },
+  {
+    kategorie: "Elektromobilita a DLM",
+    q: "Potřebujeme pro wallboxy v hromadných garážích požárně bezpečnostní řešení?",
+    a: "Ano, instalace nabíjecích stanic v podzemních a hromadných garážích vyžaduje posouzení v souladu s předpisy o požární bezpečnosti staveb a metodickým doporučením HZS ČR „Elektromobilita“. V rámci realizace koordinujeme požární posouzení, centrální vypínání (TOTAL STOP), požární ucpávky prostupů i podklady pro pojišťovnu."
+  },
+  {
+    kategorie: "Rozváděče a revize",
+    q: "Proč musí mít každý nový rozváděč Výrobní pas a označení CE?",
+    a: "Elektrický rozváděč je výrobek uváděný na trh podle platné normy pro rozváděče nízkého napětí. Bez výrobního štítku CE, prohlášení o shodě, oteplovacího ověření a protokolu o kusové zkoušce nemůže revizní technik vydat kladnou výchozí revizi bez závad."
+  },
+  {
+    kategorie: "Rozváděče a revize",
+    q: "Jaké oprávnění má společnost Polarita s.r.o. pro revize a montáže?",
+    a: "Polarita s.r.o. (IČO 14180324, DIČ CZ14180324) disponuje oprávněním TIČR E2A pro vyhrazená elektrická zařízení do 1000 V bez omezení druhu objektu v rozsahu platných předpisů o bezpečnosti vyhrazených technických zařízení, včetně ochrany před bleskem."
+  },
+  {
+    kategorie: "Ceník a tarify",
+    q: "Kolik stojí paušální elektro správa objektu?",
+    a: "Nabízíme tři transparentní měsíční tarify bez DPH: Start SVJ za 1 490 Kč měsíčně (další vchod 490 Kč), Standard Objekt za 2 990 Kč měsíčně (další vchod 790 Kč, odezva do 8 pracovních hodin a termovize) a Maxi Areál / B2B za 6 900 Kč měsíčně s garantovanou pohotovostí do 4 hodin."
+  },
+  {
+    kategorie: "Akademie a e-shop",
+    q: "Jak získám přístup do kurzů Akademie Polarita?",
+    a: "Kurz nebo zkušební trenažér revizního technika TIČR objednáte přímo v našem online e-shopu na adrese www.polarita.cz/obchod/. Po potvrzení objednávky získáte přístupové údaje do vzdělávacího portálu akademie.polarita.cz."
+  },
+  {
+    kategorie: "Akademie a e-shop",
+    q: "Pro koho jsou kurzy Akademie Polarita určeny?",
+    a: "Nabízíme čtyři programy: online školení osob poučených pro zaměstnance a správce budov, přípravu ke zkoušce elektrotechnika (E2A), přípravu ke zkoušce vedoucího elektrotechnika a interaktivní zkušební trenažér pro budoucí i stávající revizní techniky TIČR."
+  },
+  {
+    kategorie: "Kontakt a ai asistence",
+    q: "Jak funguje 24/7 ai recepce a kdo odpovídá za revize a nabídky?",
+    a: "Telefonní linky +420 217 217 314 (Recepce Anna Sedláčková, ai), +420 217 217 315 (Servis Lukáš Král, ai) i webchat využívají jasně označenou ai asistenci pro nepřetržitý příjem požadavků. Každý výstup ai vzniká jako soukromý návrh pro kontrolu a veškeré závazné úkony, revizní zprávy, projekty a smlouvy schvaluje a podepisuje odpovědný lidský pracovník Polarita s.r.o."
+  }
+];
+
+const schema = [
+  {
+    "@type": "FAQPage",
+    "mainEntity": faqs.map((item) => ({
+      "@type": "Question",
+      "name": item.q,
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": item.a
+      }
+    }))
+  }
+];
+---
+<Web
+  title="Často kladené dotazy (FAQ) — revize, SVJ, wallboxy a Akademie"
+  description="Odpovědi na 12 nejčastějších otázek předsedů SVJ, správců budov, firem a elektrotechniků: lhůty revizí, odpovědnost výboru, wallboxy s DLM, rozváděče CE a Akademie Polarita."
+  canonicalPath="/faq/"
+  schema={schema}
+>
+  <nav class="breadcrumbs" aria-label="Drobečková navigace">
+    <a href={base}>Úvod</a> / <span>FAQ</span>
+  </nav>
+
+  <section class="page-hero">
+    <p class="eyebrow eyebrow-light">Ověřené odpovědi z praxe Polarita s.r.o.</p>
+    <h1>Často kladené dotazy (FAQ)</h1>
+    <p>Přímé a technicky přesné odpovědi pro výbory SVJ, provozovatele firemních objektů i účastníky kurzů Akademie Polarita.</p>
+  </section>
+
+  <section aria-label="Seznam otázek a odpovědí">
+    {faqs.map((item, idx) => (
+      <details open={idx < 2}>
+        <summary><span><span class="badge badge-light" style="margin-right:.6rem">{item.kategorie}</span>{item.q}</span></summary>
+        <p>{item.a}</p>
+      </details>
+    ))}
+  </section>
+
+  <section>
+    <div class="callout">
+      <p><strong>Nenašli jste odpověď na svůj konkrétní objekt?</strong> Vyzkoušejte naši <a href={base + "kalkulacka-svj/"}>Kalkulačku rizik a úspor SVJ</a>, podívejte se do sekce <a href={base + "clanky/"}>Odborné články</a> nebo se obraťte na <a href="#kontakt-24-7">Kontakt 24/7</a>.</p>
+    </div>
+  </section>
+</Web>

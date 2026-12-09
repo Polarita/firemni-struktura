@@ -1,0 +1,43 @@
+---
+import Web from "../../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+---
+<Web
+  title="Odborné články a metodické průvodce pro SVJ a firmy"
+  description="Praktické odborné články Polarita s.r.o. o nabíjecích stanicích elektromobilů v garážích SVJ (DLM, požární bezpečnost) a o lhůtách elektrorevizí a právní odpovědnosti výborů SVJ a firem."
+  canonicalPath="/clanky/"
+>
+  <nav class="breadcrumbs" aria-label="Drobečková navigace">
+    <a href={base}>Úvod</a> / <span>Odborné články</span>
+  </nav>
+
+  <section class="page-hero">
+    <p class="eyebrow eyebrow-light">Znalostní báze Polarita s.r.o.</p>
+    <h1>Odborné články a praktické průvodce</h1>
+    <p>Technicky přesné metodiky pro předsedy SVJ, správce nemovitostí, firemní energetiky a elektrotechniky. Bez marketingového balastu, s tabulkami kroků a jasným právním rámcem.</p>
+  </section>
+
+  <section>
+    <div class="grid-2">
+      <article class="card">
+        <div>
+          <p class="card-num">Elektromobilita · Garáže SVJ</p>
+          <h2>Nabíjecí stanice elektromobilů v podzemních garážích SVJ: Projekce, DLM, požární bezpečnost a výchozí revize</h2>
+          <p>Kompletní postup od vyhodnocení rezervovaného příkonu a dynamického řízení výkonu (DLM) přes požárně bezpečnostní řešení a výrobu rozváděče CE až po výchozí revizi a rozúčtování spotřeby.</p>
+        </div>
+        <a class="card-link" href={base + "clanky/wallboxy-svj-dlm/"}>Přečíst celý průvodce →</a>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">Revize · Právní odpovědnost</p>
+          <h2>Lhůty elektrorevizí pro SVJ a firmy: jak předejít krácení pojistného plnění a osobní odpovědnosti výboru</h2>
+          <p>Co přesně hrozí zaměstnavatelům (pokuty SÚIP až 2 000 000 Kč) a jaká jsou skutečná rizika u SVJ bez zaměstnanců. Obsahuje přehled lhůt a 5krokový plán nápravy zanedbané dokumentace.</p>
+        </div>
+        <a class="card-link" href={base + "clanky/revize-svj-odpovednost/"}>Přečíst celý článek →</a>
+      </article>
+    </div>
+  </section>
+</Web>

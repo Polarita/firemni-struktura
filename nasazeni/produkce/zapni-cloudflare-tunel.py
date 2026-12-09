@@ -147,12 +147,26 @@ def sync_web_and_caddy() -> None:
         )
 
     # Odstranit noindex z ostrých HTML souborů webu i e-shopu (vyhledávače mohou indexovat)
-    for html_p in (web_dir / "index.html", conf_dir / "obchod" / "current" / "index.html"):
+    for html_p in (
+        web_dir / "index.html",
+        web_dir / "obchod" / "index.html",
+        conf_dir / "obchod" / "current" / "index.html",
+    ):
         if html_p.is_file():
             raw_h = html_p.read_text(encoding="utf-8", errors="replace")
             upd_h = raw_h.replace('<meta name="robots" content="noindex,nofollow">', "")
+            upd_h = upd_h.replace('<meta name="robots" content="noindex,nofollow" />', "")
             if upd_h != raw_h:
                 html_p.write_text(upd_h, encoding="utf-8")
+
+    # Zrcadli katalog.json do web/current/obchod/, aby /obchod/katalog.json na polarita.cz odpovídal e-shopu
+    shop_katalog = conf_dir / "obchod" / "current" / "katalog.json"
+    web_obchod_dir = web_dir / "obchod"
+    if shop_katalog.is_file() and web_obchod_dir.is_dir():
+        web_katalog = web_obchod_dir / "katalog.json"
+        if not web_katalog.is_file():
+            web_katalog.write_text(shop_katalog.read_text(encoding="utf-8"), encoding="utf-8")
+            os.chmod(web_katalog, 0o644)
 
     # 2. Aktualizuj izolované veřejné bloky @pub_web a @pub_shop v /srv/polarita/infra/hrana/conf/Caddyfile
     caddy_file = conf_dir / "Caddyfile"
@@ -203,7 +217,7 @@ def sync_web_and_caddy() -> None:
         )
         new_forb_web = (
             "\t\t\t@forbidden_internal_web {\n"
-            "\t\t\t\tpath /app /app/* /api/v1/accounts /api/v1/accounts/* /platform /platform/* /super_admin /super_admin/* /auth /auth/* /rails /rails/* /spisy /spisy/* /lhutnik /lhutnik/* /webhooks /webhooks/* /identita /identita/* *brana.sock*\n"
+            "\t\t\t\tpath /app /app/* /api/v1/accounts /api/v1/accounts/* /platform /platform/* /super_admin /super_admin/* /admin /admin/* /auth /auth/* /rails /rails/* /spisy /spisy/* /lhutnik /lhutnik/* /webhooks /webhooks/* /identita /identita/* *brana.sock*\n"
             "\t\t\t\tnot path /webhooks/whatsapp /webhooks/whatsapp/*\n"
             "\t\t\t}\n"
             "\t\t\thandle @forbidden_internal_web {\n"
@@ -226,6 +240,38 @@ def sync_web_and_caddy() -> None:
         )
         if "@public_whatsapp_web" not in caddy_new and old_forb_web in caddy_new:
             caddy_new = caddy_new.replace(old_forb_web, new_forb_web, 1)
+        # Vždy blokuj /admin a /admin/* s HTTP 403 v obou veřejných blocích (@pub_web i @pub_shop)
+        old_forb_paths = "/super_admin /super_admin/* /auth /auth/*"
+        new_forb_paths = "/super_admin /super_admin/* /admin /admin/* /auth /auth/*"
+        if old_forb_paths in caddy_new:
+            caddy_new = caddy_new.replace(old_forb_paths, new_forb_paths)
+        # Úzký allowlist Medusa Store API (/store/*) také pro polarita.cz/obchod/ (stejný backend jako polarita.eu)
+        web_root_block = (
+            "\t\t\thandle {\n"
+            "\t\t\t\troot * /etc/caddy/web/current\n"
+            "\t\t\t\tfile_server\n"
+            "\t\t\t}\n"
+        )
+        web_store_and_root = (
+            "\t\t\thandle /store/* {\n"
+            "\t\t\t\treverse_proxy 10.239.31.1:18450 {\n"
+            "\t\t\t\t\theader_up Cookie \"pol_medusa_sid={http.request.cookie.pol_medusa_sid}\"\n"
+            "\t\t\t\t\theader_up X-Forwarded-Proto https\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            + web_root_block
+        )
+        if web_root_block in caddy_new and web_store_and_root not in caddy_new:
+            caddy_new = caddy_new.replace(web_root_block, web_store_and_root, 1)
+        # Uvolnění příliš přísné CSP hlavičky u /obchod/*, aby fungovalo logo, Chatwoot widget i košík
+        old_strict_csp = "header Content-Security-Policy \"default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'\""
+        new_shop_csp = (
+            "header Content-Security-Policy \"default-src 'self'; img-src 'self' data: https:; "
+            "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src 'self'; "
+            "connect-src 'self' wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'\""
+        )
+        if old_strict_csp in caddy_new:
+            caddy_new = caddy_new.replace(old_strict_csp, new_shop_csp)
     else:
         anchor = "\troute {\n"
         if anchor not in caddy_raw:
@@ -238,7 +284,7 @@ def sync_web_and_caddy() -> None:
             "\t\t\theader X-Frame-Options \"SAMEORIGIN\"\n"
             "\t\t\theader Referrer-Policy \"strict-origin-when-cross-origin\"\n"
             "\t\t\t@forbidden_internal_web {\n"
-            "\t\t\t\tpath /app /app/* /api/v1/accounts /api/v1/accounts/* /platform /platform/* /super_admin /super_admin/* /auth /auth/* /rails /rails/* /spisy /spisy/* /lhutnik /lhutnik/* /webhooks /webhooks/* /identita /identita/* *brana.sock*\n"
+            "\t\t\t\tpath /app /app/* /api/v1/accounts /api/v1/accounts/* /platform /platform/* /super_admin /super_admin/* /admin /admin/* /auth /auth/* /rails /rails/* /spisy /spisy/* /lhutnik /lhutnik/* /webhooks /webhooks/* /identita /identita/* *brana.sock*\n"
             "\t\t\t\tnot path /webhooks/whatsapp /webhooks/whatsapp/*\n"
             "\t\t\t}\n"
             "\t\t\thandle @forbidden_internal_web {\n"
@@ -279,6 +325,12 @@ def sync_web_and_caddy() -> None:
             "\t\t\thandle @other_api_web {\n"
             "\t\t\t\trespond \"Forbidden\" 403\n"
             "\t\t\t}\n"
+            "\t\t\thandle /store/* {\n"
+            "\t\t\t\treverse_proxy 10.239.31.1:18450 {\n"
+            "\t\t\t\t\theader_up Cookie \"pol_medusa_sid={http.request.cookie.pol_medusa_sid}\"\n"
+            "\t\t\t\t\theader_up X-Forwarded-Proto https\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
             "\t\t\thandle {\n"
             "\t\t\t\troot * /etc/caddy/web/current\n"
             "\t\t\t\tfile_server\n"
@@ -289,8 +341,9 @@ def sync_web_and_caddy() -> None:
             "\t\t\theader X-Content-Type-Options \"nosniff\"\n"
             "\t\t\theader X-Frame-Options \"SAMEORIGIN\"\n"
             "\t\t\theader Referrer-Policy \"strict-origin-when-cross-origin\"\n"
+            "\t\t\theader Content-Security-Policy \"default-src 'self'; img-src 'self' data: https:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src 'self'; connect-src 'self' wss:; font-src 'self' data:; object-src 'none'; base-uri 'self'\"\n"
             "\t\t\t@forbidden_internal_shop {\n"
-            "\t\t\t\tpath /app /app/* /api/v1/accounts /api/v1/accounts/* /platform /platform/* /super_admin /super_admin/* /auth /auth/* /rails /rails/* /spisy /spisy/* /lhutnik /lhutnik/* /webhooks /webhooks/* /identita /identita/* *brana.sock*\n"
+            "\t\t\t\tpath /app /app/* /api/v1/accounts /api/v1/accounts/* /platform /platform/* /super_admin /super_admin/* /admin /admin/* /auth /auth/* /rails /rails/* /spisy /spisy/* /lhutnik /lhutnik/* /webhooks /webhooks/* /identita /identita/* *brana.sock*\n"
             "\t\t\t}\n"
             "\t\t\thandle @forbidden_internal_shop {\n"
             "\t\t\t\trespond \"Forbidden\" 403\n"

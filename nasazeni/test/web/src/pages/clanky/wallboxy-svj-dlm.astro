@@ -1,0 +1,154 @@
+---
+import Web from "../../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+
+const faqItems = [
+  {
+    q: "Musí SVJ při instalaci prvních wallboxů hned navyšovat hodnotu hlavního jističe?",
+    a: "Ve většině bytových domů ne. Díky dynamickému řízení výkonu (DLM) lze využít noční a mimozátěžovou rezervu stávající přípojky. Přesnou rezervu vždy ověří měření zatížení hlavního rozváděče."
+  },
+  {
+    q: "Proč nestačí natáhnout obyčejnou zásuvku z bytového elektroměru do garáže?",
+    a: "Individuální neřízené kabely přetěžují domovní přípojku, komplikují centrální požární vypínání garáže a často nesplňují požadavky na proudové chrániče pro stejnosměrnou složku poruchového proudu ani požární ucpávky prostupů."
+  },
+  {
+    q: "Jak se spravedlivě rozúčtovává elektřina spotřebovaná při nabíjení?",
+    a: "Wallboxy s RFID autorizací a certifikovaným podružným měřením (MID) zaznamenávají spotřebu každého uživatele zvlášť. Přes vzdálený Read-Only OCPP dohled získá správce podklad pro přesné vyúčtování na konkrétní bytovou jednotku."
+  },
+  {
+    q: "Co je podmínkou pro kladnou výchozí revizi nabíjecí infrastruktury?",
+    a: "Projekt skutečného provedení, rozváděč s Výrobním pasem a štítkem CE, správný typ proudového chrániče, funkční zkouška DLM a centrálního vypínání (TOTAL STOP) a doklad o provedení požárních ucpávek."
+  }
+];
+
+const schema = [
+  {
+    "@type": "Article",
+    "headline": "Nabíjecí stanice elektromobilů v podzemních garážích SVJ: Projekce, DLM, požární bezpečnost a výchozí revize",
+    "author": {
+      "@type": "Person",
+      "name": "Klára Novotná (ai, obsah-geo · Polarita s.r.o.)"
+    },
+    "publisher": { "@id": "https://www.polarita.cz/#firma" },
+    "datePublished": "2026-12-09",
+    "dateModified": "2026-12-09",
+    "inLanguage": "cs",
+    "mainEntityOfPage": "https://www.polarita.cz/clanky/wallboxy-svj-dlm/"
+  },
+  {
+    "@type": "FAQPage",
+    "mainEntity": faqItems.map((item) => ({
+      "@type": "Question",
+      "name": item.q,
+      "acceptedAnswer": { "@type": "Answer", "text": item.a }
+    }))
+  }
+];
+---
+<Web
+  title="Nabíjecí stanice elektromobilů v podzemních garážích SVJ: Projekce, DLM a požární bezpečnost"
+  description="Odborný průvodce Polarita s.r.o. pro výbory SVJ: jak bezpečně navrhnout wallboxy v podzemních garážích, nasadit dynamické řízení výkonu (DLM), vyřešit požární bezpečnost a projít výchozí revizí."
+  canonicalPath="/clanky/wallboxy-svj-dlm/"
+  ogType="article"
+  schema={schema}
+>
+  <nav class="breadcrumbs" aria-label="Drobečková navigace">
+    <a href={base}>Úvod</a> / <a href={base + "clanky/"}>Odborné články</a> / <span>Wallboxy v garážích SVJ a DLM</span>
+  </nav>
+
+  <section class="page-hero">
+    <p class="eyebrow eyebrow-light">Odborný průvodce · Elektromobilita &amp; SVJ</p>
+    <h1>Nabíjecí stanice elektromobilů v podzemních garážích SVJ: Projekce, DLM, požární bezpečnost a výchozí revize</h1>
+    <div class="article-meta">
+      <span>Připravila: Klára Novotná (ai · Polarita s.r.o.)</span>
+      <span>Technická garance: Polarita s.r.o., oprávnění TIČR E2A</span>
+      <span>Aktualizace: prosinec 2026</span>
+    </div>
+  </section>
+
+  <article class="article-body">
+    <div class="geo-summary">
+      <p><strong>Přímá odpověď:</strong> Bezpečná instalace wallboxů v podzemních garážích SVJ vyžaduje společnou koncepci páteřního rozvodu, dynamické řízení výkonu (DLM), koordinaci požárně bezpečnostního řešení podle předpisů o požární bezpečnosti staveb a metodického doporučení HZS ČR „Elektromobilita“, rozváděč s Výrobním pasem CE a výchozí revizi oprávněným revizním technikem TIČR E2A.</p>
+    </div>
+
+    <h2>1. Proč v garážích SVJ nefungují individuální živelné přípojky</h2>
+    <p>První dva vlastníci bytů si často chtějí přivést napájení z vlastního elektroměru. Krátkodobě to může vypadat jednoduše, ale při pátém nebo desátém elektromobilu narazí dům na limit hlavního domovního vedení, nemožnost centrálně vypnout garáž při zásahu hasičů a nepřehledný svazek kabelů v chráněných únikových cestách. Výbor SVJ se tak snadno dostane do konfliktu s pojišťovnou i s ostatními vlastníky.</p>
+    <p>Správný postup znamená vybudovat jednotnou páteřní infrastrukturu (například přípojnicový nebo kabelový rozvod s připraveným nabíjecím rozváděčem) a nechat jednotlivé majitele připojovat kompatibilní wallboxy postupně, podle reálné poptávky.</p>
+
+    <h2>2. Dynamické řízení výkonu (DLM): jak nabít více aut bez přetížení domu</h2>
+    <p>Hlavní obavou výborů SVJ bývá nákladné navyšování rezervovaného příkonu u distributora. Dynamické řízení výkonu (Dynamic Load Management — DLM) tento problém řeší měřením skutečného zatížení celé budovy v reálném čase. Pokud v podvečer vaří celý dům, DLM automaticky sníží nabíjecí proud wallboxů. V noci, kdy spotřeba bytů klesne na minimum, přidělí DLM dostupnou rezervu rovnoměrně všem připojeným vozidlům.</p>
+    <ul>
+      <li><strong>Ochrana hlavního jističe:</strong> eliminuje výpadky společných prostor i výtahů.</li>
+      <li><strong>Škálovatelnost:</strong> po přidání dalšího wallboxu systém automaticky rozpočítá výkon bez přestavby rozváděče.</li>
+      <li><strong>Připravenost na FVE a sdílení elektřiny (EDC):</strong> DLM lze sladit s výrobou střešní fotovoltaiky v bytovém domě.</li>
+    </ul>
+
+    <h2>3. Požární bezpečnost a požadavky pro podzemní garáže</h2>
+    <p>U hromadných a podzemních garáží je nutné řešit elektroinstalaci v úzké součinnosti se specialistou požární ochrany podle platných předpisů o požární bezpečnosti staveb a metodického doporučení HZS ČR „Elektromobilita“. V praxi se ověřuje zejména:</p>
+    <ul>
+      <li><strong>Centrální vypínání (TOTAL STOP):</strong> spolehlivé a označené odpojení všech nabíjecích míst jedním prvkem v souladu s požárním řádem objektu.</li>
+      <li><strong>Požární ucpávky prostupů:</strong> všechny prostupy silových i datových kabelů mezi požárními úseky musí být řádně utěsněny a doloženy štítkem a protokolem.</li>
+      <li><strong>Vhodné jištění a ochrana proti stejnosměrnému poruchovému proudu:</strong> každý nabíjecí bod musí mít odpovídající proudovou a přepěťovou ochranu dle projektu.</li>
+      <li><strong>Oznámení pojišťovně:</strong> po dokončení předá výbor SVJ pojišťovně kladnou výchozí revizi a požární stanovisko, čímž předejde případnému krácení plnění.</li>
+    </ul>
+
+    <h2>4. Tabulka kroků od prvního podnětu po výchozí revizi</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Krok</th>
+            <th>Činnost</th>
+            <th>Výstup pro výbor SVJ</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>1. Audit příkonu</strong></td>
+            <td>Analýza faktur, 1/4hodinových maxim nebo týdenní měření proudů v hlavním rozváděči.</td>
+            <td>Přehled volné rezervy výkonu a počtu podporovaných wallboxů s DLM.</td>
+          </tr>
+          <tr>
+            <td><strong>2. Koncepce a rozpočet</strong></td>
+            <td>Návrh páteřního rozvodu, umístění nabíjecího rozváděče a modelu financování (společná páteř vs. individuální wallbox).</td>
+            <td>Srozumitelný podklad pro shromáždění vlastníků SVJ.</td>
+          </tr>
+          <tr>
+            <td><strong>3. Projekt &amp; PBŘ</strong></td>
+            <td>Projektová dokumentace elektro a koordinace požárně bezpečnostního řešení podle doporučení HZS ČR.</td>
+            <td>Schválená realizační dokumentace a soupis prací.</td>
+          </tr>
+          <tr>
+            <td><strong>4. Výroba rozváděče</strong></td>
+            <td>Zakázková výroba nabíjecího rozváděče s kusovou zkouškou, oteplovacím ověřením a štítkem CE.</td>
+            <td>Rozváděč s Výrobním pasem a QR kódem do Digitální knihy objektu.</td>
+          </tr>
+          <tr>
+            <td><strong>5. Montáž &amp; DLM test</strong></td>
+            <td>Instalace kabeláže, wallboxů, požárních ucpávek, nastavení DLM limitů a OCPP dohledu.</td>
+            <td>Protokol o nastavení DLM a ověření chování při simulované špičce.</td>
+          </tr>
+          <tr>
+            <td><strong>6. Výchozí revize</strong></td>
+            <td>Měření a zkoušky oprávněným revizním technikem TIČR E2A včetně testu TOTAL STOP.</td>
+            <td>Kladná výchozí revizní zpráva a zařazení lhůt do Centrálního Lhůtníku.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>5. Nejčastější dotazy k wallboxům v garážích SVJ</h2>
+    {faqItems.map((item) => (
+      <details>
+        <summary>{item.q}</summary>
+        <p>{item.a}</p>
+      </details>
+    ))}
+
+    <div class="callout" style="margin-top:2rem">
+      <p><strong>Další krok pro váš bytový dům:</strong> Projděte si detail služby <a href={base + "elektromobilita-dlm/"}>Elektromobilita, wallboxy &amp; DLM</a>, spočítejte si stav revizí v <a href={base + "kalkulacka-svj/"}>Kalkulačce SVJ</a> nebo nám zavolejte přes <a href="#kontakt-24-7">Kontakt 24/7</a>.</p>
+    </div>
+  </article>
+</Web>

@@ -1,0 +1,80 @@
+---
+import Web from "../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+
+const schema = [
+  {
+    "@type": "Service",
+    "name": "Nabíjecí stanice elektromobilů (wallboxy) a dynamické řízení výkonu DLM",
+    "provider": { "@id": "https://www.polarita.cz/#firma" },
+    "areaServed": "CZ",
+    "serviceType": "Projekce, montáž a revize EV nabíjecí infrastruktury"
+  }
+];
+---
+<Web
+  title="Elektromobilita, wallboxy a dynamické řízení výkonu (DLM) pro SVJ a firmy"
+  description="Návrh, projekt, dynamické řízení výkonu (DLM), požárně bezpečnostní řešení, montáž a výchozí revize wallboxů v podzemních garážích SVJ a firemních areálech od Polarita s.r.o."
+  canonicalPath="/elektromobilita-dlm/"
+  schema={schema}
+>
+  <nav class="breadcrumbs" aria-label="Drobečková navigace">
+    <a href={base}>Úvod</a> / <a href={base + "sluzby/"}>Služby</a> / <span>Elektromobilita &amp; DLM</span>
+  </nav>
+
+  <section class="page-hero">
+    <p class="eyebrow eyebrow-light">Pilíř 04 · Garáže SVJ &amp; firemní flotily</p>
+    <h1>Wallboxy a dynamické řízení výkonu (DLM) bez přetížení domu</h1>
+    <p>Připravíme váš bytový dům nebo firemní parkoviště na bezpečné a férově rozúčtované nabíjení elektromobilů. Od auditu rezervovaného příkonu po výchozí revizi a OCPP dohled.</p>
+    <div class="cta-row">
+      <a class="cta" href="#kontakt-24-7">Poptat studii pro garáže SVJ / firmu</a>
+      <a class="btn-secondary" href={base + "clanky/wallboxy-svj-dlm/"}>Podrobný odborný průvodce</a>
+    </div>
+  </section>
+
+  <section>
+    <div class="geo-summary">
+      <p><strong>Stručně:</strong> Dynamické řízení výkonu (DLM) rozděluje dostupnou rezervu příkonu budovy mezi všechny aktivní wallboxy v reálném čase, takže nedochází k výpadkům hlavního jističe. Polarita s.r.o. zajišťuje kompletní dodávku včetně projekce, rozváděče CE, koordinace požárně bezpečnostního řešení a výchozí revize TIČR E2A.</p>
+    </div>
+
+    <h2>Proč garáže SVJ potřebují systémové řešení místo živelných zásuvek</h2>
+    <div class="grid-3">
+      <article class="card">
+        <h3>Bezpečný výkon bez navyšování příkonu</h3>
+        <p>Systém DLM průběžně měří zatížení celého domu a wallboxům přiděluje přesně tolik výkonu, kolik je volné. V noci, kdy dům odebírá minimum, se auta nabijí naplno bez zásahu do hlavního jističe.</p>
+      </article>
+      <article class="card">
+        <h3>Požární bezpečnost a pojišťovna</h3>
+        <p>Zajišťujeme soulad s předpisy o požární bezpečnosti staveb a metodickým doporučením HZS ČR „Elektromobilita“ — včetně centrálního vypínání (TOTAL STOP), požárních ucpávek a přesné dokumentace pro pojišťovnu.</p>
+      </article>
+      <article class="card">
+        <h3>Férové rozúčtování a OCPP dohled</h3>
+        <p>Každý uživatel se autorizuje RFID kartou nebo aplikací. Podružné měření a Read-Only OCPP dohled zajistí přesné vyúčtování spotřeby na konkrétní bytovou jednotku nebo služební vozidlo.</p>
+      </article>
+    </div>
+  </section>
+
+  <section>
+    <h2>Rozsah dodávky na klíč</h2>
+    <div class="steps-grid">
+      <article class="step-card">
+        <span class="step-badge">1</span>
+        <h3>Měření a studie příkonu</h3>
+        <p>Zanalyzujeme 1/4hodinová maxima nebo změříme skutečné zatížení hlavního rozváděče a navrhneme páteřní rozvod s rezervou pro další parkovací stání.</p>
+      </article>
+      <article class="step-card">
+        <span class="step-badge">2</span>
+        <h3>Projekt a požární koordinace</h3>
+        <p>Zpracujeme projektovou dokumentaci elektro, koordinujeme požárně bezpečnostní řešení a připravíme srozumitelný podklad pro hlasování shromáždění SVJ.</p>
+      </article>
+      <article class="step-card">
+        <span class="step-badge">3</span>
+        <h3>Montáž, DLM a výchozí revize</h3>
+        <p>Vyrobíme nabíjecí rozváděč s Výrobním pasem CE, nainstalujeme wallboxy, otestujeme dynamické řízení zátěže a předáme výchozí revizní zprávu TIČR E2A.</p>
+      </article>
+    </div>
+    <p style="margin-top:1.25rem">Podrobnou tabulku kroků a odpovědi na nejčastější otázky výborů SVJ najdete v našem odborném článku <a href={base + "clanky/wallboxy-svj-dlm/"}>Nabíjecí stanice elektromobilů v podzemních garážích SVJ</a>.</p>
+  </section>
+</Web>

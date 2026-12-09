@@ -1,0 +1,31 @@
+# Polarita s.r.o.
+
+> Komplexní elektrotechnická společnost pro SVJ, bytové domy a firmy po celé České republice. IČO: 14180324, DIČ: CZ14180324, působnost: Česká republika.
+
+## 5 pilířů služeb
+
+- [Přehled služeb](https://www.polarita.cz/sluzby/): 5 pilířů elektrotechniky pod jednou odpovědnou firmou.
+- [Měsíční tarify elektro správy](https://www.polarita.cz/#cenik): Start SVJ (1 490 Kč), Standard Objekt (2 990 Kč), Maxi Areál / B2B (6 900 Kč) bez DPH, Digitální kniha objektu pod QR kódem a Centrální Lhůtník.
+- [Projekce a revize TIČR E2A](https://www.polarita.cz/projekce-a-revize/): výchozí, pravidelné a mimořádné elektrorevize do 1000 V, revize hromosvodů LPS, termovize a projektová dokumentace.
+- [Výroba rozváděčů](https://www.polarita.cz/rozvadece/): zakázková výroba elektroměrových, bytových, průmyslových a nabíjecích rozváděčů s Výrobním pasem, kusovou zkouškou a štítkem CE.
+- [Elektromobilita, wallboxy & DLM](https://www.polarita.cz/elektromobilita-dlm/): návrh, dynamické řízení výkonu (DLM), koordinace požárně bezpečnostního řešení, OCPP dohled a výchozí revize pro garáže SVJ a firmy.
+- [Akademie Polarita](https://www.polarita.cz/akademie/) a [E-shop kurzů](https://www.polarita.cz/obchod/): 4 online kurzy odborné způsobilosti a zkušební trenažér revizního technika TIČR ([akademie.polarita.cz](https://akademie.polarita.cz/)).
+
+## Nástroje pro SVJ a správce objektů
+
+- [Kalkulačka rizik a úspor SVJ](https://www.polarita.cz/kalkulacka-svj/): odhad roční úspory, posouzení rizik revizí a PDF podklad pro schůzi výboru.
+- [Digitální převzetí šanonů do 48 hodin](https://www.polarita.cz/prevzeti-sanonu/): převod papírových revizních zpráv a výkresů do elektronického spisu.
+
+## Odborné články a FAQ
+
+- [Odborné články](https://www.polarita.cz/clanky/): metodiky pro SVJ, správce a firmy.
+- [Wallboxy v podzemních garážích SVJ a DLM](https://www.polarita.cz/clanky/wallboxy-svj-dlm/): projekce, dynamické řízení výkonu, požární bezpečnost a výchozí revize.
+- [Lhůty elektrorevizí pro SVJ a firmy](https://www.polarita.cz/clanky/revize-svj-odpovednost/): právní odpovědnost zaměstnavatelů (pokuty SÚIP až 2 000 000 Kč) vs. SVJ bez zaměstnanců (odpovědnost za škodu, krácení pojistného plnění, péče řádného hospodáře).
+- [Často kladené dotazy (FAQ)](https://www.polarita.cz/faq/): 12 ověřených odpovědí z praxe.
+- [O společnosti Polarita s.r.o.](https://www.polarita.cz/o-nas/): právní identifikace, oprávnění TIČR E2A a transparentní 24/7 ai recepce.
+
+## Kontakt 24/7 (transparentní ai asistence s lidskou kontrolou)
+
+- Recepce 24/7 (Anna Sedláčková, ai): +420 217 217 314 · info@polarita.cz
+- Servis & Revize 24/7 (Lukáš Král, ai): +420 217 217 315 · servis@polarita.cz
+- Úplný profil pro ai systémy: [llms-full.txt](https://www.polarita.cz/llms-full.txt)

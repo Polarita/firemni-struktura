@@ -46,8 +46,11 @@ import re
 import socket
 import sys
 from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 import uuid
 import xml.etree.ElementTree as ET
+import zlib
 from zoneinfo import ZoneInfo
 
 VERSION = "3.35"
@@ -70,6 +73,10 @@ TARGET_ACCOUNTING_ORG = "ORG-UOL"
 DEFAULT_DECISIONS_AGENT_ID = os.environ.get("POLARITA_DECISIONS_AGENT_ID", "3602")
 
 DEFAULT_BRANA_SOCK = Path(os.environ.get("POLARITA_BRANA_SOCK", "/run/pol-agent-brana/brana.sock"))
+DEFAULT_TRUSTED_SUPPLIERS_JSON = Path(
+    os.environ.get("POLARITA_ADIS_SUPPLIERS_JSON", "/etc/polarita-mail-ocr/doveryhodni-dodavatele.json")
+)
+ADIS_SOAP_URL = "https://adisrws.mfcr.cz/dpr/axis2/services/rozhraniCRPDPH.rozhraniCRPDPHSOAP"
 ISDOC_NAMESPACE = "http://isdoc.cz/namespace/2013"
 ISDOC_FORMAT_TAG = "ISDOC-6.0.1"
 
@@ -104,11 +111,19 @@ _Y_BUCKET_TOLERANCE = 10.0
 _ICO_RE = re.compile(r"\b(\d[\d\s]{6,10}\d)\b")
 _DIC_RE = re.compile(r"\b([A-Z]{2}\s*\d{8,10})\b", re.IGNORECASE)
 _PSC_RE = re.compile(r"\b(\d{3}\s?\d{2})\b")
-_CZ_BANK_RE = re.compile(r"\b((?:\d{1,6}-)?\d{2,10}/\d{4})\b")
+_CZ_BANK_RE = re.compile(r"\b((?:\d{1,6}\s*-\s*)?\d{2,10}\s*/\s*\d{4})\b")
 _IBAN_RE = re.compile(r"\b([A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){3,6})\b")
 _DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2}|\d{1,2}\.\s*\d{1,2}\.\s*\d{4})")
-_AMOUNT_TOKEN_RE = re.compile(r"(-?\d{1,3}(?:[ .]\d{3})*(?:[.,]\d{1,2})|-?\d+(?:[.,]\d{1,2})?)")
+_AMOUNT_TOKEN_RE = re.compile(r"(-?\d{1,3}(?:[ .]\d{3})+(?:[.,]\d{1,2})?|-?\d+(?:[.,]\d{1,2})?)")
 _CURRENCY_RE = re.compile(r"\b(CZK|EUR|USD|Kč)\b", re.IGNORECASE)
+_PROFORMA_RE = re.compile(
+    r"(?i)\b(?:proforma(?:\s+faktura)?|zálohov[áa]\s+faktura|zalohov[áa]\s+faktura|"
+    r"výzva\s+k\s+(?:úhradě|platbě)|nejedná\s+se\s+o\s+daňový\s+doklad)\b"
+)
+_PREPAID_RE = re.compile(
+    r"(?i)(?:faktura\s+je\s+zaplacena|prosím,\s*neplaťte|please\s+do\s+not\s+pay|"
+    r"invoice\s+is\s+paid|uhrazeno\s+předem)"
+)
 
 
 @dataclass(frozen=True)
@@ -306,12 +321,505 @@ def _sub_bbox(line: OcrLine, start_char: int, end_char: int) -> dict[str, Any]:
     return _make_bbox(line.page, sub_x, line.y, sub_w, line.h)
 
 
+# =============================================================================
+# Čistý stdlib PDF extraktor textu a souřadnic s podporou ToUnicode CMap a CTM
+# =============================================================================
+
+_PDF_OBJ_RE = re.compile(rb"(\d+)\s+0\s+obj\b(.*?)\bendobj\b", re.DOTALL)
+_PDF_STREAM_BODY_RE = re.compile(rb"stream\r?\n(.*?)\r?\n?endstream", re.DOTALL)
+_PDF_CONTENT_TOK_RE = re.compile(
+    rb"(/[A-Za-z0-9_.+-]+|\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]*>|\[(?:[^\[\]]|\((?:\\.|[^\\)])*\))*\]|"
+    rb"[+-]?(?:\d+\.?\d*|\.\d+)|(?<![A-Za-z0-9_])(?:q|Q|cm|Tf|TL|Tj|TJ|T\*|Td|TD|Tm|BT|ET)(?![A-Za-z0-9_])|['\"])"
+)
+_PDF_ARRAY_ITEM_RE = re.compile(rb"\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]*>|[+-]?(?:\d+\.?\d*|\.\d+)")
+
+
+def _pdf_mat_mul(m1: tuple[float, ...], m2: tuple[float, ...]) -> tuple[float, ...]:
+    """Vynásobí dvě 2D afinní PDF matice `(a, b, c, d, e, f)` (`m2` v prostoru `m1`)."""
+    a1, b1, c1, d1, e1, f1 = m1
+    a2, b2, c2, d2, e2, f2 = m2
+    return (
+        a2 * a1 + b2 * c1,
+        a2 * b1 + b2 * d1,
+        c2 * a1 + d2 * c1,
+        c2 * b1 + d2 * d1,
+        e2 * a1 + f2 * c1 + e1,
+        e2 * b1 + f2 * d1 + f1,
+    )
+
+
+def _pdf_decompress_stream(obj_body: bytes) -> bytes | None:
+    """Extrahuje a případně dekomprimuje stream (`FlateDecode`) z těla PDF objektu."""
+    m = _PDF_STREAM_BODY_RE.search(obj_body)
+    if not m:
+        return None
+    raw = m.group(1)
+    if b"/FlateDecode" in obj_body:
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            try:
+                return zlib.decompress(raw, wbits)
+            except zlib.error:
+                continue
+    return raw
+
+
+def _pdf_parse_tounicode_cmap(cmap_bytes: bytes) -> tuple[dict[bytes, str], set[int]]:
+    """Vyparsuje PDF `/ToUnicode` CMap (`beginbfchar` a `beginbfrange`) do mapy `bytes -> str`."""
+    text = cmap_bytes.decode("latin1", errors="ignore")
+    mapping: dict[bytes, str] = {}
+    code_lens: set[int] = set()
+
+    def _hex_to_unicode(hex_str: str) -> str:
+        raw = bytes.fromhex(hex_str)
+        if len(raw) % 2 == 1:
+            raw = b"\x00" + raw
+        return raw.decode("utf-16-be", errors="replace")
+
+    for block in re.findall(r"beginbfchar(.*?)endbfchar", text, re.DOTALL):
+        for src_h, dst_h in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+            if len(src_h) % 2 == 1:
+                src_h = "0" + src_h
+            src_b = bytes.fromhex(src_h)
+            code_lens.add(len(src_b))
+            mapping[src_b] = _hex_to_unicode(dst_h)
+
+    for block in re.findall(r"beginbfrange(.*?)endbfrange", text, re.DOTALL):
+        for s_h, _e_h, arr in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[(.*?)\]", block, re.DOTALL):
+            if len(s_h) % 2 == 1:
+                s_h = "0" + s_h
+            start_i = int(s_h, 16)
+            nbytes = max(1, len(s_h) // 2)
+            code_lens.add(nbytes)
+            for idx, v_h in enumerate(re.findall(r"<([0-9A-Fa-f]+)>", arr)):
+                mapping[(start_i + idx).to_bytes(nbytes, "big")] = _hex_to_unicode(v_h)
+        cleaned = re.sub(r"<[0-9A-Fa-f]+>\s*<[0-9A-Fa-f]+>\s*\[.*?\]", "", block, flags=re.DOTALL)
+        for s_h, e_h, dst_h in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", cleaned):
+            if len(s_h) % 2 == 1:
+                s_h = "0" + s_h
+            start_i = int(s_h, 16)
+            end_i = int(e_h, 16)
+            nbytes = max(1, len(s_h) // 2)
+            code_lens.add(nbytes)
+            dst_i = int(dst_h, 16)
+            dst_len = max(2, len(dst_h) // 2)
+            if end_i < start_i or (end_i - start_i) > 65536:
+                continue
+            for offset in range(end_i - start_i + 1):
+                v = (dst_i + offset).to_bytes(dst_len, "big")
+                if len(v) % 2 == 1:
+                    v = b"\x00" + v
+                mapping[(start_i + offset).to_bytes(nbytes, "big")] = v.decode("utf-16-be", errors="replace")
+
+    return mapping, code_lens
+
+
+def _pdf_decode_raw_token(tok: bytes) -> bytes:
+    """Dekóduje surové bajty z PDF literálu `(...)` nebo hex řetězce `<...>`."""
+    if tok.startswith(b"(") and tok.endswith(b")"):
+        inner = tok[1:-1]
+        out = bytearray()
+        idx = 0
+        length = len(inner)
+        while idx < length:
+            ch = inner[idx]
+            if ch == 0x5C and idx + 1 < length:
+                nxt = inner[idx + 1]
+                if nxt == ord("n"):
+                    out.append(0x0A)
+                    idx += 2
+                elif nxt == ord("r"):
+                    out.append(0x0D)
+                    idx += 2
+                elif nxt == ord("t"):
+                    out.append(0x09)
+                    idx += 2
+                elif nxt == ord("b"):
+                    out.append(0x08)
+                    idx += 2
+                elif nxt == ord("f"):
+                    out.append(0x0C)
+                    idx += 2
+                elif nxt in (ord("("), ord(")"), ord("\\")):
+                    out.append(nxt)
+                    idx += 2
+                elif nxt in (0x0A, 0x0D):
+                    idx += 2
+                    if nxt == 0x0D and idx < length and inner[idx] == 0x0A:
+                        idx += 1
+                elif ord("0") <= nxt <= ord("7"):
+                    oct_digits = bytes([nxt])
+                    idx += 2
+                    for _ in range(2):
+                        if idx < length and ord("0") <= inner[idx] <= ord("7"):
+                            oct_digits += bytes([inner[idx]])
+                            idx += 1
+                        else:
+                            break
+                    out.append(int(oct_digits, 8) & 0xFF)
+                else:
+                    out.append(nxt)
+                    idx += 2
+            else:
+                out.append(ch)
+                idx += 1
+        return bytes(out)
+    if tok.startswith(b"<") and tok.endswith(b">"):
+        hex_clean = re.sub(rb"\s+", b"", tok[1:-1])
+        if len(hex_clean) % 2 == 1:
+            hex_clean += b"0"
+        try:
+            return bytes.fromhex(hex_clean.decode("ascii"))
+        except ValueError:
+            return b""
+    return b""
+
+
+def _pdf_decode_bytes_with_cmap(raw: bytes, cmap: dict[bytes, str] | None, code_lens: set[int]) -> str:
+    """Převede bajty PDF řetězce přes `/ToUnicode` CMap (nebo UTF-16BE / UTF-8 / CP1250 fallback)."""
+    if not raw:
+        return ""
+    if cmap:
+        lens_desc = sorted(code_lens, reverse=True) or [2, 1]
+        out: list[str] = []
+        idx = 0
+        length = len(raw)
+        while idx < length:
+            matched = False
+            for step in lens_desc:
+                if idx + step <= length:
+                    chunk = raw[idx : idx + step]
+                    if chunk in cmap:
+                        out.append(cmap[chunk])
+                        idx += step
+                        matched = True
+                        break
+            if not matched:
+                out.append(raw[idx : idx + 1].decode("cp1250", errors="ignore"))
+                idx += 1
+        return "".join(out)
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="replace")
+    if raw.startswith(b"\xff\xfe"):
+        return raw[2:].decode("utf-16-le", errors="replace")
+    if len(raw) >= 4 and len(raw) % 2 == 0 and raw[0] == 0 and raw[2] == 0:
+        return raw.decode("utf-16-be", errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1250", errors="replace")
+
+
+def extract_pdf_ocr_document(pdf_bytes: bytes) -> dict[str, Any]:
+    """Extrahuje text i souřadnice (`pages`/`blocks`) z reálného českého PDF čistě přes stdlib včetně ToUnicode CMap."""
+    if not pdf_bytes or not pdf_bytes.lstrip().startswith(b"%PDF"):
+        raise ValueError("Soubor nemá platnou PDF hlavičku (%PDF).")
+
+    objs: dict[int, bytes] = {int(m.group(1)): m.group(2) for m in _PDF_OBJ_RE.finditer(pdf_bytes)}
+    font_cmaps: dict[int, tuple[dict[bytes, str], set[int]]] = {}
+    for oid, body in objs.items():
+        m_tu = re.search(rb"/ToUnicode\s+(\d+)\s+0\s+R", body)
+        if m_tu:
+            tu_body = objs.get(int(m_tu.group(1)))
+            if tu_body is not None:
+                tu_stream = _pdf_decompress_stream(tu_body)
+                if tu_stream:
+                    font_cmaps[oid] = _pdf_parse_tounicode_cmap(tu_stream)
+
+    global_fmap: dict[str, tuple[dict[bytes, str], set[int]]] = {}
+    for body in objs.values():
+        for fm in re.finditer(rb"/Font\s*<<(.*?)>>", body, re.DOTALL):
+            for nm in re.finditer(rb"/([A-Za-z0-9_.+-]+)\s+(\d+)\s+0\s+R", fm.group(1)):
+                foid = int(nm.group(2))
+                if foid in font_cmaps:
+                    global_fmap[nm.group(1).decode("latin1")] = font_cmaps[foid]
+
+    page_oids = [
+        oid
+        for oid, body in sorted(objs.items())
+        if re.search(rb"/Type\s*/Page\b", body) and not re.search(rb"/Type\s*/Pages\b", body)
+    ]
+
+    pages_out: list[dict[str, Any]] = []
+    raw_text_lines: list[str] = []
+
+    for p_idx, poid in enumerate(page_oids, 1):
+        pbody = objs[poid]
+        page_w, page_h = 595.0, 842.0
+        m_mb = re.search(
+            rb"/MediaBox\s*\[\s*([+-]?[\d.]+)\s+([+-]?[\d.]+)\s+([+-]?[\d.]+)\s+([+-]?[\d.]+)\s*\]",
+            pbody,
+        )
+        if m_mb:
+            try:
+                page_w = max(100.0, float(m_mb.group(3)) - float(m_mb.group(1)))
+                page_h = max(100.0, float(m_mb.group(4)) - float(m_mb.group(2)))
+            except ValueError:
+                pass
+
+        local_fmap = dict(global_fmap)
+        res_bodies = [pbody]
+        m_res = re.search(rb"/Resources\s+(\d+)\s+0\s+R", pbody)
+        if m_res and int(m_res.group(1)) in objs:
+            res_bodies.append(objs[int(m_res.group(1))])
+        for rbody in res_bodies:
+            m_fref = re.search(rb"/Font\s+(\d+)\s+0\s+R", rbody)
+            if m_fref and int(m_fref.group(1)) in objs:
+                for nm in re.finditer(rb"/([A-Za-z0-9_.+-]+)\s+(\d+)\s+0\s+R", objs[int(m_fref.group(1))]):
+                    foid = int(nm.group(2))
+                    if foid in font_cmaps:
+                        local_fmap[nm.group(1).decode("latin1")] = font_cmaps[foid]
+            for fm in re.finditer(rb"/Font\s*<<(.*?)>>", rbody, re.DOTALL):
+                for nm in re.finditer(rb"/([A-Za-z0-9_.+-]+)\s+(\d+)\s+0\s+R", fm.group(1)):
+                    foid = int(nm.group(2))
+                    if foid in font_cmaps:
+                        local_fmap[nm.group(1).decode("latin1")] = font_cmaps[foid]
+
+        c_oids: list[int] = []
+        m_carr = re.search(rb"/Contents\s*\[(.*?)\]", pbody, re.DOTALL)
+        m_cone = re.search(rb"/Contents\s+(\d+)\s+0\s+R", pbody)
+        if m_carr:
+            c_oids = [int(x) for x in re.findall(rb"(\d+)\s+0\s+R", m_carr.group(1))]
+        elif m_cone:
+            c_oids = [int(m_cone.group(1))]
+        strm = b"\n".join(_pdf_decompress_stream(objs[c]) or b"" for c in c_oids if c in objs)
+        if not strm:
+            continue
+
+        # Extrakce textových běhů se skutečnými souřadnicemi na stránce přes CTM stack + Tm/Td.
+        ctm: tuple[float, ...] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        ctm_stack: list[tuple[float, ...]] = []
+        tm: tuple[float, ...] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        tlm: tuple[float, ...] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        leading = 14.0
+        font_size = 10.0
+        cur_cmap: dict[bytes, str] | None = None
+        cur_lens: set[int] = set()
+        operands: list[bytes] = []
+
+        # Akumulátor pro aktuální řádek uvnitř BT..ET (zachová mezery jako <0007> v jednom slovním/větovém běhu).
+        runs: list[tuple[float, float, float, str]] = []  # (y_top, x_left, eff_fs, text)
+        run_parts: list[str] = []
+        run_x: float | None = None
+        run_y: float | None = None
+        run_fs: float = 10.0
+
+        def _flush_run() -> None:
+            nonlocal run_x, run_y
+            if run_parts and run_x is not None and run_y is not None:
+                joined = "".join(run_parts).replace("\u00a0", " ").replace("\t", " ")
+                if joined.strip():
+                    runs.append((run_y, run_x, run_fs, joined))
+            run_parts.clear()
+            run_x = None
+            run_y = None
+
+        def _current_page_pos() -> tuple[float, float, float]:
+            full = _pdf_mat_mul(ctm, tm)
+            px = full[4]
+            py_pdf = full[5]
+            py_top = page_h - py_pdf
+            scale = max(0.25, abs(full[0]) or abs(full[3]) or 1.0)
+            return px, py_top, max(6.0, font_size * scale)
+
+        def _append_text(decoded: str) -> None:
+            nonlocal run_x, run_y, run_fs
+            if not decoded:
+                return
+            px, py_top, eff_fs = _current_page_pos()
+            if run_y is None or abs(py_top - run_y) > 2.8:
+                _flush_run()
+                run_x = px
+                run_y = py_top
+                run_fs = eff_fs
+            run_parts.append(decoded)
+
+        for m_tok in _PDF_CONTENT_TOK_RE.finditer(strm):
+            tok = m_tok.group(1)
+            if tok == b"q":
+                ctm_stack.append(ctm)
+                operands.clear()
+            elif tok == b"Q":
+                if ctm_stack:
+                    ctm = ctm_stack.pop()
+                operands.clear()
+            elif tok == b"cm":
+                if len(operands) >= 6:
+                    try:
+                        vals = tuple(float(operands[-6 + k]) for k in range(6))
+                        ctm = _pdf_mat_mul(ctm, vals)
+                    except ValueError:
+                        pass
+                operands.clear()
+            elif tok == b"BT":
+                _flush_run()
+                tm = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                tlm = tm
+                operands.clear()
+            elif tok == b"ET":
+                _flush_run()
+                operands.clear()
+            elif tok == b"Tf":
+                if len(operands) >= 2 and operands[-2].startswith(b"/"):
+                    fname = operands[-2][1:].decode("latin1")
+                    cur_cmap, cur_lens = local_fmap.get(fname, (None, set()))
+                    try:
+                        font_size = max(1.0, abs(float(operands[-1])))
+                    except ValueError:
+                        pass
+                operands.clear()
+            elif tok == b"TL":
+                if operands:
+                    try:
+                        leading = float(operands[-1])
+                    except ValueError:
+                        pass
+                operands.clear()
+            elif tok == b"Tm":
+                if len(operands) >= 6:
+                    try:
+                        tm = tuple(float(operands[-6 + k]) for k in range(6))
+                        tlm = tm
+                    except ValueError:
+                        pass
+                operands.clear()
+            elif tok in (b"Td", b"TD"):
+                if len(operands) >= 2:
+                    try:
+                        dx = float(operands[-2])
+                        dy = float(operands[-1])
+                        if tok == b"TD":
+                            leading = -dy
+                        tlm = _pdf_mat_mul(tlm, (1.0, 0.0, 0.0, 1.0, dx, dy))
+                        tm = tlm
+                        # Velký horizontální skok (> 25 pt v aktuální souřadné soustavě) oddělí bloky/sloupce.
+                        if abs(dy) > 0.5:
+                            _flush_run()
+                        elif dx > max(font_size * 2.2, 24.0):
+                            _flush_run()
+                    except ValueError:
+                        pass
+                operands.clear()
+            elif tok == b"T*":
+                _flush_run()
+                tlm = _pdf_mat_mul(tlm, (1.0, 0.0, 0.0, 1.0, 0.0, -leading))
+                tm = tlm
+                operands.clear()
+            elif tok == b"Tj":
+                if operands:
+                    raw_b = _pdf_decode_raw_token(operands[-1])
+                    _append_text(_pdf_decode_bytes_with_cmap(raw_b, cur_cmap, cur_lens))
+                operands.clear()
+            elif tok == b"TJ":
+                if operands and operands[-1].startswith(b"["):
+                    parts: list[str] = []
+                    for sub in _PDF_ARRAY_ITEM_RE.finditer(operands[-1][1:-1]):
+                        st = sub.group(0)
+                        if st.startswith((b"(", b"<")):
+                            parts.append(_pdf_decode_bytes_with_cmap(_pdf_decode_raw_token(st), cur_cmap, cur_lens))
+                        else:
+                            try:
+                                if float(st) < -180.0:
+                                    parts.append(" ")
+                            except ValueError:
+                                pass
+                    _append_text("".join(parts))
+                operands.clear()
+            elif tok in (b"'", b'"'):
+                _flush_run()
+                tlm = _pdf_mat_mul(tlm, (1.0, 0.0, 0.0, 1.0, 0.0, -leading))
+                tm = tlm
+                if operands:
+                    raw_b = _pdf_decode_raw_token(operands[-1])
+                    _append_text(_pdf_decode_bytes_with_cmap(raw_b, cur_cmap, cur_lens))
+                operands.clear()
+            else:
+                operands.append(tok)
+
+        _flush_run()
+
+        # Seskupíme textové běhy do řádků podle svislé pozice y_top (tolerance 3.5 pt).
+        grouped_rows: list[list[Any]] = []
+        for y_top, x_left, eff_fs, txt in sorted(runs, key=lambda t: (t[0], t[1])):
+            placed = False
+            for row_bucket in grouped_rows:
+                if abs(row_bucket[0] - y_top) <= 3.5:
+                    row_bucket[1].append((x_left, eff_fs, txt))
+                    placed = True
+                    break
+            if not placed:
+                grouped_rows.append([y_top, [(x_left, eff_fs, txt)]])
+
+        page_blocks: list[dict[str, Any]] = []
+        scale_x = 595.0 / page_w
+        scale_y = 842.0 / page_h
+
+        for y_top, segs in grouped_rows:
+            segs.sort(key=lambda t: t[0])
+            # Sloučíme bezprostředně navazující segmenty a určíme vizuální buňky.
+            cells: list[tuple[float, float, str]] = []  # (x_start_norm, eff_fs, text)
+            for x_left, eff_fs, txt in segs:
+                x_norm = max(0.0, min(585.0, x_left * scale_x))
+                clean_seg = txt.strip()
+                if not clean_seg:
+                    continue
+                if cells:
+                    prev_x, prev_fs, prev_txt = cells[-1]
+                    est_end = prev_x + max(len(prev_txt) * prev_fs * 0.48, prev_fs * 0.5)
+                    if x_norm - est_end < 10.0:
+                        joiner = "" if (txt.startswith(" ") or prev_txt.endswith(" ")) else " "
+                        cells[-1] = (prev_x, prev_fs, (prev_txt + joiner + clean_seg).strip())
+                        continue
+                cells.append((x_norm, eff_fs, clean_seg))
+
+            if not cells:
+                continue
+
+            y_norm = max(0.0, min(830.0, y_top * scale_y))
+            left_cells = [c for c in cells if c[0] < _TWO_COL_SPLIT_X]
+            right_cells = [c for c in cells if c[0] >= _TWO_COL_SPLIT_X]
+            full_line_preview = " | ".join(c[2] for c in cells)
+            is_table_or_total_row = (
+                len(cells) >= 4
+                or "%" in full_line_preview
+                or bool(re.search(r"(?i)^(?:součet|celkem|cena\s+celkem|uhrazeno|zaokrouhlení|základ\s+daně|sazba\s+dph|daňový\s+přehled|položky)", full_line_preview))
+            )
+
+            # Dvousloupcová hlavička (Dodavatel vlevo, Odběratel vpravo): rozdělíme na dva nezávislé bloky.
+            if left_cells and right_cells and not is_table_or_total_row and (right_cells[0][0] - left_cells[-1][0]) > 40.0:
+                l_txt = " ".join(c[2] for c in left_cells)
+                r_txt = " ".join(c[2] for c in right_cells)
+                l_x = left_cells[0][0]
+                r_x = right_cells[0][0]
+                page_blocks.append({"page": p_idx, "x": round(l_x, 2), "y": round(y_norm, 2), "w": round(min(260.0, max(40.0, len(l_txt) * 5.8)), 2), "h": 14.0, "text": l_txt})
+                page_blocks.append({"page": p_idx, "x": round(r_x, 2), "y": round(y_norm, 2), "w": round(min(280.0, max(40.0, len(r_txt) * 5.8)), 2), "h": 14.0, "text": r_txt})
+                raw_text_lines.append(f"{l_txt} | {r_txt}")
+            else:
+                row_txt = " | ".join(c[2] for c in cells) if len(cells) >= 3 else " ".join(c[2] for c in cells)
+                x0 = cells[0][0]
+                page_blocks.append({"page": p_idx, "x": round(x0, 2), "y": round(y_norm, 2), "w": round(min(540.0, max(50.0, len(row_txt) * 5.8)), 2), "h": 14.0, "text": row_txt})
+                raw_text_lines.append(row_txt)
+
+        if page_blocks:
+            pages_out.append({"page_number": p_idx, "blocks": page_blocks})
+
+    return {
+        "pages": pages_out,
+        "raw_text": "\n".join(raw_text_lines).strip(),
+    }
+
+
+def extract_pdf_text_stdlib(pdf_bytes: bytes) -> str:
+    """Extrahuje čitelný UTF-8 text z PDF čistě přes stdlib včetně `/ToUnicode` CMap."""
+    doc = extract_pdf_ocr_document(pdf_bytes)
+    return str(doc.get("raw_text") or "")
+
+
 def _to_ocr_lines(ocr_input: str | Mapping[str, Any]) -> list[OcrLine]:
     """Normalizuje vstup (surový text nebo bloky/stránky s bbox) na seznam `OcrLine`."""
     lines: list[OcrLine] = []
     if isinstance(ocr_input, str):
         for idx, raw_line in enumerate(ocr_input.replace("\r\n", "\n").splitlines()):
-            clean = raw_line.rstrip()
+            clean = raw_line.replace("\u00a0", " ").rstrip()
             if not clean.strip():
                 continue
             y = 48.0 + idx * 18.0
@@ -331,7 +839,7 @@ def _to_ocr_lines(ocr_input: str | Mapping[str, Any]) -> list[OcrLine]:
             for b_idx, blk in enumerate(items):
                 if not isinstance(blk, Mapping):
                     continue
-                txt = str(blk.get("text") or "").rstrip()
+                txt = str(blk.get("text") or "").replace("\u00a0", " ").rstrip()
                 if not txt.strip():
                     continue
                 lines.append(
@@ -350,7 +858,7 @@ def _to_ocr_lines(ocr_input: str | Mapping[str, Any]) -> list[OcrLine]:
         for b_idx, blk in enumerate(ocr_input["blocks"]):
             if not isinstance(blk, Mapping):
                 continue
-            txt = str(blk.get("text") or "").rstrip()
+            txt = str(blk.get("text") or "").replace("\u00a0", " ").rstrip()
             if not txt.strip():
                 continue
             lines.append(
@@ -400,7 +908,12 @@ def _detect_party_tags(lines: list[OcrLine]) -> list[str]:
                 seq_section = "odberatel"
             tags[idx] = "odberatel"
             continue
-        if re.match(r"^(?:položk|faktura|daňový doklad|platební údaje|rekapi|součet|celkem)", low):
+        if re.match(
+            r"^(?:položk|faktura|daňový doklad|platební údaje|bankovní spojení|údaje pro platbu|"
+            r"rekapi|součet|celkem|adresa vyzvednutí|dodací adresa|místo dodání|detaily faktury|"
+            r"konečný příjemce|za toto zúčtovací|označení dodávky|kód\s*\|)",
+            low,
+        ):
             if has_two_columns:
                 col_section[col_key] = "neutral"
             else:
@@ -410,7 +923,7 @@ def _detect_party_tags(lines: list[OcrLine]) -> list[str]:
 
         if "dodavatel" in low and ("ičo" in low or "dič" in low or "účet" in low or "ucet" in low):
             tags[idx] = "dodavatel"
-        elif ("odběratel" in low or "odberatel" in low) and ("ičo" in low or "dič" in low or "psč" in low or "psc" in low):
+        elif ("odběratel" in low or "odberatel" in low) and ("ičo" in low or "ič:" in low or "dič" in low or "psč" in low or "psc" in low):
             tags[idx] = "odberatel"
         elif has_two_columns:
             tags[idx] = col_section[col_key]
@@ -419,18 +932,160 @@ def _detect_party_tags(lines: list[OcrLine]) -> list[str]:
     return tags
 
 
+def _parse_real_czech_line_item(line: OcrLine) -> dict[str, Any] | None:
+    """Vyparsuje řádek položky z reálných českých PDF faktur (UOL, IKEA, Pohoda/Simply Office, AES)."""
+    text = line.text.replace("\u00a0", " ").strip()
+    if "|" not in text:
+        return None
+    raw_parts = [p.strip() for p in text.split("|") if p.strip()]
+    parts: list[str] = []
+    for rp in raw_parts:
+        m_merged_vat = re.match(r"^(.*\d)\s+(\d{1,2}(?:[.,]\d+)?\s*%)$", rp)
+        if m_merged_vat:
+            parts.append(m_merged_vat.group(1).strip())
+            parts.append(m_merged_vat.group(2).strip())
+        else:
+            parts.append(rp)
+    if len(parts) < 5:
+        return None
+
+    # Najdeme sloupec se sazbou DPH (např. '21 %', '12%', '0 %').
+    vat_idx = -1
+    for i in range(1, len(parts)):
+        if re.fullmatch(r"\d{1,2}(?:[.,]\d+)?\s*%", parts[i]):
+            vat_idx = i
+            break
+    if vat_idx < 2:
+        return None
+
+    try:
+        vat_rate = parse_czech_quantity(parts[vat_idx].replace("%", "").strip())
+        right_parts = parts[vat_idx + 1 :]
+        left_parts = parts[:vat_idx]
+        if not right_parts:
+            return None
+
+        # Pravá strana za DPH %: buď [gross] (UOL, IKEA) nebo [vat, gross] (Pohoda, AES)
+        if len(right_parts) >= 2:
+            vat_amount = parse_czech_decimal(right_parts[0])
+            gross_amount = parse_czech_decimal(right_parts[1])
+        else:
+            gross_amount = parse_czech_decimal(right_parts[0])
+            vat_amount = None
+
+        # Levá strana před DPH %: poslední číselná hodnota je celkem_bez_dph
+        net_amount = parse_czech_decimal(left_parts[-1])
+        if vat_amount is None:
+            vat_amount = (gross_amount - net_amount).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+
+        # Najdeme množství + název v levých sloupcích
+        # Varianty:
+        # 1) UOL: [kod, nazev, "1,000 j", unit_price, net]
+        # 2) Pohoda: [nazev, "1", "ks", unit_price, net] nebo [nazev, "1 ks", unit_price, net]
+        # 3) IKEA: ["505.994.02 KÄRRNOCKA ... 3", unit_price, (discount?,) net]
+        # 4) AES: [nazev, "1", "2 000 Kč", "2 000 Kč"]
+        qty = Decimal("1")
+        unit = "ks"
+        unit_price = net_amount
+        name = left_parts[0]
+
+        if len(left_parts) >= 5:
+            # Varianta IKEA se slevou: [nazev, qty, orig_price, discount (-...), net]
+            if len(left_parts) == 5 and left_parts[3].startswith("-"):
+                m_q1_disc = re.fullmatch(r"([\d\s.,]+)\s*([A-Za-záčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]+)?", left_parts[1])
+                if m_q1_disc:
+                    name = left_parts[0]
+                    qty = parse_czech_quantity(m_q1_disc.group(1))
+                    unit = (m_q1_disc.group(2) or "ks").strip()
+                    unit_price = (net_amount / qty).quantize(CENT_QUANT, rounding=ROUND_HALF_UP) if qty else net_amount
+                else:
+                    return None
+            else:
+                # UOL: [kod, nazev, qty_unit, unit_price, net] nebo Pohoda: [nazev, qty, unit, unit_price, net]
+                m_q2 = re.fullmatch(r"([\d\s.,]+)\s*([A-Za-záčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]+)?", left_parts[2])
+                m_q1 = re.fullmatch(r"([\d\s.,]+)", left_parts[1])
+                if m_q1 and re.fullmatch(r"[A-Za-záčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]{1,8}", left_parts[2]):
+                    name = left_parts[0]
+                    qty = parse_czech_quantity(m_q1.group(1))
+                    unit = left_parts[2]
+                    unit_price = parse_czech_decimal(left_parts[3])
+                elif m_q2:
+                    name = left_parts[1]
+                    qty = parse_czech_quantity(m_q2.group(1))
+                    unit = (m_q2.group(2) or "ks").strip()
+                    unit_price = parse_czech_decimal(left_parts[3])
+                else:
+                    return None
+        elif len(left_parts) == 4:
+            # [nazev, qty_unit, unit_price, net] nebo IKEA se slevou [kod nazev, qty, orig_price, discount, net] (to má 5)
+            m_q1 = re.fullmatch(r"([\d\s.,]+)\s*([A-Za-záčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]+)?", left_parts[1])
+            if m_q1:
+                name = left_parts[0]
+                qty = parse_czech_quantity(m_q1.group(1))
+                unit = (m_q1.group(2) or "ks").strip()
+                unit_price = parse_czech_decimal(left_parts[2])
+            else:
+                # IKEA se slevou: ["000.008.54 Výdejní místo ... 1", "98,35", "-57,85", "40,50"]
+                m_tail = re.match(r"^(.*?)\s+(\d{1,5}(?:[.,]\d{1,3})?)$", left_parts[0])
+                if m_tail:
+                    name = m_tail.group(1).strip()
+                    qty = parse_czech_quantity(m_tail.group(2))
+                else:
+                    name = left_parts[0]
+                unit_price = (net_amount / qty).quantize(CENT_QUANT, rounding=ROUND_HALF_UP) if qty else net_amount
+        elif len(left_parts) == 3:
+            # IKEA bez slevy: ["505.994.02 KÄRRNOCKA ... 3", "329,75", "989,25"]
+            m_tail = re.match(r"^(.*?)\s+(\d{1,5}(?:[.,]\d{1,3})?)$", left_parts[0])
+            if m_tail:
+                name = m_tail.group(1).strip()
+                qty = parse_czech_quantity(m_tail.group(2))
+                unit_price = parse_czech_decimal(left_parts[1])
+            else:
+                m_q1 = re.fullmatch(r"([\d\s.,]+)\s*([A-Za-záčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]+)?", left_parts[1])
+                if not m_q1:
+                    return None
+                name = left_parts[0]
+                qty = parse_czech_quantity(m_q1.group(1))
+                unit = (m_q1.group(2) or "ks").strip()
+                unit_price = (net_amount / qty).quantize(CENT_QUANT, rounding=ROUND_HALF_UP) if qty else net_amount
+        else:
+            return None
+
+        # Pokud existuje sleva na řádku, efektivní jednotková cena po slevě je net / qty
+        if qty and abs((qty * unit_price).quantize(CENT_QUANT, rounding=ROUND_HALF_UP) - net_amount) > CENT_QUANT:
+            if any(p.startswith("-") for p in left_parts[1:-1]):
+                unit_price = (net_amount / qty).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+
+        if not name or re.match(r"(?i)^(?:součet|celkem|rekapitulace|základ\s+daně|sazba\s+dph)\b", name):
+            return None
+
+        return {
+            "nazev": name,
+            "mnozstvi": qty,
+            "jednotka": unit,
+            "cena_za_jednotku": unit_price,
+            "sazba_dph": vat_rate,
+            "celkem_bez_dph": net_amount,
+            "dph": vat_amount,
+            "celkem_s_dph": gross_amount,
+            "source_bbox": _make_bbox(line.page, line.x, line.y, line.w, line.h),
+        }
+    except (ValueError, InvalidOperation):
+        return None
+
+
 def _parse_invoice_line_item(line: OcrLine) -> dict[str, Any] | None:
     """Pokusí se vyparsovat řádek faktury (`polozky`) ze znakově oddělené nebo mezerové tabulky."""
     text = line.text.strip()
     if "|" in text:
         parts = [p.strip() for p in text.split("|") if p.strip()]
-        if len(parts) >= 6:
+        if len(parts) >= 6 and re.fullmatch(r"\d{1,2}(?:[.,]\d+)?\s*%?", parts[3]):
             try:
                 name = parts[0]
                 qty_unit = parts[1]
                 qty_match = re.match(r"^([\d\s.,]+)\s*([A-Za-záčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]+)?$", qty_unit)
                 if not qty_match:
-                    return None
+                    return _parse_real_czech_line_item(line)
                 qty = parse_czech_quantity(qty_match.group(1))
                 unit = (qty_match.group(2) or "ks").strip()
                 unit_price = parse_czech_decimal(parts[2])
@@ -454,7 +1109,8 @@ def _parse_invoice_line_item(line: OcrLine) -> dict[str, Any] | None:
                     "source_bbox": _make_bbox(line.page, line.x, line.y, line.w, line.h),
                 }
             except ValueError:
-                return None
+                return _parse_real_czech_line_item(line)
+        return _parse_real_czech_line_item(line)
 
     # Alternativní tabulární řádek bez svislítek, např.:
     # "Kabel CYKY-J 3x2,5 | ..." nebo "Kabel CYKY-J 3x2,5   100 m   24,50   21 %   2 450,00   514,50   2 964,50"
@@ -516,7 +1172,15 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
     source_bbox: dict[str, dict[str, Any]] = {}
     polozky: list[dict[str, Any]] = []
     in_items_table = False
+    in_vat_recap = False
     detected_currencies: list[str] = []
+    full_joined = "\n".join(ln.text for ln in lines)
+    is_proforma = bool(_PROFORMA_RE.search(full_joined))
+    uhrazeno_predem = bool(_PREPAID_RE.search(full_joined))
+    cena_celkem_prepaid: tuple[Decimal, str | None, dict[str, Any]] | None = None
+    order_number_fallback: tuple[str, dict[str, Any]] | None = None
+    split_acct_num: tuple[str, dict[str, Any]] | None = None
+    split_bank_code: str | None = None
 
     def set_field(name: str, value: Any, bbox: dict[str, Any], *, overwrite: bool = False) -> None:
         if name not in fields or overwrite:
@@ -527,16 +1191,25 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
         txt = line.text
         low = txt.lower()
         party = tags[idx]
+        next_line = lines[idx + 1] if idx + 1 < len(lines) else None
 
         # Detekce začátku a konce tabulky položek.
-        if re.search(r"\b(?:položk[a-záčďéěíňóřšťúůýž]*|název\s+položky|popis\s+plnění)\b", low) and re.search(
-            r"\b(?:množství|cena|dph|celkem)\b", low
+        if (
+            re.search(r"\b(?:položk[a-záčďéěíňóřšťúůýž]*|název\s+položky|název\s+výrobku|popis\s+plnění|označení\s+dodávky|název)\b", low)
+            and re.search(r"\b(?:množství|cena|dph|celkem|základ|ks)\b", low)
         ):
             in_items_table = True
+            in_vat_recap = False
             continue
 
+        if re.search(r"\bsazba\s+dph\b", low) and re.search(r"\bzáklad\s+daně\b", low):
+            in_vat_recap = True
+            in_items_table = False
+            if not re.search(r"celkem\s+k\s+úhradě", low):
+                continue
+
         if in_items_table:
-            if re.search(r"^(?:celkem|základ\s+daně|základ\s+dph|rekapitulace|k\s+úhradě|dph\s+celkem)\b", low.strip()):
+            if re.search(r"^(?:celkem|cena\s+celkem|součet\s+položek|zaokrouhlení|základ\s+daně|základ\s+dph|rekapitulace|k\s+úhradě|dph\s+celkem|sazba\s+dph)\b", low.strip()):
                 in_items_table = False
             else:
                 parsed_item = _parse_invoice_line_item(line)
@@ -544,18 +1217,66 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
                     item_idx = len(polozky)
                     polozky.append(parsed_item)
                     source_bbox[f"polozky[{item_idx}]"] = parsed_item["source_bbox"]
+                    curr_m = _CURRENCY_RE.search(txt)
+                    if curr_m:
+                        detected_currencies.append(_normalize_currency(curr_m.group(1)))
                     continue
 
-        # Číslo faktury
+        if in_vat_recap and "|" in txt:
+            rparts = [p.strip() for p in txt.split("|") if p.strip()]
+            if len(rparts) >= 3 and re.fullmatch(r"\d{1,2}(?:[.,]\d+)?\s*%", rparts[0]):
+                try:
+                    recap_net = parse_czech_decimal(rparts[1])
+                    recap_vat = parse_czech_decimal(rparts[2])
+                    if recap_net > Decimal("0.00") or recap_vat > Decimal("0.00"):
+                        set_field("celkem_bez_dph", recap_net, _make_bbox(line.page, line.x, line.y, line.w, line.h))
+                        set_field("dph_celkem", recap_vat, _make_bbox(line.page, line.x, line.y, line.w, line.h))
+                        curr_m = _CURRENCY_RE.search(txt)
+                        if curr_m:
+                            detected_currencies.append(_normalize_currency(curr_m.group(1)))
+                    in_vat_recap = False
+                except ValueError:
+                    pass
+
+        # Součet položek (Pohoda / Simply Office): "Součet položek | 4 072,38 | 855,20 | 4 927,58"
+        if re.match(r"^\s*součet\s+položek\b", low) and "|" in txt:
+            sparts = [p.strip() for p in txt.split("|") if p.strip()]
+            if len(sparts) >= 4:
+                try:
+                    s_net = parse_czech_decimal(sparts[1])
+                    s_vat = parse_czech_decimal(sparts[2])
+                    set_field("celkem_bez_dph", s_net, _make_bbox(line.page, line.x, line.y, line.w, line.h))
+                    set_field("dph_celkem", s_vat, _make_bbox(line.page, line.x, line.y, line.w, line.h))
+                except ValueError:
+                    pass
+
+        # Zaokrouhlení (Pohoda / Simply Office)
+        m_round = re.search(r"\bzaokrouhlení\b\s*:?\s*", txt, re.IGNORECASE)
+        if m_round:
+            parsed_r = _extract_first_amount_on_line(line, m_round.end())
+            if parsed_r is not None:
+                fields["zaokrouhleni"] = parsed_r[0]
+
+        # Číslo faktury (řádná faktura, proforma, zálohová faktura, vyúčtování)
         m_inv = re.search(
-            r"(?:číslo\s+faktury|číslo\s+dokladu|faktura\s*[-–]?\s*daňový\s+doklad\s*č\.?|daňový\s+doklad\s*č\.?|faktura\s*č\.?|ev\.\s*č\.?)\s*[:#]?\s*([A-Z0-9][A-Z0-9/\-]{2,29})",
+            r"(?:číslo\s+faktury|číslo\s+dokladu|proforma\s+faktura\s*č\.?|zálohov[áa]\s+faktura\s*č\.?|"
+            r"faktura\s*[-–]?\s*daňový\s+doklad(?:\s*č\.?)?|daňový\s+doklad\s*č\.?|faktura\s*č\.?|ev\.\s*č\.?)\s*[:#]?\s*([A-Z0-9][A-Z0-9/\-]{2,29})",
             txt,
             re.IGNORECASE,
         )
-        if m_inv:
+        if m_inv and m_inv.group(1).lower() not in {"daňový", "doklad", "faktura", "invoice"}:
             set_field("cislo_faktury", m_inv.group(1).strip(), _sub_bbox(line, m_inv.start(1), m_inv.end(1)))
+        elif "číslo vyúčtování" in low and next_line is not None:
+            m_o2_inv = re.search(r"\b(\d{8,14})\b", next_line.text)
+            if m_o2_inv:
+                set_field("cislo_faktury", m_o2_inv.group(1), _sub_bbox(next_line, m_o2_inv.start(1), m_o2_inv.end(1)))
 
-        # Variabilní symbol
+        # Číslo objednávky (záložní VS pro předem uhrazené faktury bez VS)
+        m_ord = re.search(r"číslo\s+objednávky\s*:?\s*(\d{5,16})", txt, re.IGNORECASE)
+        if m_ord and order_number_fallback is None:
+            order_number_fallback = (m_ord.group(1).strip(), _sub_bbox(line, m_ord.start(1), m_ord.end(1)))
+
+        # Variabilní symbol (včetně případu na následujícím řádku)
         m_vs = re.search(
             r"(?:variabilní\s+symbol|var\.?\s*symbol|\bVS\b)\s*:?\s*(\d{4,14})",
             txt,
@@ -563,9 +1284,17 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
         )
         if m_vs:
             set_field("vs", m_vs.group(1).strip(), _sub_bbox(line, m_vs.start(1), m_vs.end(1)))
+        elif re.search(r"(?:variabilní\s+symbol|var\.?\s*symbol)\s*:?\s*$", low) and next_line is not None:
+            m_vs_next = re.match(r"^\s*(\d{4,14})\s*$", next_line.text)
+            if m_vs_next:
+                set_field("vs", m_vs_next.group(1).strip(), _sub_bbox(next_line, m_vs_next.start(1), m_vs_next.end(1)))
 
         # Datum vystavení, splatnosti, DUZP
-        m_vyst = re.search(r"(?:datum\s+vystavení|vystaveno(?:\s+dne)?)\s*:?\s*" + _DATE_RE.pattern, txt, re.IGNORECASE)
+        m_vyst = re.search(
+            r"(?:datum\s+vystavení(?:\s+daňového\s+dokladu)?|vystaveno(?:\s+dne)?|\bvystavení\b)\s*:?\s*" + _DATE_RE.pattern,
+            txt,
+            re.IGNORECASE,
+        )
         if m_vyst:
             set_field("datum_vystaveni", parse_czech_date(m_vyst.group(1)), _sub_bbox(line, m_vyst.start(1), m_vyst.end(1)))
 
@@ -581,7 +1310,7 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
         if m_duzp:
             set_field("duzp", parse_czech_date(m_duzp.group(1)), _sub_bbox(line, m_duzp.start(1), m_duzp.end(1)))
 
-        # Bankovní účet dodavatele
+        # Bankovní účet dodavatele (včetně děleného Číslo účtu + Kód banky nebo účtu na následujícím řádku)
         if party in {"dodavatel", "neutral"} and re.search(r"(?:\búč(?:et|tu)\b|\buc(?:et|tu)\b|\biban\b|bankovní)", low):
             m_acct = _CZ_BANK_RE.search(txt) or _IBAN_RE.search(txt)
             if m_acct:
@@ -590,10 +1319,37 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
                     normalize_bank_account(m_acct.group(1)),
                     _sub_bbox(line, m_acct.start(1), m_acct.end(1)),
                 )
+            else:
+                m_split_acct = re.search(r"číslo\s+účtu\s*:?\s*\|?\s*((?:\d{1,6}-)?\d{4,10})\b", txt, re.IGNORECASE)
+                m_split_bank = re.search(r"kód\s+banky\s*:?\s*\|?\s*(\d{4})\b", txt, re.IGNORECASE)
+                if m_split_acct and m_split_bank:
+                    combined_acct = f"{m_split_acct.group(1)}/{m_split_bank.group(1)}"
+                    set_field(
+                        "dodavatel_ucet",
+                        normalize_bank_account(combined_acct),
+                        _sub_bbox(line, m_split_acct.start(1), m_split_bank.end(1)),
+                    )
+                else:
+                    if m_split_acct:
+                        split_acct_num = (m_split_acct.group(1), _sub_bbox(line, m_split_acct.start(1), m_split_acct.end(1)))
+                    if m_split_bank:
+                        split_bank_code = m_split_bank.group(1)
+                    if next_line is not None:
+                        m_acct_next = _CZ_BANK_RE.search(next_line.text)
+                        if m_acct_next:
+                            set_field(
+                                "dodavatel_ucet",
+                                normalize_bank_account(m_acct_next.group(1)),
+                                _sub_bbox(next_line, m_acct_next.start(1), m_acct_next.end(1)),
+                            )
+        elif re.search(r"kód\s+banky\s*:?\s*(\d{4})\b", txt, re.IGNORECASE):
+            m_bk = re.search(r"kód\s+banky\s*:?\s*(\d{4})\b", txt, re.IGNORECASE)
+            if m_bk:
+                split_bank_code = m_bk.group(1)
 
         # IČO a DIČ dodavatele / odběratele
         if re.search(r"\bič(?:o)?\b", low):
-            m_ico = re.search(r"\bič(?:o)?\s*:?\s*(\d[\d\s]{6,10}\d)\b", txt, re.IGNORECASE)
+            m_ico = re.search(r"\bič(?:o)?\s*:?\s*\|?\s*(\d[\d\s]{6,10}\d)\b", txt, re.IGNORECASE)
             if m_ico:
                 clean_ico = normalize_ico(m_ico.group(1))
                 bbox = _sub_bbox(line, m_ico.start(1), m_ico.end(1))
@@ -603,7 +1359,7 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
                     set_field("odberatel_ico", clean_ico, bbox)
 
         if re.search(r"\bdič\b", low):
-            m_dic = re.search(r"\bdič\s*:?\s*([A-Z]{2}\s*\d{8,10})\b", txt, re.IGNORECASE)
+            m_dic = re.search(r"\bdič\s*:?\s*\|?\s*([A-Z]{2}\s*\d{8,10})\b", txt, re.IGNORECASE)
             if m_dic:
                 clean_dic = normalize_dic(m_dic.group(1))
                 bbox = _sub_bbox(line, m_dic.start(1), m_dic.end(1))
@@ -614,13 +1370,13 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
 
         # Název strany a PSČ odběratele
         if party == "dodavatel" and "dodavatel_nazev" not in fields:
-            stripped = re.sub(r"^(?:dodavatel|prodávající)\s*:?\s*", "", txt, flags=re.IGNORECASE).strip()
-            if stripped and not re.search(r"^(?:ič|dič|účet|bank)", stripped.lower()):
+            stripped = re.sub(r"^(?:dodavatel|prodávající)\s*:?\s*", "", txt, flags=re.IGNORECASE).lstrip("| ").strip()
+            if stripped and stripped.lower() != "seller" and not re.search(r"^(?:ič|dič|účet|bank|seller\b)", stripped.lower()):
                 fields["dodavatel_nazev"] = stripped
         if party == "odberatel":
             if "odberatel_nazev" not in fields:
-                stripped = re.sub(r"^(?:odběratel|odberatel|kupující|příjemce)\s*:?\s*", "", txt, flags=re.IGNORECASE).strip()
-                if stripped and not re.search(r"^(?:ič|dič|psč)", stripped.lower()):
+                stripped = re.sub(r"^(?:odběratel|odberatel|kupující|příjemce)\s*:?\s*", "", txt, flags=re.IGNORECASE).lstrip("| ").strip()
+                if stripped and stripped.lower() != "buyer" and not re.search(r"^(?:ič|dič|psč|buyer\b)", stripped.lower()):
                     fields["odberatel_nazev"] = stripped
             m_psc = re.search(
                 r"(?:psč\s*:?\s*|\b)(\d{3}\s?\d{2})\b(?=\s+[A-ZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽa-záčďéěíňóřšťúůýž]|\s*$)",
@@ -646,13 +1402,23 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
             set_field("mena", curr, _sub_bbox(line, m_curr_lbl.start(1), m_curr_lbl.end(1)))
             detected_currencies.append(curr)
 
+        # Cena celkem (např. IKEA před odečtením předplatby)
+        m_cena_celkem = re.search(r"\bcena\s+celkem\s*:", txt, re.IGNORECASE)
+        if m_cena_celkem:
+            parsed_cc = _extract_first_amount_on_line(line, m_cena_celkem.end())
+            if parsed_cc is not None:
+                cena_celkem_prepaid = parsed_cc
+                if parsed_cc[1]:
+                    detected_currencies.append(parsed_cc[1])
+
         # Součty (bez DPH, DPH celkem, s DPH)
         m_net_lbl = re.search(r"(?:celkem\s+bez\s+dph|základ\s+daně\s+celkem|základ\s+dph|základ\s+daně)\s*:?", txt, re.IGNORECASE)
         if m_net_lbl:
             parsed = _extract_first_amount_on_line(line, m_net_lbl.end())
             if parsed is not None:
                 val, curr, bbox = parsed
-                set_field("celkem_bez_dph", val, bbox)
+                if not (uhrazeno_predem and val == Decimal("0.00") and polozky):
+                    set_field("celkem_bez_dph", val, bbox)
                 if curr:
                     detected_currencies.append(curr)
 
@@ -661,28 +1427,75 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
             parsed = _extract_first_amount_on_line(line, m_vat_lbl.end())
             if parsed is not None:
                 val, curr, bbox = parsed
-                set_field("dph_celkem", val, bbox)
+                if not (uhrazeno_predem and val == Decimal("0.00") and polozky):
+                    set_field("dph_celkem", val, bbox)
                 if curr:
                     detected_currencies.append(curr)
 
         m_gross_lbl = re.search(
-            r"(?:celkem\s+s\s+dph|celkem\s+k\s+úhradě|částka\s+k\s+úhradě)\s*:?",
+            r"(?:celkem\s+s\s+dph|celkem\s+k\s+úhradě|částka\s+k\s+úhradě|celkem\s+zaplatíte)\s*:?",
             txt,
             re.IGNORECASE,
         )
         if m_gross_lbl:
             parsed = _extract_first_amount_on_line(line, m_gross_lbl.end())
+            if parsed is None and next_line is not None:
+                parsed = _extract_first_amount_on_line(next_line, 0)
             if parsed is not None:
                 val, curr, bbox = parsed
-                set_field("celkem_s_dph", val, bbox)
-                if curr:
-                    detected_currencies.append(curr)
-                    if "mena" not in fields:
-                        set_field("mena", curr, bbox)
+                if uhrazeno_predem and val == Decimal("0.00") and cena_celkem_prepaid is not None:
+                    fields["k_uhrade"] = Decimal("0.00")
+                    set_field("celkem_s_dph", cena_celkem_prepaid[0], cena_celkem_prepaid[2])
+                    if cena_celkem_prepaid[1] and "mena" not in fields:
+                        set_field("mena", cena_celkem_prepaid[1], cena_celkem_prepaid[2])
+                else:
+                    set_field("celkem_s_dph", val, bbox)
+                    if curr:
+                        detected_currencies.append(curr)
+                        if "mena" not in fields:
+                            set_field("mena", curr, bbox)
+
+    if "dodavatel_ucet" not in fields and split_acct_num is not None and split_bank_code:
+        set_field(
+            "dodavatel_ucet",
+            normalize_bank_account(f"{split_acct_num[0]}/{split_bank_code}"),
+            split_acct_num[1],
+        )
+
+    # Předem uhrazený řádný daňový doklad (např. IKEA vyúčtovací faktura k předplatbě):
+    if uhrazeno_predem:
+        fields["uhrazeno_predem"] = True
+        if "celkem_s_dph" not in fields and cena_celkem_prepaid is not None:
+            set_field("celkem_s_dph", cena_celkem_prepaid[0], cena_celkem_prepaid[2])
+        if "datum_splatnosti" not in fields and "datum_vystaveni" in fields:
+            set_field("datum_splatnosti", fields["datum_vystaveni"], source_bbox["datum_vystaveni"])
+        if "vs" not in fields:
+            if order_number_fallback is not None:
+                set_field("vs", order_number_fallback[0], order_number_fallback[1])
+            elif "cislo_faktury" in fields:
+                digits = re.sub(r"\D", "", str(fields["cislo_faktury"]))[-10:]
+                if digits:
+                    set_field("vs", digits, source_bbox["cislo_faktury"])
+        if "dodavatel_ucet" not in fields:
+            ref_bbox = source_bbox.get("dodavatel_ico") or _make_bbox(1, 40.0, 48.0, 60.0, 14.0)
+            set_field("dodavatel_ucet", "UHRAZENO_PREDEM", ref_bbox)
+
+    # Pokud jsou položky vyčteny a celkem_s_dph přesně souhlasí se součtem položek, doplníme chybějící mezisoučty bez DPH / DPH.
+    if polozky and "celkem_s_dph" in fields and ("celkem_bez_dph" not in fields or "dph_celkem" not in fields):
+        items_net = sum((parse_czech_decimal(it["celkem_bez_dph"]) for it in polozky), Decimal("0.00"))
+        items_vat = sum((parse_czech_decimal(it["dph"]) for it in polozky), Decimal("0.00"))
+        items_gross = sum((parse_czech_decimal(it["celkem_s_dph"]) for it in polozky), Decimal("0.00"))
+        if items_gross == parse_czech_decimal(fields["celkem_s_dph"]):
+            items_bbox = polozky[0]["source_bbox"]
+            set_field("celkem_bez_dph", items_net, items_bbox)
+            set_field("dph_celkem", items_vat, items_bbox)
 
     if "mena" not in fields and detected_currencies:
         fallback_bbox = source_bbox.get("celkem_s_dph") or _make_bbox(1, 40.0, 48.0, 60.0, 14.0)
         set_field("mena", detected_currencies[0], fallback_bbox)
+    elif "mena" not in fields and ("celkem_s_dph" in fields or "celkem_bez_dph" in fields) and "kč" in full_joined.lower():
+        fallback_bbox = source_bbox.get("celkem_s_dph") or _make_bbox(1, 40.0, 48.0, 60.0, 14.0)
+        set_field("mena", "CZK", fallback_bbox)
 
     if polozky:
         # Agregovaný bounding box přes všechny řádky položek.
@@ -693,6 +1506,9 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
         source_bbox["polozky"] = _make_bbox(polozky[0]["source_bbox"]["page"], min_x, min_y, max_r - min_x, max_b - min_y)
 
     fields["polozky"] = polozky
+    fields["is_proforma"] = is_proforma
+    fields["typ_dokladu"] = "proforma" if is_proforma else "danovy_doklad"
+
     missing_fields = [name for name in MANDATORY_FIELDS if name not in fields or fields[name] in ("", None)]
     if not polozky:
         missing_fields.append("polozky")
@@ -707,6 +1523,9 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
             "page_count": page_count,
             "line_count": len(lines),
             "item_count": len(polozky),
+            "typ_dokladu": fields["typ_dokladu"],
+            "is_proforma": is_proforma,
+            "uhrazeno_predem": uhrazeno_predem,
         },
     }
 
@@ -724,19 +1543,22 @@ def check_customer_identity(
     invoice_or_extracted: Mapping[str, Any],
     *,
     allowed_psc: Iterable[str] = ALLOWED_COMPANY_PSC,
+    allow_missing_dic_for_proforma: bool = False,
 ) -> dict[str, Any]:
     """Tvrdá kontrola identity odběratele (`14180324`, `CZ14180324`, povolené firemní PSČ)."""
     fields, _ = _unwrap_fields(invoice_or_extracted)
     ico = normalize_ico(fields.get("odberatel_ico"))
     dic = normalize_dic(fields.get("odberatel_dic"))
     psc = normalize_psc(fields.get("odberatel_psc"))
+    is_proforma = bool(fields.get("is_proforma"))
     allowed_set = frozenset(normalize_psc(p) for p in allowed_psc)
 
     reasons: list[str] = []
     if ico != COMPANY_ICO:
         reasons.append(f"Očekáváno IČO odběratele '{COMPANY_ICO}', nalezeno '{ico or 'CHYBÍ'}'.")
     if dic != COMPANY_DIC:
-        reasons.append(f"Očekáváno DIČ odběratele '{COMPANY_DIC}', nalezeno '{dic or 'CHYBÍ'}'.")
+        if not (allow_missing_dic_for_proforma and is_proforma and not dic):
+            reasons.append(f"Očekáváno DIČ odběratele '{COMPANY_DIC}', nalezeno '{dic or 'CHYBÍ'}'.")
     if psc not in allowed_set:
         reasons.append(f"PSČ odběratele '{psc or 'CHYBÍ'}' není v povolené množině {sorted(allowed_set)}.")
 
@@ -762,7 +1584,7 @@ def check_customer_identity(
         "ok": True,
         "http_status": int(HTTPStatus.OK.value),
         "odberatel_ico": ico,
-        "odberatel_dic": dic,
+        "odberatel_dic": dic or COMPANY_DIC,
         "odberatel_psc": psc,
     }
 
@@ -838,8 +1660,193 @@ class LocalAdisRegistryClient:
         }
 
 
+class LiveAdisSoapClient:
+    """Živý stdlib SOAP klient pro veřejný registr plátců DPH MFČR (`ADIS`, `rozhraniCRPDPH`).
+
+    Bezpečnost: při výpadku sítě, timeoutu nebo `NENALEZEN` vrací `None` (fail-closed -> `ADIS_NEDOSTUPNY`).
+    Při `nespolehlivyPlatce="ANO"` vrací `nespolehlivy_platce=True` (tvrdá blokace `ADIS_NESPOLEHLIVY_PLATCE`).
+    """
+
+    def __init__(
+        self,
+        *,
+        endpoint: str = ADIS_SOAP_URL,
+        timeout: float = 8.0,
+        http_opener: Callable[[Request, float], bytes] | None = None,
+    ) -> None:
+        self.endpoint = endpoint
+        self.timeout = float(timeout)
+        self._http_opener = http_opener
+        self._cache: dict[str, dict[str, Any] | None] = {}
+
+    @staticmethod
+    def _parse_soap_response(xml_bytes: bytes, *, dic: str, ico: str, norm_account: str) -> dict[str, Any] | None:
+        try:
+            root = ET.fromstring(xml_bytes)
+        except ET.ParseError:
+            return None
+
+        status_code = ""
+        unreliable_raw = ""
+        accounts: list[str] = []
+        for elem in root.iter():
+            tag = elem.tag.rsplit("}", 1)[-1]
+            if tag == "status":
+                status_code = str(elem.attrib.get("statusCode") or "")
+            elif tag == "statusPlatceDPH":
+                unreliable_raw = str(elem.attrib.get("nespolehlivyPlatce") or "").strip().upper()
+            elif tag == "standardniUcet":
+                pref = str(elem.attrib.get("predcisli") or "").strip()
+                num = str(elem.attrib.get("cislo") or "").strip()
+                bank = str(elem.attrib.get("kodBanky") or "").strip()
+                if num and bank:
+                    raw_acct = f"{pref}-{num}/{bank}" if pref else f"{num}/{bank}"
+                    norm = normalize_bank_account(raw_acct)
+                    if norm:
+                        accounts.append(norm)
+            elif tag == "nestandardniUcet":
+                raw_nonstd = normalize_bank_account(elem.attrib.get("cislo") or "")
+                if raw_nonstd:
+                    accounts.append(raw_nonstd)
+
+        if status_code != "0" or unreliable_raw not in {"NE", "ANO"}:
+            return None
+
+        nespolehlivy = unreliable_raw == "ANO"
+        return {
+            "stav": "OK",
+            "dic": dic,
+            "ico": ico,
+            "platce_dph": True,
+            "nespolehlivy_platce": nespolehlivy,
+            "zverejnene_ucty": accounts,
+            "ucet_zverejnen": bool(norm_account) and norm_account in accounts,
+            "overeny_ucet": norm_account,
+            "zdroj": "adis_mfcr_live",
+        }
+
+    def lookup(
+        self,
+        *,
+        dic: str,
+        ico: str | None = None,
+        account: str | None = None,
+    ) -> dict[str, Any] | None:
+        clean_dic = normalize_dic(dic)
+        clean_ico = normalize_ico(ico) or (clean_dic[2:] if clean_dic.startswith("CZ") else "")
+        norm_account = normalize_bank_account(account) if account else ""
+        if not clean_dic.startswith("CZ") or not re.fullmatch(r"\d{8,10}", clean_dic[2:]):
+            return None
+        dic_digits = clean_dic[2:]
+        if dic_digits in self._cache:
+            cached = self._cache[dic_digits]
+            if cached is None:
+                return None
+            out = dict(cached)
+            out["overeny_ucet"] = norm_account
+            out["ucet_zverejnen"] = bool(norm_account) and norm_account in out["zverejnene_ucty"]
+            return out
+
+        envelope = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">'
+            "<soapenv:Body>"
+            '<StatusNespolehlivyPlatceRozsirenyRequest xmlns="http://adis.mfcr.cz/rozhraniCRPDPH/">'
+            f"<dic>{dic_digits}</dic>"
+            "</StatusNespolehlivyPlatceRozsirenyRequest>"
+            "</soapenv:Body>"
+            "</soapenv:Envelope>"
+        ).encode("utf-8")
+        req = Request(
+            self.endpoint,
+            data=envelope,
+            headers={"Content-Type": "text/xml; charset=utf-8", "SOAPAction": ""},
+            method="POST",
+        )
+        try:
+            if self._http_opener is not None:
+                raw_resp = self._http_opener(req, self.timeout)
+            else:
+                with urlopen(req, timeout=self.timeout) as resp:
+                    raw_resp = resp.read()
+        except (HTTPError, URLError, OSError, TimeoutError):
+            return None
+
+        parsed = self._parse_soap_response(raw_resp, dic=clean_dic, ico=clean_ico, norm_account=norm_account)
+        self._cache[dic_digits] = parsed
+        return dict(parsed) if parsed is not None else None
+
+
+class HybridAdisRegistryClient:
+    """Kombinovaný klient `ADIS`: nejprve lokální registr/overlay, při nenalezení živý MFČR SOAP."""
+
+    def __init__(
+        self,
+        local_client: LocalAdisRegistryClient,
+        live_client: LiveAdisSoapClient | None = None,
+    ) -> None:
+        self.local_client = local_client
+        self.live_client = live_client
+
+    def lookup(
+        self,
+        *,
+        dic: str,
+        ico: str | None = None,
+        account: str | None = None,
+    ) -> dict[str, Any] | None:
+        rec = self.local_client.lookup(dic=dic, ico=ico, account=account)
+        if rec is not None:
+            return rec
+        if self.live_client is not None:
+            return self.live_client.lookup(dic=dic, ico=ico, account=account)
+        return None
+
+
+def load_trusted_suppliers_into_client(
+    client: LocalAdisRegistryClient,
+    json_path: Path | str | None = DEFAULT_TRUSTED_SUPPLIERS_JSON,
+) -> int:
+    """Načte ověřené dodavatele z lokálního JSON registru (`/etc/polarita-mail-ocr/doveryhodni-dodavatele.json`)."""
+    if json_path is None:
+        return 0
+    path = Path(json_path)
+    if not path.is_file():
+        return 0
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    entries: Iterable[Mapping[str, Any]]
+    if isinstance(raw, Mapping):
+        if isinstance(raw.get("dodavatele"), list):
+            entries = raw["dodavatele"]
+        else:
+            entries = [v for v in raw.values() if isinstance(v, Mapping)]
+    elif isinstance(raw, list):
+        entries = [v for v in raw if isinstance(v, Mapping)]
+    else:
+        return 0
+    count = 0
+    for rec in entries:
+        dic_val = str(rec.get("dic") or "").strip()
+        ico_val = str(rec.get("ico") or "").strip()
+        if not dic_val and not ico_val:
+            continue
+        client.register_record(
+            dic=dic_val or f"CZ{normalize_ico(ico_val)}",
+            ico=ico_val,
+            nespolehlivy_platce=rec.get("nespolehlivy_platce", False),
+            zverejnene_ucty=rec.get("zverejnene_ucty") or (),
+            platce_dph=bool(rec.get("platce_dph", True)),
+            stav=str(rec.get("stav", "OK")),
+        )
+        count += 1
+    return count
+
+
 def _default_adis_client() -> LocalAdisRegistryClient:
-    """Sestaví výchozí lokální `ADIS` registr pro vestavěné vzorové dodavatele."""
+    """Sestaví výchozí lokální `ADIS` registr pro vzorové i lokálně ověřené dodavatele."""
     client = LocalAdisRegistryClient()
     for inv in SAMPLE_20_INVOICES:
         gt = inv["ground_truth"]
@@ -851,6 +1858,7 @@ def _default_adis_client() -> LocalAdisRegistryClient:
             platce_dph=True,
             stav="OK",
         )
+    load_trusted_suppliers_into_client(client, DEFAULT_TRUSTED_SUPPLIERS_JSON)
     return client
 
 
@@ -1006,6 +2014,15 @@ def _check_arithmetic(fields: Mapping[str, Any]) -> dict[str, Any]:
         rows_vat_sum += row_vat
         rows_gross_sum += row_gross
 
+    rounding_adj = Decimal("0.00")
+    if fields.get("zaokrouhleni") not in (None, ""):
+        try:
+            cand_round = parse_czech_decimal(fields["zaokrouhleni"])
+            if abs(cand_round) < Decimal("1.00"):
+                rounding_adj = cand_round
+        except ValueError:
+            rounding_adj = Decimal("0.00")
+
     if rows_net_sum != header_net:
         return {
             "ok": False,
@@ -1013,14 +2030,14 @@ def _check_arithmetic(fields: Mapping[str, Any]) -> dict[str, Any]:
             "error_code": "CHYBA_ARITMETIKY",
             "message": f"Součet řádků bez DPH ({rows_net_sum}) != hlavička celkem_bez_dph ({header_net}).",
         }
-    if header_net + header_vat != header_gross:
+    if header_net + header_vat + rounding_adj != header_gross:
         return {
             "ok": False,
             "http_status": int(HTTPStatus.UNPROCESSABLE_ENTITY.value),
             "error_code": "CHYBA_ARITMETIKY",
             "message": f"Hlavička bez DPH ({header_net}) + DPH ({header_vat}) != celkem_s_dph ({header_gross}).",
         }
-    if rows_vat_sum != header_vat or rows_gross_sum != header_gross:
+    if rows_vat_sum != header_vat or (rows_gross_sum + rounding_adj) != header_gross:
         return {
             "ok": False,
             "http_status": int(HTTPStatus.UNPROCESSABLE_ENTITY.value),
@@ -1037,6 +2054,7 @@ def _check_arithmetic(fields: Mapping[str, Any]) -> dict[str, Any]:
         "celkem_bez_dph": header_net,
         "dph_celkem": header_vat,
         "celkem_s_dph": header_gross,
+        "zaokrouhleni": rounding_adj,
     }
 
 
@@ -1047,11 +2065,45 @@ def validate_invoice_hard_guards(
     allowed_psc: Iterable[str] = ALLOWED_COMPANY_PSC,
     unpublished_account_limit_czk: Decimal = ZAKONNY_LIMIT_NEZVEREJNENY_UCET_CZK,
     strict_unpublished_account: bool = False,
+    allow_proforma: bool = False,
 ) -> dict[str, Any]:
-    """Spustí všechny tvrdé pojistky M-19: povinná pole, odběratele, IČO mod-11, aritmetiku i `ADIS`."""
+    """Spustí všechny tvrdé pojistky M-19: odběratele, povinná pole, IČO mod-11, aritmetiku, proformu i `ADIS`."""
     fields, source_bbox = _unwrap_fields(invoice_or_extracted)
+    is_proforma = bool(fields.get("is_proforma")) or str(fields.get("cislo_faktury") or "").upper().startswith("PROFORMA")
 
-    missing = [name for name in MANDATORY_FIELDS if name not in fields or fields[name] in ("", None)]
+    # Přednostní tvrdá pojistka proti soukromým / cizím dokladům (např. osobní jméno nebo cizí PSČ bez firemního IČO).
+    obs_cust_name = str(fields.get("odberatel_nazev") or "").strip()
+    obs_cust_psc = normalize_psc(fields.get("odberatel_psc"))
+    obs_cust_ico = normalize_ico(fields.get("odberatel_ico"))
+    allowed_set = frozenset(normalize_psc(p) for p in allowed_psc)
+    if (
+        (obs_cust_name and "polarita" not in obs_cust_name.lower())
+        or (obs_cust_psc and obs_cust_psc not in allowed_set)
+        or (obs_cust_ico and obs_cust_ico != COMPANY_ICO)
+    ):
+        early_cust = check_customer_identity(
+            fields,
+            allowed_psc=allowed_psc,
+            allow_missing_dic_for_proforma=allow_proforma,
+        )
+        if not early_cust["ok"]:
+            return early_cust
+
+    if is_proforma and not allow_proforma:
+        return {
+            "ok": False,
+            "http_status": int(HTTPStatus.UNPROCESSABLE_ENTITY.value),
+            "error_code": "PROFORMA_NENI_DANOVY_DOKLAD",
+            "message": "Dokument je zálohová / proforma faktura a nesmí vstoupit jako řádný daňový doklad pro odpočet DPH.",
+            "is_proforma": True,
+        }
+
+    optional_for_proforma = {"duzp", "odberatel_dic"} if (is_proforma and allow_proforma) else set()
+    missing = [
+        name
+        for name in MANDATORY_FIELDS
+        if name not in optional_for_proforma and (name not in fields or fields[name] in ("", None))
+    ]
     if not fields.get("polozky"):
         missing.append("polozky")
     if missing:
@@ -1063,7 +2115,11 @@ def validate_invoice_hard_guards(
             "missing_fields": missing,
         }
 
-    customer_res = check_customer_identity(fields, allowed_psc=allowed_psc)
+    customer_res = check_customer_identity(
+        fields,
+        allowed_psc=allowed_psc,
+        allow_missing_dic_for_proforma=bool(is_proforma and allow_proforma),
+    )
     if not customer_res["ok"]:
         return customer_res
 
@@ -1098,11 +2154,21 @@ def validate_invoice_hard_guards(
     if not adis_res["ok"]:
         return adis_res
 
+    warnings = list(adis_res.get("warnings") or [])
+    if is_proforma:
+        warnings.append("PROFORMA_NENI_DANOVY_DOKLAD: Zálohová faktura / proforma není daňovým dokladem pro odpočet DPH.")
+
     return {
         "ok": True,
         "http_status": int(HTTPStatus.OK.value),
         "error_code": None,
-        "message": "Všechny tvrdé pojistky M-19 (odběratel, IČO mod-11, aritmetika, ADIS) prošly.",
+        "is_proforma": is_proforma,
+        "typ_dokladu": "proforma" if is_proforma else "danovy_doklad",
+        "message": (
+            "Proforma / zálohová výzva prošla kontrolou odběratele, IČO, aritmetiky a ADIS (bez nároku na odpočet DPH)."
+            if is_proforma
+            else "Všechny tvrdé pojistky M-19 (odběratel, IČO mod-11, aritmetika, ADIS) prošly."
+        ),
         "checks": {
             "customer": customer_res,
             "supplier_ico_mod11": True,
@@ -1110,7 +2176,7 @@ def validate_invoice_hard_guards(
             "adis": adis_res,
             "bbox_fields_count": len(source_bbox),
         },
-        "warnings": list(adis_res.get("warnings") or []),
+        "warnings": warnings,
     }
 
 
@@ -1136,10 +2202,11 @@ def export_uol_xml(
 ) -> dict[str, Any]:
     """Vygeneruje čistou ISDOC-kompatibilní UTF-8 XML předávku pro `ORG-UOL`, ověřenou přes `ET.fromstring` + SHA-256."""
     fields, _ = _unwrap_fields(invoice_or_extracted)
+    is_proforma = bool(fields.get("is_proforma")) or str(fields.get("cislo_faktury") or "").upper().startswith("PROFORMA")
     val = (
         dict(validation_result)
         if validation_result is not None
-        else validate_invoice_hard_guards(fields, adis_client=adis_client)
+        else validate_invoice_hard_guards(fields, adis_client=adis_client, allow_proforma=is_proforma)
     )
     if not val.get("ok"):
         raise ValueError(
@@ -1153,18 +2220,21 @@ def export_uol_xml(
     inv_id = str(fields["cislo_faktury"])
     det_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"polarita.cz:{inv_id}:{fields['dodavatel_ico']}"))
 
-    _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}DocumentType", "1")
+    _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}DocumentType", "4" if is_proforma else "1")
     _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}ID", inv_id)
     _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}UUID", det_uuid)
     _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}IssuingSystem", f"{RELEASE_TAG} M-19 OCR")
     _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}IssueDate", fields["datum_vystaveni"])
-    _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}TaxPointDate", fields["duzp"])
-    _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}VATApplicable", "true")
-    _add_xml_text(
-        root,
-        f"{{{ISDOC_NAMESPACE}}}Note",
-        f"Predavka pripravena roli {prepared_by} pro {TARGET_ACCOUNTING_ORG}; prikaz k platbe pouze pres Decisions {APPROVER_JEDNATEL_PID}.",
+    if not is_proforma and fields.get("duzp"):
+        _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}TaxPointDate", fields["duzp"])
+    _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}VATApplicable", "false" if is_proforma else "true")
+    note_txt = (
+        f"PROFORMA / ZALOHOVA VYZVA — NEJEDNA SE O DANOVY DOKLAD PRO ODPOCET DPH. "
+        f"Pripraveno roli {prepared_by} pro {TARGET_ACCOUNTING_ORG}; prikaz k platbe pouze pres Decisions {APPROVER_JEDNATEL_PID}."
+        if is_proforma
+        else f"Predavka pripravena roli {prepared_by} pro {TARGET_ACCOUNTING_ORG}; prikaz k platbe pouze pres Decisions {APPROVER_JEDNATEL_PID}."
     )
+    _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}Note", note_txt)
     _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}LocalCurrencyCode", _normalize_currency(str(fields["mena"])))
 
     # Dodavatel
@@ -1193,7 +2263,7 @@ def export_uol_xml(
     cust_country = ET.SubElement(cust_addr, f"{{{ISDOC_NAMESPACE}}}Country")
     _add_xml_text(cust_country, f"{{{ISDOC_NAMESPACE}}}IdentificationCode", "CZ")
     cust_tax = ET.SubElement(cust_inner, f"{{{ISDOC_NAMESPACE}}}PartyTaxScheme")
-    _add_xml_text(cust_tax, f"{{{ISDOC_NAMESPACE}}}CompanyID", normalize_dic(fields["odberatel_dic"]))
+    _add_xml_text(cust_tax, f"{{{ISDOC_NAMESPACE}}}CompanyID", normalize_dic(fields.get("odberatel_dic") or COMPANY_DIC))
     _add_xml_text(cust_tax, f"{{{ISDOC_NAMESPACE}}}TaxScheme", "VAT")
 
     # Řádky faktury a daňová rekapitulace

@@ -46,6 +46,8 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+import polarita_ocr_faktur as m19  # noqa: E402
+
 RELEASE_TAG = "Polarita-4.3"
 DEFAULT_ENV_FILE = Path("/etc/polarita-mail-ocr/forpsi-info.env")
 DEFAULT_OCR_STATE_FILE = Path("/var/lib/polarita-mail-ocr/info-posta-ocr-state.json")
@@ -712,18 +714,66 @@ def _load_ocr_ingest_module() -> Any:
     return mod
 
 
+def _load_ocr_state(state_file: Path | None) -> dict[str, Any]:
+    if state_file is None or not state_file.is_file():
+        return {"processed_sha256": {}, "last_run_utc": None}
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("processed_sha256"), dict):
+            return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {"processed_sha256": {}, "last_run_utc": None}
+
+
+def _save_ocr_state(state_file: Path | None, state: Mapping[str, Any]) -> None:
+    if state_file is None:
+        return
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = state_file.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp_path.replace(state_file)
+
+
+def _build_default_ocr_adis_client(*, enable_live_adis: bool = True) -> Any:
+    """Sestaví produkční ADIS klienta (lokální + důvěryhodní dodavatelé JSON + volitelný živý MFČR SOAP)."""
+    local_client = m19._default_adis_client()
+    if enable_live_adis:
+        return m19.HybridAdisRegistryClient(local_client=local_client, live_client=m19.LiveAdisSoapClient())
+    return local_client
+
+
 def forward_invoice_attachments_to_ocr(
     parsed: ParsedEmailMessage,
     *,
     ocr_store: Any = None,
+    adis_client: Any = None,
+    enable_live_adis: bool = True,
+    allow_proforma: bool = True,
     dry_run: bool = False,
     pg_vm: str = DEFAULT_PG_VM,
     pg_database: str = DEFAULT_PG_DATABASE,
     state_file: Path | None = DEFAULT_OCR_STATE_FILE,
 ) -> dict[str, Any]:
-    """Předá PDF/ISDOC přílohy z fakturačního e-mailu do M-19 OCR s idempotencí."""
+    """Předá PDF/ISDOC přílohy z fakturačního e-mailu do M-19 OCR s ToUnicode CMap, ADIS a idempotencí.
+
+    Tvrdé pojistky M-19 zůstávají beze změny:
+    - `payment_executed` je vždy `False`,
+    - cizí / osobní odběratel (`CHYBNY_ODBERATEL`), nespolehlivý plátce DPH (`ADIS_NESPOLEHLIVY_PLATCE`),
+      nezveřejněný účet nad limitem (`ADIS_NEZVEREJNENY_UCET`) i chyba aritmetiky jsou vždy tvrdě blokovány,
+    - proformy / zálohové výzvy se nikdy nezapisují jako řádný daňový doklad pro odpočet DPH
+      (nesou zřetelný příznak `PROFORMA-`, `adis_status='PROFORMA_OK'` a `decisions_ref='PROFORMA_NENI_DANOVY_DOKLAD'`).
+    """
     if not parsed.attachments:
-        return {"attempted": 0, "ingested": 0, "duplicates": 0, "rejected": 0, "invoice_id": ""}
+        return {
+            "attempted": 0,
+            "ingested": 0,
+            "duplicates": 0,
+            "rejected": 0,
+            "invoice_id": "",
+            "payment_executed": False,
+            "details": [],
+        }
 
     mod = _load_ocr_ingest_module()
     if ocr_store is not None:
@@ -733,13 +783,10 @@ def forward_invoice_attachments_to_ocr(
     else:
         store = mod.PgLhutnikOcrStore(vm=pg_vm, database=pg_database)
 
-    pipeline = mod.MailOcrIngestPipeline(
-        store=store,
-        adis_client=mod.load_adis_client(),
-        expected_recipient=parsed.mailbox,
-        ignore_recipient_check=True,
-        state_file=None if dry_run else state_file,
-    )
+    effective_adis = adis_client if adis_client is not None else _build_default_ocr_adis_client(enable_live_adis=enable_live_adis)
+    eff_state_file = None if dry_run else state_file
+    state = _load_ocr_state(eff_state_file)
+    state_dirty = False
 
     attempted = 0
     ingested = 0
@@ -757,38 +804,154 @@ def forward_invoice_attachments_to_ocr(
         else:
             continue
         attempted += 1
-        extracted_att = mod.ExtractedAttachment(
-            filename=att.filename,
-            content_type=att.content_type,
-            kind=kind,
-            payload=att.payload,
-            sha256=att.sha256,
-            source_ref=f"forpsi:{parsed.mailbox}:uid={parsed.imap_uid}",
-            subject=parsed.subject,
-            sender=parsed.from_addr,
-            message_id=parsed.message_id,
+
+        if att.sha256 in state["processed_sha256"]:
+            prev = state["processed_sha256"][att.sha256]
+            prev_id = str(prev.get("invoice_id") or "")
+            duplicates += 1
+            if not first_invoice_id and prev_id:
+                first_invoice_id = prev_id
+            details.append({
+                "filename": att.filename,
+                "status": "SKIPPED_SEEN",
+                "ok": True,
+                "invoice_id": prev_id,
+                "error_code": None,
+                "message": "Příloha již byla dříve zpracována (SHA-256 idempotence).",
+            })
+            continue
+
+        try:
+            if kind == "isdoc_xml":
+                extracted = mod.parse_isdoc_xml_bytes(att.payload)
+            else:
+                ocr_doc = m19.extract_pdf_ocr_document(att.payload)
+                if ocr_doc.get("pages"):
+                    extracted = m19.extract_invoice_fields(ocr_doc)
+                else:
+                    fallback_txt = mod.extract_text_from_pdf_bytes(att.payload, allow_pdftotext=True)
+                    if not fallback_txt:
+                        raise ValueError(f"Z PDF '{att.filename}' se nepodařilo vytěžit žádný text.")
+                    extracted = m19.extract_invoice_fields(fallback_txt)
+        except Exception as exc:
+            rejected += 1
+            details.append({
+                "filename": att.filename,
+                "status": "EXTRACTION_FAILED",
+                "ok": False,
+                "invoice_id": "",
+                "error_code": "CHYBA_EXTRAKCE",
+                "message": str(exc),
+            })
+            continue
+
+        validation = m19.validate_invoice_hard_guards(
+            extracted,
+            adis_client=effective_adis,
+            allow_proforma=allow_proforma,
         )
-        res = pipeline.process_attachment(extracted_att)
+        if not validation.get("ok"):
+            rejected += 1
+            details.append({
+                "filename": att.filename,
+                "status": "REJECTED_HARD_GUARD",
+                "ok": False,
+                "invoice_id": "",
+                "error_code": str(validation.get("error_code") or "GUARD_FAILED"),
+                "message": str(validation.get("message") or "Tvrdá pojistka M-19 odmítla fakturu."),
+                "reasons": list(validation.get("reasons") or []),
+            })
+            continue
+
+        fields = extracted["fields"]
+        is_proforma = bool(validation.get("is_proforma") or fields.get("is_proforma"))
+        uhrazeno_predem = bool(fields.get("uhrazeno_predem"))
+
+        # Zpětná kontrola validního ISDOC 6.0.1 XML pro ORG-UOL ještě před uložením.
+        uol_preview = m19.export_uol_xml(fields, validation_result=validation, prepared_by=m19.OWNER_UCETNI_PID)
+
+        sup_ico = m19.normalize_ico(fields["dodavatel_ico"])
+        raw_inv_no = str(fields["cislo_faktury"]).strip()
+        stored_inv_no = (
+            raw_inv_no
+            if (not is_proforma or raw_inv_no.upper().startswith("PROFORMA"))
+            else f"PROFORMA-{raw_inv_no}"
+        )
+        invoice_id = mod.make_deterministic_invoice_id(sup_ico, stored_inv_no)
+        sup_name = str(fields.get("dodavatel_nazev") or f"Dodavatel {sup_ico}").strip()
+        cust_ico = m19.normalize_ico(fields["odberatel_ico"])
+        cust_dic = m19.normalize_dic(fields.get("odberatel_dic") or m19.COMPANY_DIC)
+        cust_psc = m19.normalize_psc(fields["odberatel_psc"])
+        net_val = m19.parse_czech_decimal(fields["celkem_bez_dph"])
+        gross_val = m19.parse_czech_decimal(fields["celkem_s_dph"])
+
+        if is_proforma:
+            adis_status = "PROFORMA_OK"
+            decisions_ref = "PROFORMA_NENI_DANOVY_DOKLAD"
+        elif uhrazeno_predem:
+            adis_status = "OK"
+            decisions_ref = "UHRAZENO_PREDEM_NEPLATIT"
+        else:
+            adis_status = "OK"
+            decisions_ref = ""
+
+        row = {
+            "invoice_id": invoice_id,
+            "dodavatel_ico": sup_ico,
+            "dodavatel_nazev": sup_name,
+            "cislo_faktury": stored_inv_no,
+            "odberatel_ico": cust_ico,
+            "odberatel_dic": cust_dic,
+            "odberatel_psc": cust_psc,
+            "celkem_bez_dph": str(net_val),
+            "celkem_s_dph": str(gross_val),
+            "adis_status": adis_status,
+            "substantive_status": "ceka_na_schvaleni",
+            "liquidity_status": "ceka_na_schvaleni",
+            "uol_xml_sha256": "",
+            "decisions_ref": decisions_ref,
+        }
+        inserted, persisted_id = store.insert_invoice_idempotent(row)
+        state["processed_sha256"][att.sha256] = {
+            "invoice_id": persisted_id,
+            "cislo_faktury": stored_inv_no,
+            "dodavatel_ico": sup_ico,
+            "is_proforma": is_proforma,
+            "processed_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        state_dirty = True
+
+        status_label = "INGESTED" if inserted else "DUPLICATE_INVOICE"
+        if inserted:
+            ingested += 1
+        else:
+            duplicates += 1
+        if not first_invoice_id and persisted_id:
+            first_invoice_id = str(persisted_id)
+
         details.append({
             "filename": att.filename,
-            "status": res.get("status"),
-            "ok": bool(res.get("ok")),
-            "invoice_id": str(res.get("invoice_id") or ""),
+            "status": status_label,
+            "ok": True,
+            "invoice_id": str(persisted_id),
+            "cislo_faktury": stored_inv_no,
+            "dodavatel_ico": sup_ico,
+            "dodavatel_nazev": sup_name,
+            "celkem_bez_dph": str(net_val),
+            "celkem_s_dph": str(gross_val),
+            "adis_status": adis_status,
+            "is_proforma": is_proforma,
+            "uhrazeno_predem": uhrazeno_predem,
+            "isdoc_preview_valid": bool(uol_preview.get("xml_valid")),
+            "error_code": None,
+            "message": str(validation.get("message") or ""),
+            "warnings": list(validation.get("warnings") or []),
         })
-        if res.get("status") == "INGESTED":
-            ingested += 1
-            if not first_invoice_id and res.get("invoice_id"):
-                first_invoice_id = str(res["invoice_id"])
-        elif res.get("status") in {"DUPLICATE_INVOICE", "SKIPPED_SEEN"}:
-            duplicates += 1
-            if not first_invoice_id and res.get("invoice_id"):
-                first_invoice_id = str(res["invoice_id"])
-        else:
-            rejected += 1
 
-    if not dry_run and attempted > 0:
+    if not dry_run and state_dirty and eff_state_file is not None:
         try:
-            pipeline.flush_state()
+            state["last_run_utc"] = datetime.now(timezone.utc).isoformat()
+            _save_ocr_state(eff_state_file, state)
         except OSError:
             pass
 
@@ -798,6 +961,7 @@ def forward_invoice_attachments_to_ocr(
         "duplicates": duplicates,
         "rejected": rejected,
         "invoice_id": first_invoice_id,
+        "payment_executed": False,
         "details": details,
     }
 
@@ -939,6 +1103,100 @@ def fetch_forpsi_messages_since(
         "skipped_existing": skipped_existing,
         "fetched_count": len(messages),
         "messages": messages,
+        "errors": fetch_errors,
+    }
+
+
+def fetch_forpsi_messages_by_uids(
+    config: ForpsiMailConfig,
+    uids: Iterable[int],
+    *,
+    imap_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Načte vybraná UID z Forpsi IMAP přísně v režimu READ-ONLY (`select(readonly=True)` + `BODY.PEEK[]`)."""
+    target_uids = sorted({int(u) for u in uids if int(u) > 0})
+    if not target_uids:
+        return {"requested_uids": [], "messages_by_uid": {}, "errors": []}
+    if not config.password and imap_factory is None:
+        raise RuntimeError("Chybí heslo FORPSI_MAIL_PASS v konfiguraci.")
+
+    ssl_ctx = ssl.create_default_context()
+    client = (
+        imap_factory(config.imap_host, config.imap_port, ssl_context=ssl_ctx)
+        if imap_factory is not None
+        else imaplib.IMAP4_SSL(config.imap_host, config.imap_port, ssl_context=ssl_ctx, timeout=45)
+    )
+    messages_by_uid: dict[int, ParsedEmailMessage] = {}
+    fetch_errors: list[str] = []
+
+    try:
+        typ_login, _ = client.login(config.user, config.password)
+        if typ_login != "OK":
+            raise RuntimeError(f"IMAP přihlášení selhalo ({typ_login}).")
+
+        typ_sel, _ = client.select("INBOX", readonly=True)
+        if typ_sel != "OK":
+            raise RuntimeError(f"IMAP select('INBOX', readonly=True) selhal ({typ_sel}).")
+
+        for start in range(0, len(target_uids), IMAP_BATCH_SIZE):
+            batch = target_uids[start : start + IMAP_BATCH_SIZE]
+            uid_set = ",".join(str(u) for u in batch)
+            try:
+                typ_f, fetched = client.uid("FETCH", uid_set, "(UID INTERNALDATE BODY.PEEK[])")
+                if typ_f != "OK" or not fetched:
+                    raise RuntimeError(f"FETCH vrátil {typ_f}")
+                for item in fetched:
+                    if not isinstance(item, tuple) or len(item) < 2:
+                        continue
+                    meta_b, body_b = item[0], item[1]
+                    if not isinstance(body_b, (bytes, bytearray)):
+                        continue
+                    meta_bytes = meta_b if isinstance(meta_b, (bytes, bytearray)) else str(meta_b).encode("ascii", errors="ignore")
+                    parsed_uid, internal_dt = _extract_uid_and_date_from_meta(bytes(meta_bytes))
+                    if parsed_uid is None:
+                        continue
+                    messages_by_uid[parsed_uid] = parse_rfc822_email(
+                        bytes(body_b),
+                        imap_uid=parsed_uid,
+                        mailbox=config.user,
+                        internaldate_raw=internal_dt,
+                    )
+            except Exception as batch_exc:
+                for single_uid in batch:
+                    try:
+                        typ_s, fetched_s = client.uid("FETCH", str(single_uid), "(UID INTERNALDATE BODY.PEEK[])")
+                        if typ_s != "OK" or not fetched_s:
+                            fetch_errors.append(f"UID {single_uid}: FETCH {typ_s}")
+                            continue
+                        for item in fetched_s:
+                            if not isinstance(item, tuple) or len(item) < 2:
+                                continue
+                            meta_b, body_b = item[0], item[1]
+                            if not isinstance(body_b, (bytes, bytearray)):
+                                continue
+                            meta_bytes = meta_b if isinstance(meta_b, (bytes, bytearray)) else str(meta_b).encode("ascii", errors="ignore")
+                            parsed_uid, internal_dt = _extract_uid_and_date_from_meta(bytes(meta_bytes))
+                            eff_uid = parsed_uid or single_uid
+                            messages_by_uid[eff_uid] = parse_rfc822_email(
+                                bytes(body_b),
+                                imap_uid=eff_uid,
+                                mailbox=config.user,
+                                internaldate_raw=internal_dt,
+                            )
+                            break
+                    except Exception as single_exc:
+                        fetch_errors.append(f"UID {single_uid}: {redact_secret(str(single_exc), config.password)}")
+                if not batch:
+                    fetch_errors.append(redact_secret(str(batch_exc), config.password))
+    finally:
+        try:
+            client.logout()
+        except Exception:
+            pass
+
+    return {
+        "requested_uids": target_uids,
+        "messages_by_uid": messages_by_uid,
         "errors": fetch_errors,
     }
 
@@ -1282,6 +1540,15 @@ class InMemoryInfoPostaBackend:
                 r["status"] = status
                 return
 
+    def update_email_ocr_invoice_id(self, posta_id: int, ocr_invoice_id: str) -> None:
+        clean_id = (ocr_invoice_id or "").strip()
+        if clean_id and not _ID_RE.fullmatch(clean_id):
+            raise ValueError(f"Neplatné ocr_invoice_id: {clean_id!r}")
+        for r in self.emails:
+            if int(r["id"]) == int(posta_id):
+                r["ocr_invoice_id"] = clean_id
+                return
+
     def get_stats(self) -> dict[str, int]:
         stats = {
             "celkem": len(self.emails),
@@ -1544,6 +1811,17 @@ class PgInfoPostaBackend:
             + ";"
         )
 
+    def update_email_ocr_invoice_id(self, posta_id: int, ocr_invoice_id: str) -> None:
+        clean_id = (ocr_invoice_id or "").strip()
+        val_sql = _sql_id(clean_id) if clean_id else _sql_lit("")
+        self._run_psql(
+            "UPDATE polarita_vlna34.info_posta SET ocr_invoice_id = "
+            + val_sql
+            + " WHERE id = "
+            + _sql_int(posta_id)
+            + ";"
+        )
+
     def get_stats(self) -> dict[str, int]:
         rows = self._query_json(
             "SELECT "
@@ -1798,6 +2076,95 @@ def sync_info_mailbox(
     }
 
 
+def reprocess_unlinked_invoices(
+    *,
+    config: ForpsiMailConfig,
+    backend: Any,
+    dry_run: bool = False,
+    imap_factory: Callable[..., Any] | None = None,
+    ocr_store: Any = None,
+    adis_client: Any = None,
+    enable_live_adis: bool = True,
+    allow_proforma: bool = True,
+    pg_vm: str = DEFAULT_PG_VM,
+    pg_database: str = DEFAULT_PG_DATABASE,
+    state_file: Path | None = DEFAULT_OCR_STATE_FILE,
+) -> dict[str, Any]:
+    """Idempotentně do-zpracuje fakturační e-maily (`category='faktura_ocr'`) bez `ocr_invoice_id` přes read-only IMAP."""
+    all_invoice_rows = backend.list_emails(filtr="faktury", limit=300)
+    candidates = [
+        row
+        for row in all_invoice_rows
+        if str(row.get("mailbox") or DEFAULT_MAILBOX) == config.user
+        and not str(row.get("ocr_invoice_id") or "").strip()
+        and not bool(row.get("camel_flagged"))
+    ]
+    uids = [int(r["imap_uid"]) for r in candidates if r.get("imap_uid")]
+    fetched = fetch_forpsi_messages_by_uids(config, uids, imap_factory=imap_factory)
+    msgs_by_uid = fetched["messages_by_uid"]
+    errors = list(fetched["errors"])
+
+    ingested_total = 0
+    duplicates_total = 0
+    rejected_total = 0
+    linked_emails = 0
+    evaluated_items: list[dict[str, Any]] = []
+
+    for row in candidates:
+        posta_id = int(row["id"])
+        uid = int(row["imap_uid"])
+        parsed = msgs_by_uid.get(uid)
+        if parsed is None:
+            errors.append(f"UID {uid} (posta_id={posta_id}) nebylo na Forpsi IMAP nalezeno.")
+            continue
+        ocr_res = forward_invoice_attachments_to_ocr(
+            parsed,
+            ocr_store=ocr_store,
+            adis_client=adis_client,
+            enable_live_adis=enable_live_adis,
+            allow_proforma=allow_proforma,
+            dry_run=dry_run,
+            pg_vm=pg_vm,
+            pg_database=pg_database,
+            state_file=state_file,
+        )
+        ingested_total += int(ocr_res["ingested"])
+        duplicates_total += int(ocr_res["duplicates"])
+        rejected_total += int(ocr_res["rejected"])
+        inv_id = str(ocr_res.get("invoice_id") or "").strip()
+        if inv_id:
+            if not dry_run:
+                backend.update_email_ocr_invoice_id(posta_id, inv_id)
+            linked_emails += 1
+        evaluated_items.append({
+            "posta_id": posta_id,
+            "imap_uid": uid,
+            "from_addr": parsed.from_addr,
+            "subject": parsed.subject,
+            "ocr_invoice_id": inv_id,
+            "ingested": int(ocr_res["ingested"]),
+            "duplicates": int(ocr_res["duplicates"]),
+            "rejected": int(ocr_res["rejected"]),
+            "details": ocr_res.get("details") or [],
+        })
+
+    return {
+        "ok": len(errors) == 0,
+        "release_tag": RELEASE_TAG,
+        "mailbox": config.user,
+        "dry_run": bool(dry_run),
+        "readonly_imap": True,
+        "payment_executed": False,
+        "candidates_checked": len(candidates),
+        "ingested": ingested_total,
+        "duplicates": duplicates_total,
+        "rejected": rejected_total,
+        "linked_emails": linked_emails,
+        "items": evaluated_items,
+        "errors": errors,
+    }
+
+
 # =============================================================================
 # CLI rozhraní
 # =============================================================================
@@ -1807,12 +2174,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         description="Read-only synchronizace a schvalované odesílání pošty info@polarita.cz (Forpsi IMAP/SMTP)."
     )
     p.add_argument("--sync", action="store_true", help="Synchronizuje nové e-maily z Forpsi IMAP (readonly=True, BODY.PEEK[]).")
+    p.add_argument("--reprocess-invoices", action="store_true", help="Idempotentně do-zpracuje nepropojené faktury (category='faktura_ocr') do /ocr-faktur.")
     p.add_argument("--check-smtp-noop", action="store_true", help="Ověří živé přihlášení k Forpsi SMTP TLS přes NOOP (bez odeslání e-mailu).")
     p.add_argument("--since", default="", help=f"IMAP datum SINCE ve formátu DD-Mon-YYYY (výchozí {DEFAULT_SINCE_DATE}).")
     p.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE, help=f"Cesta k env souboru Forpsi (výchozí {DEFAULT_ENV_FILE}).")
     p.add_argument("--pg-vm", default=os.environ.get("POLARITA_PG_VM", DEFAULT_PG_VM), help="Incus VM s PostgreSQL.")
     p.add_argument("--pg-database", default=os.environ.get("POLARITA_PG_DATABASE", DEFAULT_PG_DATABASE), help="Název PostgreSQL databáze.")
     p.add_argument("--no-ocr", action="store_true", help="Vypne automatické předávání PDF/ISDOC příloh do OCR M-19.")
+    p.add_argument("--no-live-adis", action="store_true", help="Vypne živé dotazy na MFČR ADIS SOAP (použije pouze lokální registr).")
     p.add_argument("--limit", type=int, default=0, help="Volitelný limit počtu nově stažených zpráv v jednom běhu (0 = bez limitu).")
     p.add_argument("--dry-run", action="store_true", help="Nezapisuje do PostgreSQL.")
     p.add_argument("--json", action="store_true", help="Vypíše výsledek jako JSON.")
@@ -1823,7 +2192,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    if not (args.sync or args.check_smtp_noop):
+    if not (args.sync or args.reprocess_invoices or args.check_smtp_noop):
         parser.print_help()
         return 0
 
@@ -1842,25 +2211,48 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run
         else PgInfoPostaBackend(vm=args.pg_vm, database=args.pg_database)
     )
-    report = sync_info_mailbox(
-        config=config,
-        backend=backend,
-        since_date=args.since or None,
-        enable_ocr=not args.no_ocr,
-        dry_run=args.dry_run,
-        limit=args.limit if args.limit > 0 else None,
-        pg_vm=args.pg_vm,
-        pg_database=args.pg_database,
-    )
+    report: dict[str, Any] = {}
+    if args.sync:
+        report = sync_info_mailbox(
+            config=config,
+            backend=backend,
+            since_date=args.since or None,
+            enable_ocr=not args.no_ocr,
+            dry_run=args.dry_run,
+            limit=args.limit if args.limit > 0 else None,
+            pg_vm=args.pg_vm,
+            pg_database=args.pg_database,
+        )
+    if args.reprocess_invoices:
+        reproc = reprocess_unlinked_invoices(
+            config=config,
+            backend=backend,
+            dry_run=args.dry_run,
+            enable_live_adis=not args.no_live_adis,
+            pg_vm=args.pg_vm,
+            pg_database=args.pg_database,
+        )
+        if args.sync:
+            report["reprocess_invoices"] = reproc
+            report["ok"] = bool(report.get("ok")) and bool(reproc.get("ok"))
+        else:
+            report = reproc
+
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
-    else:
+    elif args.sync:
         print(
             f"polarita_info_posta ({RELEASE_TAG}): matching={report['total_matching_uids']}, "
             f"new={report['fetched_new']}, inserted={report['inserted_new']}, "
             f"ocr_ingested={report['ocr']['ingested']}, errors={len(report['errors'])}"
         )
-    return 0 if report["ok"] else 1
+    else:
+        print(
+            f"polarita_info_posta reprocess ({RELEASE_TAG}): checked={report['candidates_checked']}, "
+            f"ingested={report['ingested']}, duplicates={report['duplicates']}, "
+            f"rejected={report['rejected']}, linked={report['linked_emails']}, errors={len(report['errors'])}"
+        )
+    return 0 if report.get("ok") else 1
 
 
 if __name__ == "__main__":

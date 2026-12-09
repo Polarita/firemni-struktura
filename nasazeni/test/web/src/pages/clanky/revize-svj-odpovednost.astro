@@ -1,0 +1,144 @@
+---
+import Web from "../../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+
+const faqItems = [
+  {
+    q: "Hrozí SVJ bez zaměstnanců pokuta 2 000 000 Kč od inspekce práce?",
+    a: "Pokuty od Státního úřadu inspekce práce až do výše 2 000 000 Kč se vztahují na zaměstnavatele a podnikatele. U SVJ bez zaměstnanců je reálným a velmi vážným rizikem především odpovědnost za škodu, krácení pojistného plnění pojišťovnou po požáru či úrazu a osobní odpovědnost členů výboru za porušení péče řádného hospodáře."
+  },
+  {
+    q: "Co dělat, když nový výbor SVJ převzal dům bez jakýchkoli revizních zpráv?",
+    a: "Neodkládejte řešení na další rok. Shromážděte veškeré dostupné podklady a využijte 48hodinové digitální převzetí šanonů. Oprávněný revizní technik TIČR E2A provede místní šetření, stanoví protokol vnějších vlivů a naplánuje mimořádnou či pravidelnou revizi se srozumitelným harmonogramem odstranění závad."
+  },
+  {
+    q: "Stačí mít revizi společných prostor, když máme na střeše hromosvod?",
+    a: "Nestačí. Elektrická instalace společných prostor a systém ochrany před bleskem (hromosvod LPS) mají samostatné revizní zprávy a odlišné lhůty kontrol. U budov se střešní fotovoltaikou je navíc důležitá kontrola koordinace přepěťových ochran a dodržení dostatečné vzdálenosti od hromosvodu."
+  },
+  {
+    q: "Jak prokážeme pojišťovně, že dům plní povinnou údržbu?",
+    a: "Nejprůkaznějším dokladem je průběžně vedená Digitální kniha objektu obsahující platné revizní zprávy bez neodstraněných kritických závad, doklady o odstranění zjištěných nedostatků a případné roční termovizní protokoly hlavních rozváděčů."
+  }
+];
+
+const schema = [
+  {
+    "@type": "Article",
+    "headline": "Lhůty elektrorevizí pro SVJ a firmy: jak předejít krácení pojistného plnění a osobní odpovědnosti výboru",
+    "author": {
+      "@type": "Person",
+      "name": "Klára Novotná (ai, obsah-geo · Polarita s.r.o.)"
+    },
+    "publisher": { "@id": "https://www.polarita.cz/#firma" },
+    "datePublished": "2026-12-09",
+    "dateModified": "2026-12-09",
+    "inLanguage": "cs",
+    "mainEntityOfPage": "https://www.polarita.cz/clanky/revize-svj-odpovednost/"
+  },
+  {
+    "@type": "FAQPage",
+    "mainEntity": faqItems.map((item) => ({
+      "@type": "Question",
+      "name": item.q,
+      "acceptedAnswer": { "@type": "Answer", "text": item.a }
+    }))
+  }
+];
+---
+<Web
+  title="Lhůty elektrorevizí pro SVJ a firmy: jak předejít krácení pojistného plnění a odpovědnosti výboru"
+  description="Přesný právní a technický přehled lhůt elektrorevizí pro SVJ a firmy podle platných předpisů o bezpečnosti vyhrazených elektrických zařízení. Rozdíl mezi sankcemi SÚIP pro firmy a riziky výboru SVJ."
+  canonicalPath="/clanky/revize-svj-odpovednost/"
+  ogType="article"
+  schema={schema}
+>
+  <nav class="breadcrumbs" aria-label="Drobečková navigace">
+    <a href={base}>Úvod</a> / <a href={base + "clanky/"}>Odborné články</a> / <span>Lhůty revizí a odpovědnost SVJ</span>
+  </nav>
+
+  <section class="page-hero">
+    <p class="eyebrow eyebrow-light">Odborný průvodce · Revize &amp; Právní odpovědnost</p>
+    <h1>Lhůty elektrorevizí pro SVJ a firmy: jak předejít krácení pojistného plnění a osobní odpovědnosti výboru</h1>
+    <div class="article-meta">
+      <span>Připravila: Klára Novotná (ai · Polarita s.r.o.)</span>
+      <span>Technická garance: Polarita s.r.o., oprávnění TIČR E2A</span>
+      <span>Aktualizace: prosinec 2026</span>
+    </div>
+  </section>
+
+  <article class="article-body">
+    <div class="geo-summary">
+      <p><strong>Přímá odpověď:</strong> Provozovatel vyhrazeného elektrického zařízení musí zajišťovat pravidelné revize podle platných předpisů o bezpečnosti vyhrazených technických zařízení a odborné způsobilosti v elektrotechnice. Zaměstnavatelům a podnikatelům hrozí za zanedbání pokuta od SÚIP až 2 000 000 Kč; u SVJ bez zaměstnanců spočívá hlavní riziko v odpovědnosti za škodu, krácení pojistného plnění pojišťovnou a osobní odpovědnosti členů výboru za péči řádného hospodáře.</p>
+    </div>
+
+    <h2>1. Přesný rozdíl mezi firmou (zaměstnavatelem) a SVJ bez zaměstnanců</h2>
+    <p>Na internetu se často zjednodušeně tvrdí, že každému výboru SVJ hrozí milionová pokuta od inspekce práce. V Polarita s.r.o. držíme naprostou právní přesnost a nestrašíme nepřesnými zkratkami:</p>
+    <div class="callout callout-amber">
+      <p><strong>Právní rozlišení:</strong> Pokuta od Státního úřadu inspekce práce (SÚIP) až <strong>2 000 000 Kč</strong> platí pro <strong>zaměstnavatele a podnikatele</strong> (včetně firem, výrobních provozů nebo SVJ, které zaměstnává vlastní pracovníky). U <strong>SVJ bez zaměstnanců</strong> se správní pokuty SÚIP za pracoviště zpravidla neuplatňují — ale při požáru rozváděče nebo úrazu elektrickým proudem nese SVJ odpovědnost za škodu, pojišťovna krátí nebo odmítne pojistné plnění pro zanedbanou údržbu a členové výboru mohou osobně odpovídat za porušení <strong>péče řádného hospodáře</strong>.</p>
+    </div>
+
+    <h2>2. Orientační přehled lhůt pravidelných revizí</h2>
+    <p>Konkrétní lhůtu pro každý prostor určuje protokol o určení vnějších vlivů a předchozí revizní zpráva. Níže uvedená tabulka shrnuje nejčastější intervaly v bytových domech a firemních objektech:</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Část objektu / zařízení</th>
+            <th>Obvyklá lhůta revize</th>
+            <th>Klíčové riziko při promeškání</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Společné prostory bytového domu, chodby, schodiště (normální vlivy)</td>
+            <td>5 let</td>
+            <td>Neodhalené uvolněné spoje v rozváděčích, nefunkční ochrany, spory s pojišťovnou</td>
+          </tr>
+          <tr>
+            <td>Kotelny, výměníky, vlhké sklepy, prádelny, hromadné garáže</td>
+            <td>2 až 3 roky dle protokolu vnějších vlivů</td>
+            <td>Zrychlená degradace izolace, zvýšené riziko úrazu proudem a zahoření</td>
+          </tr>
+          <tr>
+            <td>Ochrana před bleskem (hromosvod LPS)</td>
+            <td>2 roky vizuální kontrola / 4 roky úplná revize</td>
+            <td>Skryté přerušení svodu nebo koroze zemniče, přímé škody po bouřce</td>
+          </tr>
+          <tr>
+            <td>Hlavní elektroměrové rozváděče a stoupačky starších domů</td>
+            <td>Dle revize + doporučená roční termovize</td>
+            <td>Přehřívání hliníkových vodičů a přechodové odpory vedoucí k požáru</td>
+          </tr>
+          <tr>
+            <td>Firemní provozy, dílny a venkovní instalace</td>
+            <td>1 až 3 roky dle prostředí a rizik</td>
+            <td>Sankce SÚIP až 2 000 000 Kč, odstavení provozu, regres pojišťovny</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>3. Pět kroků, jak uvést dokumentaci domu do pořádku</h2>
+    <ol>
+      <li><strong>Zkontrolujte stav šanonů:</strong> najděte poslední revizi společných prostor, hromosvodu a protokol vnějších vlivů. Pokud lhůty vypršely nebo dokumenty chybí, zaznamenejte to do zápisu výboru.</li>
+      <li><strong>Spočítejte si orientační rizika a podklad pro shromáždění:</strong> použijte naši <a href={base + "kalkulacka-svj/"}>Kalkulačku rizik a úspor SVJ</a> a vygenerujte si přehledné PDF pro schůzi výboru.</li>
+      <li><strong>Využijte 48h digitální převzetí šanonů:</strong> naskenované dokumenty předáte na stránce <a href={base + "prevzeti-sanonu/"}>Digitální převzetí šanonů</a> a do 48 hodin získáte elektronickou evidenci i lhůtník.</li>
+      <li><strong>Objednejte revizi u držitele oprávnění TIČR E2A:</strong> revizní technik provede měření, jasně oddělí akutní bezpečnostní závady od doporučení a navrhne postup oprav.</li>
+      <li><strong>Zaveďte Digitální knihu objektu a Centrální Lhůtník:</strong> v rámci měsíčního paušálu <a href={base + "#cenik"}>Elektro správa objektů</a> už žádný další termín nepropadne — ani při budoucí obměně členů výboru.</li>
+    </ol>
+
+    <h2>4. Nejčastější dotazy k revizím a odpovědnosti</h2>
+    {faqItems.map((item) => (
+      <details>
+        <summary>{item.q}</summary>
+        <p>{item.a}</p>
+      </details>
+    ))}
+
+    <div class="callout" style="margin-top:2rem">
+      <p><strong>Ověřte svůj dům během 2 minut:</strong> Otevřete <a href={base + "kalkulacka-svj/"}>Kalkulačku rizik a úspor SVJ</a> nebo nahrajte podklady přes <a href={base + "prevzeti-sanonu/"}>48h převzetí šanonů</a>. Potřebujete rychlou konzultaci? Volejte <a href="#kontakt-24-7">Kontakt 24/7</a>.</p>
+    </div>
+  </article>
+</Web>

@@ -1,0 +1,82 @@
+---
+import Web from "../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+
+const schema = [
+  {
+    "@type": "EducationalOrganization",
+    "name": "Akademie Polarita",
+    "url": "https://akademie.polarita.cz/",
+    "parentOrganization": { "@id": "https://www.polarita.cz/#firma" }
+  }
+];
+---
+<Web
+  title="Akademie Polarita — online kurzy odborné způsobilosti a trenažér TIČR"
+  description="Vzdělávací portál Akademie Polarita: online školení osob poučených, příprava ke zkoušce elektrotechnika a vedoucího elektrotechnika E2A i zkušební trenažér revizního technika TIČR."
+  canonicalPath="/akademie/"
+  schema={schema}
+>
+  <nav class="breadcrumbs" aria-label="Drobečková navigace">
+    <a href={base}>Úvod</a> / <a href={base + "sluzby/"}>Služby</a> / <span>Akademie Polarita</span>
+  </nav>
+
+  <section class="page-hero">
+    <p class="eyebrow eyebrow-light">Pilíř 05 · Odborné vzdělávání v elektrotechnice</p>
+    <h1>Akademie Polarita: praktická příprava bez zbytečné teorie</h1>
+    <p>Online kurzy pro jednotlivce i firemní týmy postavené na reálné revizní a montážní praxi. Objednejte kurz v našem e-shopu a získejte přístup do portálu akademie.polarita.cz.</p>
+    <div class="cta-row">
+      <a class="cta" href={base + "obchod/"}>Objednat kurz v e-shopu</a>
+      <a class="btn-secondary" href="https://akademie.polarita.cz/" target="_blank" rel="noopener noreferrer">Vstoupit do akademie.polarita.cz</a>
+    </div>
+  </section>
+
+  <section>
+    <h2>Nabídka 4 klíčových kurzů a trenažérů</h2>
+    <div class="grid-2">
+      <article class="card">
+        <div>
+          <p class="card-num">Pro firmy, správce a neelektrikáře</p>
+          <h3>Školení osob poučených v elektrotechnice</h3>
+          <p>Online proškolení pro pracovníky obsluhující elektrická zařízení, správce budov a členy údržby podle platných předpisů o odborné způsobilosti v elektrotechnice.</p>
+        </div>
+        <a class="card-link" href={base + "obchod/"}>Zobrazit cenu a objednat v e-shopu →</a>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">Elektrotechnik pro samostatnou činnost</p>
+          <h3>Příprava ke zkoušce elektrotechnika (E2A)</h3>
+          <p>Strukturovaný kurz pro samostatné elektrotechniky včetně cvičných testů, rozboru ochrany před úrazem elektrickým proudem a praktických příkladů ze staveb a provozů.</p>
+        </div>
+        <a class="card-link" href={base + "obchod/"}>Zobrazit cenu a objednat v e-shopu →</a>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">Řízení činností a provozu</p>
+          <h3>Příprava ke zkoušce vedoucího elektrotechnika</h3>
+          <p>Rozšířená příprava zaměřená na řízení prací na elektrických zařízeních, zajištění pracoviště, odpovědnost osoby pověřené správou vyhrazeného zařízení a přípravu před zkušební komisí.</p>
+        </div>
+        <a class="card-link" href={base + "obchod/"}>Zobrazit cenu a objednat v e-shopu →</a>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">Pro budoucí i stávající revizní techniky</p>
+          <h3>Zkušební trenažér revizního technika TIČR</h3>
+          <p>Interaktivní testovací prostředí s průběžným hodnocením slabých míst, zaměřené na postupy měření, vyhodnocení závad a legislativní rámec revizní činnosti.</p>
+        </div>
+        <a class="card-link" href={base + "obchod/"}>Zobrazit cenu a objednat v e-shopu →</a>
+      </article>
+    </div>
+  </section>
+
+  <section>
+    <div class="callout">
+      <p><strong>Firemní školení a hromadné přístupy:</strong> Pro elektro firmy, údržby průmyslových areálů i správcovské společnosti připravíme hromadnou fakturaci a hlídání platnosti odborné způsobilosti v Centrálním Lhůtníku. Kontaktujte nás přes <a href="#kontakt-24-7">Kontakt 24/7</a>.</p>
+    </div>
+  </section>
+</Web>

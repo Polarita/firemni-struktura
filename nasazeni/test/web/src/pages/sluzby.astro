@@ -1,0 +1,107 @@
+---
+import Web from "../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+
+const schema = [
+  {
+    "@type": "ItemList",
+    "name": "5 pilířů služeb Polarita s.r.o.",
+    "itemListElement": [
+      { "@type": "ListItem", "position": 1, "name": "Elektro správa SVJ a objektů s Digitální knihou objektu", "url": "https://www.polarita.cz/#cenik" },
+      { "@type": "ListItem", "position": 2, "name": "Projekce a revize TIČR E2A", "url": "https://www.polarita.cz/projekce-a-revize/" },
+      { "@type": "ListItem", "position": 3, "name": "Výroba rozváděčů s Výrobním pasem a CE", "url": "https://www.polarita.cz/rozvadece/" },
+      { "@type": "ListItem", "position": 4, "name": "Elektromobilita, wallboxy a DLM", "url": "https://www.polarita.cz/elektromobilita-dlm/" },
+      { "@type": "ListItem", "position": 5, "name": "Akademie Polarita a e-shop kurzů", "url": "https://www.polarita.cz/akademie/" }
+    ]
+  }
+];
+---
+<Web
+  title="Služby — 5 pilířů elektrotechniky pro SVJ a firmy"
+  description="Přehled 5 klíčových pilířů Polarita s.r.o.: elektro správa objektů, projekce a revize TIČR E2A, výroba rozváděčů CE, elektromobilita s DLM a Akademie Polarita."
+  canonicalPath="/sluzby/"
+  schema={schema}
+>
+  <nav class="breadcrumbs" aria-label="Drobečková navigace">
+    <a href={base}>Úvod</a> / <span>Služby</span>
+  </nav>
+
+  <section class="page-hero">
+    <p class="eyebrow eyebrow-light">Kompletní technické zázemí pod jednou střechou</p>
+    <h1>5 pilířů služeb Polarita s.r.o.</h1>
+    <p>Zajišťujeme celý životní cyklus elektrických zařízení v bytových domech SVJ, administrativních budovách i výrobních areálech po celé České republice.</p>
+    <div class="cta-row">
+      <a class="cta" href="#kontakt-24-7">Nezávazná poptávka</a>
+      <a class="btn-secondary" href={base + "kalkulacka-svj/"}>Kalkulačka SVJ</a>
+    </div>
+  </section>
+
+  <section aria-label="Seznam pěti pilířů služeb">
+    <div class="grid-2">
+      <article class="card">
+        <div>
+          <p class="card-num">Pilíř 01 · Paušální péče</p>
+          <h2>Elektro správa SVJ a objektů</h2>
+          <p>Měsíční tarify <strong>Start SVJ</strong> (1 490 Kč), <strong>Standard Objekt</strong> (2 990 Kč) a <strong>Maxi Areál / B2B</strong> (6 900 Kč) bez DPH. Získáte 48h převzetí šanonů, Centrální Lhůtník, Digitální knihu objektu pod QR kódem a smluvní servisní odezvu.</p>
+        </div>
+        <div class="cta-row">
+          <a class="btn-primary" href={base + "#cenik"}>Porovnat tarify</a>
+          <a class="btn-ghost" href={base + "prevzeti-sanonu/"}>48h převzetí šanonů</a>
+        </div>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">Pilíř 02 · Projekce &amp; revize</p>
+          <h2>Projekce a revize vyhrazených elektrických zařízení</h2>
+          <p>Výchozí, pravidelné i mimořádné revize do 1000 V a hromosvodů, projektová dokumentace pro stavební řízení i provádění, termovize hlavních rozváděčů a součinnost při jednání s distribuční soustavou.</p>
+        </div>
+        <a class="card-link" href={base + "projekce-a-revize/"}>Přejít na Projekci a revize →</a>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">Pilíř 03 · Zakázková dílna</p>
+          <h2>Výroba rozváděčů s Výrobním pasem a CE</h2>
+          <p>Elektroměrové, bytové, průmyslové a nabíjecí rozváděče vyráběné podle platné normy pro rozváděče nízkého napětí. Plná výstupní kusová zkouška, prohlášení o shodě, štítek CE a digitální Výrobní pas pod QR kódem.</p>
+        </div>
+        <a class="card-link" href={base + "rozvadece/"}>Přejít na Výrobu rozváděčů →</a>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">Pilíř 04 · Chytré nabíjení</p>
+          <h2>Elektromobilita, wallboxy &amp; DLM</h2>
+          <p>Kompletní příprava a realizace nabíjecích míst v podzemních garážích SVJ i ve firemních areálech. Dynamické řízení výkonu (DLM), koordinace požárně bezpečnostního řešení, vzdálený OCPP dohled a výchozí revize.</p>
+        </div>
+        <a class="card-link" href={base + "elektromobilita-dlm/"}>Přejít na Elektromobilitu a DLM →</a>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">Pilíř 05 · Vzdělávání</p>
+          <h2>Akademie Polarita &amp; E-shop kurzů</h2>
+          <p>Online školení osob poučených, systematická příprava ke zkouškám elektrotechnika a vedoucího elektrotechnika E2A a zkušební trenažér revizního technika TIČR s průběžným hodnocením.</p>
+        </div>
+        <div class="cta-row">
+          <a class="btn-primary" href={base + "obchod/"}>Otevřít e-shop kurzů</a>
+          <a class="btn-ghost" href={base + "akademie/"}>Detail Akademie</a>
+        </div>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">Konzultace pro správce a firmy</p>
+          <h2>Nevíte, kterým krokem začít?</h2>
+          <p>Pokud přebíráte funkci ve výboru SVJ nebo řešíte neúplnou dokumentaci firemního objektu, začněte orientační kalkulačkou nebo nám zašlete stávající revizní zprávy k posouzení do 48 hodin.</p>
+        </div>
+        <div class="cta-row">
+          <a class="btn-primary" href={base + "kalkulacka-svj/"}>Kalkulačka SVJ</a>
+          <a class="btn-ghost" href={base + "faq/"}>Nejčastější dotazy</a>
+        </div>
+      </article>
+    </div>
+  </section>
+</Web>

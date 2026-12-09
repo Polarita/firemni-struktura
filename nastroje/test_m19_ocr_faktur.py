@@ -23,6 +23,7 @@ import tempfile
 import threading
 import unittest
 import xml.etree.ElementTree as ET
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 PROD_PY = ROOT / "nasazeni" / "produkce" / "polarita_ocr_faktur.py"
@@ -451,6 +452,172 @@ class TestM19OcrFaktur(unittest.TestCase):
         wf.register_invoice(self.sample0["ocr_document"], case_id="POL-2026-00530")
         with self.assertRaises(ValueError):
             wf.register_invoice(self.sample0["ocr_document"], case_id="POL-2026-00531")
+
+    def test_20_tounicode_cmap_pdf_extraction_and_proforma_separation(self) -> None:
+        # Sestavíme PDF s /ToUnicode CMap (2-bajtové glyph ID -> UTF-16BE české znaky) + FlateDecode
+        sup_ico = "24840572"
+        sup_dic = f"CZ{sup_ico}"
+        lines = [
+            "Faktura - daňový doklad 2026026081",
+            "Variabilní symbol: 2026026081",
+            "Dodavatel: UOL Účetnictví Praha s.r.o.",
+            f"IČO: {sup_ico}",
+            f"DIČ: {sup_dic}",
+            "Bankovní účet: 2900915491/2010",
+            "Odběratel: Polarita s.r.o.",
+            "Na Folimance 2155/15, 120 00 Praha 2",
+            "IČO: 14180324",
+            "DIČ: CZ14180324",
+            "Vystavení: 01.12.2026",
+            "DUZP: 01.12.2026",
+            "Splatnost: 11.12.2026",
+            "Kód | Název | Množství | Cena za MJ bez DPH | Celkem bez DPH | Sazba DPH | Celkem za položku",
+            "us | Účetní služby | 1,000 j | 3 500,00 | 3 500,00 | 21 % | 4 235,00",
+            "Sazba DPH | Základ daně | DPH | CELKEM K ÚHRADĚ",
+            "4 235,00 CZK",
+            "21 % | 3 500,00 | 735,00",
+        ]
+        # Přiřadíme každému unikátnímu znaku vlastní 2-bajtové CID (od 0x0010)
+        uniq_chars = sorted({ch for ln in lines for ch in ln})
+        char_to_cid = {ch: 0x0010 + idx for idx, ch in enumerate(uniq_chars)}
+        bfchar_rows = [
+            f"<{cid:04X}> <{ch.encode('utf-16-be').hex().upper()}>"
+            for ch, cid in char_to_cid.items()
+        ]
+        cmap_raw = (
+            "/CIDInit /ProcSet findresource begin\n12 dict begin begincmap\n"
+            f"{len(bfchar_rows)} beginbfchar\n" + "\n".join(bfchar_rows) + "\nendbfchar\nendcmap\n"
+        ).encode("ascii")
+        cmap_z = zlib.compress(cmap_raw)
+
+        stream_ops = [b"BT", b"/F1 11 Tf", b"40 790 Td", b"16 TL"]
+        for i, ln in enumerate(lines):
+            if i > 0:
+                stream_ops.append(b"T*")
+            hex_cids = "".join(f"{char_to_cid[c]:04X}" for c in ln).encode("ascii")
+            stream_ops.append(b"<" + hex_cids + b"> Tj")
+        stream_ops.append(b"ET")
+        content_z = zlib.compress(b"\n".join(stream_ops))
+
+        pdf_bytes = (
+            b"%PDF-1.4\n"
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>\nendobj\n"
+            b"4 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /TestCID /ToUnicode 5 0 R >>\nendobj\n"
+            b"5 0 obj\n<< /Filter /FlateDecode /Length " + str(len(cmap_z)).encode() + b" >>\nstream\n" + cmap_z + b"\nendstream\nendobj\n"
+            b"6 0 obj\n<< /Filter /FlateDecode /Length " + str(len(content_z)).encode() + b" >>\nstream\n" + content_z + b"\nendstream\nendobj\n"
+            b"%%EOF\n"
+        )
+
+        ocr_doc = m19.extract_pdf_ocr_document(pdf_bytes)
+        ext = m19.extract_invoice_fields(ocr_doc)
+        self.assertTrue(ext["ok"], msg=ext["missing_fields"])
+        self.assertEqual(ext["fields"]["cislo_faktury"], "2026026081")
+        self.assertEqual(ext["fields"]["dodavatel_ico"], sup_ico)
+        self.assertEqual(ext["fields"]["dodavatel_ucet"], "2900915491/2010")
+        self.assertEqual(ext["fields"]["celkem_bez_dph"], Decimal("3500.00"))
+        self.assertEqual(ext["fields"]["dph_celkem"], Decimal("735.00"))
+        self.assertEqual(ext["fields"]["celkem_s_dph"], Decimal("4235.00"))
+        self.assertFalse(ext["fields"]["is_proforma"])
+
+        # Proforma se NESMÍ tvářit jako řádný daňový doklad (allow_proforma=False -> 422 PROFORMA_NENI_DANOVY_DOKLAD)
+        proforma_ico = "01578286"
+        proforma_dic = f"CZ{proforma_ico}"
+        proforma_txt = "\n".join([
+            "Zálohová faktura č. P202600026",
+            "VS: 2026567969",
+            "Nejedná se o daňový doklad.",
+            "Dodavatel: Asociace energetických specialistů, z.s.",
+            f"IČ: {proforma_ico}",
+            f"DIČ: {proforma_dic}",
+            "Číslo účtu: 2200405765 / 2010",
+            "Odběratel: Polarita s.r.o.",
+            "Na Folimance 2155/15, 12000 Praha 2",
+            "IČO: 14180324",
+            "DIČ: CZ14180324",
+            "Datum vystavení: 02.12.2026",
+            "Datum splatnosti: 22.01.2027",
+            "Položka | Množství | Cena/j | DPH | Bez DPH | DPH | S DPH",
+            "Přidružené členství | 1 ks | 2 000,00 | 0 % | 2 000,00 | 0,00 | 2 000,00",
+            "Celkem bez DPH: 2 000 Kč",
+            "DPH celkem: 0 Kč",
+            "Celkem k úhradě: 2 000 Kč",
+        ])
+        ext_prof = m19.extract_invoice_fields(proforma_txt)
+        self.assertTrue(ext_prof["fields"]["is_proforma"])
+        prof_adis = m19.LocalAdisRegistryClient()
+        prof_adis.register_record(dic=proforma_dic, ico=proforma_ico, nespolehlivy_platce=False, zverejnene_ucty=["2200405765/2010"])
+
+        val_strict = m19.validate_invoice_hard_guards(ext_prof, adis_client=prof_adis, allow_proforma=False)
+        self.assertFalse(val_strict["ok"])
+        self.assertEqual(val_strict["error_code"], "PROFORMA_NENI_DANOVY_DOKLAD")
+
+        val_prof_ok = m19.validate_invoice_hard_guards(ext_prof, adis_client=prof_adis, allow_proforma=True)
+        self.assertTrue(val_prof_ok["ok"], msg=val_prof_ok)
+        self.assertTrue(val_prof_ok["is_proforma"])
+        xml_prof = m19.export_uol_xml(ext_prof, validation_result=val_prof_ok)
+        root = ET.fromstring(xml_prof["xml"].encode("utf-8"))
+        ns = {"isdoc": m19.ISDOC_NAMESPACE}
+        self.assertEqual(root.findtext("isdoc:DocumentType", namespaces=ns), "4")
+        self.assertEqual(root.findtext("isdoc:VATApplicable", namespaces=ns), "false")
+
+    def test_21_live_adis_soap_client_and_trusted_suppliers_json(self) -> None:
+        sup_ico = "24840572"
+        sup_dic = f"CZ{sup_ico}"
+        soap_ok = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">'
+            '<soapenv:Body><StatusNespolehlivyPlatceRozsirenyResponse xmlns="http://adis.mfcr.cz/rozhraniCRPDPH/">'
+            '<status statusCode="0" statusText="OK"/>'
+            f'<statusPlatceDPH dic="{sup_ico}" nespolehlivyPlatce="NE">'
+            '<zverejneneUcty><ucet><standardniUcet cislo="2900915491" kodBanky="2010"/></ucet></zverejneneUcty>'
+            '</statusPlatceDPH></StatusNespolehlivyPlatceRozsirenyResponse></soapenv:Body></soapenv:Envelope>'
+        ).encode("utf-8")
+        soap_unreliable = soap_ok.replace(b'nespolehlivyPlatce="NE"', b'nespolehlivyPlatce="ANO"')
+
+        live_ok = m19.LiveAdisSoapClient(http_opener=lambda req, timeout: soap_ok)
+        rec_ok = live_ok.lookup(dic=sup_dic, ico=sup_ico, account="2900915491/2010")
+        self.assertIsNotNone(rec_ok)
+        self.assertFalse(rec_ok["nespolehlivy_platce"])
+        self.assertTrue(rec_ok["ucet_zverejnen"])
+
+        live_bad = m19.LiveAdisSoapClient(http_opener=lambda req, timeout: soap_unreliable)
+        bad_fields = copy.deepcopy(self.extracted0["fields"])
+        bad_fields["dodavatel_ico"] = sup_ico
+        bad_fields["dodavatel_dic"] = sup_dic
+        bad_fields["dodavatel_ucet"] = "2900915491/2010"
+        val_bad = m19.validate_invoice_hard_guards(bad_fields, adis_client=live_bad)
+        self.assertFalse(val_bad["ok"])
+        self.assertEqual(val_bad["error_code"], "ADIS_NESPOLEHLIVY_PLATCE")
+
+        # Výpadek sítě -> fail-closed ADIS_NEDOSTUPNY
+        def _fail_net(_req, _timeout):
+            raise OSError("timeout")
+
+        live_err = m19.LiveAdisSoapClient(http_opener=_fail_net)
+        val_err = m19.validate_invoice_hard_guards(bad_fields, adis_client=live_err)
+        self.assertFalse(val_err["ok"])
+        self.assertEqual(val_err["error_code"], "ADIS_NEDOSTUPNY")
+
+        # Načtení důvěryhodných dodavatelů z JSON overlay
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = Path(tmp) / "doveryhodni-dodavatele.json"
+            jpath.write_text(
+                json.dumps({
+                    "dodavatele": [{
+                        "ico": sup_ico,
+                        "dic": sup_dic,
+                        "nespolehlivy_platce": False,
+                        "zverejnene_ucty": ["2900915491/2010"],
+                    }]
+                }),
+                encoding="utf-8",
+            )
+            loc = m19.LocalAdisRegistryClient()
+            loaded = m19.load_trusted_suppliers_into_client(loc, jpath)
+            self.assertEqual(loaded, 1)
+            self.assertTrue(loc.lookup(dic=sup_dic, account="2900915491/2010")["ucet_zverejnen"])
 
 
 if __name__ == "__main__":

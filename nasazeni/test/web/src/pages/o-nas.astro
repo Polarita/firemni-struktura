@@ -1,0 +1,83 @@
+---
+import Web from "../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+---
+<Web
+  title="O společnosti Polarita s.r.o."
+  description="Právní a identifikační údaje Polarita s.r.o. (IČO 14180324, DIČ CZ14180324), oprávnění TIČR E2A, způsob fungování 24/7 ai recepce a princip lidské odpovědnosti."
+  canonicalPath="/o-nas/"
+>
+  <nav class="breadcrumbs" aria-label="Drobečková navigace">
+    <a href={base}>Úvod</a> / <span>O nás</span>
+  </nav>
+
+  <section class="page-hero">
+    <p class="eyebrow eyebrow-light">Technická odbornost &amp; transparentní provoz</p>
+    <h1>O společnosti Polarita s.r.o.</h1>
+    <p>Stavíme moderní elektrotechnickou firmu, která spojuje poctivou revizní, projekční a výrobní praxi s rychlou digitální evidencí a nepřetržitou dosažitelností pro klienty.</p>
+  </section>
+
+  <section>
+    <h2>Identifikační a oprávňovací údaje</h2>
+    <div class="table-wrap">
+      <table>
+        <tbody>
+          <tr>
+            <th>Obchodní firma</th>
+            <td><strong>Polarita s.r.o.</strong></td>
+          </tr>
+          <tr>
+            <th>IČO / DIČ</th>
+            <td><code>14180324</code> / <code>CZ14180324</code></td>
+          </tr>
+          <tr>
+            <th>Působnost</th>
+            <td>Česká republika (centrála CZ-101)</td>
+          </tr>
+          <tr>
+            <th>Oprávnění TIČR</th>
+            <td><strong>E2A</strong> — vyhrazená elektrická zařízení do 1000 V (včetně ochrany před bleskem) v rozsahu platných předpisů o bezpečnosti vyhrazených technických zařízení</td>
+          </tr>
+          <tr>
+            <th>Datová schránka</th>
+            <td><code>w9bbdva</code></td>
+          </tr>
+          <tr>
+            <th>Kontaktní linky 24/7</th>
+            <td>
+              <!--email_off-->
+              Recepce 24/7: <a href="tel:+420217217314">+420 217 217 314</a> (<a href="mailto:info@polarita.cz">info@polarita.cz</a>)<br />
+              Servis &amp; Revize: <a href="tel:+420217217315">+420 217 217 315</a> (<a href="mailto:servis@polarita.cz">servis@polarita.cz</a>)
+              <!--/email_off-->
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Jak u nás funguje ai asistence a lidská odpovědnost</h2>
+    <div class="grid-2">
+      <article class="card">
+        <h3>Transparentní 24/7 ai recepce a servisní příjem</h3>
+        <p>Na telefonních linkách <strong>+420 217 217 314</strong> (Anna Sedláčková, ai), <strong>+420 217 217 315</strong> (Lukáš Král, ai) i ve webchatu používáme jasně označenou ai asistenci v souladu s předpisy EU o umělé inteligenci. Díky tomu nezůstane žádné hlášení závady ani poptávka bez okamžitého zaevidování.</p>
+      </article>
+      <article class="card">
+        <h3>Výhradně lidská kontrola závazných úkonů</h3>
+        <p>Každý návrh odpovědi od ai vzniká pouze jako soukromý koncept pro odpovědného pracovníka. Veškeré revizní zprávy, projektové výpočty, cenové nabídky, smlouvy i odborná stanoviska kontroluje, nese za ně odpovědnost a podepisuje oprávněný člověk ze společnosti Polarita s.r.o.</p>
+      </article>
+    </div>
+  </section>
+
+  <section>
+    <h2>Proč si klienti vybírají Polaritu</h2>
+    <ul>
+      <li><strong>Jedna odpovědnost:</strong> od projektu přes výrobu rozváděče s Výrobním pasem CE až po výchozí a pravidelné revize.</li>
+      <li><strong>Pořádek v dokumentaci:</strong> 48hodinové převzetí papírových šanonů a Digitální kniha objektu přístupná pod QR kódem přímo na rozváděči.</li>
+      <li><strong>Faktická přesnost bez strašení:</strong> jasně rozlišujeme povinnosti zaměstnavatelů a SVJ bez zaměstnanců, pracujeme s měřitelnými fakty a otevřenými cenami.</li>
+    </ul>
+  </section>
+</Web>

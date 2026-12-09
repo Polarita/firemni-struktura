@@ -1,0 +1,93 @@
+---
+import Web from "../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+
+const schema = [
+  {
+    "@type": "Service",
+    "name": "Výroba elektrických rozváděčů nízkého napětí s Výrobním pasem a CE",
+    "provider": { "@id": "https://www.polarita.cz/#firma" },
+    "areaServed": "CZ",
+    "serviceType": "Výroba rozváděčů nízkého napětí"
+  }
+];
+---
+<Web
+  title="Výroba rozváděčů nízkého napětí s Výrobním pasem a štítkem CE"
+  description="Zakázková výroba elektroměrových, bytových, průmyslových a nabíjecích rozváděčů v Polarita s.r.o. Kompletní výstupní kusová zkouška, prohlášení o shodě, CE a digitální Výrobní pas."
+  canonicalPath="/rozvadece/"
+  schema={schema}
+>
+  <nav class="breadcrumbs" aria-label="Drobečková navigace">
+    <a href={base}>Úvod</a> / <a href={base + "sluzby/"}>Služby</a> / <span>Výroba rozváděčů</span>
+  </nav>
+
+  <section class="page-hero">
+    <p class="eyebrow eyebrow-light">Pilíř 03 · Certifikovaná výroba</p>
+    <h1>Výroba rozváděčů s Výrobním pasem a štítkem CE</h1>
+    <p>Každý nově osazený rozváděč je výrobek uváděný na trh. V Polarita s.r.o. dodáváme kompletně odzkoušené rozváděče s oteplovacím výpočtem, kusovou zkouškou a dohledatelným Výrobním pasem pod QR kódem.</p>
+    <div class="cta-row">
+      <a class="cta" href="#kontakt-24-7">Poptat výrobu rozváděče</a>
+      <a class="btn-secondary" href={base + "projekce-a-revize/"}>Související projekce a revize</a>
+    </div>
+  </section>
+
+  <section>
+    <div class="geo-summary">
+      <p><strong>Stručně:</strong> Polarita s.r.o. vyrábí na zakázku elektroměrové, domovní, průmyslové i nabíjecí rozváděče nízkého napětí v souladu s platnou normou pro rozváděče nízkého napětí. Každý rozváděč obsahuje typový štítek CE, EU prohlášení o shodě, protokol o kusovém ověření a digitální Výrobní pas.</p>
+    </div>
+
+    <h2>Typy rozváděčů, které vyrábíme</h2>
+    <div class="grid-3">
+      <article class="card">
+        <h3>Elektroměrové rozváděče pro SVJ</h3>
+        <p>Kompletní hlavní elektroměrové rozváděče (HER) a rekonstrukce stoupaček splňující připojovací podmínky provozovatelů distribučních soustav v ČR, včetně přípravy na komunitní sdílení elektřiny (EDC).</p>
+      </article>
+      <article class="card">
+        <h3>Nabíjecí rozváděče pro garáže a DLM</h3>
+        <p>Rozváděče pro napájení wallboxů s přepěťovou ochranou, správně dimenzovanými proudovými chrániči a integrovatelnými prvky dynamického řízení výkonu (DLM) a podružného měření.</p>
+      </article>
+      <article class="card">
+        <h3>Průmyslové a technologické rozváděče</h3>
+        <p>Silové a ovládací rozváděče pro výrobní haly, kompenzace účiníku, záložní zdroje, fotovoltaické střídače a bateriová úložiště (BESS) s důrazem na tepelnou rezervu a přehlednou servisovatelnost.</p>
+      </article>
+    </div>
+  </section>
+
+  <section>
+    <h2>Co obsahuje Výrobní pas každého rozváděče Polarita</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Součást dokumentace</th>
+            <th>Význam pro investora a revizního technika</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Výrobní štítek s označením CE</strong></td>
+            <td>Jednoznačná identifikace výrobce, výrobního čísla, jmenovitého napětí, proudu, stupně krytí IP a zkratové odolnosti.</td>
+          </tr>
+          <tr>
+            <td><strong>Prohlášení o shodě a návrhové ověření</strong></td>
+            <td>Doložení souladu s platnou normou pro rozváděče nízkého napětí, včetně výpočtu oteplení skříně pro zamezení tepelnému přetížení přístrojů.</td>
+          </tr>
+          <tr>
+            <td><strong>Protokol o kusovém ověření</strong></td>
+            <td>Záznam kontroly zapojení, utahovacích momentů, dielektrické pevnosti, ochranných obvodů a funkční zkoušky před expedicí.</td>
+          </tr>
+          <tr>
+            <td><strong>Jednopólové schéma a QR štítek</strong></td>
+            <td>Trvale přístupné schéma skutečného provedení a propojení do Digitální knihy objektu, takže servisní technik okamžitě vidí historii rozváděče.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="callout">
+      <p><strong>Proč na Výrobním pasu trvat?</strong> Bez řádného štítku a kusového ověření nemůže revizní technik vydat kladnou výchozí revizní zprávu bez závad. Kvalitní Výrobní pas chrání výbor SVJ i firemního správce při kolaudaci i při jednání s pojišťovnou.</p>
+    </div>
+  </section>
+</Web>

@@ -382,6 +382,163 @@ class TestReadOnlyImapAndClassification(unittest.TestCase):
         saved_email = store.list_emails(filtr="faktury")[0]
         self.assertTrue(saved_email["ocr_invoice_id"].startswith("FAC-MAIL-"))
 
+    def test_reprocess_unlinked_invoices_tax_proforma_and_wrong_customer_guard(self) -> None:
+        ocr_mod = _load_mail_ocr_mod()
+        sup_ico = "29103452"
+        sup_dic = f"CZ{sup_ico}"
+        tax_pdf = ocr_mod.build_minimal_text_pdf_bytes([
+            "FAKTURA - DAŇOVÝ DOKLAD č.: FA-2026-9901",
+            "Variabilní symbol: 20269901",
+            "Dodavatel: Kabelovna Vltava a.s.",
+            f"IČO: {sup_ico}",
+            f"DIČ: {sup_dic}",
+            "Bankovní účet: 107-99887702/0100",
+            "Odběratel: Polarita s.r.o.",
+            "Na Folimance 2155/15, 120 00 Praha 2",
+            "IČO: 14180324",
+            "DIČ: CZ14180324",
+            "Datum vystavení: 09.12.2026",
+            "DUZP: 09.12.2026",
+            "Datum splatnosti: 23.12.2026",
+            "Měna: CZK",
+            "Položka | Množství | Cena/j | DPH | Bez DPH | DPH | S DPH",
+            "Kabel CYKY | 10 m | 100,00 | 21 % | 1 000,00 | 210,00 | 1 210,00",
+            "Celkem bez DPH: 1 000,00 Kč",
+            "DPH celkem: 210,00 Kč",
+            "Celkem k úhradě: 1 210,00 Kč",
+        ])
+        proforma_pdf = ocr_mod.build_minimal_text_pdf_bytes([
+            "Zálohová faktura č. P20269902",
+            "VS: 20269902",
+            "Nejedná se o daňový doklad.",
+            "Dodavatel: Kabelovna Vltava a.s.",
+            f"IČO: {sup_ico}",
+            f"DIČ: {sup_dic}",
+            "Bankovní účet: 107-99887702/0100",
+            "Odběratel: Polarita s.r.o.",
+            "Na Folimance 2155/15, 120 00 Praha 2",
+            "IČO: 14180324",
+            "DIČ: CZ14180324",
+            "Datum vystavení: 09.12.2026",
+            "Datum splatnosti: 23.12.2026",
+            "Měna: CZK",
+            "Položka | Množství | Cena/j | DPH | Bez DPH | DPH | S DPH",
+            "Členský příspěvek | 1 ks | 2 000,00 | 0 % | 2 000,00 | 0,00 | 2 000,00",
+            "Celkem bez DPH: 2 000 Kč",
+            "DPH celkem: 0 Kč",
+            "Celkem k úhradě: 2 000 Kč",
+        ])
+        private_pdf = ocr_mod.build_minimal_text_pdf_bytes([
+            "FAKTURA - DAŇOVÝ DOKLAD č.: FA-2026-PRIV03",
+            "Variabilní symbol: 20269903",
+            "Dodavatel: Kabelovna Vltava a.s.",
+            f"IČO: {sup_ico}",
+            f"DIČ: {sup_dic}",
+            "Bankovní účet: 107-99887702/0100",
+            "Odběratel: Jan Soukromý",
+            "Soukromá 123/4, 155 00 Praha",
+            "Datum vystavení: 09.12.2026",
+            "DUZP: 09.12.2026",
+            "Datum splatnosti: 23.12.2026",
+            "Celkem k úhradě: 961,10 Kč",
+        ])
+
+        raw_msgs = {
+            301: _make_raw_email(
+                sender="fakturace@dodavatel.example",
+                subject="Faktura FA-2026-9901",
+                message_id="<reproc-301@example.cz>",
+                attachments=[("FA-2026-9901.pdf", "application/pdf", tax_pdf)],
+            ),
+            302: _make_raw_email(
+                sender="fakturace@dodavatel.example",
+                subject="Proforma P20269902",
+                message_id="<reproc-302@example.cz>",
+                attachments=[("proforma-P20269902.pdf", "application/pdf", proforma_pdf)],
+            ),
+            303: _make_raw_email(
+                sender="mojeo2@o2.example",
+                subject="Vyúčtování soukromé",
+                message_id="<reproc-303@example.cz>",
+                attachments=[("soukroma-o2.pdf", "application/pdf", private_pdf)],
+            ),
+        }
+        store = info_posta.InMemoryInfoPostaBackend()
+        store.save_emails_batch([
+            {
+                "mailbox": "info@polarita.cz",
+                "imap_uid": uid,
+                "message_id": f"<reproc-{uid}@example.cz>",
+                "received_at": "2026-12-09T10:00:00+00:00",
+                "from_addr": "fakturace@dodavatel.example",
+                "from_name": "Dodavatel",
+                "to_addr": "info@polarita.cz",
+                "subject": f"Doklad {uid}",
+                "body_preview": "Faktura v příloze.",
+                "body_text": "Faktura v příloze.",
+                "has_attachments": True,
+                "attachment_names": [f"doc-{uid}.pdf"],
+                "category": "faktura_ocr",
+                "priority": "P2",
+                "target_agent_id": "3601",
+                "camel_flagged": False,
+                "ocr_invoice_id": "",
+                "status": "nova",
+            }
+            for uid in (301, 302, 303)
+        ])
+
+        cfg = info_posta.ForpsiMailConfig(user="info@polarita.cz", password="mock-password")
+        ocr_store = ocr_mod.InMemoryOcrIngestStore()
+        fake_imap = _FakeReadOnlyImap(raw_msgs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "ocr-state.json"
+            rep = info_posta.reprocess_unlinked_invoices(
+                config=cfg,
+                backend=store,
+                imap_factory=lambda *a, **kw: fake_imap,
+                ocr_store=ocr_store,
+                enable_live_adis=False,
+                state_file=state_path,
+            )
+            self.assertTrue(rep["ok"])
+            self.assertTrue(rep["readonly_imap"])
+            self.assertFalse(rep["payment_executed"])
+            self.assertIs(fake_imap.selected_readonly, True)
+            self.assertFalse(fake_imap.store_called)
+            self.assertEqual(rep["candidates_checked"], 3)
+            self.assertEqual(rep["ingested"], 2)
+            self.assertEqual(rep["rejected"], 1)
+            self.assertEqual(rep["linked_emails"], 2)
+            self.assertEqual(len(ocr_store.rows), 2)
+
+            by_no = {r["cislo_faktury"]: r for r in ocr_store.rows}
+            self.assertIn("FA-2026-9901", by_no)
+            self.assertEqual(by_no["FA-2026-9901"]["adis_status"], "OK")
+            self.assertIn("PROFORMA-P20269902", by_no)
+            self.assertEqual(by_no["PROFORMA-P20269902"]["adis_status"], "PROFORMA_OK")
+            self.assertEqual(by_no["PROFORMA-P20269902"]["decisions_ref"], "PROFORMA_NENI_DANOVY_DOKLAD")
+
+            # Soukromá faktura 303 nesmí být zapsána a zůstane odmítnuta CHYBNY_ODBERATEL
+            item_303 = next(it for it in rep["items"] if it["imap_uid"] == 303)
+            self.assertEqual(item_303["ocr_invoice_id"], "")
+            self.assertEqual(item_303["details"][0]["error_code"], "CHYBNY_ODBERATEL")
+
+            # Opakované spuštění nezapíše duplicity
+            fake_imap2 = _FakeReadOnlyImap(raw_msgs)
+            rep2 = info_posta.reprocess_unlinked_invoices(
+                config=cfg,
+                backend=store,
+                imap_factory=lambda *a, **kw: fake_imap2,
+                ocr_store=ocr_store,
+                enable_live_adis=False,
+                state_file=state_path,
+            )
+            self.assertEqual(rep2["candidates_checked"], 1)  # jen nepropojená 303
+            self.assertEqual(rep2["ingested"], 0)
+            self.assertEqual(len(ocr_store.rows), 2)
+
 
 class TestDraftApprovalModeAAndSmtp(unittest.TestCase):
     """Ověření Režimu A (draft_approval): odeslání výhradně jednatelem 1001 + mock SMTP."""
@@ -630,8 +787,9 @@ class TestPortalPostaRoutesAndProfileLink(unittest.TestCase):
 
     def test_profile_and_schema_contain_posta_definitions(self) -> None:
         profil_src = (PROD_DIR / "polarita-muj-profil.py").read_text(encoding="utf-8")
-        self.assertIn('href="{posta_url}" target="_blank" rel="noopener noreferrer">Pošta info@polarita.cz</a>', profil_src)
+        self.assertIn('"title": "Pošta info@polarita.cz"', profil_src)
         self.assertIn('"/posta"', profil_src)
+        self.assertIn('target="_blank" rel="noopener noreferrer"', profil_src)
 
         schema_sql = (PROD_DIR / "vlna34_schema.sql").read_text(encoding="utf-8")
         self.assertIn("CREATE TABLE IF NOT EXISTS polarita_vlna34.info_posta", schema_sql)
