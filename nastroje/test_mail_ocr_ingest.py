@@ -340,10 +340,14 @@ class TestMailOcrIngest(unittest.TestCase):
             raise AssertionError(f"Nečekaná URL: {url}")
 
         jmap_fetcher = ingest.JmapMailFetcher(
-            base_url="https://mx.polarita.test",
+            base_url="https://10.239.31.12:8443",
             username="fakturace@polarita.cz",
             password="test-password",
             http_opener=fake_opener,
+        )
+        self.assertEqual(
+            jmap_fetcher._rebase_url("https://mx.polarita.test/jmap/"),
+            "https://10.239.31.12:8443/jmap/",
         )
         fetched_jmap = jmap_fetcher.fetch_messages()
         self.assertEqual(len(fetched_jmap), 1)

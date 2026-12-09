@@ -98,6 +98,7 @@ _GET_ROUTES: frozenset[str] = frozenset({
     "/teren/sw.js",
     "/api/teren/vyjezdy",
     "/van-wms",
+    "/van-wms/prijem",
     "/dilna",
     "/svj",
     "/svj/acl-audit",
@@ -120,6 +121,7 @@ _GET_ROUTES: frozenset[str] = frozenset({
 _POST_ROUTES: frozenset[str] = frozenset({
     "/api/teren/sync",
     "/van-wms/vydat",
+    "/van-wms/prijem",
     "/dilna/zkouska",
     "/dilna/pujcovna",
     "/svj/pozadavek",
@@ -654,8 +656,84 @@ class InMemoryVlna34Backend:
     def list_van_stock(self, van_code: str = "VAN-01") -> list[dict[str, Any]]:
         return [deepcopy(r) for r in self.state["van_sklad"] if r["van_code"] == van_code]
 
+    def list_all_van_stock(self) -> list[dict[str, Any]]:
+        rows = [deepcopy(r) for r in self.state["van_sklad"]]
+        rows.sort(key=lambda r: (r["van_code"], r["sku"]))
+        return rows
+
     def list_van_movements(self, limit: int = 20) -> list[dict[str, Any]]:
         return deepcopy(self.state["van_pohyb"][:limit])
+
+    def has_van_receipt_idempotency(self, idempotency_key: str) -> bool:
+        marker = f"idem={idempotency_key}"
+        for mv in self.state["van_pohyb"]:
+            if str(mv.get("spis_id") or "").startswith("PRIJEM") and marker in str(mv.get("issued_by") or ""):
+                return True
+        return False
+
+    def apply_van_receipt(
+        self,
+        *,
+        van_code: str,
+        sku: str,
+        name: str,
+        unit: str,
+        gtin: str,
+        lot: str,
+        unit_cost_czk: Decimal,
+        is_cable_drum: bool,
+        new_qty: Decimal,
+        new_remaining_mm: int,
+        received_qty: Decimal,
+        length_mm: int,
+        batch_cost_czk: Decimal,
+        receipt_ref: str,
+        received_by: str,
+    ) -> None:
+        updated = False
+        for item in self.state["van_sklad"]:
+            if item["van_code"] == van_code and item["sku"] == sku:
+                item["qty"] = float(new_qty)
+                item["remaining_mm"] = int(new_remaining_mm)
+                if unit_cost_czk > Decimal("0.00"):
+                    item["unit_cost_czk"] = float(unit_cost_czk)
+                if gtin:
+                    item["gtin"] = gtin
+                if lot:
+                    item["lot"] = lot
+                updated = True
+                break
+        if not updated:
+            self.state["van_sklad"].append(
+                {
+                    "van_code": van_code,
+                    "sku": sku,
+                    "gtin": gtin,
+                    "lot": lot,
+                    "name": name,
+                    "unit": unit,
+                    "qty": float(new_qty),
+                    "unit_cost_czk": float(unit_cost_czk),
+                    "is_cable_drum": bool(is_cable_drum),
+                    "remaining_mm": int(new_remaining_mm),
+                }
+            )
+        next_id = max((int(m.get("id", 0)) for m in self.state["van_pohyb"]), default=0) + 1
+        self.state["van_pohyb"].insert(
+            0,
+            {
+                "id": next_id,
+                "van_code": van_code,
+                "spis_id": receipt_ref,
+                "sku": sku,
+                "qty": float(received_qty),
+                "length_mm": int(length_mm),
+                "batch_cost_czk": float(batch_cost_czk),
+                "issued_by": received_by,
+                "movement_type": "PRIJEM",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
 
     def apply_van_issue(
         self,
@@ -944,11 +1022,88 @@ class PgLhutnikBackend:
             "WHERE van_code = " + _sql_id(van_code) + " ORDER BY sku ASC"
         )
 
+    def list_all_van_stock(self) -> list[dict[str, Any]]:
+        return self.query_json(
+            "SELECT van_code, sku, gtin, lot, name, unit, qty, unit_cost_czk, is_cable_drum, remaining_mm "
+            "FROM polarita_vlna34.van_sklad ORDER BY van_code ASC, sku ASC"
+        )
+
     def list_van_movements(self, limit: int = 20) -> list[dict[str, Any]]:
         return self.query_json(
             "SELECT id, van_code, spis_id, sku, qty, length_mm, batch_cost_czk, issued_by, created_at "
             "FROM polarita_vlna34.van_pohyb ORDER BY created_at DESC, id DESC LIMIT " + _sql_int(limit)
         )
+
+    def has_van_receipt_idempotency(self, idempotency_key: str) -> bool:
+        marker = f"idem={idempotency_key}"
+        sql = (
+            "SELECT 1 FROM polarita_vlna34.van_pohyb "
+            "WHERE spis_id LIKE 'PRIJEM%' AND position("
+            + _sql_lit(marker)
+            + " IN issued_by) > 0 LIMIT 1;"
+        )
+        return bool(self.run_sql(sql))
+
+    def apply_van_receipt(
+        self,
+        *,
+        van_code: str,
+        sku: str,
+        name: str,
+        unit: str,
+        gtin: str,
+        lot: str,
+        unit_cost_czk: Decimal,
+        is_cable_drum: bool,
+        new_qty: Decimal,
+        new_remaining_mm: int,
+        received_qty: Decimal,
+        length_mm: int,
+        batch_cost_czk: Decimal,
+        receipt_ref: str,
+        received_by: str,
+    ) -> None:
+        stmt = (
+            "BEGIN;\n"
+            "INSERT INTO polarita_vlna34.van_sklad ("
+            "van_code, sku, gtin, lot, name, unit, qty, unit_cost_czk, is_cable_drum, remaining_mm"
+            ") VALUES ("
+            + ", ".join([
+                _sql_id(van_code),
+                _sql_id(sku),
+                _sql_lit(gtin),
+                _sql_lit(lot),
+                _sql_lit(name),
+                _sql_id(unit),
+                _sql_num(received_qty),
+                _sql_num(unit_cost_czk),
+                _sql_bool(is_cable_drum),
+                _sql_int(length_mm if is_cable_drum else 0),
+            ])
+            + ") ON CONFLICT (van_code, sku) DO UPDATE SET "
+            "qty = polarita_vlna34.van_sklad.qty + EXCLUDED.qty, "
+            "remaining_mm = polarita_vlna34.van_sklad.remaining_mm + EXCLUDED.remaining_mm, "
+            "unit_cost_czk = CASE WHEN EXCLUDED.unit_cost_czk > 0 THEN EXCLUDED.unit_cost_czk "
+            "ELSE polarita_vlna34.van_sklad.unit_cost_czk END, "
+            "gtin = CASE WHEN EXCLUDED.gtin <> '' THEN EXCLUDED.gtin "
+            "ELSE polarita_vlna34.van_sklad.gtin END, "
+            "lot = CASE WHEN EXCLUDED.lot <> '' THEN EXCLUDED.lot "
+            "ELSE polarita_vlna34.van_sklad.lot END;\n"
+            "INSERT INTO polarita_vlna34.van_pohyb ("
+            "van_code, spis_id, sku, qty, length_mm, batch_cost_czk, issued_by"
+            ") VALUES ("
+            + ", ".join([
+                _sql_id(van_code),
+                _sql_id(receipt_ref),
+                _sql_id(sku),
+                _sql_num(received_qty),
+                _sql_int(length_mm),
+                _sql_num(batch_cost_czk),
+                _sql_lit(received_by),
+            ])
+            + ");\nCOMMIT;\n"
+        )
+        self.run_sql(stmt)
 
     def apply_van_issue(
         self,
@@ -1598,42 +1753,89 @@ def _handle_teren_sync(raw_body: bytes, content_type: str, backend: Any) -> tupl
 
 
 # =============================================================================
-# M-14a: VAN-01 Sklad (/van-wms, /van-wms/vydat)
+# M-14a: VAN-01 Sklad (/van-wms, /van-wms/vydat, /van-wms/prijem)
 # =============================================================================
+
+def _build_van_service_from_rows(stock_rows: list[dict[str, Any]]) -> m14a.VanWmsService:
+    svc = m14a.VanWmsService()
+    for r in stock_rows:
+        is_drum = bool(r.get("is_cable_drum"))
+        rem_mm = int(r.get("remaining_mm") or 0) if is_drum else 0
+        svc.register_stock_item(
+            m14a.VanStockItem(
+                van_code=r["van_code"],
+                sku=r["sku"],
+                name=r["name"],
+                gtin=r.get("gtin") or "",
+                unit=r["unit"],
+                unit_cost_czk=Decimal(str(r.get("unit_cost_czk") or "0.00")),
+                unit_price_czk=Decimal(str(r.get("unit_cost_czk") or "0.00")),
+                quantity=Decimal(str(r.get("qty") or "0")),
+                is_cable_drum=is_drum,
+                drum_id=r["sku"] if is_drum else None,
+                lot=r.get("lot") or None,
+                initial_mm=rem_mm,
+                remaining_mm=rem_mm,
+            )
+        )
+    return svc
+
+
+def _render_van_movement_rows(movements: list[dict[str, Any]]) -> str:
+    rows: list[str] = []
+    for m in movements:
+        spis = str(m.get("spis_id") or "")
+        is_receipt = spis.startswith("PRIJEM") or str(m.get("movement_type") or "") == "PRIJEM"
+        kind_badge = (
+            '<span class="badge badge-ok">PŘÍJEM</span>'
+            if is_receipt
+            else '<span class="badge badge-warn">VÝDEJ</span>'
+        )
+        rows.append(
+            f"<tr><td>{kind_badge}</td>"
+            f"<td><code>{_esc(m.get('van_code') or 'VAN-01')}</code></td>"
+            f"<td><code>{_esc(spis)}</code></td>"
+            f"<td><code>{_esc(m['sku'])}</code></td>"
+            f"<td>{_esc(m['qty'])}</td>"
+            f"<td>{(_esc(m['length_mm']) + ' mm') if int(m.get('length_mm') or 0) > 0 else '—'}</td>"
+            f"<td>{_esc(m['batch_cost_czk'])} Kč</td>"
+            f"<td><code>{_esc(m['issued_by'])}</code></td></tr>"
+        )
+    return "".join(rows)
+
 
 def _render_van_wms_page(
     backend: Any, profile: Mapping[str, Any], prefix: str, *, flash: str = "", flash_kind: str = "ok"
 ) -> str:
     p = prefix.rstrip("/")
-    stock = backend.list_van_stock("VAN-01")
-    movements = backend.list_van_movements(15)
+    all_stock = backend.list_all_van_stock() if hasattr(backend, "list_all_van_stock") else backend.list_van_stock("VAN-01")
+    van_stock = backend.list_van_stock("VAN-01")
+    movements = backend.list_van_movements(20)
     stock_rows = "".join(
-        f"<tr><td><code>{_esc(r['sku'])}</code></td>"
+        f"<tr><td><code>{_esc(r['van_code'])}</code></td>"
+        f"<td><code>{_esc(r['sku'])}</code></td>"
         f"<td>{_esc(r['name'])}</td>"
         f"<td><code>{_esc(r['lot'])}</code></td>"
         f"<td>{_esc(r['qty'])} {_esc(r['unit'])}</td>"
         f"<td>{(_esc(r['remaining_mm']) + ' mm') if r['is_cable_drum'] else '—'}</td>"
         f"<td>{_esc(r['unit_cost_czk'])} Kč</td></tr>"
-        for r in stock
+        for r in all_stock
     )
-    move_rows = "".join(
-        f"<tr><td><code>{_esc(m['spis_id'])}</code></td>"
-        f"<td><code>{_esc(m['sku'])}</code></td>"
-        f"<td>{_esc(m['qty'])}</td>"
-        f"<td>{(_esc(m['length_mm']) + ' mm') if int(m['length_mm']) > 0 else '—'}</td>"
-        f"<td>{_esc(m['batch_cost_czk'])} Kč</td>"
-        f"<td><code>{_esc(m['issued_by'])}</code></td></tr>"
-        for m in movements
-    )
+    move_rows = _render_van_movement_rows(movements)
     sku_opts = "".join(
         f"<option value=\"{_esc(r['sku'])}\">{_esc(r['sku'])} — {_esc(r['name'])}</option>"
-        for r in stock
+        for r in (van_stock or all_stock)
     )
     body = f"""
     <div class="card">
-      <h2>Sklad ve vozidle VAN-01 (M-14)</h2>
+      <div class="top" style="margin-bottom:10px">
+        <h2 style="margin:0">Sklad ve vozidle VAN-01 a skladech (M-14)</h2>
+        <div class="row">
+          <a class="btn" href="{_esc(p)}/van-wms/prijem">+ Příjem na sklad</a>
+        </div>
+      </div>
       <table>
-        <thead><tr><th>SKU</th><th>Položka</th><th>Šarže</th><th>Stav</th><th>Buben (mm)</th><th>Cena/j.</th></tr></thead>
+        <thead><tr><th>Sklad</th><th>SKU</th><th>Položka</th><th>Šarže</th><th>Stav</th><th>Buben (mm)</th><th>Cena/j.</th></tr></thead>
         <tbody>{stock_rows}</tbody>
       </table>
     </div>
@@ -1641,7 +1843,7 @@ def _render_van_wms_page(
       <h2>Výdej z vozidla na zakázku (včetně kabelových bubnů v mm)</h2>
       <form method="post" action="{_esc(p)}/van-wms/vydat">
         <div class="fgrid">
-          <div><label>Vozidlo</label><input name="van_code" value="VAN-01" required></div>
+          <div><label>Vozidlo / sklad</label><input name="van_code" value="VAN-01" required></div>
           <div><label>Spis zakázky</label><input name="spis_id" value="POL-2026-00101" required></div>
           <div><label>Položka (SKU)</label><select name="sku">{sku_opts}</select></div>
           <div><label>Množství (ks / m)</label><input name="qty" value="2" required></div>
@@ -1651,14 +1853,251 @@ def _render_van_wms_page(
       </form>
     </div>
     <div class="card">
-      <h2>Poslední pohyby materiálu</h2>
+      <h2>Poslední pohyby materiálu (výdeje i příjmy)</h2>
       <table>
-        <thead><tr><th>Spis</th><th>SKU</th><th>Množství</th><th>Délka mm</th><th>Náklad</th><th>Vydal</th></tr></thead>
-        <tbody>{move_rows or '<tr><td colspan="6">Zatím žádné pohyby</td></tr>'}</tbody>
+        <thead><tr><th>Typ</th><th>Sklad</th><th>Spis / Doklad</th><th>SKU</th><th>Množství</th><th>Délka mm</th><th>Hodnota</th><th>Audit</th></tr></thead>
+        <tbody>{move_rows or '<tr><td colspan="8">Zatím žádné pohyby</td></tr>'}</tbody>
       </table>
     </div>
     """
-    return _render_page("M-14 VAN-01 Sklad", "Mobilní sklad vozidla a kabelové bubny", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
+    return _render_page("M-14 VAN-01 Sklad", "Mobilní sklad vozidla, příjem zásob a kabelové bubny", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
+
+
+def _render_van_prijem_page(
+    backend: Any, profile: Mapping[str, Any], prefix: str, *, flash: str = "", flash_kind: str = "ok"
+) -> str:
+    p = prefix.rstrip("/")
+    all_stock = backend.list_all_van_stock() if hasattr(backend, "list_all_van_stock") else backend.list_van_stock("VAN-01")
+    movements = backend.list_van_movements(15)
+    receipt_moves = [
+        m for m in movements
+        if str(m.get("spis_id") or "").startswith("PRIJEM") or str(m.get("movement_type") or "") == "PRIJEM"
+    ]
+    sku_datalist = "".join(
+        f"<option value=\"{_esc(r['sku'])}\">{_esc(r['van_code'])} · {_esc(r['name'])} ({_esc(r['qty'])} {_esc(r['unit'])})</option>"
+        for r in all_stock
+    )
+    stock_rows = "".join(
+        f"<tr><td><code>{_esc(r['van_code'])}</code></td>"
+        f"<td><code>{_esc(r['sku'])}</code></td>"
+        f"<td>{_esc(r['name'])}</td>"
+        f"<td><code>{_esc(r['lot'])}</code></td>"
+        f"<td><strong>{_esc(r['qty'])} {_esc(r['unit'])}</strong></td>"
+        f"<td>{(_esc(r['remaining_mm']) + ' mm') if r['is_cable_drum'] else '—'}</td>"
+        f"<td>{_esc(r['unit_cost_czk'])} Kč</td></tr>"
+        for r in all_stock
+    )
+    move_rows = _render_van_movement_rows(receipt_moves)
+    body = f"""
+    <div class="card">
+      <div class="top" style="margin-bottom:10px">
+        <h2 style="margin:0">+ Příjem zboží na sklad (M-14 WMS)</h2>
+        <div class="row">
+          <a class="btn btn-sec" href="{_esc(p)}/van-wms">← Zpět na přehled skladu</a>
+        </div>
+      </div>
+      <p>Navýšení existující skladové karty nebo založení nové položky (sklad <code>VAN-01</code>, <code>SKLAD-HLAVNI</code>, <code>MAIN-101</code>). Každý příjem zapisuje auditní pohyb typu <code>PRIJEM</code>.</p>
+      <form method="post" action="{_esc(p)}/van-wms/prijem">
+        <div class="fgrid">
+          <div>
+            <label>Sklad / dodávka</label>
+            <input name="van_code" list="wms-warehouses" value="VAN-01" required>
+            <datalist id="wms-warehouses">
+              <option value="VAN-01">Servisní vůz VAN-01</option>
+              <option value="SKLAD-HLAVNI">Hlavní sklad SKLAD-HLAVNI</option>
+              <option value="MAIN-101">Centrální sklad MAIN-101</option>
+              <option value="VAN-02">Servisní vůz VAN-02</option>
+            </datalist>
+          </div>
+          <div>
+            <label>SKU / kód položky (existující nebo nový)</label>
+            <input name="sku" list="wms-skus" placeholder="např. CYKY-J-3X25" required>
+            <datalist id="wms-skus">{sku_datalist}</datalist>
+          </div>
+          <div>
+            <label>Název položky (povinné u nové položky)</label>
+            <input name="name" placeholder="např. Kabel CYKY-J 3x2,5">
+          </div>
+          <div>
+            <label>Jednotka</label>
+            <select name="unit">
+              <option value="ks">ks</option>
+              <option value="m">m</option>
+              <option value="bal">bal</option>
+              <option value="sada">sada</option>
+              <option value="kg">kg</option>
+              <option value="l">l</option>
+            </select>
+          </div>
+          <div>
+            <label>Množství (&gt; 0)</label>
+            <input name="qty" type="text" placeholder="např. 100" required>
+          </div>
+          <div>
+            <label>Nákupní cena / j. (Kč)</label>
+            <input name="unit_cost_czk" type="text" value="0.00">
+          </div>
+          <div>
+            <label>Kabelový buben (mm)</label>
+            <select name="is_cable_drum">
+              <option value="0">Ne (kusový / metráž)</option>
+              <option value="1">Ano (kabelový buben v mm)</option>
+            </select>
+          </div>
+          <div>
+            <label>Délka bubnu v mm (volitelné)</label>
+            <input name="length_mm" type="text" value="0">
+          </div>
+          <div>
+            <label>Šarže / LOT</label>
+            <input name="lot" placeholder="např. LOT-2026-P01">
+          </div>
+          <div>
+            <label>EAN / GTIN (8–14 číslic)</label>
+            <input name="gtin" placeholder="např. 08594001112223">
+          </div>
+          <div>
+            <label>GS1 kód (volitelné dekódování)</label>
+            <input name="gs1_code" placeholder="(01)...(10)...">
+          </div>
+          <div>
+            <label>Dodavatel</label>
+            <input name="supplier" placeholder="např. K&amp;V ELEKTRO a.s.">
+          </div>
+          <div>
+            <label>Číslo dodacího listu / faktury</label>
+            <input name="document_no" placeholder="např. DL-2026-0412">
+          </div>
+          <div>
+            <label>Poznámka</label>
+            <input name="note" placeholder="Volitelná poznámka k příjmu">
+          </div>
+          <div>
+            <label>Klíč idempotence (volitelné)</label>
+            <input name="idempotency_key" placeholder="např. prijem-dl-2026-0412-1">
+          </div>
+        </div>
+        <button class="btn" type="submit">Zapsat příjem na sklad</button>
+      </form>
+    </div>
+    <div class="card">
+      <h2>Aktuální stav zásob</h2>
+      <table>
+        <thead><tr><th>Sklad</th><th>SKU</th><th>Položka</th><th>Šarže</th><th>Stav</th><th>Buben (mm)</th><th>Cena/j.</th></tr></thead>
+        <tbody>{stock_rows}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Poslední příjmy (PRIJEM)</h2>
+      <table>
+        <thead><tr><th>Typ</th><th>Sklad</th><th>Doklad</th><th>SKU</th><th>Množství</th><th>Délka mm</th><th>Hodnota</th><th>Audit</th></tr></thead>
+        <tbody>{move_rows or '<tr><td colspan="8">Zatím žádné příjmy</td></tr>'}</tbody>
+      </table>
+    </div>
+    """
+    return _render_page("Příjem zboží na sklad", "M-14 WMS · naskladnění a auditní zápis PRIJEM", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
+
+
+def _parse_bool_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in {"1", "true", "on", "yes", "ano"}
+
+
+def _handle_van_receipt(
+    raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
+) -> tuple[int, str, bytes]:
+    form, _ = _parse_post_payload(raw_body, content_type)
+    van_code = (form.get("van_code") or "VAN-01").strip().upper()
+    sku = (form.get("sku") or "").strip().upper()
+    name = (form.get("name") or "").strip()
+    unit = (form.get("unit") or "ks").strip().lower()
+    qty_raw = (form.get("qty") if form.get("qty") is not None else (form.get("quantity") or "")).strip()
+    unit_cost_raw = (form.get("unit_cost_czk") or "").strip()
+    is_drum_flag = _parse_bool_flag(form.get("is_cable_drum"))
+    length_mm_raw = (form.get("length_mm") or "").strip()
+    gtin = (form.get("gtin") or "").strip()
+    lot = (form.get("lot") or "").strip()
+    gs1_code = (form.get("gs1_code") or "").strip()
+    supplier = (form.get("supplier") or "").strip()
+    document_no = (form.get("document_no") or "").strip()
+    note = (form.get("note") or "").strip()
+    idem_raw = (form.get("idempotency_key") or "").strip()
+
+    try:
+        clean_idem = m14a.sanitize_text(idem_raw, field_name="idempotency_key", max_len=96) if idem_raw else ""
+        if clean_idem and hasattr(backend, "has_van_receipt_idempotency") and backend.has_van_receipt_idempotency(clean_idem):
+            msg = f"Idempotentní opakování: příjem s klíčem '{clean_idem}' už byl dříve zaevidován (sklad nebyl duplicitně navýšen)."
+            return _html_resp(200, _render_van_prijem_page(backend, profile, prefix, flash=msg))
+
+        all_stock = backend.list_all_van_stock() if hasattr(backend, "list_all_van_stock") else backend.list_van_stock(van_code)
+        svc = _build_van_service_from_rows(all_stock)
+
+        length_mm_val: int | None = None
+        if length_mm_raw and length_mm_raw != "0":
+            try:
+                length_mm_val = int(length_mm_raw)
+            except ValueError as exc:
+                raise m14a.VanWmsProblem(400, "Pole 'length_mm' musí být celé číslo.", error_code="NEPLATNA_DELKA") from exc
+
+        person_no = int(profile.get("employee_id") or "3403") if str(profile.get("employee_id") or "").isdigit() else 3403
+        res = svc.prijmi_zbozi(
+            van_code=van_code,
+            sku=sku,
+            quantity=qty_raw or None,
+            person_no=person_no,
+            name=name,
+            unit=unit,
+            unit_cost_czk=unit_cost_raw if unit_cost_raw != "" else None,
+            gtin=gtin,
+            lot=lot,
+            gs1_code=gs1_code,
+            is_cable_drum=is_drum_flag if is_drum_flag else None,
+            length_mm=length_mm_val,
+            supplier=supplier,
+            document_no=document_no,
+            note=note,
+            idempotency_key=clean_idem or None,
+        )
+        updated = svc.get_stock_item(res["van_code"], res["sku"])
+        mv = res["movement"]
+        actor_parts = [f"PRIJEM:{person_no}"]
+        if mv.get("supplier"):
+            actor_parts.append(f"dodavatel={mv['supplier']}")
+        if mv.get("document_no"):
+            actor_parts.append(f"doklad={mv['document_no']}")
+        if mv.get("note"):
+            actor_parts.append(f"poznamka={mv['note']}")
+        if clean_idem:
+            actor_parts.append(f"idem={clean_idem}")
+        actor_audit = " | ".join(actor_parts)[:500]
+
+        backend.apply_van_receipt(
+            van_code=updated.van_code,
+            sku=updated.sku,
+            name=updated.name,
+            unit=updated.unit,
+            gtin=updated.gtin,
+            lot=updated.lot or "",
+            unit_cost_czk=Decimal(str(mv["unit_cost_czk"])),
+            is_cable_drum=updated.is_cable_drum,
+            new_qty=Decimal(str(updated.quantity)),
+            new_remaining_mm=int(updated.remaining_mm or 0),
+            received_qty=Decimal(str(res["received_qty"])),
+            length_mm=int(res["received_mm"] or 0),
+            batch_cost_czk=Decimal(str(res["batch_cost_czk"])),
+            receipt_ref=str(res["receipt_ref"]),
+            received_by=actor_audit,
+        )
+        action_txt = "Založena nová položka a přijato" if res["created_new_item"] else "Přijato na existující položku"
+        msg = (
+            f"{action_txt} {res['received_qty']} {updated.unit} položky {updated.sku} "
+            f"na sklad {updated.van_code} (nový stav: {updated.quantity} {updated.unit}, pohyb {res['receipt_ref']})."
+        )
+        return _html_resp(200, _render_van_prijem_page(backend, profile, prefix, flash=msg))
+    except (m14a.VanWmsProblem, ValueError) as exc:
+        status = exc.status if isinstance(exc, m14a.VanWmsProblem) else 400
+        return _html_resp(status, _render_van_prijem_page(backend, profile, prefix, flash=str(exc), flash_kind="err"))
 
 
 def _handle_van_issue(
@@ -2909,6 +3348,8 @@ def dispatch_get(
 
     if norm == "/van-wms":
         return _html_resp(200, _render_van_wms_page(backend, profile, prefix))
+    if norm == "/van-wms/prijem":
+        return _html_resp(200, _render_van_prijem_page(backend, profile, prefix))
 
     if norm == "/dilna":
         return _html_resp(200, _render_dilna_page(backend, profile, prefix))
@@ -2982,6 +3423,8 @@ def dispatch_post(
         return _handle_teren_sync(raw_body, content_type, backend)
     if norm == "/van-wms/vydat":
         return _handle_van_issue(raw_body, content_type, backend, profile, prefix)
+    if norm == "/van-wms/prijem":
+        return _handle_van_receipt(raw_body, content_type, backend, profile, prefix)
     if norm == "/dilna/zkouska":
         return _handle_dilna_zkouska(raw_body, content_type, backend, profile, prefix)
     if norm == "/dilna/pujcovna":

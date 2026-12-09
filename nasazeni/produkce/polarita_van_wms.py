@@ -41,9 +41,15 @@ RELEASE_TAG = "Polarita-4.1"
 
 CASE_ID_RE = re.compile(r"^POL-[0-9]{4}-[0-9]{5}$")
 VAN_CODE_RE = re.compile(r"^VAN-[0-9]{2,3}$")
+STOCK_LOCATION_RE = re.compile(r"^(?:VAN-[0-9]{2,3}|SKLAD-[A-Z0-9_-]{2,32}|MAIN-[0-9]{2,4})$")
 CENTRAL_WAREHOUSE_CODE = "MAIN-101"
+DEFAULT_MAIN_WAREHOUSE = "SKLAD-HLAVNI"
 SKU_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
 GTIN_RE = re.compile(r"^[0-9]{14}$")
+EAN_GTIN_RE = re.compile(r"^[0-9]{8,14}$")
+ALLOWED_UNITS: frozenset[str] = frozenset({"ks", "m", "bal", "sada", "kg", "l"})
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+SAFE_REF_RE = re.compile(r"[^A-Za-z0-9._:/-]+")
 PERSON_NO_MIN = 1001
 PERSON_NO_MAX = 9999
 
@@ -154,15 +160,105 @@ def validate_case_id(case_id: str) -> str:
     return cleaned
 
 
-def validate_van_code(van_code: str) -> str:
-    cleaned = str(van_code or "").strip().upper()
-    if not VAN_CODE_RE.fullmatch(cleaned):
+def validate_warehouse_code(code: str) -> str:
+    """Ověří kód skladu nebo servisního vozu (`VAN-01`, `SKLAD-HLAVNI`, `MAIN-101`)."""
+    cleaned = str(code or "").strip().upper()
+    if not STOCK_LOCATION_RE.fullmatch(cleaned):
         raise VanWmsProblem(
             400,
-            f"Neplatný kód servisního vozu '{van_code}' (očekáváno VAN-01 až VAN-999).",
+            f"Neplatný kód skladu nebo vozu '{code}' (očekáváno např. VAN-01, SKLAD-HLAVNI nebo MAIN-101).",
+            error_code="NEPLATNY_SKLAD",
+        )
+    return cleaned
+
+
+def validate_van_code(van_code: str) -> str:
+    cleaned = str(van_code or "").strip().upper()
+    if not STOCK_LOCATION_RE.fullmatch(cleaned):
+        raise VanWmsProblem(
+            400,
+            f"Neplatný kód skladu nebo servisního vozu '{van_code}' (očekáváno VAN-01 až VAN-999, SKLAD-* nebo MAIN-*).",
             error_code="NEPLATNY_SKLAD_VOZU",
         )
     return cleaned
+
+
+def validate_sku(sku: str) -> str:
+    cleaned = str(sku or "").strip().upper()
+    if not cleaned or not SKU_RE.fullmatch(cleaned):
+        raise VanWmsProblem(
+            400,
+            f"Neplatné SKU '{sku}' (povoleny 2–64 znaky A-Z, 0-9, '.', '_', '-').",
+            error_code="NEPLATNE_SKU",
+        )
+    return cleaned
+
+
+def validate_unit(unit: str) -> str:
+    cleaned = str(unit or "").strip().lower()
+    if cleaned not in ALLOWED_UNITS:
+        allowed_txt = ", ".join(sorted(ALLOWED_UNITS))
+        raise VanWmsProblem(
+            400,
+            f"Neplatná měrná jednotka '{unit}' (povolené: {allowed_txt}).",
+            error_code="NEPLATNA_JEDNOTKA",
+        )
+    return cleaned
+
+
+def validate_ean_gtin(code: str) -> str:
+    cleaned = str(code or "").strip()
+    if not cleaned:
+        return ""
+    if not EAN_GTIN_RE.fullmatch(cleaned):
+        raise VanWmsProblem(
+            400,
+            f"Neplatný EAN/GTIN '{code}' (očekáváno 8 až 14 číslic).",
+            error_code="NEPLATNY_GTIN",
+        )
+    return cleaned
+
+
+def sanitize_text(
+    value: Any,
+    *,
+    field_name: str,
+    max_len: int = 160,
+    required: bool = False,
+) -> str:
+    """Vyčistí vstupní text od řídicích znaků, NUL bajtů a nadbytečných mezer."""
+    raw = "" if value is None else str(value)
+    if "\x00" in raw:
+        raise VanWmsProblem(
+            400,
+            f"Pole '{field_name}' obsahuje nepovolený NUL znak.",
+            error_code="NEPLATNY_VSTUP",
+        )
+    cleaned = " ".join(CONTROL_CHARS_RE.sub(" ", raw).split())
+    if required and not cleaned:
+        raise VanWmsProblem(
+            400,
+            f"Pole '{field_name}' je povinné a nesmí být prázdné.",
+            error_code="CHYBI_POVINNE_POLE",
+        )
+    if len(cleaned) > max_len:
+        raise VanWmsProblem(
+            400,
+            f"Pole '{field_name}' překračuje maximální délku {max_len} znaků.",
+            error_code="PRILIS_DLOUHY_TEXT",
+        )
+    return cleaned
+
+
+def build_receipt_ref(document_no: str = "") -> str:
+    """Sestaví bezpečný referenční kód příjmu pro sloupec `spis_id` v `van_pohyb`."""
+    clean_doc = sanitize_text(document_no, field_name="document_no", max_len=64)
+    if not clean_doc:
+        return "PRIJEM"
+    safe_doc = SAFE_REF_RE.sub("-", clean_doc).strip("-")
+    if not safe_doc:
+        return "PRIJEM"
+    return f"PRIJEM:{safe_doc[:96]}"
 
 
 def validate_person_no(person_no: int) -> int:
@@ -408,9 +504,11 @@ class VanStockItem:
     remaining_mm: int = 0
 
     def __post_init__(self) -> None:
-        self.van_code = validate_van_code(self.van_code)
-        if not SKU_RE.fullmatch(self.sku):
-            raise VanWmsProblem(400, f"Neplatné SKU '{self.sku}'.", error_code="NEPLATNE_SKU")
+        self.van_code = validate_warehouse_code(self.van_code)
+        self.sku = validate_sku(self.sku)
+        self.name = sanitize_text(self.name, field_name="name", max_len=160, required=True)
+        self.gtin = validate_ean_gtin(self.gtin)
+        self.unit = validate_unit(self.unit)
         self.unit_cost_czk = _q_czk(_to_decimal(self.unit_cost_czk, "unit_cost_czk"))
         self.unit_price_czk = _q_czk(_to_decimal(self.unit_price_czk, "unit_price_czk"))
         self.quantity = _to_decimal(self.quantity, "quantity")
@@ -904,8 +1002,253 @@ class VanWmsService:
             },
         )
 
+    def prijmi_zbozi(
+        self,
+        *,
+        van_code: str = "VAN-01",
+        sku: str = "",
+        quantity: Decimal | int | float | str | None = None,
+        person_no: int = 1001,
+        name: str = "",
+        unit: str = "ks",
+        unit_cost_czk: Decimal | int | float | str | None = None,
+        unit_price_czk: Decimal | int | float | str | None = None,
+        gtin: str = "",
+        lot: str = "",
+        serial_number: str = "",
+        gs1_code: str = "",
+        is_cable_drum: bool | None = None,
+        length_mm: int | None = None,
+        supplier: str = "",
+        document_no: str = "",
+        note: str = "",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomicky přijme zboží na sklad (`SKLAD-HLAVNI`, `VAN-01`, `MAIN-101`).
+
+        - Podporuje navýšení existující skladové karty i založení nové položky.
+        - Tvrdě vyžaduje kladné množství (`> 0`), platné SKU, název u nové položky
+          a sanitizaci textových polí.
+        - Zapisuje auditní pohyb typu `PRIJEM` do `self.movements` a `self.audit_log`.
+        """
+        clean_idem: str | None = None
+        if idempotency_key is not None:
+            clean_idem = sanitize_text(idempotency_key, field_name="idempotency_key", max_len=128)
+            if not clean_idem:
+                raise VanWmsProblem(400, "Prázdný idempotency_key.", error_code="NEPLATNY_IDEMPOTENCY_KEY")
+            cache_key = f"PRIJEM:{clean_idem}"
+            cached = self._idempotency_cache.get(cache_key)
+            if cached is not None:
+                return {**deepcopy(cached), "idempotent_replay": True}
+
+        warehouse = validate_warehouse_code(van_code)
+        person = validate_person_no(person_no)
+
+        parsed_gs1: dict[str, Any] | None = None
+        clean_gs1 = sanitize_text(gs1_code, field_name="gs1_code", max_len=256)
+        if clean_gs1:
+            parsed_gs1 = parse_gs1_code(clean_gs1)
+
+        raw_sku = str(sku or "").strip()
+        if raw_sku:
+            sku_clean = validate_sku(raw_sku)
+            existing = self.stock.get((warehouse, sku_clean))
+        elif parsed_gs1 and parsed_gs1.get("gtin"):
+            existing = self.find_by_gs1(warehouse, parsed_gs1)
+            sku_clean = existing.sku
+        else:
+            raise VanWmsProblem(400, "SKU položky je povinné.", error_code="NEPLATNE_SKU")
+
+        clean_name = sanitize_text(name, field_name="name", max_len=160)
+        clean_supplier = sanitize_text(supplier, field_name="supplier", max_len=160)
+        clean_doc = sanitize_text(document_no, field_name="document_no", max_len=64)
+        clean_note = sanitize_text(note, field_name="note", max_len=300)
+        clean_lot = sanitize_text(
+            lot or (parsed_gs1.get("lot") if parsed_gs1 else ""),
+            field_name="lot",
+            max_len=64,
+        )
+        clean_serial = sanitize_text(
+            serial_number or (parsed_gs1.get("serial_number") if parsed_gs1 else ""),
+            field_name="serial_number",
+            max_len=64,
+        )
+        clean_gtin = validate_ean_gtin(gtin or (parsed_gs1.get("gtin") if parsed_gs1 else ""))
+
+        if existing is not None:
+            drum_flag = existing.is_cable_drum
+        else:
+            drum_flag = bool(is_cable_drum) or (
+                length_mm is not None and not isinstance(length_mm, bool) and int(length_mm) > 0
+            )
+
+        if drum_flag:
+            if length_mm is not None:
+                if isinstance(length_mm, bool) or not isinstance(length_mm, int) or length_mm <= 0:
+                    raise VanWmsProblem(
+                        400,
+                        "Délka kabelového bubnu pro příjem (`length_mm`) musí být kladné celé číslo.",
+                        error_code="NEPLATNA_DELKA",
+                    )
+                received_mm = length_mm
+            elif quantity is not None and str(quantity).strip() != "":
+                qty_dec = _to_decimal(quantity, "quantity")
+                if qty_dec <= Decimal("0"):
+                    raise VanWmsProblem(
+                        400,
+                        "Množství pro příjem musí být kladné (> 0).",
+                        error_code="NEPLATNE_MNOZSTVI",
+                    )
+                received_mm = meters_to_mm(qty_dec)
+            elif parsed_gs1 and parsed_gs1.get("measure_value") is not None:
+                received_mm = meters_to_mm(parsed_gs1["measure_value"])
+            else:
+                raise VanWmsProblem(
+                    400,
+                    "Pro příjem kabelového bubnu zadejte kladnou délku v metrech nebo milimetrech.",
+                    error_code="NEPLATNE_MNOZSTVI",
+                )
+            received_qty = mm_to_meters(received_mm)
+        else:
+            if quantity is not None and str(quantity).strip() != "":
+                received_qty = _to_decimal(quantity, "quantity")
+            elif parsed_gs1 and parsed_gs1.get("quantity") is not None:
+                received_qty = Decimal(parsed_gs1["quantity"])
+            else:
+                raise VanWmsProblem(
+                    400,
+                    "Množství pro příjem je povinné a musí být kladné (> 0).",
+                    error_code="NEPLATNE_MNOZSTVI",
+                )
+            if received_qty <= Decimal("0"):
+                raise VanWmsProblem(
+                    400,
+                    "Množství pro příjem musí být kladné (> 0).",
+                    error_code="NEPLATNE_MNOZSTVI",
+                )
+            received_mm = 0
+
+        cost_override: Decimal | None = None
+        if unit_cost_czk is not None and str(unit_cost_czk).strip() != "":
+            cost_override = _q_czk(_to_decimal(unit_cost_czk, "unit_cost_czk"))
+            if cost_override < Decimal("0.00"):
+                raise VanWmsProblem(400, "Jednotková nákupní cena nesmí být záporná.", error_code="ZAPORNA_CENA")
+
+        price_override: Decimal | None = None
+        if unit_price_czk is not None and str(unit_price_czk).strip() != "":
+            price_override = _q_czk(_to_decimal(unit_price_czk, "unit_price_czk"))
+            if price_override < Decimal("0.00"):
+                raise VanWmsProblem(400, "Jednotková prodejní cena nesmí být záporná.", error_code="ZAPORNA_CENA")
+
+        stock_snapshot = deepcopy(self.stock)
+        try:
+            if existing is not None:
+                item = self.stock[(warehouse, sku_clean)]
+                if drum_flag:
+                    item.remaining_mm += received_mm
+                    item.initial_mm = max(item.initial_mm, item.remaining_mm)
+                    item.quantity = mm_to_meters(item.remaining_mm)
+                else:
+                    item.quantity += received_qty
+                if cost_override is not None and cost_override > Decimal("0.00"):
+                    item.unit_cost_czk = cost_override
+                if price_override is not None and price_override > Decimal("0.00"):
+                    item.unit_price_czk = price_override
+                if clean_gtin:
+                    item.gtin = clean_gtin
+                if clean_lot:
+                    item.lot = clean_lot
+                if clean_serial:
+                    item.serial_number = clean_serial
+                effective_cost = cost_override if (cost_override is not None and cost_override > Decimal("0.00")) else item.unit_cost_czk
+                created_new = False
+            else:
+                if not clean_name:
+                    raise VanWmsProblem(
+                        400,
+                        f"Pro založení nové skladové položky '{sku_clean}' je povinný název.",
+                        error_code="CHYBI_NAZEV",
+                    )
+                clean_unit = validate_unit("m" if drum_flag else unit)
+                effective_cost = cost_override if cost_override is not None else Decimal("0.00")
+                effective_price = price_override if price_override is not None else effective_cost
+                item = VanStockItem(
+                    van_code=warehouse,
+                    sku=sku_clean,
+                    name=clean_name,
+                    gtin=clean_gtin,
+                    unit=clean_unit,
+                    unit_cost_czk=effective_cost,
+                    unit_price_czk=effective_price,
+                    quantity=received_qty,
+                    is_cable_drum=drum_flag,
+                    drum_id=sku_clean if drum_flag else None,
+                    lot=clean_lot or None,
+                    serial_number=clean_serial or None,
+                    initial_mm=received_mm if drum_flag else 0,
+                    remaining_mm=received_mm if drum_flag else 0,
+                )
+                self.stock[(warehouse, sku_clean)] = item
+                created_new = True
+
+            batch_cost = _q_czk(received_qty * effective_cost)
+            movement_id = f"MOV-PRIJEM-{len(self.movements) + 1:05d}"
+            receipt_ref = build_receipt_ref(clean_doc)
+            movement = {
+                "movement_id": movement_id,
+                "movement_type": "PRIJEM",
+                "status": "APPLIED",
+                "van_code": warehouse,
+                "spis_id": receipt_ref,
+                "sku": item.sku,
+                "name": item.name,
+                "unit": item.unit,
+                "quantity": str(received_qty),
+                "received_mm": received_mm,
+                "qty_after": str(item.quantity),
+                "remaining_mm_after": item.remaining_mm if item.is_cable_drum else 0,
+                "unit_cost_czk": str(effective_cost),
+                "batch_cost_czk": str(batch_cost),
+                "gtin": item.gtin,
+                "lot": item.lot or "",
+                "serial_number": item.serial_number or "",
+                "supplier": clean_supplier,
+                "document_no": clean_doc,
+                "note": clean_note,
+                "person_no": person,
+                "created_new_item": created_new,
+                "received_at": _prague_now_iso(),
+                "gs1": parsed_gs1,
+            }
+            self.movements.append(movement)
+            audit = self._append_audit("VAN_STOCK_RECEIPT", movement)
+            result = {
+                "status": "APPLIED",
+                "movement_type": "PRIJEM",
+                "movement_id": movement_id,
+                "receipt_ref": receipt_ref,
+                "audit_sha256": audit["sha256"],
+                "van_code": warehouse,
+                "sku": item.sku,
+                "created_new_item": created_new,
+                "received_qty": str(received_qty),
+                "received_mm": received_mm,
+                "batch_cost_czk": str(batch_cost),
+                "item": item.to_dict(),
+                "movement": movement,
+                "idempotent_replay": False,
+            }
+            if clean_idem is not None:
+                self._idempotency_cache[f"PRIJEM:{clean_idem}"] = deepcopy(result)
+            return result
+        except Exception:
+            self.stock = stock_snapshot
+            raise
+
+    receive_stock = prijmi_zbozi
+
     def list_cable_drums(self, van_code: str | None = None) -> list[dict[str, Any]]:
-        target_van = validate_van_code(van_code) if van_code else None
+        target_van = validate_warehouse_code(van_code) if van_code else None
         drums = [
             item.to_dict()
             for item in self.stock.values()
@@ -915,10 +1258,18 @@ class VanWmsService:
         return drums
 
     def list_van_stock(self, van_code: str) -> list[dict[str, Any]]:
-        van = validate_van_code(van_code)
+        van = validate_warehouse_code(van_code)
         rows = [item.to_dict() for item in self.stock.values() if item.van_code == van]
         rows.sort(key=lambda r: r["sku"])
         return rows
+
+
+def zapis_prijem(service: VanWmsService, **kwargs: Any) -> dict[str, Any]:
+    """Veřejný modulový vstup pro bezpečný příjem zboží na sklad (`PRIJEM`)."""
+    return service.prijmi_zbozi(**kwargs)
+
+
+prijmi_zbozi = zapis_prijem
 
 
 def render_van_wms_html(

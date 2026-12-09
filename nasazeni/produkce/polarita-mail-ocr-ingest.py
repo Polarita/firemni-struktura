@@ -47,7 +47,7 @@ import subprocess
 import sys
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 import zlib
@@ -813,10 +813,20 @@ class JmapMailFetcher:
         except (HTTPError, URLError) as exc:
             raise RuntimeError(f"JMAP požadavek na {url} selhal: {exc}") from exc
 
+    def _rebase_url(self, target_url: str) -> str:
+        """Přesměruje interní Stalwart JMAP URL (např. bez portu) na nakonfigurovaný `base_url`."""
+        base = urlsplit(self.base_url)
+        parsed = urlsplit(target_url)
+        if not parsed.scheme or not parsed.netloc:
+            return urljoin(self.base_url + "/", target_url.lstrip("/"))
+        if parsed.scheme == base.scheme and parsed.netloc == base.netloc:
+            return target_url
+        return urlunsplit((base.scheme, base.netloc, parsed.path, parsed.query, parsed.fragment))
+
     def fetch_messages(self) -> list[FetchedMailMessage]:
         session_url = urljoin(self.base_url + "/", ".well-known/jmap")
         session = json.loads(self._request_bytes(session_url).decode("utf-8"))
-        api_url = str(session.get("apiUrl") or urljoin(self.base_url + "/", "jmap"))
+        api_url = self._rebase_url(str(session.get("apiUrl") or urljoin(self.base_url + "/", "jmap")))
         download_tpl = str(session.get("downloadUrl") or "")
         primary_accounts = session.get("primaryAccounts") or {}
         account_id = str(
@@ -870,7 +880,7 @@ class JmapMailFetcher:
             blob_id = str(item.get("blobId") or "")
             if not blob_id or not download_tpl:
                 continue
-            dl_url = (
+            dl_url = self._rebase_url(
                 download_tpl.replace("{accountId}", quote(account_id, safe=""))
                 .replace("{blobId}", quote(blob_id, safe=""))
                 .replace("{name}", quote(f"{email_id or blob_id}.eml", safe=""))
