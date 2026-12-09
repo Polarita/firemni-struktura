@@ -313,3 +313,30 @@ INSERT INTO polarita_vlna34.skoleni_waitlist (
     ('TERM-2026-01', 'Revize elektrických instalací a měření v praxi', 2, 'jana.svobodova@partner.example', 'Jana Svobodová', 'WAITLISTED'),
     ('TERM-2026-02', 'Kusové ověřování rozváděčů v dílně S4', 6, 'tomas.blaha@partner.example', 'Tomáš Bláha', 'CONFIRMED')
 ON CONFLICT (term_code, participant_email) DO NOTHING;
+
+-- =============================================================================
+-- 13. Hlasové hovory, přepisy a automaticky přiřazené úkoly (`polarita-voice-hub`)
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS polarita_vlna34.voice_call_tasks (
+    id                  BIGSERIAL PRIMARY KEY,
+    call_id             TEXT NOT NULL,
+    transfer_hop        INTEGER NOT NULL DEFAULT 0,
+    caller_phone        TEXT NOT NULL DEFAULT '',
+    caller_name         TEXT NOT NULL DEFAULT '',
+    agent_id            TEXT NOT NULL DEFAULT '3602',
+    persona_name        TEXT NOT NULL DEFAULT 'Anna Sedláčková',
+    transferred_to      TEXT,
+    category            TEXT NOT NULL DEFAULT 'obecny_dotaz',
+    priority            TEXT NOT NULL DEFAULT 'P3',
+    assigned_owner_id   TEXT NOT NULL DEFAULT '3602',
+    assigned_owner_name TEXT NOT NULL DEFAULT 'Anna Sedláčková',
+    target_stream       TEXT NOT NULL DEFAULT '16-finance-a-kancelar',
+    legal_hold          BOOLEAN NOT NULL DEFAULT FALSE,
+    duration_s          DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    caller_transcript   TEXT NOT NULL DEFAULT '',
+    ai_transcript       TEXT NOT NULL DEFAULT '',
+    paperclip_issue_id  TEXT,
+    status              TEXT NOT NULL DEFAULT 'open',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (call_id, transfer_hop)
+);

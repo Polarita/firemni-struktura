@@ -444,7 +444,11 @@ class TestM10VoiceAgent(unittest.TestCase):
 
         tools = voice_agent.build_live_tool_declarations()[0]["functionDeclarations"]
         tool_names = {t["name"] for t in tools}
-        self.assertEqual(tool_names, {"transfer_to_agent", "remember_caller"})
+        self.assertEqual(tool_names, {"transfer_to_agent", "remember_caller", "screen_owner_transfer"})
+        tools_no_owner = voice_agent.build_live_tool_declarations(include_owner_screen=False)[0]["functionDeclarations"]
+        self.assertEqual({t["name"] for t in tools_no_owner}, {"transfer_to_agent", "remember_caller"})
+        owner_tools = voice_agent.build_owner_screening_tools()[0]["functionDeclarations"]
+        self.assertEqual({t["name"] for t in owner_tools}, {"owner_screening_decision"})
 
         with tempfile.TemporaryDirectory() as tmp:
             d = voice_agent.CallerDirectory(Path(tmp) / "callers.json")

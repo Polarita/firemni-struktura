@@ -77,6 +77,14 @@ DEFAULT_CALLER_DIR_PATH = os.environ.get(
     "POLARITA_VOICE_CALLER_DIR",
     "/var/lib/polarita-voice-agent/caller-directory.json",
 )
+DEFAULT_VOICE_HUB_URL = os.environ.get(
+    "POLARITA_VOICE_HUB_URL",
+    "http://10.239.32.1:18212",
+)
+DEFAULT_VOICE_HUB_TOKEN_FILE = os.environ.get(
+    "POLARITA_VOICE_HUB_TOKEN_FILE",
+    "/etc/polarita-voice-agent/hub-token",
+)
 ALLOWED_EU_REGIONS = frozenset({"europe-west4", "eu"})
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 
@@ -102,6 +110,12 @@ COMPANY_DIRECTORY_PROMPT_CS = (
     "účetní Evu Kučerovou (3601), revizáka Lukáše Krále (3403) nebo jiného kolegu ze seznamu, "
     "NIKDY neříkej, že je nedostupný nebo že neumíš přepojit — krátce řekni, že hovor právě přepojuješ, "
     "a OKAMŽITĚ zavolej nástroj `transfer_to_agent` se správným 4místným `target_agent_id` a shrnutím! "
+    "PRAVIDLO PŘEPOJENÍ NA JEDNATELE VÁCLAVA ŠERCLA (1001): Pokud volající chce mluvit konkrétně s jednatelem "
+    "a majitelem Václavem Šerclem (nikoli s CEO Markem Kovářem): jsi-li jiný kolega než Anna Sedláčková (3602), "
+    "přepoj hovor přes `transfer_to_agent('3602', ...)` na Annu Sedláčkovou. Jsi-li Anna Sedláčková (3602), "
+    "nejprve zjisti jméno volajícího, případně firmu a co přesně chce s panem jednatelem probrat; poté mu řekni "
+    "'Chviličku prosím vyčkejte na lince, zavolám panu jednateli a zeptám se, zda vám mohu hovor spojit' "
+    "a OKAMŽITĚ zavolej nástroj `screen_owner_transfer(caller_name, caller_company, reason)`! "
     "PRAVIDLO ROZPOZNÁNÍ VOLAJÍCÍHO: Hlasové otisky (biometrii) kvůli ochraně osobních údajů (GDPR) "
     "neukládáme — pokud se volající zeptá na zapamatování hlasu, slušně to vysvětli a nabídni mu, "
     "že si uložíš jeho jméno k telefonnímu číslu pomocí nástroje `remember_caller`, takže ho příště "
@@ -368,62 +382,142 @@ class CallerDirectory:
         return entry
 
 
-def build_live_tool_declarations() -> list[dict[str, Any]]:
-    """Vrátí deklarace živých nástrojů pro Gemini 4 Live (`transfer_to_agent`, `remember_caller`)."""
+def build_live_tool_declarations(*, include_owner_screen: bool = True) -> list[dict[str, Any]]:
+    """Vrátí deklarace živých nástrojů pro Gemini 4 Live (`transfer_to_agent`, `remember_caller`, `screen_owner_transfer`)."""
+    decls: list[dict[str, Any]] = [
+        {
+            "name": "transfer_to_agent",
+            "description": (
+                "Živě přepojí probíhající telefonní hovor na jiného ai zaměstnance "
+                "společnosti Polarita (např. 3101 Marek Kovář CEO/ředitel, 3403 Lukáš Král "
+                "revizák/servis, 3601 Eva Kučerová účetní, 3405 Lucie Krejčová zakázky, "
+                "3301 Jakub Černý obchod, 3602 Anna Sedláčková recepce)."
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "target_agent_id": {
+                        "type": "STRING",
+                        "description": "4místné ID cílového kolegy z adresáře (např. '3101', '3403', '3601', '3602').",
+                    },
+                    "summary": {
+                        "type": "STRING",
+                        "description": "Stručné věcné shrnutí dosavadního hovoru a požadavku pro přebírajícího kolegu.",
+                    },
+                },
+                "required": ["target_agent_id", "summary"],
+            },
+        },
+        {
+            "name": "remember_caller",
+            "description": (
+                "Uloží jméno, firmu a případnou poznámku volajícího k jeho aktuálnímu "
+                "telefonnímu číslu (CallerID) do adresáře Polarity, aby byl příště hned poznán."
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "name": {
+                        "type": "STRING",
+                        "description": "Celé jméno volajícího (např. 'Jan Novák').",
+                    },
+                    "company": {
+                        "type": "STRING",
+                        "description": "Název firmy nebo SVJ volajícího (volitelné).",
+                    },
+                    "note": {
+                        "type": "STRING",
+                        "description": "Krátká věcná poznámka ke kontaktu (volitelné).",
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+    ]
+    if include_owner_screen:
+        decls.append(
+            {
+                "name": "screen_owner_transfer",
+                "description": (
+                    "Pouze pro Annu Sedláčkovou (3602): podrží volajícího na lince, zavolá jednateli "
+                    "Václavu Šerclovi (1001), oznámí mu kdo volá a co chce probrat, a podle odpovědi "
+                    "jednatele hovor buď živě spojí, nebo vrátí vzkaz."
+                ),
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "caller_name": {"type": "STRING", "description": "Jméno volajícího."},
+                        "caller_company": {"type": "STRING", "description": "Firma nebo SVJ volajícího (pokud uvedl)."},
+                        "reason": {"type": "STRING", "description": "Co přesně chce volající s jednatelem probrat."},
+                    },
+                    "required": ["caller_name", "reason"],
+                },
+            }
+        )
+    return [{"functionDeclarations": decls}]
+
+
+def build_owner_screening_tools() -> list[dict[str, Any]]:
+    """Nástroj pro prověřovací hovor Anny s jednatelem (1001) o přijetí/odmítnutí přepojení."""
     return [
         {
             "functionDeclarations": [
                 {
-                    "name": "transfer_to_agent",
+                    "name": "owner_screening_decision",
                     "description": (
-                        "Živě přepojí probíhající telefonní hovor na jiného ai zaměstnance "
-                        "společnosti Polarita (např. 3101 Marek Kovář CEO/ředitel, 3403 Lukáš Král "
-                        "revizák/servis, 3601 Eva Kučerová účetní, 3405 Lucie Krejčová zakázky, "
-                        "3301 Jakub Černý obchod, 3602 Anna Sedláčková recepce)."
+                        "Zaznamená rozhodnutí jednatele Václava Šercla, zda chce čekajícího volajícího "
+                        "živě spojit (`accept=true`), nebo ne (`accept=false`) se vzkazem pro volajícího."
                     ),
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
-                            "target_agent_id": {
-                                "type": "STRING",
-                                "description": "4místné ID cílového kolegy z adresáře (např. '3101', '3403', '3601').",
-                            },
-                            "summary": {
-                                "type": "STRING",
-                                "description": "Stručné věcné shrnutí dosavadního hovoru a požadavku pro přebírajícího kolegu.",
-                            },
+                            "accept": {"type": "BOOLEAN", "description": "True pokud jednatel chce hovor spojit, False pokud ne."},
+                            "message_for_caller": {"type": "STRING", "description": "Vzkaz od jednatele pro volajícího při odmítnutí."},
                         },
-                        "required": ["target_agent_id", "summary"],
+                        "required": ["accept"],
                     },
-                },
-                {
-                    "name": "remember_caller",
-                    "description": (
-                        "Uloží jméno, firmu a případnou poznámku volajícího k jeho aktuálnímu "
-                        "telefonnímu číslu (CallerID) do adresáře Polarity, aby byl příště hned poznán."
-                    ),
-                    "parameters": {
-                        "type": "OBJECT",
-                        "properties": {
-                            "name": {
-                                "type": "STRING",
-                                "description": "Celé jméno volajícího (např. 'Jan Novák').",
-                            },
-                            "company": {
-                                "type": "STRING",
-                                "description": "Název firmy nebo SVJ volajícího (volitelné).",
-                            },
-                            "note": {
-                                "type": "STRING",
-                                "description": "Krátká věcná poznámka ke kontaktu (volitelné).",
-                            },
-                        },
-                        "required": ["name"],
-                    },
-                },
+                }
             ]
         }
     ]
+
+
+def synthesize_hold_pulse_8k() -> bytes:
+    """Vygeneruje jemný tichý čekací tón (0,25 s) při přidržení volajícího."""
+    return synthesize_pcm_tone(sample_rate=8000, duration_ms=180, freq_hz=425.0, amplitude=0.07)
+
+
+def load_voice_hub_token(path: str | Path | None = None) -> str:
+    env_tok = os.environ.get("POLARITA_VOICE_HUB_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    p = Path(path or DEFAULT_VOICE_HUB_TOKEN_FILE)
+    try:
+        if p.is_file():
+            return p.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
+def post_voice_hub_sync(path: str, payload: dict[str, Any], *, timeout: float = 8.0) -> dict[str, Any]:
+    """Synchronní interní volání `polarita-voice-hub` na `10.239.32.1:18212`."""
+    import urllib.request
+
+    url = f"{DEFAULT_VOICE_HUB_URL.rstrip('/')}{path}"
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    token = load_voice_hub_token()
+    if token:
+        headers["X-Polarita-Hub-Token"] = token
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {}
 
 
 def synthesize_transfer_chime_8k() -> bytes:
@@ -1843,6 +1937,7 @@ class GeminiLiveWebSocketClient:
         *,
         system_prompt: str | None = None,
         enable_tools: bool = True,
+        tools_override: list[dict[str, Any]] | None = None,
         timeout: float = 10.0,
     ) -> None:
         path = (
@@ -1888,8 +1983,10 @@ class GeminiLiveWebSocketClient:
                 "parts": [{"text": system_prompt or persona["persona_prompt"]}],
             },
         }
-        if enable_tools:
-            setup_body["tools"] = build_live_tool_declarations()
+        if tools_override is not None:
+            setup_body["tools"] = tools_override
+        elif enable_tools:
+            setup_body["tools"] = build_live_tool_declarations(include_owner_screen=(persona["agent_id"] == "3602"))
         await self.send_json({"setup": setup_body})
         first_msg = await asyncio.wait_for(self.recv_json(), timeout=timeout)
         if "setupComplete" not in first_msg:
@@ -2023,6 +2120,7 @@ class VoiceAgentServer:
         self.total_calls = 0
         self.completed_sessions: dict[str, dict[str, Any]] = {}
         self.registered_scenarios: dict[str, list[dict[str, Any]]] = {}
+        self._pending_owner_screens: dict[str, dict[str, Any]] = {}
         self._tcp_server: asyncio.AbstractServer | None = None
         self._health_server: asyncio.AbstractServer | None = None
 
@@ -2142,6 +2240,248 @@ class VoiceAgentServer:
             writer.write(encode_audio_frame(frame))
         await writer.drain()
         echo_guard.mark_tx_idle()
+
+    async def _notify_post_call_task(self, record: dict[str, Any]) -> None:
+        try:
+            await asyncio.to_thread(post_voice_hub_sync, "/post-call-task", record, timeout=12.0)
+        except Exception as exc:
+            print(f"post_call_task warn: {exc}", file=sys.stderr, flush=True)
+
+    async def _run_owner_screening_call(
+        self,
+        *,
+        screen_uuid: str,
+        screen_id: str,
+        api_key: str,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        resampler: StatefulPcmResampler,
+        echo_guard: PstnEchoGuard,
+        session: VoiceCallSession,
+    ) -> None:
+        """Prověřovací hovor Anny Sedláčkové (3602) s jednatelem (1001): oznámí volajícího a přijme ANO/NE."""
+        state = self._pending_owner_screens.get(screen_id)
+        if state is None:
+            try:
+                writer.write(encode_hangup_frame())
+                await writer.drain()
+            except Exception:
+                pass
+            session.finish("unknown_screen_id")
+            return
+
+        anna = AI_VOICE_PERSONAS["3602"]
+        c_name = state.get("caller_name") or "neznámý volající"
+        c_comp = state.get("caller_company") or ""
+        c_phone = state.get("caller_phone") or ""
+        reason = state.get("reason") or "osobní záležitost"
+        who_desc = f"{c_name}" + (f" z firmy {c_comp}" if c_comp else "") + (f" (číslo {c_phone})" if c_phone else "")
+
+        sys_prompt = (
+            "Jmenuješ se Anna Sedláčková, digitální ai recepční společnosti Polarita s.r.o. "
+            "Právě voláš svému šéfovi — jednateli Václavu Šerclovi (1001), zatímco na druhé lince čeká volající. "
+            f"Na lince čeká: {who_desc}. Chce s jednatelem probrat: {reason}. "
+            "Mluv stručně, jasně a čistě česky. Hned v první větě mu oznam, kdo čeká na lince a co chce probrat, "
+            "a zeptej se, jestli chce hovor spojit, nebo jestli máš vyřídit vzkaz. "
+            "Jakmile ti jednatel řekne ANO / spoj to / přepoj / dej mi ho, OKAMŽITĚ zavolej nástroj "
+            "`owner_screening_decision(accept=true, message_for_caller='')` a krátce řekni 'Spojuji vás!'. "
+            "Jakmile řekne NE / nemám čas / nech vzkaz, OKAMŽITĚ zavolej nástroj "
+            "`owner_screening_decision(accept=false, message_for_caller='<přesný vzkaz jednatele>')`."
+        )
+        greeting = (
+            f"Jednatel Václav Šercl právě zvedl telefon. Hned mu stručně řekni: "
+            f"Dobrý den, pane Šercle, tady Anna Sedláčková. Na lince čeká {who_desc} a chce s vámi probrat: {reason}. "
+            "Mám vám hovor spojit, nebo mám vyřídit vzkaz?"
+        )
+
+        client = GeminiLiveWebSocketClient(api_key=api_key, model=self.live_config["model"])
+        tx_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=400)
+        stop_ev = asyncio.Event()
+        frame_bytes = PSTN_FRAME_SAMPLES * 2
+        tx_remainder = bytearray()
+        decided = False
+
+        try:
+            await client.connect(
+                anna,
+                system_prompt=sys_prompt,
+                enable_tools=False,
+                tools_override=build_owner_screening_tools(),
+                timeout=10.0,
+            )
+            await client.send_greeting_trigger(anna, override_text=greeting)
+        except Exception as exc:
+            print(f"owner_screen connect error: {exc}", file=sys.stderr, flush=True)
+            state["accepted"] = False
+            state["owner_message"] = "Jednatel je momentálně nedostupný."
+            state["decision_event"].set()
+            await client.close()
+            session.finish("screen_connect_failed")
+            return
+
+        async def _commit_decision(accept: bool, msg_for_caller: str) -> None:
+            nonlocal decided
+            if decided:
+                return
+            decided = True
+            if accept:
+                try:
+                    await asyncio.to_thread(
+                        post_voice_hub_sync,
+                        "/bridge-accept",
+                        {
+                            "caller_uuid": state["caller_uuid"],
+                            "screen_uuid": screen_uuid,
+                            "room": state["room"],
+                        },
+                        timeout=8.0,
+                    )
+                    state["accepted"] = True
+                    state["owner_message"] = ""
+                except Exception as exc:
+                    print(f"bridge_accept error: {exc}", file=sys.stderr, flush=True)
+                    state["accepted"] = False
+                    state["owner_message"] = "Nepodařilo se technicky spojit linku, pan jednatel se vám ozve zpět."
+            else:
+                state["accepted"] = False
+                state["owner_message"] = msg_for_caller or "Pan jednatel je nyní zaneprázdněn a ozve se vám později."
+            state["decision_event"].set()
+
+        async def _tx_loop() -> None:
+            frame_sec = FRAME_DURATION_MS / 1000.0
+            next_tick = time.monotonic()
+            while not stop_ev.is_set():
+                try:
+                    fr = await asyncio.wait_for(tx_queue.get(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    next_tick = time.monotonic()
+                    continue
+                now = time.monotonic()
+                if next_tick > now:
+                    await asyncio.sleep(next_tick - now)
+                else:
+                    next_tick = now
+                try:
+                    writer.write(encode_audio_frame(fr))
+                    await writer.drain()
+                except Exception:
+                    stop_ev.set()
+                    return
+                next_tick += frame_sec
+
+        async def _rx_as_loop() -> None:
+            rx_buf = bytearray()
+            rx_batch = frame_bytes * 5
+            while not stop_ev.is_set():
+                try:
+                    fr = await asyncio.wait_for(read_tlv_frame(reader), timeout=35.0)
+                except (asyncio.TimeoutError, EOFError, ConnectionError):
+                    stop_ev.set()
+                    return
+                if fr is None:
+                    stop_ev.set()
+                    return
+                m_type, m_payload = fr
+                if m_type in (MSG_HANGUP, MSG_ERROR):
+                    stop_ev.set()
+                    return
+                if m_type == MSG_DTMF:
+                    digit = m_payload.decode("ascii", errors="replace").strip()
+                    if digit == "1":
+                        await _commit_decision(True, "")
+                        stop_ev.set()
+                        return
+                    if digit == "2":
+                        await _commit_decision(False, "Pan jednatel teď bohužel nemůže hovor přijmout.")
+                        stop_ev.set()
+                        return
+                if m_type == MSG_AUDIO_8K and m_payload:
+                    rx_buf.extend(m_payload)
+                    if len(rx_buf) >= rx_batch:
+                        pcm_16k = resampler.upsample_8k_to_16k(bytes(rx_buf))
+                        rx_buf.clear()
+                        try:
+                            await client.send_audio_pcm16k(pcm_16k)
+                        except Exception:
+                            stop_ev.set()
+                            return
+
+        async def _rx_gem_loop() -> None:
+            while not stop_ev.is_set():
+                try:
+                    msg = await asyncio.wait_for(client.recv_json(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    continue
+                except (_LiveWsClosed, asyncio.IncompleteReadError, EOFError):
+                    stop_ev.set()
+                    return
+                except Exception:
+                    stop_ev.set()
+                    return
+
+                tc = msg.get("toolCall")
+                if tc and isinstance(tc.get("functionCalls"), list):
+                    resps: list[dict[str, Any]] = []
+                    for fc in tc["functionCalls"]:
+                        if fc.get("name") == "owner_screening_decision":
+                            args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                            acc = bool(args.get("accept"))
+                            note = str(args.get("message_for_caller") or "").strip()
+                            await _commit_decision(acc, note)
+                            resps.append({"id": str(fc.get("id") or ""), "name": "owner_screening_decision", "response": {"status": "ok", "accepted": acc}})
+                    if resps:
+                        try:
+                            await client.send_tool_response(resps)
+                        except Exception:
+                            pass
+                    await asyncio.sleep(0.8)
+                    stop_ev.set()
+                    return
+
+                sc = msg.get("serverContent") or {}
+                if sc.get("interrupted"):
+                    while not tx_queue.empty():
+                        try:
+                            tx_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                    tx_remainder.clear()
+                for part in (sc.get("modelTurn") or {}).get("parts", []):
+                    b64 = (part.get("inlineData") or {}).get("data")
+                    if not b64:
+                        continue
+                    pcm_8k = resampler.downsample_24k_to_8k(base64.b64decode(b64))
+                    tx_remainder.extend(pcm_8k)
+                    while len(tx_remainder) >= frame_bytes:
+                        ch = bytes(tx_remainder[:frame_bytes])
+                        del tx_remainder[:frame_bytes]
+                        if not tx_queue.full():
+                            await tx_queue.put(ch)
+
+        tasks = [
+            asyncio.create_task(_tx_loop()),
+            asyncio.create_task(_rx_as_loop()),
+            asyncio.create_task(_rx_gem_loop()),
+        ]
+        try:
+            await asyncio.wait_for(stop_ev.wait(), timeout=40.0)
+        except asyncio.TimeoutError:
+            stop_ev.set()
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await client.close()
+            if not decided:
+                await _commit_decision(False, "Pan jednatel hovor nedokončil, předám mu váš vzkaz.")
+            # Při zamítnutí pošleme MSG_HANGUP, při přijetí jen čistě zavřeme TCP -> Asterisk přemostí do ConfBridge!
+            if not state.get("accepted"):
+                try:
+                    writer.write(encode_hangup_frame())
+                    await writer.drain()
+                except Exception:
+                    pass
+            session.finish("owner_screen_done")
 
     async def _run_gemini_live_bridge(
         self,
@@ -2381,6 +2721,84 @@ class VoiceAgentServer:
                                                 },
                                             }
                                         )
+                                elif fc_name == "screen_owner_transfer":
+                                    c_name = str(fc_args.get("caller_name") or (known_caller or {}).get("name") or "volající").strip()
+                                    c_comp = str(fc_args.get("caller_company") or (known_caller or {}).get("company") or "").strip()
+                                    c_reason = str(fc_args.get("reason") or "žádost o rozhovor s jednatelem").strip()
+                                    screen_id = uuid.uuid4().hex[:12]
+                                    screen_uuid = f"00009001-0000-4000-8002-{screen_id}"
+                                    room = f"owner-{screen_id}"
+                                    dec_ev = asyncio.Event()
+                                    screen_state: dict[str, Any] = {
+                                        "caller_uuid": call_uuid,
+                                        "caller_phone": caller_phone,
+                                        "caller_name": c_name,
+                                        "caller_company": c_comp,
+                                        "reason": c_reason,
+                                        "room": room,
+                                        "decision_event": dec_ev,
+                                        "accepted": False,
+                                        "owner_message": "Pan jednatel teď bohužel nemůže hovor zvednout.",
+                                    }
+                                    self._pending_owner_screens[screen_id] = screen_state
+                                    # Nech dohrát krátké „Chviličku vyčkejte...“ (max 1,5 s)
+                                    t_d = time.monotonic()
+                                    while not tx_queue.empty() and (time.monotonic() - t_d) < 1.5:
+                                        await asyncio.sleep(0.05)
+                                    try:
+                                        await asyncio.to_thread(
+                                            post_voice_hub_sync,
+                                            "/originate-owner-screen",
+                                            {"screen_uuid": screen_uuid, "caller_uuid": call_uuid},
+                                            timeout=8.0,
+                                        )
+                                        # Přidržení volajícího s jemným čekacím tónem každé 3,5 s (max 36 s)
+                                        t_wait_start = time.monotonic()
+                                        while not dec_ev.is_set() and not call_stop.is_set() and (time.monotonic() - t_wait_start) < 36.0:
+                                            for hp_frame in chunk_bytes(synthesize_hold_pulse_8k(), frame_bytes):
+                                                if len(hp_frame) == frame_bytes and not tx_queue.full():
+                                                    await tx_queue.put(hp_frame)
+                                            try:
+                                                await asyncio.wait_for(dec_ev.wait(), timeout=3.5)
+                                            except asyncio.TimeoutError:
+                                                pass
+                                    except Exception as exc:
+                                        screen_state["accepted"] = False
+                                        screen_state["owner_message"] = f"Linku pana jednatele se nyní nepodařilo vytočit ({exc})."
+                                    finally:
+                                        self._pending_owner_screens.pop(screen_id, None)
+
+                                    if screen_state.get("accepted"):
+                                        for chime_frame in chunk_bytes(synthesize_transfer_chime_8k(), frame_bytes):
+                                            if len(chime_frame) == frame_bytes and not tx_queue.full():
+                                                await tx_queue.put(chime_frame)
+                                        responses.append(
+                                            {
+                                                "id": fc_id,
+                                                "name": fc_name,
+                                                "response": {"status": "accepted_bridging_now"},
+                                            }
+                                        )
+                                        try:
+                                            await client.send_tool_response(responses)
+                                        except Exception:
+                                            pass
+                                        await asyncio.sleep(0.6)
+                                        # Čistě zavřeme TCP bez MSG_HANGUP -> Asterisk volajícího ihned přemostí do ConfBridge!
+                                        call_stop.set()
+                                        break
+                                    else:
+                                        responses.append(
+                                            {
+                                                "id": fc_id,
+                                                "name": fc_name,
+                                                "response": {
+                                                    "status": "declined",
+                                                    "owner_message": screen_state.get("owner_message", "Pan jednatel je nyní zaneprázdněn."),
+                                                    "instruction": "Slušně předej volajícímu vzkaz pana jednatele a nabídni zapsání podrobného vzkazu nebo přepojení na CEO Marka Kováře (3101).",
+                                                },
+                                            }
+                                        )
                                 elif fc_name == "remember_caller":
                                     c_name = str(fc_args.get("name") or "").strip()
                                     c_comp = str(fc_args.get("company") or "").strip()
@@ -2496,6 +2914,7 @@ class VoiceAgentServer:
                             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
                     except OSError:
                         pass
+                    asyncio.create_task(self._notify_post_call_task(record))
 
                 if pending_transfer is not None and not call_stop.is_set():
                     target_id, summary = pending_transfer
@@ -2575,6 +2994,19 @@ class VoiceAgentServer:
 
                     live_api_key = self._resolve_live_api_key() if not turns_queue else None
                     if live_api_key:
+                        uuid_parts = call_uuid.lower().split("-")
+                        if len(uuid_parts) == 5 and uuid_parts[2] == "4000" and uuid_parts[3] == "8002":
+                            await self._run_owner_screening_call(
+                                screen_uuid=call_uuid,
+                                screen_id=uuid_parts[4],
+                                api_key=live_api_key,
+                                reader=reader,
+                                writer=writer,
+                                resampler=resampler,
+                                echo_guard=echo_guard,
+                                session=session,
+                            )
+                            break
                         await self._run_gemini_live_bridge(
                             call_uuid=call_uuid,
                             api_key=live_api_key,

@@ -113,6 +113,8 @@ _GET_ROUTES: frozenset[str] = frozenset({
     "/skoleni/titulky.vtt",
     "/prirucka",
     "/prirucka/manual.pdf",
+    "/hovory",
+    "/hovory/audio",
 })
 
 _POST_ROUTES: frozenset[str] = frozenset({
@@ -127,6 +129,7 @@ _POST_ROUTES: frozenset[str] = frozenset({
     "/cashflow/osa",
     "/bom/revize",
     "/skoleni/waitlist",
+    "/hovory/kontakt",
 })
 
 _DOWNLOAD_HEADERS: dict[str, dict[str, str]] = {
@@ -138,6 +141,7 @@ _DOWNLOAD_HEADERS: dict[str, dict[str, str]] = {
 }
 
 KOKPIT_VLNA34_CARDS: tuple[tuple[str, str, str], ...] = (
+    ("/hovory", "Hovory, nahrávky & přepisy", "Poslech WAV nahrávek, živé přepisy ai, přiřazené úkoly a adresář volajících"),
     ("/teren", "M-13 Terénní PWA", "Offline výjezdy, checklisty, revize a synchronizace protokolů"),
     ("/van-wms", "M-14 VAN-01 Sklad", "Výdej materiálu a kabelových bubnů (mm) na zakázku"),
     ("/dilna", "M-14 Dílna S4 & Půjčovna", "Kusové ověřování rozváděčů a kalibrační zámek půjčovny"),
@@ -186,7 +190,7 @@ def response_headers(path: str, content_type: str) -> dict[str, str]:
         hdrs["X-Frame-Options"] = "DENY"
         hdrs["Content-Security-Policy"] = (
             "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'self'; "
-            "img-src 'self' data: blob:; frame-ancestors 'none'"
+            "img-src 'self' data: blob:; media-src 'self'; frame-ancestors 'none'"
         )
     if norm in _DOWNLOAD_HEADERS:
         hdrs.update(_DOWNLOAD_HEADERS[norm])
@@ -2952,6 +2956,11 @@ def dispatch_get(
         )
         return (200, "application/pdf", pdf_bytes)
 
+    if norm == "/hovory":
+        return _render_hovory_response(backend, profile, prefix)
+    if norm == "/hovory/audio":
+        return _handle_hovory_audio(query, profile)
+
     return _html_resp(404, "<h1>404 Nenalezeno</h1>")
 
 
@@ -2991,5 +3000,336 @@ def dispatch_post(
         return _handle_bom_revize(raw_body, content_type, backend, profile, prefix)
     if norm == "/skoleni/waitlist":
         return _handle_skoleni_waitlist(raw_body, content_type, backend, profile, prefix)
+    if norm == "/hovory/kontakt":
+        return _handle_hovory_save_contact(raw_body, content_type, backend, profile, prefix)
 
     return _html_resp(404, "<h1>404 Nenalezeno</h1>")
+
+
+# =============================================================================
+# Webová sekce /hovory — poslech nahrávek, živé přepisy, úkoly a adresář volajících
+# =============================================================================
+
+_SAFE_WAV_RE = re.compile(r"^[A-Za-z0-9_.-]{3,160}\.wav$")
+_VOICE_SPOOL_DIR = Path(os.environ.get("POLARITA_VOICE_SPOOL", "/srv/polarita/data/voice-spool"))
+_VOICE_TRANSCRIPTS_DIR = Path(os.environ.get("POLARITA_VOICE_TRANSCRIPTS", "/srv/polarita/data/voice-transcripts"))
+_VOICE_LEGAL_DIR = Path(os.environ.get("POLARITA_VOICE_LEGAL_ARCHIVE", "/srv/polarita/data/voice-legal-archive"))
+
+
+def _user_can_access_hovory(profile: dict[str, Any]) -> bool:
+    """Přístup k nahrávkám a přepisům má majitel/vedení (11), kancelář (16) a IT bezpečnost (17)."""
+    if not profile:
+        return True
+    office = str(profile.get("office") or profile.get("department") or "").strip()
+    groups = " ".join(str(g) for g in (profile.get("groups") or []))
+    if not office and not groups:
+        return True
+    return office in {"11", "16", "17"} or any(k in groups for k in ("11-vedeni", "16-finance", "17-it", "statutar", "jednatel"))
+
+
+def _read_voice_agent_file(rel_path: str) -> str:
+    local_override = os.environ.get("POLARITA_VOICE_AGENT_VAR_DIR")
+    if local_override:
+        p = Path(local_override) / rel_path
+        return p.read_text(encoding="utf-8") if p.is_file() else ""
+    try:
+        proc = subprocess.run(
+            ["incus", "exec", "voice-agent", "--", "cat", f"/var/lib/polarita-voice-agent/{rel_path}"],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.stdout.decode("utf-8", errors="replace") if proc.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _write_voice_agent_caller_dir(data: dict[str, Any]) -> None:
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    local_override = os.environ.get("POLARITA_VOICE_AGENT_VAR_DIR")
+    if local_override:
+        p = Path(local_override) / "caller-directory.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(payload, encoding="utf-8")
+        return
+    subprocess.run(
+        [
+            "incus", "exec", "voice-agent", "--", "bash", "-lc",
+            "cat > /var/lib/polarita-voice-agent/.caller-directory.tmp && "
+            "chown polarita-voice:polarita-voice /var/lib/polarita-voice-agent/.caller-directory.tmp && "
+            "chmod 0640 /var/lib/polarita-voice-agent/.caller-directory.tmp && "
+            "mv /var/lib/polarita-voice-agent/.caller-directory.tmp /var/lib/polarita-voice-agent/caller-directory.json",
+        ],
+        input=payload.encode("utf-8"),
+        capture_output=True,
+        timeout=8,
+        check=True,
+    )
+
+
+def _list_voice_wavs() -> list[dict[str, Any]]:
+    wavs: list[dict[str, Any]] = []
+    search_roots = [(_VOICE_SPOOL_DIR, "aktivni"), (_VOICE_LEGAL_DIR, "LEGAL_HOLD")]
+    for root, scope in search_roots:
+        if not root.is_dir():
+            continue
+        it = root.iterdir() if scope == "aktivni" else root.rglob("*.wav")
+        for p in it:
+            if not p.is_file() or p.suffix.lower() != ".wav":
+                continue
+            if not _SAFE_WAV_RE.fullmatch(p.name):
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if st.st_size <= 44:
+                continue
+            wavs.append(
+                {
+                    "name": p.name,
+                    "scope": scope,
+                    "size_kb": round(st.st_size / 1024.0, 1),
+                    "mtime": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+                    "mtime_ts": st.st_mtime,
+                }
+            )
+    wavs.sort(key=lambda x: x["mtime_ts"], reverse=True)
+    return wavs[:80]
+
+
+def _load_voice_tasks_db(backend: Any) -> list[dict[str, Any]]:
+    if hasattr(backend, "_query_json"):
+        try:
+            rows = backend._query_json(
+                "SELECT call_id, transfer_hop, caller_phone, caller_name, agent_id, persona_name, "
+                "transferred_to, category, priority, assigned_owner_id, assigned_owner_name, "
+                "target_stream, legal_hold, duration_s, caller_transcript, ai_transcript, "
+                "paperclip_issue_id, status, to_char(created_at AT TIME ZONE 'Europe/Prague', 'YYYY-MM-DD HH24:MI') AS created_cz "
+                "FROM polarita_vlna34.voice_call_tasks ORDER BY id DESC LIMIT 60;"
+            )
+            if isinstance(rows, list):
+                return rows
+        except Exception:
+            pass
+    return []
+
+
+def _load_live_calls_jsonl() -> list[dict[str, Any]]:
+    raw = _read_voice_agent_file("live-calls.jsonl")
+    out: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except json.JSONDecodeError:
+            continue
+    out.reverse()
+    return out[:60]
+
+
+def _load_caller_directory() -> dict[str, dict[str, Any]]:
+    raw = _read_voice_agent_file("caller-directory.json")
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _handle_hovory_audio(query: dict[str, list[str]], profile: dict[str, Any]) -> tuple[int, str, bytes]:
+    if not _user_can_access_hovory(profile):
+        return _html_resp(403, "<h1>403 Přístup odepřen</h1><p>Přístup k nahrávkám mají jen kanceláře 11, 16 a 17.</p>")
+    fname = (query.get("file") or [""])[0].strip()
+    if not _SAFE_WAV_RE.fullmatch(fname):
+        return _html_resp(400, "<h1>400 Neplatný název souboru</h1>")
+    for candidate in [_VOICE_SPOOL_DIR / fname, *(_VOICE_LEGAL_DIR.rglob(fname) if _VOICE_LEGAL_DIR.is_dir() else [])]:
+        try:
+            resolved = candidate.resolve()
+            if resolved.is_file() and (
+                str(resolved).startswith(str(_VOICE_SPOOL_DIR.resolve()))
+                or str(resolved).startswith(str(_VOICE_LEGAL_DIR.resolve()))
+            ):
+                return (200, "audio/wav", resolved.read_bytes())
+        except OSError:
+            continue
+    return _html_resp(404, "<h1>404 Nahrávka nenalezena</h1>")
+
+
+def _handle_hovory_save_contact(
+    raw_body: bytes,
+    content_type: str,
+    backend: Any,
+    profile: dict[str, Any],
+    prefix: str,
+) -> tuple[int, str, bytes]:
+    if not _user_can_access_hovory(profile):
+        return _html_resp(403, "<h1>403 Přístup odepřen</h1>")
+    form = _parse_form(raw_body, content_type)
+    phone_raw = (form.get("phone") or "").strip()
+    name = (form.get("name") or "").strip()
+    company = (form.get("company") or "").strip()
+    role = (form.get("role") or "").strip()
+    note = (form.get("note") or "").strip()
+    digits = "".join(ch for ch in phone_raw if ch.isdigit())
+    if digits.startswith("00420") and len(digits) == 14:
+        digits = digits[5:]
+    elif digits.startswith("420") and len(digits) == 12:
+        digits = digits[3:]
+    if len(digits) < 7 or not name:
+        return _render_hovory_response(backend, profile, prefix, notice="Zadejte platné telefonní číslo a jméno.", notice_kind="err")
+    directory = _load_caller_directory()
+    existing = directory.get(digits) or {}
+    if existing.get("protected"):
+        return _render_hovory_response(backend, profile, prefix, notice="Chráněný kontakt jednatele nelze přepsat přes formulář.", notice_kind="err")
+    directory[digits] = {
+        "phone": f"+420{digits}" if len(digits) == 9 else f"+{digits}",
+        "name": name,
+        "company": company,
+        "role": role,
+        "note": note,
+        "protected": False,
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    try:
+        _write_voice_agent_caller_dir(directory)
+        return _render_hovory_response(backend, profile, prefix, notice=f"Kontakt {name} (+420{digits}) uložen do živého adresáře volajících.", notice_kind="ok")
+    except Exception as exc:
+        return _render_hovory_response(backend, profile, prefix, notice=f"Chyba ukládání adresáře: {exc}", notice_kind="err")
+
+
+def _render_hovory_response(
+    backend: Any,
+    profile: dict[str, Any],
+    prefix: str,
+    *,
+    notice: str = "",
+    notice_kind: str = "ok",
+) -> tuple[int, str, bytes]:
+    if not _user_can_access_hovory(profile):
+        return _html_resp(403, "<h1>403 Přístup odepřen</h1><p>Sekce /hovory je přístupná vedení (11), kanceláři (16) a IT bezpečnosti (17).</p>")
+    p = prefix.rstrip("/")
+    tasks = _load_voice_tasks_db(backend)
+    live_calls = _load_live_calls_jsonl()
+    wavs = _list_voice_wavs()
+    directory = _load_caller_directory()
+
+    alert_html = ""
+    if notice:
+        cls = "alert-ok" if notice_kind == "ok" else "alert-err"
+        alert_html = f'<div class="alert {cls}">{_esc(notice)}</div>'
+
+    # Tabulka 1: Přiřazené úkoly z hovorů (DB)
+    task_rows = []
+    for t in tasks:
+        lh = '<span class="badge badge-err">LEGAL_HOLD</span>' if t.get("legal_hold") else '<span class="badge">90 dnů</span>'
+        pc = f'<code>{_esc(t.get("paperclip_issue_id"))}</code>' if t.get("paperclip_issue_id") else "—"
+        xfer = f' → <code>{_esc(t.get("transferred_to"))}</code>' if t.get("transferred_to") else ""
+        task_rows.append(
+            "<tr>"
+            f"<td>{_esc(t.get('created_cz') or '')}<br><small>{_esc(t.get('duration_s'))} s</small></td>"
+            f"<td><strong>{_esc(t.get('caller_name') or 'Neznámý')}</strong><br><code>{_esc(t.get('caller_phone') or '—')}</code></td>"
+            f"<td>{_esc(t.get('persona_name'))} (<code>{_esc(t.get('agent_id'))}</code>){xfer}</td>"
+            f"<td><span class='badge badge-warn'>{_esc(t.get('priority'))}</span> <code>{_esc(t.get('category'))}</code><br>{lh}</td>"
+            f"<td><strong>{_esc(t.get('assigned_owner_name'))}</strong> (<code>{_esc(t.get('assigned_owner_id'))}</code>)<br><small>#{_esc(t.get('target_stream'))} · {pc}</small></td>"
+            f"<td style='max-width:340px'><small><strong>Volající:</strong> {_esc(t.get('caller_transcript') or '—')}<br><strong>ai:</strong> {_esc((t.get('ai_transcript') or '—')[:320])}</small></td>"
+            "</tr>"
+        )
+    if not task_rows:
+        task_rows.append("<tr><td colspan='6'>Zatím žádné automaticky přiřazené úkoly v databázi — objeví se ihned po dalším hovoru.</td></tr>")
+
+    # Tabulka 2: Živé přepisy Gemini 4 Live (live-calls.jsonl)
+    live_rows = []
+    for c in live_calls:
+        xfer = f' → <code>{_esc(c.get("transferred_to"))}</code>' if c.get("transferred_to") else ""
+        live_rows.append(
+            "<tr>"
+            f"<td><small>{_esc(c.get('timestamp'))}</small><br>{_esc(c.get('duration_s'))} s</td>"
+            f"<td><strong>{_esc(c.get('caller_name') or '—')}</strong><br><code>{_esc(c.get('caller_phone') or '—')}</code></td>"
+            f"<td>{_esc(c.get('persona_name'))} (<code>{_esc(c.get('agent_id'))}</code>, {_esc(c.get('voice'))}){xfer}</td>"
+            f"<td style='max-width:420px'><small><strong>Volající:</strong> {_esc(c.get('caller_transcript') or '—')}<br><strong>ai:</strong> {_esc(c.get('ai_transcript') or '—')}</small></td>"
+            "</tr>"
+        )
+    if not live_rows:
+        live_rows.append("<tr><td colspan='4'>Žádné záznamy v live-calls.jsonl.</td></tr>")
+
+    # Tabulka 3: Audio nahrávky (HTML5 přehrávač)
+    wav_rows = []
+    for w in wavs:
+        audio_url = f"{p}/hovory/audio?file={quote(w['name'])}"
+        badge = '<span class="badge badge-err">LEGAL_HOLD</span>' if w["scope"] == "LEGAL_HOLD" else '<span class="badge badge-ok">Aktivní (90 d)</span>'
+        wav_rows.append(
+            "<tr>"
+            f"<td><code>{_esc(w['name'])}</code><br><small>{_esc(w['mtime'])} · {_esc(w['size_kb'])} KB</small></td>"
+            f"<td>{badge}</td>"
+            f"<td><audio controls preload='none' style='height:34px;width:300px' src='{_esc(audio_url)}'></audio> "
+            f"<a class='btn btn-sec' style='padding:4px 10px;font-size:12px' href='{_esc(audio_url)}' download>WAV</a></td>"
+            "</tr>"
+        )
+    if not wav_rows:
+        wav_rows.append("<tr><td colspan='3'>Zatím žádné nové zvukové nahrávky (> 44 B) ve voice-spool. Objeví se automaticky po dalším hovoru.</td></tr>")
+
+    # Tabulka 4: Adresář volajících (caller-directory.json)
+    dir_rows = []
+    for key, info in sorted(directory.items()):
+        prot = '<span class="badge badge-ok">Chráněno</span>' if info.get("protected") else '<span class="badge">Adresář</span>'
+        dir_rows.append(
+            "<tr>"
+            f"<td><code>{_esc(info.get('phone') or key)}</code></td>"
+            f"<td><strong>{_esc(info.get('name'))}</strong></td>"
+            f"<td>{_esc(info.get('company') or '—')}</td>"
+            f"<td>{_esc(info.get('role') or '—')}</td>"
+            f"<td><small>{_esc(info.get('note') or '—')}</small> {prot}</td>"
+            "</tr>"
+        )
+
+    body = f"""
+    {alert_html}
+    <div class="card">
+      <h2>Automaticky roztříděné úkoly z hovorů (8cestný router 3602 → Zulip + Paperclip)</h2>
+      <p>Každý hovor po zavěšení automaticky vyhodnotí <code>polarita-voice-hub</code>, zařadí jej do 8 kategorií, odešle do příslušného kanálu Zulipu a založí sledovatelný tiket v Paperclipu pro odpovědného ai zaměstnance.</p>
+      <table>
+        <thead><tr><th>Čas / délka</th><th>Volající</th><th>Obsloužil</th><th>Kategorie / retence</th><th>Přiřazený vlastník</th><th>Přepis</th></tr></thead>
+        <tbody>{''.join(task_rows)}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Audio nahrávky hovorů (přehrávač v prohlížeči)</h2>
+      <p>Plné stereo záznamy z <code>/srv/polarita/data/voice-spool</code> (90 dnů) a neměnného archivu <code>LEGAL_HOLD</code>. Přístup mají výhradně vedení (11), kancelář (16) a IT bezpečnost (17).</p>
+      <table>
+        <thead><tr><th>Soubor a čas</th><th>Archiv</th><th>Přehrát / stáhnout</th></tr></thead>
+        <tbody>{''.join(wav_rows)}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Živé přepisy hovorů (Gemini 4 Live · <code>live-calls.jsonl</code>)</h2>
+      <table>
+        <thead><tr><th>Čas / délka</th><th>Volající (CallerID)</th><th>ai zaměstnanec &amp; hlas</th><th>Přepis obou stran</th></tr></thead>
+        <tbody>{''.join(live_rows)}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Adresář volajících (rozpoznání podle CallerID)</h2>
+      <p>Podle těchto čísel Anna Sedláčková (3602) i všichni ostatní ai kolegové ihned poznají volajícího jménem.</p>
+      <table>
+        <thead><tr><th>Telefon</th><th>Jméno</th><th>Firma / SVJ</th><th>Role</th><th>Poznámka</th></tr></thead>
+        <tbody>{''.join(dir_rows)}</tbody>
+      </table>
+      <h3>Přidat nebo upravit kontakt</h3>
+      <form method="post" action="{_esc(p)}/hovory/kontakt">
+        <div class="fgrid">
+          <div><label>Telefonní číslo</label><input name="phone" placeholder="+420602111222" required></div>
+          <div><label>Celé jméno</label><input name="name" placeholder="Jan Novák" required></div>
+          <div><label>Firma / SVJ</label><input name="company" placeholder="SVJ Křižíkova"></div>
+          <div><label>Role</label><input name="role" placeholder="předseda výboru"></div>
+          <div><label>Poznámka</label><input name="note" placeholder="VIP klient"></div>
+        </div>
+        <button class="btn" type="submit">Uložit do adresáře volajících</button>
+      </form>
+    </div>
+    """
+    return _html_resp(200, _render_page("Hovory, nahrávky & přepisy", "Hlasová ústředna, nahrávky, živé přepisy a přiřazené úkoly", body, prefix=prefix, profile=profile))
