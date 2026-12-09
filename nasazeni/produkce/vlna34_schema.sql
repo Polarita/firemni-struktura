@@ -343,3 +343,57 @@ CREATE TABLE IF NOT EXISTS polarita_vlna34.voice_call_tasks (
 );
 ALTER TABLE polarita_vlna34.voice_call_tasks
     ADD COLUMN IF NOT EXISTS dialogue_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+-- =============================================================================
+-- 14. Ostrá e-mailová schránka info@polarita.cz (Forpsi IMAP RO + Režim A SMTP)
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS polarita_vlna34.info_posta (
+    id                BIGSERIAL PRIMARY KEY,
+    mailbox           TEXT NOT NULL DEFAULT 'info@polarita.cz',
+    imap_uid          BIGINT NOT NULL,
+    message_id        TEXT NOT NULL DEFAULT '',
+    received_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    from_addr         TEXT NOT NULL DEFAULT '',
+    from_name         TEXT NOT NULL DEFAULT '',
+    to_addr           TEXT NOT NULL DEFAULT '',
+    subject           TEXT NOT NULL DEFAULT '',
+    body_preview      TEXT NOT NULL DEFAULT '',
+    body_text         TEXT NOT NULL DEFAULT '',
+    has_attachments   BOOLEAN NOT NULL DEFAULT FALSE,
+    attachment_names  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    category          TEXT NOT NULL DEFAULT 'komunikace_klient',
+    priority          TEXT NOT NULL DEFAULT 'P3',
+    target_agent_id   TEXT NOT NULL DEFAULT '3602',
+    camel_flagged     BOOLEAN NOT NULL DEFAULT FALSE,
+    ocr_invoice_id    TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'nova',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (mailbox, imap_uid)
+);
+CREATE INDEX IF NOT EXISTS idx_info_posta_received
+    ON polarita_vlna34.info_posta (received_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_info_posta_category
+    ON polarita_vlna34.info_posta (category, status);
+
+CREATE TABLE IF NOT EXISTS polarita_vlna34.info_posta_koncept (
+    id                BIGSERIAL PRIMARY KEY,
+    posta_id          BIGINT REFERENCES polarita_vlna34.info_posta (id) ON DELETE SET NULL,
+    to_addr           TEXT NOT NULL,
+    subject           TEXT NOT NULL,
+    body_text         TEXT NOT NULL,
+    in_reply_to       TEXT NOT NULL DEFAULT '',
+    mode              TEXT NOT NULL DEFAULT 'draft_approval',
+    status            TEXT NOT NULL DEFAULT 'ceka_na_schvaleni',
+    created_by        TEXT NOT NULL DEFAULT '3602',
+    approved_by       TEXT NOT NULL DEFAULT '',
+    approved_at       TIMESTAMPTZ,
+    sent_at           TIMESTAMPTZ,
+    smtp_message_id   TEXT NOT NULL DEFAULT '',
+    error_detail      TEXT NOT NULL DEFAULT '',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_info_posta_koncept_status
+    ON polarita_vlna34.info_posta_koncept (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_info_posta_koncept_posta
+    ON polarita_vlna34.info_posta_koncept (posta_id);
+

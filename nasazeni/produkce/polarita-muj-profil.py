@@ -82,10 +82,11 @@ APPS_CATALOG: dict[str, dict[str, str]] = {
     "hesla": {"title": "Správce hesel (Vaultwarden)", "url": "/hesla/", "desc": "Trezor pro běžná hesla k externím portálům"},
     "telefon_web": {"title": "Telefonní seznam (4místný)", "url": "/telefon", "desc": "Živý seznam lidí, kanceláří a 20 ai kolegů"},
     "telefon_pdf": {"title": "Telefonní seznam (PDF)", "url": "/telefon.pdf", "desc": "Tiskový 2stránkový A4 přehled"},
+    "posta": {"title": "Pošta info@polarita.cz", "url": "/posta", "desc": "Ostrá schránka Forpsi (read-only IMAP) a schvalované odesílání v Režimu A"},
 }
 
 EXEC_APP_GROUPS: list[tuple[str, list[str]]] = [
-    ("Řízení, lidé a komunikace", ["decisions", "paperclip", "zulip", "vikunja", "telefon_web", "telefon_pdf"]),
+    ("Řízení, lidé a komunikace", ["posta", "decisions", "paperclip", "zulip", "vikunja", "telefon_web", "telefon_pdf"]),
     ("Zakázky, provoz a archiv", ["spisy", "lhutnik", "paperless", "vault", "traccar", "konfigurator"]),
     ("Obchod, weby a zákazníci", ["web_cenik", "eshop_web", "medusa", "moodle", "chatwoot", "umami"]),
     ("IT, identita a bezpečnost", ["dohled", "hesla", "kc_account", "kc_admin", "gitea"]),
@@ -967,6 +968,7 @@ def render_profile_page(
     phone_web_url = f"{p}/telefon/seznam" if p else "/telefon"
     phone_pdf_url = f"{p}/telefon/seznam.pdf" if p else "/telefon.pdf"
     dohled_url = f"{p}/dohled" if p else "/dohled"
+    posta_url = f"{p}/posta" if p else "/posta"
     signout_url = f"{p}/oauth2/sign_out?rd=/odhlaseno"
     consent_ts = get_consent(emp_id) if emp_id != "—" else None
     app_keys = visible_apps_for(profile)
@@ -1140,6 +1142,7 @@ def render_profile_page(
               <div style="font-size:12.5px;color:#cbd5e1;margin-top:4px">Osobní adresa: <code style="background:rgba(255,255,255,.15);color:#fff">/{esc(slug)}</code> · klapka <code style="background:rgba(255,255,255,.15);color:#fff">{esc(emp_id)}</code> · {esc(profile['email'])}</div>
             </div>
             <div class="row" style="margin:0">
+              <a class="btn" style="background:#0f766e" href="{posta_url}" target="_blank" rel="noopener noreferrer">Pošta info@polarita.cz</a>
               <a class="btn" style="background:#2563eb" href="{phone_web_url}" target="_blank" rel="noopener noreferrer">Telefonní seznam</a>
               <a class="btn" style="background:rgba(255,255,255,.15)" href="{phone_pdf_url}" target="_blank" rel="noopener noreferrer">Seznam PDF</a>
             </div>
@@ -1202,6 +1205,8 @@ def render_profile_page(
                     href = phone_pdf_url
                 elif k == "dohled":
                     href = dohled_url
+                elif k == "posta":
+                    href = posta_url
                 else:
                     href = APPS_CATALOG[k]["url"]
                 blank = ' target="_blank" rel="noopener noreferrer"'

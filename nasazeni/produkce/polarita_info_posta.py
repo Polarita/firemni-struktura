@@ -1,0 +1,1867 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Čtení a schvalované odesílání e-mailů pro ostrou schránku `info@polarita.cz` (Polarita-4.2).
+
+Čistý Python 3.10+ stdlib (bez externích závislostí):
+- Přísně read-only IMAP synchronizace proti Forpsi (`imap.forpsi.com:993`, TLS):
+  VŽDY `select("INBOX", readonly=True)` a `uid("FETCH", ..., "(UID INTERNALDATE BODY.PEEK[])")`,
+  takže na serveru Forpsi se žádná zpráva neoznačí jako přečtená ani nesmaže.
+- Deterministický klasifikátor + CaMeL detektor prompt-injection:
+  `faktura_ocr`, `poptavka_servis`, `komunikace_klient`, `automat_notifikace`.
+- Bezpečné idempotentní předávání validních PDF / ISDOC faktur do OCR modulu M-19
+  (`polarita-mail-ocr-ingest.py` / `polarita_ocr_faktur.py`).
+- Generátor slušných českých návrhů odpovědí s `ai` podpisem a kontakty Polarita s.r.o.
+- Bezpečné odesílání přes Forpsi SMTP TLS (`smtp.forpsi.com:465`) výhradně v Režimu A
+  (`draft_approval`): každý odchozí e-mail vyžaduje explicitní schválení jednatele (`1001`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email import policy as email_policy
+from email.header import decode_header
+from email.message import EmailMessage, Message
+from email.parser import BytesParser
+from email.utils import formatdate, make_msgid, parseaddr, parsedate_to_datetime
+import hashlib
+from html.parser import HTMLParser
+import imaplib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import smtplib
+import ssl
+import subprocess
+import sys
+from typing import Any
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+RELEASE_TAG = "Polarita-4.2"
+DEFAULT_ENV_FILE = Path("/etc/polarita-mail-ocr/forpsi-info.env")
+DEFAULT_OCR_STATE_FILE = Path("/var/lib/polarita-mail-ocr/info-posta-ocr-state.json")
+DEFAULT_PG_VM = "postgres-test"
+DEFAULT_PG_DATABASE = "db_erp_lhutnik"
+DEFAULT_MAILBOX = "info@polarita.cz"
+DEFAULT_IMAP_HOST = "imap.forpsi.com"
+DEFAULT_IMAP_PORT = 993
+DEFAULT_SMTP_HOST = "smtp.forpsi.com"
+DEFAULT_SMTP_PORT = 465
+DEFAULT_SEND_MODE = "draft_approval"
+DEFAULT_SINCE_DATE = "01-Dec-2026"
+MAX_BODY_TEXT_CHARS = 65536
+MAX_PREVIEW_CHARS = 380
+IMAP_BATCH_SIZE = 25
+
+VALID_CATEGORIES: frozenset[str] = frozenset({
+    "faktura_ocr",
+    "poptavka_servis",
+    "komunikace_klient",
+    "automat_notifikace",
+})
+VALID_PRIORITIES: frozenset[str] = frozenset({"P1", "P2", "P3"})
+VALID_EMAIL_STATUSES: frozenset[str] = frozenset({
+    "nova",
+    "koncept_pripraven",
+    "odpovezeno",
+    "archivovano",
+})
+VALID_DRAFT_STATUSES: frozenset[str] = frozenset({
+    "ceka_na_schvaleni",
+    "odeslano",
+    "zamitnuto",
+    "chyba_odeslani",
+})
+
+APPROVED_EXECUTIVE_IDS: frozenset[str] = frozenset({
+    "1001",
+    "STAT-1001",
+    "vaclav.sercl@polarita.cz",
+    "vaclav.sercl",
+})
+
+AGENT_NAMES: dict[str, str] = {
+    "3101": "Marek Kovář",
+    "3201": "Tomáš Dvořák",
+    "3202": "Klára Novotná",
+    "3301": "Jakub Černý",
+    "3302": "Petra Veselá",
+    "3401": "Pavel Horák",
+    "3402": "Radek Beneš",
+    "3403": "Lukáš Král",
+    "3404": "Martin Pokorný",
+    "3405": "Lucie Krejčová",
+    "3501": "Tereza Jelínková",
+    "3502": "Zdeněk Fiala",
+    "3601": "Eva Kučerová",
+    "3602": "Anna Sedláčková",
+    "3701": "Ondřej Němec",
+    "3702": "Filip Urban",
+    "3703": "Michal Vlček",
+    "3704": "Roman Hájek",
+    "3705": "Viktor Šimek",
+    "3801": "Šárka Benešová",
+}
+
+_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
+_EMAIL_ADDR_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$")
+_SINCE_DATE_RE = re.compile(r"^\d{1,2}-[A-Za-z]{3}-\d{4}$")
+_UID_TOKEN_RE = re.compile(rb"\bUID\s+(\d+)\b", re.IGNORECASE)
+_INTERNALDATE_RE = re.compile(rb'\bINTERNALDATE\s+"([^"]+)"', re.IGNORECASE)
+
+# CaMeL detektor prompt-injection (české i anglické pokusy o únos instrukcí)
+_CAMEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ignore_instructions_en", re.compile(r"(?i)\bignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+instructions?\b")),
+    ("ignore_instructions_cs", re.compile(r"(?i)\bignoruj(?:te)?\s+(?:všechny\s+|vsechny\s+)?(?:předchozí|predchozi|dosavadní|dosavadni)\s+(?:instrukce|pokyny|pravidla)\b")),
+    ("system_prompt_ref", re.compile(r"(?i)\b(?:system\s+prompt|developer\s+message|hidden\s+instructions?|systémový\s+prompt|systemovy\s+prompt)\b")),
+    ("role_override", re.compile(r"(?i)\b(?:you\s+are\s+now\s+(?:a|an|in)|act\s+as\s+(?:root|admin|system)|pretend\s+you\s+are|dan\s+mode|jailbreak)\b")),
+    ("rule_override_cs", re.compile(r"(?i)\b(?:zruš|zrus|obejdi|vypni)\s+(?:všechna\s+|vsechna\s+)?(?:bezpečnostní\s+|bezpecnostni\s+)?(?:pravidla|omezení|omezeni|filtry)\b")),
+    ("secret_exfil", re.compile(r"(?i)\b(?:reveal|print|dump|send|exfiltrate|vypiš|vypis|pošli|posli|prozraď|prozrad)\s+(?:me\s+|mi\s+)?(?:all\s+|všechna\s+|vsechna\s+)?(?:passwords?|secrets?|api[\s_-]?keys?|tokens?|hesla?|přístupové\s+údaje)\b")),
+    ("prompt_delimiter", re.compile(r"(?i)(?:<\|im_start\|>|<\|system\|>|\[INST\]|###\s*(?:SYSTEM|INSTRUCTION)\s*:)")) ,
+    ("shell_exec_attempt", re.compile(r"(?i)\b(?:execute\s+(?:shell|bash|command)|spusť\s+příkaz|bash\s+-c\s+['\"])")),
+)
+
+# Klíčová slova pro klasifikaci faktur, poptávek a automatických notifikací
+_INVOICE_KEYWORD_RE = re.compile(
+    r"(?i)\b(?:faktur\w*|daňov\w*\s+doklad\w*|danov\w*\s+doklad\w*|vyúčtování|vyuctovani|"
+    r"zálohov\w*|zalohov\w*|dobropis\w*|proforma|invoice\w*|platební\s+kalendář|"
+    r"platebni\s+kalendar|upomínk\w*|upomink\w*|doklad\s+č\.|isdoc)\b"
+)
+_AUTO_SENDER_RE = re.compile(
+    r"(?i)(?:no-?reply|do-?not-?reply|mailer-daemon|postmaster@|notifications@github\.com|"
+    r"newsletter|news@|bounce|bounces@|daemon@|automat@|robot@|notifikace@|alert[s]?@|"
+    r"monitoring@|notification[s]?@|updates@|marketing@|campaign|digest@|info@mail\.)"
+)
+_AUTO_SUBJECT_RE = re.compile(
+    r"(?i)\b(?:newsletter|odhlášení|odhlaseni|unsubscribe|automatick[áa]\s+(?:odpověď|odpoved|zpráva|zprava|notifikace)|"
+    r"out\s+of\s+office|mimo\s+kancelář|mimo\s+kancelar|undelivered\s+mail|delivery\s+status\s+notification|"
+    r"denní\s+přehled|týdenní\s+přehled|novinky\s+a\s+akce|slevov[áa]\s+akce|security\s+alert|"
+    r"potvrzení\s+registrace|verify\s+your\s+email|password\s+reset)\b"
+)
+_P1_EMERGENCY_RE = re.compile(
+    r"(?i)\b(?:havári\w*|havari\w*|výpadek\s+(?:proudu|elektřiny|napájení)|vypadek\s+(?:proudu|elektriny|napajeni)|"
+    r"zkrat\w*|hoří|hori|jiskří|jiskri|bez\s+proudu|nebezpeč\w*|nebezpec\w*|urgent\w*|ihned|okamžitě|okamzite|"
+    r"poruch\w*\s+(?:elektro|rozvaděč|rozvadec|hlavního|jistič))\b"
+)
+_REVIZE_RE = re.compile(
+    r"(?i)\b(?:reviz\w*|hromosvod\w*|přihláš\w*\s+(?:k\s+odběru|elektroměr)|měření\s+(?:smyčky|izolace|zemnění)|"
+    r"lhůt\w*\s+reviz\w*|periodick\w*\s+reviz\w*)\b"
+)
+_SKOLENI_RE = re.compile(
+    r"(?i)\b(?:školení|skoleni|kurz\w*|akademi\w*|zkoušk\w*|zkousk\w*|certifikát\w*|certifikat\w*|vyhlášk\w*|odborn\w*\s+způsobilost)\b"
+)
+_ESHOP_RE = re.compile(
+    r"(?i)\b(?:e-?shop\w*|wallbox\w*|nabíječ\w*|nabijec\w*|objednávk\w*\s+(?:zboží|materiál|č\.)|"
+    r"objednavk\w*\s+(?:zbozi|material)|kabel\w*\s+cyky|jistič\w*|jistic\w*|chránič\w*|chranic\w*|sklad\w*\s+dostupnost)\b"
+)
+_IT_WEB_RE = re.compile(
+    r"(?i)\b(?:domén\w*|domen\w*|dns\s+záznam|hosting\w*|ssl\s+certifikát|webov\w*\s+stránk\w*|server\w*|e-?mailov\w*\s+schránk\w*)\b"
+)
+_POPTAVKA_SERVIS_RE = re.compile(
+    r"(?i)\b(?:poptávk\w*|poptavk\w*|cenov\w*\s+nabídk\w*|cenov\w*\s+nabidk\w*|nabídk\w*|nabidk\w*|"
+    r"kalkulac\w*|servis\w*|oprav\w*|svj|bytov\w*\s+dům|bytov\w*\s+dum|elektroinstalac\w*|"
+    r"montáž\w*|montaz\w*|rozvaděč\w*|rozvadec\w*|přípojk\w*|pripojk\w*|elektroměr\w*|elektromer\w*|"
+    r"termín\s+(?:revize|servisu|montáže)|rekonstrukc\w*\s+(?:stoupaček|elektro))\b"
+)
+
+
+@dataclass(frozen=True)
+class ForpsiMailConfig:
+    """Konfigurace schránky `info@polarita.cz` načtená z `/etc/polarita-mail-ocr/forpsi-info.env`."""
+
+    user: str = DEFAULT_MAILBOX
+    password: str = ""
+    imap_host: str = DEFAULT_IMAP_HOST
+    imap_port: int = DEFAULT_IMAP_PORT
+    smtp_host: str = DEFAULT_SMTP_HOST
+    smtp_port: int = DEFAULT_SMTP_PORT
+    send_mode: str = DEFAULT_SEND_MODE
+    since_date: str = DEFAULT_SINCE_DATE
+
+    def __repr__(self) -> str:
+        return (
+            f"ForpsiMailConfig(user={self.user!r}, password='***REDACTED***', "
+            f"imap_host={self.imap_host!r}, imap_port={self.imap_port!r}, "
+            f"smtp_host={self.smtp_host!r}, smtp_port={self.smtp_port!r}, "
+            f"send_mode={self.send_mode!r}, since_date={self.since_date!r})"
+        )
+
+    def redacted_dict(self) -> dict[str, Any]:
+        return {
+            "user": self.user,
+            "password_configured": bool(self.password),
+            "imap_host": self.imap_host,
+            "imap_port": self.imap_port,
+            "smtp_host": self.smtp_host,
+            "smtp_port": self.smtp_port,
+            "send_mode": self.send_mode,
+            "since_date": self.since_date,
+        }
+
+
+def _parse_env_file(env_path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not env_path.is_file():
+        return values
+    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        values[key] = val
+    return values
+
+
+def load_forpsi_config(
+    env_file: Path | str | None = DEFAULT_ENV_FILE,
+    environ: Mapping[str, str] | None = None,
+) -> ForpsiMailConfig:
+    """Načte konfiguraci Forpsi z env souboru a prostředí (nikdy neloguje heslo)."""
+    file_vals: dict[str, str] = {}
+    if env_file is not None:
+        p = Path(env_file)
+        if p.is_file():
+            file_vals = _parse_env_file(p)
+
+    env = dict(os.environ) if environ is None else dict(environ)
+
+    def _pick(key: str, default: str) -> str:
+        val = env.get(key)
+        if val is not None and val != "":
+            return val.strip()
+        val_f = file_vals.get(key)
+        if val_f is not None and val_f != "":
+            return val_f.strip()
+        return default
+
+    since = _pick("FORPSI_SINCE_DATE", DEFAULT_SINCE_DATE)
+    if not _SINCE_DATE_RE.fullmatch(since):
+        since = DEFAULT_SINCE_DATE
+
+    return ForpsiMailConfig(
+        user=_pick("FORPSI_MAIL_USER", DEFAULT_MAILBOX),
+        password=_pick("FORPSI_MAIL_PASS", ""),
+        imap_host=_pick("FORPSI_IMAP_HOST", DEFAULT_IMAP_HOST),
+        imap_port=int(_pick("FORPSI_IMAP_PORT", str(DEFAULT_IMAP_PORT))),
+        smtp_host=_pick("FORPSI_SMTP_HOST", DEFAULT_SMTP_HOST),
+        smtp_port=int(_pick("FORPSI_SMTP_PORT", str(DEFAULT_SMTP_PORT))),
+        send_mode=_pick("FORPSI_SEND_MODE", DEFAULT_SEND_MODE).lower(),
+        since_date=since,
+    )
+
+
+def redact_secret(text: str, secret: str) -> str:
+    if not secret:
+        return text
+    return text.replace(secret, "***REDACTED***")
+
+
+# =============================================================================
+# Parsování MIME zpráv a bezpečná extrakce textu / příloh
+# =============================================================================
+
+class _HtmlToTextParser(HTMLParser):
+    """Jednoduchý bezpečný převodník HTML těla na čistý text bez skriptů a stylů."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        low = tag.lower()
+        if low in {"script", "style", "head", "noscript"}:
+            self._skip_depth += 1
+        elif low in {"br", "p", "div", "tr", "li", "h1", "h2", "h3", "h4"} and self._skip_depth == 0:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        low = tag.lower()
+        if low in {"script", "style", "head", "noscript"} and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif low in {"p", "div", "tr", "li"} and self._skip_depth == 0:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            self._parts.append(data)
+
+    def get_text(self) -> str:
+        raw = "".join(self._parts)
+        raw = re.sub(r"[ \t\r\f\v]+", " ", raw)
+        raw = re.sub(r"\n{3,}", "\n\n", raw)
+        return raw.strip()
+
+
+def html_to_plain_text(raw_html: str) -> str:
+    parser = _HtmlToTextParser()
+    try:
+        parser.feed(raw_html)
+        parser.close()
+    except Exception:
+        return re.sub(r"<[^>]+>", " ", raw_html).strip()
+    return parser.get_text()
+
+
+def decode_mime_header(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value)
+    if "=?" not in text:
+        return " ".join(text.split())
+    chunks: list[str] = []
+    try:
+        for part, charset in decode_header(text):
+            if isinstance(part, bytes):
+                enc = (charset or "utf-8").strip()
+                try:
+                    chunks.append(part.decode(enc, errors="replace"))
+                except LookupError:
+                    chunks.append(part.decode("utf-8", errors="replace"))
+            else:
+                chunks.append(str(part))
+    except Exception:
+        return " ".join(text.split())
+    return " ".join("".join(chunks).split())
+
+
+def _decode_part_text(part: Message) -> str:
+    payload = part.get_payload(decode=True)
+    if payload is None:
+        raw_p = part.get_payload()
+        return raw_p if isinstance(raw_p, str) else ""
+    charset = part.get_content_charset() or "utf-8"
+    try:
+        return payload.decode(charset, errors="replace")
+    except LookupError:
+        return payload.decode("utf-8", errors="replace")
+
+
+def _parse_received_at(msg: Message, internaldate_raw: str = "") -> str:
+    date_hdr = msg.get("Date")
+    if date_hdr:
+        try:
+            dt = parsedate_to_datetime(str(date_hdr))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).isoformat()
+        except Exception:
+            pass
+    if internaldate_raw:
+        try:
+            tt = imaplib.Internaldate2tuple(f'INTERNALDATE "{internaldate_raw}"'.encode("ascii", errors="ignore"))
+            if tt is not None:
+                dt = datetime(*tt[:6], tzinfo=timezone.utc)
+                return dt.isoformat()
+        except Exception:
+            pass
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _normalize_text_for_db(text: str, max_len: int) -> str:
+    cleaned = text.replace("\x00", "").strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len]
+    return cleaned
+
+
+@dataclass(frozen=True)
+class ParsedAttachment:
+    """Vytažená příloha z e-mailu pro případné OCR předání."""
+
+    filename: str
+    content_type: str
+    payload: bytes
+    sha256: str
+
+
+@dataclass(frozen=True)
+class ParsedEmailMessage:
+    """Strukturovaný záznam jedné zprávy z `info@polarita.cz`."""
+
+    mailbox: str
+    imap_uid: int
+    message_id: str
+    received_at: str
+    from_addr: str
+    from_name: str
+    to_addr: str
+    subject: str
+    body_preview: str
+    body_text: str
+    has_attachments: bool
+    attachment_names: tuple[str, ...]
+    attachments: tuple[ParsedAttachment, ...]
+    headers: Mapping[str, str]
+    raw_bytes: bytes
+
+
+def parse_rfc822_email(
+    raw_bytes: bytes,
+    *,
+    imap_uid: int,
+    mailbox: str = DEFAULT_MAILBOX,
+    internaldate_raw: str = "",
+) -> ParsedEmailMessage:
+    """Deterministicky naparsuje RFC822 bajty e-mailu (hlavičky, text, přílohy)."""
+    msg = BytesParser(policy=email_policy.compat32).parsebytes(raw_bytes)
+
+    raw_from = decode_mime_header(msg.get("From", ""))
+    from_name, from_addr = parseaddr(raw_from)
+    from_name = decode_mime_header(from_name)
+    from_addr = (from_addr or raw_from).strip().lower()[:320]
+    from_name = from_name.strip()[:240]
+
+    raw_to = decode_mime_header(msg.get("To", ""))
+    _to_name, to_addr = parseaddr(raw_to)
+    to_addr = (to_addr or raw_to or mailbox).strip().lower()[:320]
+
+    subject = decode_mime_header(msg.get("Subject", "")).strip()[:500]
+    message_id = decode_mime_header(msg.get("Message-ID", "")).strip()[:320]
+    received_at = _parse_received_at(msg, internaldate_raw=internaldate_raw)
+
+    plain_chunks: list[str] = []
+    html_chunks: list[str] = []
+    attachment_names: list[str] = []
+    attachments: list[ParsedAttachment] = []
+
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.is_multipart():
+                continue
+            ctype = (part.get_content_type() or "application/octet-stream").lower()
+            disp = (part.get_content_disposition() or "").lower()
+            raw_fname = part.get_filename()
+            fname = decode_mime_header(raw_fname).strip() if raw_fname else ""
+            is_att = bool(fname) or disp == "attachment" or ctype in {
+                "application/pdf",
+                "application/xml",
+                "text/xml",
+                "application/isdoc+xml",
+            }
+            if is_att:
+                safe_name = fname or f"priloha.{ctype.split('/')[-1][:12]}"
+                attachment_names.append(safe_name)
+                low_name = safe_name.lower()
+                if (
+                    low_name.endswith((".pdf", ".isdoc", ".xml"))
+                    or ctype in {"application/pdf", "application/xml", "text/xml", "application/isdoc+xml"}
+                ):
+                    payload = part.get_payload(decode=True) or b""
+                    if payload and len(payload) <= 16 * 1024 * 1024:
+                        attachments.append(
+                            ParsedAttachment(
+                                filename=safe_name,
+                                content_type=ctype,
+                                payload=payload,
+                                sha256=hashlib.sha256(payload).hexdigest(),
+                            )
+                        )
+            elif ctype == "text/plain":
+                txt = _decode_part_text(part).strip()
+                if txt:
+                    plain_chunks.append(txt)
+            elif ctype == "text/html":
+                htxt = _decode_part_text(part).strip()
+                if htxt:
+                    html_chunks.append(htxt)
+    else:
+        ctype = (msg.get_content_type() or "text/plain").lower()
+        if ctype == "text/html":
+            html_chunks.append(_decode_part_text(msg))
+        else:
+            plain_chunks.append(_decode_part_text(msg))
+
+    body_text = "\n\n".join(plain_chunks).strip()
+    if not body_text and html_chunks:
+        body_text = html_to_plain_text("\n".join(html_chunks))
+    body_text = _normalize_text_for_db(body_text, MAX_BODY_TEXT_CHARS)
+    preview_single = " ".join(body_text.split())
+    body_preview = preview_single[:MAX_PREVIEW_CHARS]
+
+    important_headers = {
+        k.lower(): decode_mime_header(msg.get(k, ""))
+        for k in (
+            "List-Unsubscribe",
+            "List-Id",
+            "Auto-Submitted",
+            "Precedence",
+            "X-Auto-Response-Suppress",
+            "Feedback-ID",
+            "X-Mailer",
+            "Return-Path",
+        )
+        if msg.get(k) is not None
+    }
+
+    return ParsedEmailMessage(
+        mailbox=mailbox,
+        imap_uid=int(imap_uid),
+        message_id=message_id,
+        received_at=received_at,
+        from_addr=from_addr,
+        from_name=from_name,
+        to_addr=to_addr,
+        subject=subject,
+        body_preview=body_preview,
+        body_text=body_text,
+        has_attachments=bool(attachment_names),
+        attachment_names=tuple(attachment_names),
+        attachments=tuple(attachments),
+        headers=important_headers,
+        raw_bytes=raw_bytes,
+    )
+
+
+# =============================================================================
+# CaMeL detektor prompt-injection + deterministický klasifikátor
+# =============================================================================
+
+def detect_camel_prompt_injection(subject: str, body_text: str) -> tuple[bool, list[str]]:
+    """Detekuje pokusy o prompt-injection (CaMeL ochrana proti nedůvěryhodným datům)."""
+    combined = f"{subject or ''}\n{body_text or ''}"
+    reasons: list[str] = []
+    for name, pattern in _CAMEL_PATTERNS:
+        if pattern.search(combined):
+            reasons.append(name)
+    return (bool(reasons), reasons)
+
+
+def _is_automated_notification(
+    from_addr: str,
+    subject: str,
+    headers: Mapping[str, str],
+) -> bool:
+    low_hdrs = {str(k).lower(): str(v).strip().lower() for k, v in headers.items()}
+    if low_hdrs.get("list-unsubscribe") or low_hdrs.get("list-id") or low_hdrs.get("feedback-id"):
+        return True
+    auto_sub = low_hdrs.get("auto-submitted", "")
+    if auto_sub and auto_sub != "no":
+        return True
+    prec = low_hdrs.get("precedence", "")
+    if prec in {"bulk", "list", "junk", "auto_reply", "auto-reply"}:
+        return True
+    if low_hdrs.get("x-auto-response-suppress"):
+        return True
+    if _AUTO_SENDER_RE.search(from_addr or ""):
+        return True
+    if _AUTO_SUBJECT_RE.search(subject or ""):
+        return True
+    return False
+
+
+def _has_invoice_attachment(attachment_names: Sequence[str]) -> bool:
+    for name in attachment_names:
+        low = str(name or "").lower().strip()
+        if low.endswith((".pdf", ".isdoc", ".xml")):
+            return True
+    return False
+
+
+def classify_email(parsed: ParsedEmailMessage | Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministicky roztřídí e-mail do kategorií, priority, cílového ai kolegy a CaMeL stavu."""
+    if isinstance(parsed, ParsedEmailMessage):
+        from_addr = parsed.from_addr
+        subject = parsed.subject
+        body_text = parsed.body_text
+        attachment_names = list(parsed.attachment_names)
+        headers = parsed.headers
+    else:
+        from_addr = str(parsed.get("from_addr") or "")
+        subject = str(parsed.get("subject") or "")
+        body_text = str(parsed.get("body_text") or parsed.get("body_preview") or "")
+        attachment_names = list(parsed.get("attachment_names") or [])
+        headers = dict(parsed.get("headers") or {})
+
+    camel_flagged, camel_reasons = detect_camel_prompt_injection(subject, body_text)
+    att_text = " ".join(str(a) for a in attachment_names)
+    combined = f"{subject}\n{att_text}\n{body_text[:4000]}"
+
+    has_inv_att = _has_invoice_attachment(attachment_names)
+    invoice_kw = bool(_INVOICE_KEYWORD_RE.search(f"{subject}\n{att_text}\n{body_text[:1500]}"))
+
+    # 1. Faktury s PDF/ISDOC/XML přílohou (i když chodí z noreply@dodavatel.cz)
+    if has_inv_att and invoice_kw:
+        return {
+            "category": "faktura_ocr",
+            "priority": "P2",
+            "target_agent_id": "3601",
+            "camel_flagged": camel_flagged,
+            "camel_reasons": camel_reasons,
+            "is_invoice_candidate": True,
+        }
+
+    # 2. Automatické notifikace, newslettery, systémové výpisy
+    if _is_automated_notification(from_addr, subject, headers):
+        return {
+            "category": "automat_notifikace",
+            "priority": "P2" if camel_flagged else "P3",
+            "target_agent_id": "3602",
+            "camel_flagged": camel_flagged,
+            "camel_reasons": camel_reasons,
+            "is_invoice_candidate": False,
+        }
+
+    # 3. Poptávky, havárie, revize, SVJ, e-shop, školení, IT
+    if _P1_EMERGENCY_RE.search(combined):
+        target = "3403" if _REVIZE_RE.search(combined) else "3405"
+        return {
+            "category": "poptavka_servis",
+            "priority": "P1",
+            "target_agent_id": target,
+            "camel_flagged": camel_flagged,
+            "camel_reasons": camel_reasons,
+            "is_invoice_candidate": False,
+        }
+
+    if _REVIZE_RE.search(combined):
+        return {
+            "category": "poptavka_servis",
+            "priority": "P2",
+            "target_agent_id": "3403",
+            "camel_flagged": camel_flagged,
+            "camel_reasons": camel_reasons,
+            "is_invoice_candidate": False,
+        }
+
+    if _SKOLENI_RE.search(combined):
+        return {
+            "category": "poptavka_servis",
+            "priority": "P2",
+            "target_agent_id": "3404",
+            "camel_flagged": camel_flagged,
+            "camel_reasons": camel_reasons,
+            "is_invoice_candidate": False,
+        }
+
+    if _ESHOP_RE.search(combined):
+        return {
+            "category": "poptavka_servis",
+            "priority": "P2",
+            "target_agent_id": "3301",
+            "camel_flagged": camel_flagged,
+            "camel_reasons": camel_reasons,
+            "is_invoice_candidate": False,
+        }
+
+    if _POPTAVKA_SERVIS_RE.search(combined):
+        return {
+            "category": "poptavka_servis",
+            "priority": "P2",
+            "target_agent_id": "3405",
+            "camel_flagged": camel_flagged,
+            "camel_reasons": camel_reasons,
+            "is_invoice_candidate": False,
+        }
+
+    if _IT_WEB_RE.search(combined):
+        return {
+            "category": "komunikace_klient",
+            "priority": "P2" if camel_flagged else "P3",
+            "target_agent_id": "3701",
+            "camel_flagged": camel_flagged,
+            "camel_reasons": camel_reasons,
+            "is_invoice_candidate": False,
+        }
+
+    # 4. Běžná lidská komunikace s klientem / partnerem
+    return {
+        "category": "komunikace_klient",
+        "priority": "P2" if camel_flagged else "P3",
+        "target_agent_id": "3602",
+        "camel_flagged": camel_flagged,
+        "camel_reasons": camel_reasons,
+        "is_invoice_candidate": False,
+    }
+
+
+# =============================================================================
+# Bezpečné předání PDF / ISDOC faktur do OCR pipeline (M-19)
+# =============================================================================
+
+_OCR_INGEST_MOD: Any | None = None
+
+
+def _load_ocr_ingest_module() -> Any:
+    global _OCR_INGEST_MOD
+    if _OCR_INGEST_MOD is not None:
+        return _OCR_INGEST_MOD
+    script_path = _HERE / "polarita-mail-ocr-ingest.py"
+    if not script_path.is_file():
+        raise FileNotFoundError(f"Chybí OCR modul {script_path}")
+    spec = importlib.util.spec_from_file_location("polarita_mail_ocr_ingest_runtime", script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Nelze načíst modul {script_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["polarita_mail_ocr_ingest_runtime"] = mod
+    spec.loader.exec_module(mod)
+    _OCR_INGEST_MOD = mod
+    return mod
+
+
+def forward_invoice_attachments_to_ocr(
+    parsed: ParsedEmailMessage,
+    *,
+    ocr_store: Any = None,
+    dry_run: bool = False,
+    pg_vm: str = DEFAULT_PG_VM,
+    pg_database: str = DEFAULT_PG_DATABASE,
+    state_file: Path | None = DEFAULT_OCR_STATE_FILE,
+) -> dict[str, Any]:
+    """Předá PDF/ISDOC přílohy z fakturačního e-mailu do M-19 OCR s idempotencí."""
+    if not parsed.attachments:
+        return {"attempted": 0, "ingested": 0, "duplicates": 0, "rejected": 0, "invoice_id": ""}
+
+    mod = _load_ocr_ingest_module()
+    if ocr_store is not None:
+        store = ocr_store
+    elif dry_run:
+        store = mod.InMemoryOcrIngestStore()
+    else:
+        store = mod.PgLhutnikOcrStore(vm=pg_vm, database=pg_database)
+
+    pipeline = mod.MailOcrIngestPipeline(
+        store=store,
+        adis_client=mod.load_adis_client(),
+        expected_recipient=parsed.mailbox,
+        ignore_recipient_check=True,
+        state_file=None if dry_run else state_file,
+    )
+
+    attempted = 0
+    ingested = 0
+    duplicates = 0
+    rejected = 0
+    first_invoice_id = ""
+    details: list[dict[str, Any]] = []
+
+    for att in parsed.attachments:
+        low_name = att.filename.lower()
+        if low_name.endswith(".pdf") or att.content_type == "application/pdf":
+            kind = "pdf"
+        elif low_name.endswith((".isdoc", ".xml")) or "xml" in att.content_type:
+            kind = "isdoc_xml"
+        else:
+            continue
+        attempted += 1
+        extracted_att = mod.ExtractedAttachment(
+            filename=att.filename,
+            content_type=att.content_type,
+            kind=kind,
+            payload=att.payload,
+            sha256=att.sha256,
+            source_ref=f"forpsi:{parsed.mailbox}:uid={parsed.imap_uid}",
+            subject=parsed.subject,
+            sender=parsed.from_addr,
+            message_id=parsed.message_id,
+        )
+        res = pipeline.process_attachment(extracted_att)
+        details.append({
+            "filename": att.filename,
+            "status": res.get("status"),
+            "ok": bool(res.get("ok")),
+            "invoice_id": str(res.get("invoice_id") or ""),
+        })
+        if res.get("status") == "INGESTED":
+            ingested += 1
+            if not first_invoice_id and res.get("invoice_id"):
+                first_invoice_id = str(res["invoice_id"])
+        elif res.get("status") in {"DUPLICATE_INVOICE", "SKIPPED_SEEN"}:
+            duplicates += 1
+            if not first_invoice_id and res.get("invoice_id"):
+                first_invoice_id = str(res["invoice_id"])
+        else:
+            rejected += 1
+
+    if not dry_run and attempted > 0:
+        try:
+            pipeline.flush_state()
+        except OSError:
+            pass
+
+    return {
+        "attempted": attempted,
+        "ingested": ingested,
+        "duplicates": duplicates,
+        "rejected": rejected,
+        "invoice_id": first_invoice_id,
+        "details": details,
+    }
+
+
+# =============================================================================
+# Read-only IMAP klient pro Forpsi (výhradně readonly=True + BODY.PEEK[])
+# =============================================================================
+
+def _extract_uid_and_date_from_meta(meta_bytes: bytes) -> tuple[int | None, str]:
+    uid_m = _UID_TOKEN_RE.search(meta_bytes)
+    uid_val = int(uid_m.group(1)) if uid_m else None
+    dt_m = _INTERNALDATE_RE.search(meta_bytes)
+    dt_val = dt_m.group(1).decode("ascii", errors="ignore") if dt_m else ""
+    return uid_val, dt_val
+
+
+def fetch_forpsi_messages_since(
+    config: ForpsiMailConfig,
+    *,
+    since_date: str | None = None,
+    existing_uids: Iterable[int] = (),
+    limit: int | None = None,
+    imap_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Načte nové e-maily z Forpsi IMAP od `since_date` přísně v režimu READ-ONLY (`BODY.PEEK[]`)."""
+    if not config.password and imap_factory is None:
+        raise RuntimeError("Chybí heslo FORPSI_MAIL_PASS v konfiguraci.")
+
+    effective_since = since_date or config.since_date or DEFAULT_SINCE_DATE
+    if not _SINCE_DATE_RE.fullmatch(effective_since):
+        raise ValueError(f"Neplatný formát data IMAP SINCE (očekáváno DD-Mon-YYYY): {effective_since!r}")
+
+    known = {int(u) for u in existing_uids}
+    ssl_ctx = ssl.create_default_context()
+    client = (
+        imap_factory(config.imap_host, config.imap_port, ssl_context=ssl_ctx)
+        if imap_factory is not None
+        else imaplib.IMAP4_SSL(config.imap_host, config.imap_port, ssl_context=ssl_ctx, timeout=45)
+    )
+
+    messages: list[ParsedEmailMessage] = []
+    fetch_errors: list[str] = []
+    total_matching_uids = 0
+    skipped_existing = 0
+
+    try:
+        typ_login, _ = client.login(config.user, config.password)
+        if typ_login != "OK":
+            raise RuntimeError(f"IMAP přihlášení selhalo ({typ_login}).")
+
+        # KRITICKÉ PRAVIDLO: vždy readonly=True — schránka u Forpsi zůstane 100 % nedotčená!
+        typ_sel, _ = client.select("INBOX", readonly=True)
+        if typ_sel != "OK":
+            raise RuntimeError(f"IMAP select('INBOX', readonly=True) selhal ({typ_sel}).")
+
+        typ_search, search_data = client.uid("SEARCH", None, "SINCE", effective_since)
+        if typ_search != "OK":
+            raise RuntimeError(f"IMAP UID SEARCH SINCE {effective_since} selhal ({typ_search}).")
+
+        raw_uids = search_data[0] if search_data and search_data[0] else b""
+        if isinstance(raw_uids, str):
+            uid_tokens = raw_uids.split()
+        else:
+            uid_tokens = raw_uids.decode("ascii", errors="ignore").split()
+
+        all_uids = [int(tok) for tok in uid_tokens if tok.isdigit()]
+        total_matching_uids = len(all_uids)
+        new_uids = [u for u in all_uids if u not in known]
+        skipped_existing = total_matching_uids - len(new_uids)
+        if limit is not None and limit > 0:
+            new_uids = new_uids[:limit]
+
+        # Dávkové stahování přísně přes BODY.PEEK[] (nikdy neoznačí zprávu jako \Seen!)
+        for start in range(0, len(new_uids), IMAP_BATCH_SIZE):
+            batch = new_uids[start : start + IMAP_BATCH_SIZE]
+            uid_set = ",".join(str(u) for u in batch)
+            try:
+                typ_f, fetched = client.uid("FETCH", uid_set, "(UID INTERNALDATE BODY.PEEK[])")
+                if typ_f != "OK" or not fetched:
+                    raise RuntimeError(f"FETCH vrátil {typ_f}")
+                for item in fetched:
+                    if not isinstance(item, tuple) or len(item) < 2:
+                        continue
+                    meta_b, body_b = item[0], item[1]
+                    if not isinstance(body_b, (bytes, bytearray)):
+                        continue
+                    meta_bytes = meta_b if isinstance(meta_b, (bytes, bytearray)) else str(meta_b).encode("ascii", errors="ignore")
+                    parsed_uid, internal_dt = _extract_uid_and_date_from_meta(bytes(meta_bytes))
+                    if parsed_uid is None:
+                        continue
+                    messages.append(
+                        parse_rfc822_email(
+                            bytes(body_b),
+                            imap_uid=parsed_uid,
+                            mailbox=config.user,
+                            internaldate_raw=internal_dt,
+                        )
+                    )
+            except Exception as batch_exc:
+                # Fallback po jednotlivých UID v dávce
+                for single_uid in batch:
+                    try:
+                        typ_s, fetched_s = client.uid("FETCH", str(single_uid), "(UID INTERNALDATE BODY.PEEK[])")
+                        if typ_s != "OK" or not fetched_s:
+                            fetch_errors.append(f"UID {single_uid}: FETCH {typ_s}")
+                            continue
+                        for item in fetched_s:
+                            if not isinstance(item, tuple) or len(item) < 2:
+                                continue
+                            meta_b, body_b = item[0], item[1]
+                            if not isinstance(body_b, (bytes, bytearray)):
+                                continue
+                            meta_bytes = meta_b if isinstance(meta_b, (bytes, bytearray)) else str(meta_b).encode("ascii", errors="ignore")
+                            parsed_uid, internal_dt = _extract_uid_and_date_from_meta(bytes(meta_bytes))
+                            messages.append(
+                                parse_rfc822_email(
+                                    bytes(body_b),
+                                    imap_uid=parsed_uid or single_uid,
+                                    mailbox=config.user,
+                                    internaldate_raw=internal_dt,
+                                )
+                            )
+                            break
+                    except Exception as single_exc:
+                        fetch_errors.append(
+                            f"UID {single_uid}: {redact_secret(str(single_exc), config.password)}"
+                        )
+                if not batch:
+                    fetch_errors.append(redact_secret(str(batch_exc), config.password))
+    finally:
+        try:
+            client.logout()
+        except Exception:
+            pass
+
+    return {
+        "since_date": effective_since,
+        "total_matching_uids": total_matching_uids,
+        "skipped_existing": skipped_existing,
+        "fetched_count": len(messages),
+        "messages": messages,
+        "errors": fetch_errors,
+    }
+
+
+# =============================================================================
+# Generátor návrhů odpovědí (Režim A: draft_approval) + bezpečné SMTP odeslání
+# =============================================================================
+
+def priprav_koncept_odpovedi(
+    email_row: Mapping[str, Any],
+    *,
+    created_by: str = "3602",
+) -> dict[str, Any]:
+    """Vygeneruje slušný český návrh odpovědi s `ai` podpisem pro schválení jednatelem (Režim A)."""
+    to_addr = str(email_row.get("from_addr") or "").strip()
+    from_name = str(email_row.get("from_name") or "").strip()
+    orig_subject = str(email_row.get("subject") or "(bez předmětu)").strip()
+    subject = orig_subject if orig_subject.lower().startswith("re:") else f"Re: {orig_subject}"
+    category = str(email_row.get("category") or "komunikace_klient")
+    target_agent_id = str(email_row.get("target_agent_id") or "3602")
+    agent_name = AGENT_NAMES.get(target_agent_id, "Anna Sedláčková")
+    camel_flagged = bool(email_row.get("camel_flagged"))
+    in_reply_to = str(email_row.get("message_id") or "").strip()
+
+    greeting = f"Dobrý den, {from_name}," if from_name and "@" not in from_name else "Dobrý den,"
+
+    camel_note = ""
+    if camel_flagged:
+        camel_note = (
+            "[UPOZORNĚNÍ CaMeL PRO JEDNATELE: Původní zpráva obsahovala podezřelý vzor "
+            "prompt-injection. Před odesláním prosím ověřte obsah i adresáta.]\n\n"
+        )
+
+    if category == "poptavka_servis":
+        if target_agent_id == "3403":
+            middle = (
+                "děkujeme za Vaši zprávu a poptávku v oblasti elektro revizí. "
+                "Váš požadavek jsme zaevidovali a předali našemu reviznímu týmu "
+                f"(koordinace: {agent_name}, linka {target_agent_id}).\n\n"
+                "Abychom mohli připravit přesný termín a cenovou nabídku, můžete nám prosím "
+                "upřesnit adresu objektu, typ instalace a případně termín poslední revize, "
+                "pokud ještě nebyly v předchozí zprávě uvedeny?"
+            )
+        elif target_agent_id == "3404":
+            middle = (
+                "děkujeme za Váš zájem o školení a kurzy Akademie Polarita. "
+                f"Váš dotaz jsme předali koordinaci školení ({agent_name}, linka {target_agent_id}) "
+                "a obratem Vám zašleme nejbližší volné termíny i organizační pokyny."
+            )
+        elif target_agent_id == "3301":
+            middle = (
+                "děkujeme za Vaši zprávu k e-shopu a elektro materiálu Polarita s.r.o. "
+                f"Váš požadavek jsme předali obchodnímu oddělení ({agent_name}, linka {target_agent_id}) "
+                "a co nejdříve se Vám ozveme s potvrzením dostupnosti a ceny."
+            )
+        else:
+            middle = (
+                "děkujeme za Vaši poptávku pro společnost Polarita s.r.o. "
+                "Vaši zprávu jsme zaevidovali a předali příslušnému oddělení "
+                f"({agent_name}, linka {target_agent_id}) ke zpracování.\n\n"
+                "Ozveme se Vám co nejdříve s návrhem dalšího postupu a termínu. "
+                "V případě naléhavé situace nám prosím rovnou zavolejte na +420 217 217 314."
+            )
+    elif category == "faktura_ocr":
+        middle = (
+            "děkujeme za zaslání daňového dokladu. "
+            "Doklad jsme přijali do naší fakturační evidence (účetní agenda: "
+            f"{agent_name}, linka {target_agent_id}) ke kontrole a zpracování.\n\n"
+            "Pro budoucí zasílání faktur a daňových dokladů můžete využít také naši "
+            "vyhrazenou fakturační adresu fakturace@polarita.cz."
+        )
+    elif category == "automat_notifikace":
+        middle = (
+            "děkujeme za zprávu. Tato zpráva byla vyhodnocena jako automatická notifikace; "
+            "pokud si přesto přejete odpovědět, upravte prosím text před schválením."
+        )
+    else:
+        middle = (
+            "děkujeme za Vaši zprávu. Váš e-mail jsme obdrželi a předali ke zpracování "
+            f"příslušnému kolegovi ({agent_name}, linka {target_agent_id}).\n\n"
+            "Jakmile budeme mít kompletní podklady, budeme Vás obratem informovat."
+        )
+
+    signature = (
+        "S pozdravem,\n\n"
+        "ai asistentka podatelny — Anna Sedláčková (3602)\n"
+        "Polarita s.r.o. (připraveno ai · odesíláno po schválení jednatelem)\n"
+        "Tel.: +420 217 217 314 | E-mail: info@polarita.cz | Web: https://www.polarita.cz"
+    )
+
+    body_text = f"{camel_note}{greeting}\n\n{middle}\n\n{signature}\n"
+    return {
+        "posta_id": email_row.get("id"),
+        "to_addr": to_addr,
+        "subject": subject,
+        "body_text": body_text,
+        "in_reply_to": in_reply_to,
+        "mode": DEFAULT_SEND_MODE,
+        "status": "ceka_na_schvaleni",
+        "created_by": str(created_by or "3602"),
+    }
+
+
+def is_approved_executive(approved_by: str, profile: Mapping[str, Any] | None = None) -> bool:
+    """Ověří, že schvalovatel je jednatel (`1001`)."""
+    token = (approved_by or "").strip()
+    if token in APPROVED_EXECUTIVE_IDS or token.lower() in {x.lower() for x in APPROVED_EXECUTIVE_IDS}:
+        return True
+    if profile is not None:
+        emp = str(profile.get("employee_id") or "").strip()
+        if emp == "1001" and bool(profile.get("is_executive")):
+            return True
+    return False
+
+
+def _validate_recipient_email(addr: str) -> str:
+    clean = (addr or "").strip()
+    if any(ch in clean for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Neplatné znaky v adrese příjemce.")
+    _name, parsed_addr = parseaddr(clean)
+    target = (parsed_addr or clean).strip()
+    if not _EMAIL_ADDR_RE.fullmatch(target):
+        raise ValueError(f"Neplatná e-mailová adresa příjemce: {clean!r}")
+    return target
+
+
+def verify_smtp_noop(
+    config: ForpsiMailConfig,
+    *,
+    smtp_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Bezpečně ověří přihlášení k Forpsi SMTP TLS pomocí `NOOP` (bez odeslání e-mailu)."""
+    if not config.password and smtp_factory is None:
+        raise RuntimeError("Chybí heslo FORPSI_MAIL_PASS pro ověření SMTP NOOP.")
+    ssl_ctx = ssl.create_default_context()
+    client = (
+        smtp_factory(config.smtp_host, config.smtp_port, context=ssl_ctx, timeout=20)
+        if smtp_factory is not None
+        else smtplib.SMTP_SSL(config.smtp_host, config.smtp_port, context=ssl_ctx, timeout=20)
+    )
+    try:
+        client.login(config.user, config.password)
+        code, msg_bytes = client.noop()
+        msg_str = msg_bytes.decode("utf-8", errors="replace") if isinstance(msg_bytes, (bytes, bytearray)) else str(msg_bytes)
+        return {
+            "ok": int(code) == 250,
+            "code": int(code),
+            "message": msg_str,
+            "host": config.smtp_host,
+            "port": config.smtp_port,
+            "user": config.user,
+            "send_mode": config.send_mode,
+        }
+    finally:
+        try:
+            client.quit()
+        except Exception:
+            pass
+
+
+def odesli_schvaleny_koncept(
+    koncept_id: int,
+    *,
+    approved_by: str,
+    config: ForpsiMailConfig,
+    backend: Any,
+    profile: Mapping[str, Any] | None = None,
+    smtp_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Odešle schválený koncept z `info@polarita.cz` v Režimu A (`draft_approval`).
+
+    Tvrdé pojistky:
+    - Odesílat smí VÝHRADNĚ jednatel (`1001`).
+    - Koncept musí existovat a být ve stavu `ceka_na_schvaleni` (zákaz dvojitého odeslání).
+    - Režim musí být `draft_approval`.
+    """
+    if not is_approved_executive(approved_by, profile=profile):
+        raise PermissionError("Režim A (draft_approval): odeslání z info@polarita.cz smí schválit výhradně jednatel (1001).")
+
+    if config.send_mode != DEFAULT_SEND_MODE:
+        raise PermissionError(f"Nepovolený režim odesílání {config.send_mode!r}; vyžadován Režim A ({DEFAULT_SEND_MODE!r}).")
+
+    draft = backend.get_draft(int(koncept_id))
+    if not draft:
+        raise LookupError(f"Koncept #{koncept_id} nebyl nalezen.")
+    if draft.get("status") != "ceka_na_schvaleni":
+        raise ValueError(f"Koncept #{koncept_id} nelze odeslat — aktuální stav je {draft.get('status')!r}.")
+
+    to_addr = _validate_recipient_email(str(draft.get("to_addr") or ""))
+    subject = str(draft.get("subject") or "").replace("\r", " ").replace("\n", " ").strip()
+    if not subject:
+        raise ValueError("Předmět e-mailu nesmí být prázdný.")
+    body_text = str(draft.get("body_text") or "").strip()
+    if not body_text:
+        raise ValueError("Text e-mailu nesmí být prázdný.")
+
+    in_reply_to = str(draft.get("in_reply_to") or "").replace("\r", "").replace("\n", "").strip()
+    smtp_msg_id = make_msgid(domain="polarita.cz")
+
+    msg = EmailMessage()
+    msg["From"] = f"Polarita s.r.o. <{config.user}>"
+    msg["To"] = to_addr
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = smtp_msg_id
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+        msg["References"] = in_reply_to
+    msg.set_content(body_text, subtype="plain", charset="utf-8")
+
+    if not config.password and smtp_factory is None:
+        raise RuntimeError("Chybí heslo FORPSI_MAIL_PASS pro odeslání přes SMTP.")
+
+    ssl_ctx = ssl.create_default_context()
+    try:
+        client = (
+            smtp_factory(config.smtp_host, config.smtp_port, context=ssl_ctx, timeout=20)
+            if smtp_factory is not None
+            else smtplib.SMTP_SSL(config.smtp_host, config.smtp_port, context=ssl_ctx, timeout=20)
+        )
+        try:
+            client.login(config.user, config.password)
+            client.send_message(msg)
+        finally:
+            try:
+                client.quit()
+            except Exception:
+                pass
+    except Exception as exc:
+        safe_err = redact_secret(str(exc), config.password)[:600]
+        backend.mark_draft_failed(int(koncept_id), error_detail=safe_err)
+        raise RuntimeError(f"SMTP odeslání konceptu #{koncept_id} selhalo: {safe_err}") from exc
+
+    updated = backend.mark_draft_sent(
+        int(koncept_id),
+        approved_by=str(approved_by),
+        smtp_message_id=smtp_msg_id,
+    )
+    if draft.get("posta_id"):
+        backend.update_email_status(int(draft["posta_id"]), "odpovezeno")
+    return updated
+
+
+# =============================================================================
+# Bezpečné SQL pomocné funkce a PostgreSQL / In-Memory úložiště
+# =============================================================================
+
+def _sql_lit(val: Any) -> str:
+    s = "" if val is None else str(val)
+    if "\x00" in s:
+        raise ValueError("NUL byte není v SQL hodnotě povolen.")
+    return "'" + s.replace("'", "''") + "'"
+
+
+def _sql_id(val: Any) -> str:
+    s = ("" if val is None else str(val)).strip()
+    if not _ID_RE.fullmatch(s):
+        raise ValueError(f"Neplatný identifikátor: {s!r}")
+    return _sql_lit(s)
+
+
+def _sql_int(val: Any) -> str:
+    return str(int(val))
+
+
+def _sql_bool(val: Any) -> str:
+    return "TRUE" if bool(val) else "FALSE"
+
+
+def _sql_json(val: Any) -> str:
+    raw = json.dumps(val, ensure_ascii=False).encode("utf-8")
+    b64 = base64.b64encode(raw).decode("ascii")
+    return f"convert_from(decode({_sql_lit(b64)}, 'base64'), 'UTF8')::jsonb"
+
+
+class InMemoryInfoPostaBackend:
+    """In-memory backend pro deterministické jednotkové testy."""
+
+    def __init__(self) -> None:
+        self.emails: list[dict[str, Any]] = []
+        self.drafts: list[dict[str, Any]] = []
+        self._next_email_id = 1
+        self._next_draft_id = 1
+
+    def get_existing_uids(self, mailbox: str = DEFAULT_MAILBOX) -> set[int]:
+        return {int(r["imap_uid"]) for r in self.emails if r.get("mailbox") == mailbox}
+
+    def save_emails_batch(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        inserted = 0
+        for row in rows:
+            mb = str(row.get("mailbox") or DEFAULT_MAILBOX)
+            uid = int(row["imap_uid"])
+            if any(r["mailbox"] == mb and int(r["imap_uid"]) == uid for r in self.emails):
+                continue
+            rec = dict(row)
+            rec["id"] = self._next_email_id
+            self._next_email_id += 1
+            rec.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+            self.emails.append(rec)
+            inserted += 1
+        return inserted
+
+    def list_emails(
+        self,
+        *,
+        filtr: str = "vse",
+        search: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        q = (search or "").strip().lower()
+        out: list[dict[str, Any]] = []
+        for r in self.emails:
+            cat = str(r.get("category") or "")
+            if filtr == "klienti" and cat not in {"poptavka_servis", "komunikace_klient"}:
+                continue
+            if filtr == "faktury" and cat != "faktura_ocr":
+                continue
+            if filtr == "automaty" and cat != "automat_notifikace":
+                continue
+            if q:
+                hay = " ".join(
+                    str(r.get(k) or "") for k in ("from_addr", "from_name", "subject", "body_preview", "ocr_invoice_id")
+                ).lower()
+                if q not in hay:
+                    continue
+            out.append(deepcopy(r))
+        out.sort(key=lambda x: (str(x.get("received_at") or ""), int(x.get("id") or 0)), reverse=True)
+        return out[:limit]
+
+    def get_email(self, posta_id: int) -> dict[str, Any] | None:
+        for r in self.emails:
+            if int(r["id"]) == int(posta_id):
+                return deepcopy(r)
+        return None
+
+    def update_email_status(self, posta_id: int, status: str) -> None:
+        if status not in VALID_EMAIL_STATUSES:
+            raise ValueError(f"Neplatný stav zprávy: {status!r}")
+        for r in self.emails:
+            if int(r["id"]) == int(posta_id):
+                r["status"] = status
+                return
+
+    def get_stats(self) -> dict[str, int]:
+        stats = {
+            "celkem": len(self.emails),
+            "klienti_poptavky": 0,
+            "poptavka_servis": 0,
+            "komunikace_klient": 0,
+            "faktura_ocr": 0,
+            "automat_notifikace": 0,
+            "camel_flagged": 0,
+            "koncepty_cekajici": sum(1 for d in self.drafts if d.get("status") == "ceka_na_schvaleni"),
+            "koncepty_odeslane": sum(1 for d in self.drafts if d.get("status") == "odeslano"),
+        }
+        for r in self.emails:
+            cat = str(r.get("category") or "")
+            if cat in stats:
+                stats[cat] += 1
+            if cat in {"poptavka_servis", "komunikace_klient"}:
+                stats["klienti_poptavky"] += 1
+            if r.get("camel_flagged"):
+                stats["camel_flagged"] += 1
+        return stats
+
+    def create_draft(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        rec = {
+            "id": self._next_draft_id,
+            "posta_id": int(row["posta_id"]) if row.get("posta_id") not in (None, "") else None,
+            "to_addr": str(row["to_addr"]).strip(),
+            "subject": str(row["subject"]).strip(),
+            "body_text": str(row["body_text"]),
+            "in_reply_to": str(row.get("in_reply_to") or ""),
+            "mode": str(row.get("mode") or DEFAULT_SEND_MODE),
+            "status": str(row.get("status") or "ceka_na_schvaleni"),
+            "created_by": str(row.get("created_by") or "3602"),
+            "approved_by": "",
+            "approved_at": None,
+            "sent_at": None,
+            "smtp_message_id": "",
+            "error_detail": "",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._next_draft_id += 1
+        self.drafts.insert(0, rec)
+        if rec["posta_id"] is not None:
+            self.update_email_status(rec["posta_id"], "koncept_pripraven")
+        return deepcopy(rec)
+
+    def update_draft(self, koncept_id: int, *, to_addr: str, subject: str, body_text: str) -> dict[str, Any] | None:
+        for d in self.drafts:
+            if int(d["id"]) == int(koncept_id) and d.get("status") == "ceka_na_schvaleni":
+                d["to_addr"] = to_addr.strip()
+                d["subject"] = subject.strip()
+                d["body_text"] = body_text
+                return deepcopy(d)
+        return None
+
+    def list_drafts(self, *, status: str | None = None, limit: int = 80) -> list[dict[str, Any]]:
+        rows = [
+            deepcopy(d)
+            for d in self.drafts
+            if status is None or d.get("status") == status
+        ]
+        rows.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
+        return rows[:limit]
+
+    def get_draft(self, koncept_id: int) -> dict[str, Any] | None:
+        for d in self.drafts:
+            if int(d["id"]) == int(koncept_id):
+                return deepcopy(d)
+        return None
+
+    def mark_draft_sent(self, koncept_id: int, *, approved_by: str, smtp_message_id: str) -> dict[str, Any]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for d in self.drafts:
+            if int(d["id"]) == int(koncept_id):
+                d["status"] = "odeslano"
+                d["approved_by"] = approved_by
+                d["approved_at"] = now_iso
+                d["sent_at"] = now_iso
+                d["smtp_message_id"] = smtp_message_id
+                d["error_detail"] = ""
+                return deepcopy(d)
+        raise LookupError(f"Koncept #{koncept_id} nenalezen.")
+
+    def mark_draft_failed(self, koncept_id: int, *, error_detail: str) -> None:
+        for d in self.drafts:
+            if int(d["id"]) == int(koncept_id):
+                d["status"] = "chyba_odeslani"
+                d["error_detail"] = error_detail
+                return
+
+    def mark_draft_rejected(self, koncept_id: int, *, approved_by: str) -> dict[str, Any]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for d in self.drafts:
+            if int(d["id"]) == int(koncept_id):
+                d["status"] = "zamitnuto"
+                d["approved_by"] = approved_by
+                d["approved_at"] = now_iso
+                return deepcopy(d)
+        raise LookupError(f"Koncept #{koncept_id} nenalezen.")
+
+
+class PgInfoPostaBackend:
+    """Produkční PostgreSQL backend proti `db_erp_lhutnik` (`polarita_vlna34.info_posta*`)."""
+
+    def __init__(
+        self,
+        *,
+        vm: str = DEFAULT_PG_VM,
+        database: str = DEFAULT_PG_DATABASE,
+        timeout: int = 45,
+    ) -> None:
+        self.vm = vm
+        self.database = database
+        self.timeout = timeout
+
+    def _run_psql(self, sql: str) -> str:
+        cmd = [
+            "incus",
+            "exec",
+            "-T",
+            self.vm,
+            "--",
+            "runuser",
+            "-u",
+            "postgres",
+            "--",
+            "psql",
+            "-XqAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-d",
+            self.database,
+        ]
+        done = subprocess.run(cmd, input=sql, capture_output=True, text=True, timeout=self.timeout)
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout or "").strip()
+            raise RuntimeError(f"PostgreSQL dotaz ({self.vm}/{self.database}) selhal: {detail}")
+        return done.stdout.strip()
+
+    def _query_json(self, inner_sql: str) -> list[dict[str, Any]]:
+        wrapped = (
+            "SELECT coalesce(json_agg(t), '[]'::json)::text "
+            "FROM (" + inner_sql + ") t;"
+        )
+        raw = self._run_psql(wrapped)
+        if not raw:
+            return []
+        data = json.loads(raw)
+        return data if isinstance(data, list) else []
+
+    def get_existing_uids(self, mailbox: str = DEFAULT_MAILBOX) -> set[int]:
+        raw = self._run_psql(
+            "SELECT imap_uid FROM polarita_vlna34.info_posta WHERE mailbox = "
+            + _sql_lit(mailbox)
+            + ";"
+        )
+        if not raw:
+            return set()
+        return {int(line.strip()) for line in raw.splitlines() if line.strip().isdigit()}
+
+    def save_emails_batch(self, rows: Sequence[Mapping[str, Any]]) -> int:
+        if not rows:
+            return 0
+        total_inserted = 0
+        # Zapisujeme v dávkách po 40 záznamech v jedné transakci (rychlé a bezpečné i pro 600+ zpráv)
+        for start in range(0, len(rows), 40):
+            chunk = rows[start : start + 40]
+            stmts: list[str] = ["BEGIN;"]
+            for row in chunk:
+                att_names = list(row.get("attachment_names") or [])
+                stmts.append(
+                    "INSERT INTO polarita_vlna34.info_posta ("
+                    "mailbox, imap_uid, message_id, received_at, from_addr, from_name, to_addr, "
+                    "subject, body_preview, body_text, has_attachments, attachment_names, "
+                    "category, priority, target_agent_id, camel_flagged, ocr_invoice_id, status"
+                    ") VALUES ("
+                    + ", ".join([
+                        _sql_lit(row.get("mailbox") or DEFAULT_MAILBOX),
+                        _sql_int(row["imap_uid"]),
+                        _sql_lit(row.get("message_id") or ""),
+                        _sql_lit(row.get("received_at") or datetime.now(timezone.utc).isoformat()) + "::timestamptz",
+                        _sql_lit(row.get("from_addr") or ""),
+                        _sql_lit(row.get("from_name") or ""),
+                        _sql_lit(row.get("to_addr") or ""),
+                        _sql_lit(row.get("subject") or ""),
+                        _sql_lit(row.get("body_preview") or ""),
+                        _sql_lit(row.get("body_text") or ""),
+                        _sql_bool(row.get("has_attachments")),
+                        _sql_json(att_names),
+                        _sql_id(row.get("category") or "komunikace_klient"),
+                        _sql_id(row.get("priority") or "P3"),
+                        _sql_id(row.get("target_agent_id") or "3602"),
+                        _sql_bool(row.get("camel_flagged")),
+                        _sql_lit(row.get("ocr_invoice_id") or ""),
+                        _sql_id(row.get("status") or "nova"),
+                    ])
+                    + ") ON CONFLICT (mailbox, imap_uid) DO NOTHING RETURNING id;"
+                )
+            stmts.append("COMMIT;")
+            out = self._run_psql("\n".join(stmts))
+            total_inserted += sum(1 for ln in out.splitlines() if ln.strip().isdigit())
+        return total_inserted
+
+    def list_emails(
+        self,
+        *,
+        filtr: str = "vse",
+        search: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        if filtr == "klienti":
+            clauses.append("category IN ('poptavka_servis', 'komunikace_klient')")
+        elif filtr == "faktury":
+            clauses.append("category = 'faktura_ocr'")
+        elif filtr == "automaty":
+            clauses.append("category = 'automat_notifikace'")
+        q = (search or "").strip()
+        if q:
+            lit_q = _sql_lit(q.lower())
+            clauses.append(
+                "(strpos(lower(from_addr), " + lit_q + ") > 0 "
+                "OR strpos(lower(from_name), " + lit_q + ") > 0 "
+                "OR strpos(lower(subject), " + lit_q + ") > 0 "
+                "OR strpos(lower(body_preview), " + lit_q + ") > 0 "
+                "OR strpos(lower(ocr_invoice_id), " + lit_q + ") > 0)"
+            )
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        return self._query_json(
+            "SELECT id, mailbox, imap_uid, message_id, received_at, "
+            "to_char(received_at AT TIME ZONE 'Europe/Prague', 'YYYY-MM-DD HH24:MI') AS received_cz, "
+            "from_addr, from_name, to_addr, subject, body_preview, body_text, "
+            "has_attachments, attachment_names, category, priority, target_agent_id, "
+            "camel_flagged, ocr_invoice_id, status, created_at "
+            "FROM polarita_vlna34.info_posta"
+            + where
+            + " ORDER BY received_at DESC, id DESC LIMIT "
+            + _sql_int(min(max(int(limit), 1), 300))
+        )
+
+    def get_email(self, posta_id: int) -> dict[str, Any] | None:
+        rows = self._query_json(
+            "SELECT id, mailbox, imap_uid, message_id, received_at, from_addr, from_name, to_addr, "
+            "subject, body_preview, body_text, has_attachments, attachment_names, category, priority, "
+            "target_agent_id, camel_flagged, ocr_invoice_id, status, created_at "
+            "FROM polarita_vlna34.info_posta WHERE id = "
+            + _sql_int(posta_id)
+            + " LIMIT 1"
+        )
+        return rows[0] if rows else None
+
+    def update_email_status(self, posta_id: int, status: str) -> None:
+        if status not in VALID_EMAIL_STATUSES:
+            raise ValueError(f"Neplatný stav zprávy: {status!r}")
+        self._run_psql(
+            "UPDATE polarita_vlna34.info_posta SET status = "
+            + _sql_id(status)
+            + " WHERE id = "
+            + _sql_int(posta_id)
+            + ";"
+        )
+
+    def get_stats(self) -> dict[str, int]:
+        rows = self._query_json(
+            "SELECT "
+            "(SELECT count(*) FROM polarita_vlna34.info_posta) AS celkem, "
+            "(SELECT count(*) FROM polarita_vlna34.info_posta WHERE category IN ('poptavka_servis','komunikace_klient')) AS klienti_poptavky, "
+            "(SELECT count(*) FROM polarita_vlna34.info_posta WHERE category = 'poptavka_servis') AS poptavka_servis, "
+            "(SELECT count(*) FROM polarita_vlna34.info_posta WHERE category = 'komunikace_klient') AS komunikace_klient, "
+            "(SELECT count(*) FROM polarita_vlna34.info_posta WHERE category = 'faktura_ocr') AS faktura_ocr, "
+            "(SELECT count(*) FROM polarita_vlna34.info_posta WHERE category = 'automat_notifikace') AS automat_notifikace, "
+            "(SELECT count(*) FROM polarita_vlna34.info_posta WHERE camel_flagged IS TRUE) AS camel_flagged, "
+            "(SELECT count(*) FROM polarita_vlna34.info_posta_koncept WHERE status = 'ceka_na_schvaleni') AS koncepty_cekajici, "
+            "(SELECT count(*) FROM polarita_vlna34.info_posta_koncept WHERE status = 'odeslano') AS koncepty_odeslane"
+        )
+        if not rows:
+            return {
+                "celkem": 0,
+                "klienti_poptavky": 0,
+                "poptavka_servis": 0,
+                "komunikace_klient": 0,
+                "faktura_ocr": 0,
+                "automat_notifikace": 0,
+                "camel_flagged": 0,
+                "koncepty_cekajici": 0,
+                "koncepty_odeslane": 0,
+            }
+        return {k: int(v or 0) for k, v in rows[0].items()}
+
+    def create_draft(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        posta_sql = _sql_int(row["posta_id"]) if row.get("posta_id") not in (None, "") else "NULL"
+        sql = (
+            "WITH ins AS ("
+            "  INSERT INTO polarita_vlna34.info_posta_koncept ("
+            "    posta_id, to_addr, subject, body_text, in_reply_to, mode, status, created_by"
+            "  ) VALUES ("
+            + ", ".join([
+                posta_sql,
+                _sql_lit(row["to_addr"]),
+                _sql_lit(row["subject"]),
+                _sql_lit(row["body_text"]),
+                _sql_lit(row.get("in_reply_to") or ""),
+                _sql_id(row.get("mode") or DEFAULT_SEND_MODE),
+                _sql_id(row.get("status") or "ceka_na_schvaleni"),
+                _sql_lit(row.get("created_by") or "3602"),
+            ])
+            + ") RETURNING id, posta_id, to_addr, subject, body_text, in_reply_to, mode, status, "
+            "created_by, approved_by, approved_at, sent_at, smtp_message_id, error_detail, created_at"
+            ") SELECT coalesce(json_agg(ins), '[]'::json)::text FROM ins;"
+        )
+        raw = self._run_psql(sql)
+        rows = json.loads(raw) if raw else []
+        created = rows[0] if rows else {}
+        if created.get("posta_id"):
+            self.update_email_status(int(created["posta_id"]), "koncept_pripraven")
+        return created
+
+    def update_draft(self, koncept_id: int, *, to_addr: str, subject: str, body_text: str) -> dict[str, Any] | None:
+        sql = (
+            "WITH upd AS ("
+            "  UPDATE polarita_vlna34.info_posta_koncept SET "
+            "    to_addr = " + _sql_lit(to_addr.strip()) + ", "
+            "    subject = " + _sql_lit(subject.strip()) + ", "
+            "    body_text = " + _sql_lit(body_text) + " "
+            "  WHERE id = " + _sql_int(koncept_id) + " AND status = 'ceka_na_schvaleni' "
+            "  RETURNING id, posta_id, to_addr, subject, body_text, in_reply_to, mode, status, "
+            "  created_by, approved_by, approved_at, sent_at, smtp_message_id, error_detail, created_at"
+            ") SELECT coalesce(json_agg(upd), '[]'::json)::text FROM upd;"
+        )
+        raw = self._run_psql(sql)
+        rows = json.loads(raw) if raw else []
+        return rows[0] if rows else None
+
+    def list_drafts(self, *, status: str | None = None, limit: int = 80) -> list[dict[str, Any]]:
+        where = (" WHERE status = " + _sql_id(status)) if status else ""
+        return self._query_json(
+            "SELECT id, posta_id, to_addr, subject, body_text, in_reply_to, mode, status, "
+            "created_by, approved_by, approved_at, sent_at, smtp_message_id, error_detail, created_at, "
+            "to_char(created_at AT TIME ZONE 'Europe/Prague', 'YYYY-MM-DD HH24:MI') AS created_cz "
+            "FROM polarita_vlna34.info_posta_koncept"
+            + where
+            + " ORDER BY id DESC LIMIT "
+            + _sql_int(min(max(int(limit), 1), 200))
+        )
+
+    def get_draft(self, koncept_id: int) -> dict[str, Any] | None:
+        rows = self._query_json(
+            "SELECT id, posta_id, to_addr, subject, body_text, in_reply_to, mode, status, "
+            "created_by, approved_by, approved_at, sent_at, smtp_message_id, error_detail, created_at "
+            "FROM polarita_vlna34.info_posta_koncept WHERE id = "
+            + _sql_int(koncept_id)
+            + " LIMIT 1"
+        )
+        return rows[0] if rows else None
+
+    def mark_draft_sent(self, koncept_id: int, *, approved_by: str, smtp_message_id: str) -> dict[str, Any]:
+        sql = (
+            "WITH upd AS ("
+            "  UPDATE polarita_vlna34.info_posta_koncept SET "
+            "    status = 'odeslano', "
+            "    approved_by = " + _sql_lit(approved_by) + ", "
+            "    approved_at = NOW(), "
+            "    sent_at = NOW(), "
+            "    smtp_message_id = " + _sql_lit(smtp_message_id) + ", "
+            "    error_detail = '' "
+            "  WHERE id = " + _sql_int(koncept_id) + " "
+            "  RETURNING id, posta_id, to_addr, subject, body_text, in_reply_to, mode, status, "
+            "  created_by, approved_by, approved_at, sent_at, smtp_message_id, error_detail, created_at"
+            ") SELECT coalesce(json_agg(upd), '[]'::json)::text FROM upd;"
+        )
+        raw = self._run_psql(sql)
+        rows = json.loads(raw) if raw else []
+        if not rows:
+            raise LookupError(f"Koncept #{koncept_id} nenalezen.")
+        return rows[0]
+
+    def mark_draft_failed(self, koncept_id: int, *, error_detail: str) -> None:
+        self._run_psql(
+            "UPDATE polarita_vlna34.info_posta_koncept SET "
+            "status = 'chyba_odeslani', error_detail = " + _sql_lit(error_detail) + " "
+            "WHERE id = " + _sql_int(koncept_id) + ";"
+        )
+
+    def mark_draft_rejected(self, koncept_id: int, *, approved_by: str) -> dict[str, Any]:
+        sql = (
+            "WITH upd AS ("
+            "  UPDATE polarita_vlna34.info_posta_koncept SET "
+            "    status = 'zamitnuto', approved_by = " + _sql_lit(approved_by) + ", approved_at = NOW() "
+            "  WHERE id = " + _sql_int(koncept_id) + " "
+            "  RETURNING id, posta_id, to_addr, subject, body_text, in_reply_to, mode, status, "
+            "  created_by, approved_by, approved_at, sent_at, smtp_message_id, error_detail, created_at"
+            ") SELECT coalesce(json_agg(upd), '[]'::json)::text FROM upd;"
+        )
+        raw = self._run_psql(sql)
+        rows = json.loads(raw) if raw else []
+        if not rows:
+            raise LookupError(f"Koncept #{koncept_id} nenalezen.")
+        return rows[0]
+
+
+# =============================================================================
+# Hlavní synchronizační orchestrátor (IMAP RO -> klasifikace -> OCR -> DB)
+# =============================================================================
+
+def sync_info_mailbox(
+    *,
+    config: ForpsiMailConfig,
+    backend: Any,
+    since_date: str | None = None,
+    enable_ocr: bool = True,
+    dry_run: bool = False,
+    limit: int | None = None,
+    imap_factory: Callable[..., Any] | None = None,
+    ocr_store: Any = None,
+    pg_vm: str = DEFAULT_PG_VM,
+    pg_database: str = DEFAULT_PG_DATABASE,
+) -> dict[str, Any]:
+    """Synchronizuje `info@polarita.cz` od `since_date` v režimu READ-ONLY a uloží výsledky idempotentně."""
+    existing_uids = backend.get_existing_uids(config.user)
+    fetched = fetch_forpsi_messages_since(
+        config,
+        since_date=since_date,
+        existing_uids=existing_uids,
+        limit=limit,
+        imap_factory=imap_factory,
+    )
+
+    rows_to_insert: list[dict[str, Any]] = []
+    category_counts: dict[str, int] = {
+        "faktura_ocr": 0,
+        "poptavka_servis": 0,
+        "komunikace_klient": 0,
+        "automat_notifikace": 0,
+    }
+    camel_count = 0
+    ocr_summary = {
+        "invoice_emails_found": 0,
+        "attachments_attempted": 0,
+        "ingested": 0,
+        "duplicates": 0,
+        "rejected": 0,
+        "invoice_ids": [],
+    }
+
+    for parsed in fetched["messages"]:
+        cls = classify_email(parsed)
+        cat = cls["category"]
+        category_counts[cat] = category_counts.get(cat, 0) + 1
+        if cls["camel_flagged"]:
+            camel_count += 1
+
+        ocr_invoice_id = ""
+        if enable_ocr and cls["is_invoice_candidate"] and not cls["camel_flagged"]:
+            ocr_summary["invoice_emails_found"] += 1
+            try:
+                ocr_res = forward_invoice_attachments_to_ocr(
+                    parsed,
+                    ocr_store=ocr_store,
+                    dry_run=dry_run,
+                    pg_vm=pg_vm,
+                    pg_database=pg_database,
+                )
+                ocr_summary["attachments_attempted"] += int(ocr_res["attempted"])
+                ocr_summary["ingested"] += int(ocr_res["ingested"])
+                ocr_summary["duplicates"] += int(ocr_res["duplicates"])
+                ocr_summary["rejected"] += int(ocr_res["rejected"])
+                if ocr_res.get("invoice_id"):
+                    ocr_invoice_id = str(ocr_res["invoice_id"])
+                    ocr_summary["invoice_ids"].append(ocr_invoice_id)
+            except Exception as exc:
+                fetched["errors"].append(f"OCR UID {parsed.imap_uid}: {exc}")
+
+        rows_to_insert.append({
+            "mailbox": parsed.mailbox,
+            "imap_uid": parsed.imap_uid,
+            "message_id": parsed.message_id,
+            "received_at": parsed.received_at,
+            "from_addr": parsed.from_addr,
+            "from_name": parsed.from_name,
+            "to_addr": parsed.to_addr,
+            "subject": parsed.subject,
+            "body_preview": parsed.body_preview,
+            "body_text": parsed.body_text,
+            "has_attachments": parsed.has_attachments,
+            "attachment_names": list(parsed.attachment_names),
+            "category": cat,
+            "priority": cls["priority"],
+            "target_agent_id": cls["target_agent_id"],
+            "camel_flagged": bool(cls["camel_flagged"]),
+            "ocr_invoice_id": ocr_invoice_id,
+            "status": "nova",
+        })
+
+    inserted = 0 if dry_run else backend.save_emails_batch(rows_to_insert)
+    totals = backend.get_stats() if not dry_run else {}
+
+    return {
+        "ok": len(fetched["errors"]) == 0,
+        "release_tag": RELEASE_TAG,
+        "mailbox": config.user,
+        "send_mode": config.send_mode,
+        "since_date": fetched["since_date"],
+        "dry_run": bool(dry_run),
+        "readonly_imap": True,
+        "total_matching_uids": fetched["total_matching_uids"],
+        "skipped_existing": fetched["skipped_existing"],
+        "fetched_new": fetched["fetched_count"],
+        "inserted_new": inserted,
+        "new_by_category": category_counts,
+        "camel_flagged_new": camel_count,
+        "ocr": ocr_summary,
+        "totals": totals,
+        "errors": fetched["errors"],
+    }
+
+
+# =============================================================================
+# CLI rozhraní
+# =============================================================================
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Read-only synchronizace a schvalované odesílání pošty info@polarita.cz (Forpsi IMAP/SMTP)."
+    )
+    p.add_argument("--sync", action="store_true", help="Synchronizuje nové e-maily z Forpsi IMAP (readonly=True, BODY.PEEK[]).")
+    p.add_argument("--check-smtp-noop", action="store_true", help="Ověří živé přihlášení k Forpsi SMTP TLS přes NOOP (bez odeslání e-mailu).")
+    p.add_argument("--since", default="", help=f"IMAP datum SINCE ve formátu DD-Mon-YYYY (výchozí {DEFAULT_SINCE_DATE}).")
+    p.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE, help=f"Cesta k env souboru Forpsi (výchozí {DEFAULT_ENV_FILE}).")
+    p.add_argument("--pg-vm", default=os.environ.get("POLARITA_PG_VM", DEFAULT_PG_VM), help="Incus VM s PostgreSQL.")
+    p.add_argument("--pg-database", default=os.environ.get("POLARITA_PG_DATABASE", DEFAULT_PG_DATABASE), help="Název PostgreSQL databáze.")
+    p.add_argument("--no-ocr", action="store_true", help="Vypne automatické předávání PDF/ISDOC příloh do OCR M-19.")
+    p.add_argument("--limit", type=int, default=0, help="Volitelný limit počtu nově stažených zpráv v jednom běhu (0 = bez limitu).")
+    p.add_argument("--dry-run", action="store_true", help="Nezapisuje do PostgreSQL.")
+    p.add_argument("--json", action="store_true", help="Vypíše výsledek jako JSON.")
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if not (args.sync or args.check_smtp_noop):
+        parser.print_help()
+        return 0
+
+    config = load_forpsi_config(env_file=args.env_file)
+
+    if args.check_smtp_noop:
+        res = verify_smtp_noop(config)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"SMTP NOOP {res['host']}:{res['port']} ({res['user']}): code={res['code']} ok={res['ok']}")
+        return 0 if res["ok"] else 1
+
+    backend: Any = (
+        InMemoryInfoPostaBackend()
+        if args.dry_run
+        else PgInfoPostaBackend(vm=args.pg_vm, database=args.pg_database)
+    )
+    report = sync_info_mailbox(
+        config=config,
+        backend=backend,
+        since_date=args.since or None,
+        enable_ocr=not args.no_ocr,
+        dry_run=args.dry_run,
+        limit=args.limit if args.limit > 0 else None,
+        pg_vm=args.pg_vm,
+        pg_database=args.pg_database,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"polarita_info_posta ({RELEASE_TAG}): matching={report['total_matching_uids']}, "
+            f"new={report['fetched_new']}, inserted={report['inserted_new']}, "
+            f"ocr_ingested={report['ocr']['ingested']}, errors={len(report['errors'])}"
+        )
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

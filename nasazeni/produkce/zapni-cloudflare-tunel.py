@@ -191,6 +191,41 @@ def sync_web_and_caddy() -> None:
         )
         if "@akademie_overeni" not in caddy_new and ak_handle in caddy_new:
             caddy_new = caddy_new.replace(ak_handle, ak_handle_with_overeni, 1)
+        # Úzký allowlist Meta WhatsApp Cloud API (Coexistence) webhooku přes FAIL-CLOSED CaMeL+HMAC bridge (10.239.31.1:18214).
+        # Všechny ostatní /webhooks/* i interní cesty (/app/*, /api/v1/accounts/*, /platform/*, /super_admin/*) zůstávají 403!
+        old_forb_web = (
+            "\t\t\t@forbidden_internal_web {\n"
+            "\t\t\t\tpath /app /app/* /api/v1/accounts /api/v1/accounts/* /platform /platform/* /super_admin /super_admin/* /auth /auth/* /rails /rails/* /spisy /spisy/* /lhutnik /lhutnik/* /webhooks /webhooks/* /identita /identita/* *brana.sock*\n"
+            "\t\t\t}\n"
+            "\t\t\thandle @forbidden_internal_web {\n"
+            "\t\t\t\trespond \"Forbidden\" 403\n"
+            "\t\t\t}\n"
+        )
+        new_forb_web = (
+            "\t\t\t@forbidden_internal_web {\n"
+            "\t\t\t\tpath /app /app/* /api/v1/accounts /api/v1/accounts/* /platform /platform/* /super_admin /super_admin/* /auth /auth/* /rails /rails/* /spisy /spisy/* /lhutnik /lhutnik/* /webhooks /webhooks/* /identita /identita/* *brana.sock*\n"
+            "\t\t\t\tnot path /webhooks/whatsapp /webhooks/whatsapp/*\n"
+            "\t\t\t}\n"
+            "\t\t\thandle @forbidden_internal_web {\n"
+            "\t\t\t\trespond \"Forbidden\" 403\n"
+            "\t\t\t}\n"
+            "\t\t\t@public_whatsapp_web {\n"
+            "\t\t\t\tpath /webhooks/whatsapp /webhooks/whatsapp/*\n"
+            "\t\t\t}\n"
+            "\t\t\thandle @public_whatsapp_web {\n"
+            "\t\t\t\treverse_proxy 10.239.31.1:18214 {\n"
+            "\t\t\t\t\theader_up -Cookie\n"
+            "\t\t\t\t\theader_up -Authorization\n"
+            "\t\t\t\t\theader_up -X-Auth-Request-User\n"
+            "\t\t\t\t\theader_up -X-Auth-Request-Email\n"
+            "\t\t\t\t\theader_up -X-Auth-Request-Groups\n"
+            "\t\t\t\t\theader_up X-Forwarded-Proto https\n"
+            "\t\t\t\t\theader_up X-Polarita-Public-Site \"polarita_cz\"\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+        )
+        if "@public_whatsapp_web" not in caddy_new and old_forb_web in caddy_new:
+            caddy_new = caddy_new.replace(old_forb_web, new_forb_web, 1)
     else:
         anchor = "\troute {\n"
         if anchor not in caddy_raw:
@@ -204,9 +239,24 @@ def sync_web_and_caddy() -> None:
             "\t\t\theader Referrer-Policy \"strict-origin-when-cross-origin\"\n"
             "\t\t\t@forbidden_internal_web {\n"
             "\t\t\t\tpath /app /app/* /api/v1/accounts /api/v1/accounts/* /platform /platform/* /super_admin /super_admin/* /auth /auth/* /rails /rails/* /spisy /spisy/* /lhutnik /lhutnik/* /webhooks /webhooks/* /identita /identita/* *brana.sock*\n"
+            "\t\t\t\tnot path /webhooks/whatsapp /webhooks/whatsapp/*\n"
             "\t\t\t}\n"
             "\t\t\thandle @forbidden_internal_web {\n"
             "\t\t\t\trespond \"Forbidden\" 403\n"
+            "\t\t\t}\n"
+            "\t\t\t@public_whatsapp_web {\n"
+            "\t\t\t\tpath /webhooks/whatsapp /webhooks/whatsapp/*\n"
+            "\t\t\t}\n"
+            "\t\t\thandle @public_whatsapp_web {\n"
+            "\t\t\t\treverse_proxy 10.239.31.1:18214 {\n"
+            "\t\t\t\t\theader_up -Cookie\n"
+            "\t\t\t\t\theader_up -Authorization\n"
+            "\t\t\t\t\theader_up -X-Auth-Request-User\n"
+            "\t\t\t\t\theader_up -X-Auth-Request-Email\n"
+            "\t\t\t\t\theader_up -X-Auth-Request-Groups\n"
+            "\t\t\t\t\theader_up X-Forwarded-Proto https\n"
+            "\t\t\t\t\theader_up X-Polarita-Public-Site \"polarita_cz\"\n"
+            "\t\t\t\t}\n"
             "\t\t\t}\n"
             "\t\t\t@public_chatwoot_web {\n"
             "\t\t\t\tpath /packs/js/sdk.js /packs/* /widget /widget/* /api/v1/widget/* /cable /vite/assets/* /brand-assets/*\n"

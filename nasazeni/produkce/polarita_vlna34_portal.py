@@ -32,6 +32,7 @@ if str(_HERE) not in sys.path:
 import polarita_bom_rozvadece as m21
 import polarita_cashflow_osy as m20
 import polarita_dilensky_terminal as m14b
+import polarita_info_posta as info_posta
 import polarita_jednoklik_nabidky as m16
 import polarita_manual_builder_s6 as m23
 import polarita_ocr_faktur as m19
@@ -116,6 +117,7 @@ _GET_ROUTES: frozenset[str] = frozenset({
     "/prirucka/manual.pdf",
     "/hovory",
     "/hovory/audio",
+    "/posta",
 })
 
 _POST_ROUTES: frozenset[str] = frozenset({
@@ -132,6 +134,9 @@ _POST_ROUTES: frozenset[str] = frozenset({
     "/bom/revize",
     "/skoleni/waitlist",
     "/hovory/kontakt",
+    "/posta/koncept",
+    "/posta/odeslat",
+    "/posta/synchronizovat",
 })
 
 _DOWNLOAD_HEADERS: dict[str, dict[str, str]] = {
@@ -143,6 +148,7 @@ _DOWNLOAD_HEADERS: dict[str, dict[str, str]] = {
 }
 
 KOKPIT_VLNA34_CARDS: tuple[tuple[str, str, str], ...] = (
+    ("/posta", "Pošta info@polarita.cz", "Ostrá schránka Forpsi (read-only IMAP), třídění, OCR faktury a Režim A schvalování"),
     ("/hovory", "Hovory, nahrávky & přepisy", "Poslech WAV nahrávek, živé přepisy ai, přiřazené úkoly a adresář volajících"),
     ("/teren", "M-13 Terénní PWA", "Offline výjezdy, checklisty, revize a synchronizace protokolů"),
     ("/van-wms", "M-14 VAN-01 Sklad", "Výdej materiálu a kabelových bubnů (mm) na zakázku"),
@@ -640,6 +646,10 @@ class InMemoryVlna34Backend:
 
     def __init__(self, initial_state: dict[str, Any] | None = None) -> None:
         self.state = deepcopy(initial_state) if initial_state is not None else _default_seed_state()
+        self._info_posta = info_posta.InMemoryInfoPostaBackend()
+
+    def get_info_posta_backend(self) -> info_posta.InMemoryInfoPostaBackend:
+        return self._info_posta
 
     def list_pwa_protocols(self) -> list[dict[str, Any]]:
         return deepcopy(self.state["pwa_protokol"])
@@ -1486,6 +1496,9 @@ class PgLhutnikBackend:
         )
         self.run_sql(sql)
 
+    def get_info_posta_backend(self) -> info_posta.PgInfoPostaBackend:
+        return info_posta.PgInfoPostaBackend(vm=self.vm, database=self.database)
+
 
 _DEFAULT_MEMORY_BACKEND: InMemoryVlna34Backend | None = None
 
@@ -1533,6 +1546,8 @@ def _render_page(
 
     nav_links = (
         f'<a class="btn btn-sec" href="{_esc(home_href)}">← Zpět do Kokpitu</a>'
+        f'<a class="btn btn-sec" href="{_esc(p)}/posta">Pošta</a>'
+        f'<a class="btn btn-sec" href="{_esc(p)}/hovory">Hovory</a>'
         f'<a class="btn btn-sec" href="{_esc(p)}/teren">Terén</a>'
         f'<a class="btn btn-sec" href="{_esc(p)}/van-wms">VAN-01</a>'
         f'<a class="btn btn-sec" href="{_esc(p)}/dilna">Dílna</a>'
@@ -3402,6 +3417,9 @@ def dispatch_get(
     if norm == "/hovory/audio":
         return _handle_hovory_audio(query, profile)
 
+    if norm == "/posta":
+        return _render_posta_response(backend, profile, prefix, query=query)
+
     return _html_resp(404, "<h1>404 Nenalezeno</h1>")
 
 
@@ -3445,6 +3463,12 @@ def dispatch_post(
         return _handle_skoleni_waitlist(raw_body, content_type, backend, profile, prefix)
     if norm == "/hovory/kontakt":
         return _handle_hovory_save_contact(raw_body, content_type, backend, profile, prefix)
+    if norm == "/posta/koncept":
+        return _handle_posta_koncept(raw_body, content_type, backend, profile, prefix)
+    if norm == "/posta/odeslat":
+        return _handle_posta_odeslat(raw_body, content_type, backend, profile, prefix)
+    if norm == "/posta/synchronizovat":
+        return _handle_posta_synchronizovat(raw_body, content_type, backend, profile, prefix)
 
     return _html_resp(404, "<h1>404 Nenalezeno</h1>")
 
@@ -3873,3 +3897,492 @@ def _render_hovory_response(
     </div>
     """
     return _html_resp(200, _render_page("Hovory, nahrávky & přepisy", "Hlasová ústředna, nahrávky, živé přepisy a přiřazené úkoly", body, prefix=prefix, profile=profile))
+
+
+# =============================================================================
+# Webová sekce /posta — ostrá schránka info@polarita.cz (Forpsi RO IMAP + Režim A SMTP)
+# =============================================================================
+
+_POSTA_CATEGORY_META: dict[str, tuple[str, str]] = {
+    "poptavka_servis": ("Poptávka / Servis", "badge-warn"),
+    "komunikace_klient": ("Komunikace klient", "badge"),
+    "faktura_ocr": ("Faktura OCR", "badge-ok"),
+    "automat_notifikace": ("Automat / Notifikace", "badge"),
+}
+
+_POSTA_DRAFT_STATUS_META: dict[str, tuple[str, str]] = {
+    "ceka_na_schvaleni": ("Čeká na schválení (1001)", "badge-warn"),
+    "odeslano": ("Odesláno přes Forpsi SMTP", "badge-ok"),
+    "zamitnuto": ("Zamítnuto", "badge"),
+    "chyba_odeslani": ("Chyba odeslání", "badge-err"),
+}
+
+
+def _user_can_access_posta(profile: Mapping[str, Any]) -> bool:
+    """Přístup ke schránce `info@polarita.cz` mají vedení (11), kancelář (16) a IT bezpečnost (17)."""
+    if not profile:
+        return False
+    if profile.get("is_executive") or str(profile.get("employee_id") or "").strip() == "1001":
+        return True
+    offices = {str(o).strip() for o in (profile.get("offices") or [])}
+    single_off = str(profile.get("office") or profile.get("department") or "").strip()
+    if single_off:
+        offices.add(single_off)
+    if offices & {"11", "16", "17"}:
+        return True
+    groups = " ".join(str(g) for g in (profile.get("groups") or []))
+    return any(k in groups for k in ("11-vedeni", "16-finance", "17-it", "statutar", "jednatel"))
+
+
+def _user_can_send_posta(profile: Mapping[str, Any]) -> bool:
+    """Odeslat koncept z `info@polarita.cz` v Režimu A smí výhradně jednatel (`1001`)."""
+    approver = str(profile.get("employee_id") or profile.get("email") or "").strip()
+    return info_posta.is_approved_executive(approver, profile=profile)
+
+
+def _get_posta_store(backend: Any) -> Any:
+    if hasattr(backend, "get_info_posta_backend"):
+        return backend.get_info_posta_backend()
+    return info_posta.PgInfoPostaBackend()
+
+
+def _handle_posta_koncept(
+    raw_body: bytes,
+    content_type: str,
+    backend: Any,
+    profile: dict[str, Any],
+    prefix: str,
+) -> tuple[int, str, bytes]:
+    if not _user_can_access_posta(profile):
+        return _html_resp(403, "<h1>403 Přístup odepřen</h1><p>Pošta info@polarita.cz je přístupná vedení (11), kanceláři (16) a IT (17).</p>")
+
+    form, _raw = _parse_post_payload(raw_body, content_type)
+    action = (form.get("action") or "create_reply").strip()
+    store = _get_posta_store(backend)
+    actor = str(profile.get("employee_id") or profile.get("email") or "3602").strip()
+
+    try:
+        if action == "auto_reply":
+            posta_id = int(form.get("posta_id") or "0")
+            email_row = store.get_email(posta_id)
+            if not email_row:
+                return _render_posta_response(
+                    backend, profile, prefix,
+                    flash=f"Zpráva #{posta_id} nebyla nalezena.", flash_kind="err", status_code=404,
+                )
+            draft_data = info_posta.priprav_koncept_odpovedi(email_row, created_by=actor)
+            created = store.create_draft(draft_data)
+            return _render_posta_response(
+                backend, profile, prefix, query={"filtr": ["koncepty"]},
+                flash=(
+                    f"ai koncept odpovědi #{created['id']} pro {created['to_addr']} byl uložen ve stavu "
+                    "'Čeká na schválení' (Režim A — odesílá výhradně jednatel 1001)."
+                ),
+            )
+
+        if action == "update_draft":
+            koncept_id = int(form.get("koncept_id") or "0")
+            to_addr = (form.get("to_addr") or "").strip()
+            subject = (form.get("subject") or "").strip()
+            body_text = (form.get("body_text") or "").strip()
+            if not to_addr or not subject or not body_text:
+                raise ValueError("Vyplňte příjemce, předmět i text konceptu.")
+            info_posta._validate_recipient_email(to_addr)
+            updated = store.update_draft(koncept_id, to_addr=to_addr, subject=subject, body_text=body_text)
+            if not updated:
+                raise ValueError(f"Koncept #{koncept_id} nebyl nalezen nebo už není ve stavu čekání na schválení.")
+            return _render_posta_response(
+                backend, profile, prefix, query={"filtr": ["koncepty"]},
+                flash=f"Koncept #{koncept_id} byl aktualizován a čeká na schválení jednatele (1001).",
+            )
+
+        # create_reply nebo create_new
+        posta_id_raw = (form.get("posta_id") or "").strip()
+        posta_id_val: int | None = int(posta_id_raw) if posta_id_raw.isdigit() else None
+        in_reply_to = ""
+        if posta_id_val is not None:
+            email_row = store.get_email(posta_id_val)
+            if email_row:
+                in_reply_to = str(email_row.get("message_id") or "")
+
+        to_addr = (form.get("to_addr") or "").strip()
+        subject = (form.get("subject") or "").strip()
+        body_text = (form.get("body_text") or "").strip()
+        if not to_addr or not subject or not body_text:
+            raise ValueError("Vyplňte platného příjemce, předmět i text zprávy.")
+        info_posta._validate_recipient_email(to_addr)
+
+        created = store.create_draft({
+            "posta_id": posta_id_val,
+            "to_addr": to_addr,
+            "subject": subject,
+            "body_text": body_text,
+            "in_reply_to": in_reply_to,
+            "mode": info_posta.DEFAULT_SEND_MODE,
+            "status": "ceka_na_schvaleni",
+            "created_by": actor,
+        })
+        return _render_posta_response(
+            backend, profile, prefix, query={"filtr": ["koncepty"]},
+            flash=(
+                f"Koncept #{created['id']} pro {created['to_addr']} byl uložen ke schválení (Režim A). "
+                "E-mail nebyl odeslán — čeká na potvrzení jednatele (1001)."
+            ),
+        )
+    except Exception as exc:
+        return _render_posta_response(
+            backend, profile, prefix,
+            flash=f"Chyba ukládání konceptu: {exc}", flash_kind="err", status_code=400,
+        )
+
+
+def _handle_posta_odeslat(
+    raw_body: bytes,
+    content_type: str,
+    backend: Any,
+    profile: dict[str, Any],
+    prefix: str,
+) -> tuple[int, str, bytes]:
+    if not _user_can_access_posta(profile):
+        return _html_resp(403, "<h1>403 Přístup odepřen</h1>")
+    if not _user_can_send_posta(profile):
+        return _render_posta_response(
+            backend, profile, prefix, query={"filtr": ["koncepty"]},
+            flash="Režim A (draft_approval): schválit a odeslat e-mail z info@polarita.cz smí výhradně jednatel (1001).",
+            flash_kind="err", status_code=403,
+        )
+
+    form, _raw = _parse_post_payload(raw_body, content_type)
+    action = (form.get("action") or "approve_send").strip()
+    store = _get_posta_store(backend)
+    approver = str(profile.get("employee_id") or profile.get("email") or "").strip()
+
+    try:
+        koncept_id = int(form.get("koncept_id") or "0")
+        if koncept_id <= 0:
+            raise ValueError("Chybí platné ID konceptu.")
+
+        if action == "reject":
+            store.mark_draft_rejected(koncept_id, approved_by=approver)
+            return _render_posta_response(
+                backend, profile, prefix, query={"filtr": ["koncepty"]},
+                flash=f"Koncept #{koncept_id} byl zamítnut a nebude odeslán.",
+            )
+
+        # Pokud jednatel upravil pole přímo před kliknutím na Schválit a odeslat, nejprve je uložíme
+        if form.get("to_addr") and form.get("subject") and form.get("body_text"):
+            info_posta._validate_recipient_email(form["to_addr"])
+            store.update_draft(
+                koncept_id,
+                to_addr=form["to_addr"],
+                subject=form["subject"],
+                body_text=form["body_text"],
+            )
+
+        cfg = info_posta.load_forpsi_config()
+        sent = info_posta.odesli_schvaleny_koncept(
+            koncept_id,
+            approved_by=approver,
+            config=cfg,
+            backend=store,
+            profile=profile,
+        )
+        return _render_posta_response(
+            backend, profile, prefix, query={"filtr": ["koncepty"]},
+            flash=(
+                f"Koncept #{koncept_id} schválen jednatelem ({approver}) a úspěšně odeslán z {cfg.user} "
+                f"na {sent['to_addr']} (Message-ID: {sent['smtp_message_id']})."
+            ),
+        )
+    except PermissionError as exc:
+        return _render_posta_response(
+            backend, profile, prefix, query={"filtr": ["koncepty"]},
+            flash=str(exc), flash_kind="err", status_code=403,
+        )
+    except Exception as exc:
+        return _render_posta_response(
+            backend, profile, prefix, query={"filtr": ["koncepty"]},
+            flash=f"Odeslání konceptu selhalo: {exc}", flash_kind="err", status_code=400,
+        )
+
+
+def _handle_posta_synchronizovat(
+    raw_body: bytes,
+    content_type: str,
+    backend: Any,
+    profile: dict[str, Any],
+    prefix: str,
+) -> tuple[int, str, bytes]:
+    if not _user_can_access_posta(profile):
+        return _html_resp(403, "<h1>403 Přístup odepřen</h1>")
+
+    store = _get_posta_store(backend)
+    try:
+        cfg = info_posta.load_forpsi_config()
+        res = info_posta.sync_info_mailbox(config=cfg, backend=store, enable_ocr=True)
+        ocr_info = res.get("ocr") or {}
+        flash_msg = (
+            f"Synchronizace z Forpsi dokončena (read-only IMAP, BODY.PEEK[], od {res['since_date']}): "
+            f"ve schránce {res['total_matching_uids']} zpráv, nově staženo {res['fetched_new']}, "
+            f"vloženo {res['inserted_new']}, OCR faktur zpracováno: {ocr_info.get('ingested', 0)}."
+        )
+        if res.get("errors"):
+            flash_msg += f" Upozornění ({len(res['errors'])}): {res['errors'][0]}"
+        return _render_posta_response(backend, profile, prefix, flash=flash_msg, flash_kind="ok")
+    except Exception as exc:
+        return _render_posta_response(
+            backend, profile, prefix,
+            flash=f"Synchronizace z Forpsi selhala: {exc}", flash_kind="err", status_code=502,
+        )
+
+
+def _render_posta_response(
+    backend: Any,
+    profile: dict[str, Any],
+    prefix: str,
+    *,
+    query: Mapping[str, list[str]] | None = None,
+    flash: str = "",
+    flash_kind: str = "ok",
+    status_code: int = 200,
+) -> tuple[int, str, bytes]:
+    if not _user_can_access_posta(profile):
+        return _html_resp(403, "<h1>403 Přístup odepřen</h1><p>Sekce /posta je přístupná vedení (11), kanceláři (16) a IT bezpečnosti (17).</p>")
+
+    p = prefix.rstrip("/")
+    qmap = query or {}
+    filtr = (qmap.get("filtr") or ["vse"])[0].strip().lower()
+    if filtr not in {"vse", "klienti", "faktury", "koncepty", "automaty"}:
+        filtr = "vse"
+    search_q = (qmap.get("q") or [""])[0].strip()
+
+    store = _get_posta_store(backend)
+    stats = store.get_stats()
+    pending_drafts = store.list_drafts(status="ceka_na_schvaleni", limit=40)
+    all_drafts = store.list_drafts(limit=40)
+    emails = [] if filtr == "koncepty" else store.list_emails(filtr=filtr, search=search_q, limit=120)
+    can_send = _user_can_send_posta(profile)
+
+    def _tab_btn(key: str, label: str, count: int) -> str:
+        cls = "btn" if filtr == key else "btn btn-sec"
+        href = f"{p}/posta?filtr={key}" + (f"&q={quote(search_q)}" if search_q else "")
+        return f'<a class="{cls}" href="{_esc(href)}">{_esc(label)} ({count})</a>'
+
+    tabs_html = "".join([
+        _tab_btn("vse", "Vše", stats.get("celkem", 0)),
+        _tab_btn("klienti", "Klienti & Poptávky", stats.get("klienti_poptavky", 0)),
+        _tab_btn("faktury", "Faktury", stats.get("faktura_ocr", 0)),
+        _tab_btn("koncepty", "Koncepty ke schválení", stats.get("koncepty_cekajici", 0)),
+        _tab_btn("automaty", "Automatické / Notifikace", stats.get("automat_notifikace", 0)),
+    ])
+
+    # Koncepty ke schválení (Režim A)
+    draft_cards: list[str] = []
+    for d in pending_drafts:
+        did = int(d["id"])
+        send_controls = (
+            f'<button class="btn" type="submit" formaction="{_esc(p)}/posta/odeslat" '
+            f'name="action" value="approve_send" '
+            f'onclick="return confirm(\'Opravdu schválit a ihned odeslat tento e-mail z info@polarita.cz?\');">'
+            f'Schválit a odeslat z info@polarita.cz</button>'
+            f'<button class="btn btn-danger" type="submit" formaction="{_esc(p)}/posta/odeslat" '
+            f'name="action" value="reject">Zamítnout koncept</button>'
+            if can_send
+            else '<span class="badge badge-warn">Odeslání v Režimu A vyžaduje přihlášení jednatele (1001)</span>'
+        )
+        posta_ref = f" · odpověď na zprávu #{int(d['posta_id'])}" if d.get("posta_id") else " · nový odchozí e-mail"
+        draft_cards.append(
+            f"<div style='border:1px solid #fcd34d;background:#fffbeb;border-radius:10px;padding:12px 14px;margin-bottom:12px'>"
+            f"<div class='row' style='justify-content:space-between;margin-bottom:8px'>"
+            f"<div><strong>Koncept #{did}</strong>{_esc(posta_ref)} · vytvořil: <code>{_esc(d.get('created_by') or '3602')}</code></div>"
+            f"<span class='badge badge-warn'>Režim A: čeká na schválení jednatele (1001)</span>"
+            f"</div>"
+            f"<form method='post' action='{_esc(p)}/posta/koncept'>"
+            f"<input type='hidden' name='koncept_id' value='{did}'>"
+            f"<div class='fgrid'>"
+            f"<div><label>Příjemce (To)</label><input name='to_addr' type='email' required value='{_esc(d.get('to_addr') or '')}'></div>"
+            f"<div><label>Předmět (Subject)</label><input name='subject' type='text' required value='{_esc(d.get('subject') or '')}'></div>"
+            f"</div>"
+            f"<div style='margin-bottom:10px'><label style='display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:4px'>Text e-mailu (před odesláním lze upravit)</label>"
+            f"<textarea name='body_text' rows='7' required>{_esc(d.get('body_text') or '')}</textarea></div>"
+            f"<div class='row'>"
+            f"<button class='btn btn-sec' type='submit' name='action' value='update_draft'>Uložit úpravu konceptu</button>"
+            f"{send_controls}"
+            f"</div></form></div>"
+        )
+
+    pending_section_html = ""
+    if draft_cards or filtr == "koncepty":
+        inner_drafts = "".join(draft_cards) if draft_cards else "<p>Aktuálně nečeká žádný koncept na schválení jednatele.</p>"
+        pending_section_html = f"""
+        <div class="card" style="border-color:#fcd34d">
+          <h2>Koncepty ke schválení — Režim A (<code>draft_approval</code>)</h2>
+          <p>Žádný e-mail se z <code>info@polarita.cz</code> neodešle automaticky. Každý koncept vyžaduje explicitní schválení jednatele (<code>1001</code>).</p>
+          {inner_drafts}
+        </div>
+        """
+
+    # Historie odeslaných / zamítnutých konceptů
+    history_drafts = [d for d in all_drafts if d.get("status") != "ceka_na_schvaleni"]
+    history_section_html = ""
+    if history_drafts and (filtr == "koncepty" or len(history_drafts) > 0):
+        h_rows = []
+        for d in history_drafts[:20]:
+            lbl, cls = _POSTA_DRAFT_STATUS_META.get(str(d.get("status") or ""), (str(d.get("status") or ""), "badge"))
+            err = f"<br><small style='color:#991b1b'>{_esc(d.get('error_detail'))}</small>" if d.get("error_detail") else ""
+            mid = f"<br><small><code>{_esc(d.get('smtp_message_id'))}</code></small>" if d.get("smtp_message_id") else ""
+            h_rows.append(
+                "<tr>"
+                f"<td>#{int(d['id'])}<br><small>{_esc(d.get('created_cz') or str(d.get('created_at') or '')[:16])}</small></td>"
+                f"<td><code>{_esc(d.get('to_addr') or '')}</code></td>"
+                f"<td><strong>{_esc(d.get('subject') or '')}</strong>{mid}{err}</td>"
+                f"<td><span class='badge {cls}'>{_esc(lbl)}</span></td>"
+                f"<td><code>{_esc(d.get('approved_by') or '—')}</code></td>"
+                "</tr>"
+            )
+        history_section_html = f"""
+        <div class="card">
+          <h2>Historie schválených a odeslaných e-mailů z <code>info@polarita.cz</code></h2>
+          <table>
+            <thead><tr><th># / Čas</th><th>Příjemce</th><th>Předmět / SMTP ID</th><th>Stav</th><th>Schválil</th></tr></thead>
+            <tbody>{''.join(h_rows)}</tbody>
+          </table>
+        </div>
+        """
+
+    # Seznam zpráv ze schránky
+    messages_section_html = ""
+    if filtr != "koncepty":
+        msg_rows: list[str] = []
+        for em in emails:
+            eid = int(em["id"])
+            cat = str(em.get("category") or "komunikace_klient")
+            cat_lbl, cat_cls = _POSTA_CATEGORY_META.get(cat, (cat, "badge"))
+            prio = str(em.get("priority") or "P3")
+            prio_cls = "badge-err" if prio == "P1" else ("badge-warn" if prio == "P2" else "badge")
+            agent_id = str(em.get("target_agent_id") or "3602")
+            agent_name = info_posta.AGENT_NAMES.get(agent_id, "Anna Sedláčková")
+            att_list = em.get("attachment_names") or []
+            if isinstance(att_list, str):
+                try:
+                    att_list = json.loads(att_list)
+                except Exception:
+                    att_list = []
+            att_html = ""
+            if att_list:
+                att_badges = " ".join(f"<span class='badge' style='background:#f1f5f9;color:#334155'>📎 {_esc(a)}</span>" for a in att_list[:6])
+                att_html = f"<div style='margin-top:4px'>{att_badges}</div>"
+            ocr_html = ""
+            if em.get("ocr_invoice_id"):
+                inv_id = str(em["ocr_invoice_id"])
+                ocr_html = f"<div style='margin-top:4px'><a class='badge badge-ok' style='text-decoration:none' href='{_esc(p)}/ocr-faktur?invoice_id={quote(inv_id)}'>OCR faktura: {_esc(inv_id)} →</a></div>"
+            camel_html = (
+                "<div style='margin-top:4px'><span class='badge badge-err'>CaMeL: podezření na prompt-injection</span></div>"
+                if em.get("camel_flagged")
+                else ""
+            )
+            received_disp = str(em.get("received_cz") or str(em.get("received_at") or "")[:16].replace("T", " "))
+            from_disp = str(em.get("from_name") or "").strip()
+            from_addr = str(em.get("from_addr") or "").strip()
+            orig_subj = str(em.get("subject") or "(bez předmětu)").strip()
+            reply_subj = orig_subj if orig_subj.lower().startswith("re:") else f"Re: {orig_subj}"
+            body_text = str(em.get("body_text") or em.get("body_preview") or "")
+            preview_short = str(em.get("body_preview") or "")[:180]
+            st_lbl = str(em.get("status") or "nova")
+            st_cls = "badge-ok" if st_lbl == "odpovezeno" else ("badge-warn" if st_lbl == "koncept_pripraven" else "badge")
+
+            msg_rows.append(
+                "<tr>"
+                f"<td style='white-space:nowrap'><small>{_esc(received_disp)}</small><br><span class='badge {st_cls}'>{_esc(st_lbl)}</span></td>"
+                f"<td><strong>{_esc(from_disp or from_addr)}</strong><br><code>{_esc(from_addr)}</code></td>"
+                f"<td><strong>{_esc(orig_subj)}</strong><br><small style='color:#475569'>{_esc(preview_short)}</small>{att_html}{ocr_html}{camel_html}</td>"
+                f"<td><span class='badge {cat_cls}'>{_esc(cat_lbl)}</span> <span class='badge {prio_cls}'>{_esc(prio)}</span><br>"
+                f"<small>ai: <code>{_esc(agent_id)}</code> {_esc(agent_name)}</small></td>"
+                f"<td style='min-width:260px'>"
+                f"<details><summary style='cursor:pointer;font-weight:600;color:#0b5fff'>Otevřít text &amp; odpovědět</summary>"
+                f"<pre style='white-space:pre-wrap;max-height:260px;overflow-y:auto;margin:8px 0'>{_esc(body_text)}</pre>"
+                f"<form method='post' action='{_esc(p)}/posta/koncept' style='margin-bottom:8px'>"
+                f"<input type='hidden' name='action' value='auto_reply'>"
+                f"<input type='hidden' name='posta_id' value='{eid}'>"
+                f"<button class='btn' type='submit'>Vygenerovat ai návrh odpovědi (Režim A)</button>"
+                f"</form>"
+                f"<form method='post' action='{_esc(p)}/posta/koncept' style='border-top:1px solid var(--line);padding-top:8px'>"
+                f"<input type='hidden' name='action' value='create_reply'>"
+                f"<input type='hidden' name='posta_id' value='{eid}'>"
+                f"<div style='margin-bottom:6px'><label style='font-size:11.5px;font-weight:600;color:var(--muted)'>Příjemce</label><input name='to_addr' type='email' required value='{_esc(from_addr)}'></div>"
+                f"<div style='margin-bottom:6px'><label style='font-size:11.5px;font-weight:600;color:var(--muted)'>Předmět</label><input name='subject' type='text' required value='{_esc(reply_subj)}'></div>"
+                f"<div style='margin-bottom:6px'><label style='font-size:11.5px;font-weight:600;color:var(--muted)'>Vlastní koncept odpovědi</label><textarea name='body_text' rows='4' required placeholder='Dobrý den, ...'></textarea></div>"
+                f"<button class='btn btn-sec' type='submit'>Uložit vlastní koncept ke schválení</button>"
+                f"</form></details></td>"
+                "</tr>"
+            )
+        if not msg_rows:
+            msg_rows.append("<tr><td colspan='5'>Pro zvolený filtr nebo hledaný výraz nebyly nalezeny žádné zprávy.</td></tr>")
+
+        messages_section_html = f"""
+        <div class="card">
+          <h2>Příchozí pošta <code>info@polarita.cz</code> (od 1. 12. 2026 · zobrazeno {len(emails)})</h2>
+          <p>Čteno přísně v režimu <code>readonly=True</code> + <code>BODY.PEEK[]</code> — schránka u Forpsi zůstává 100 % nedotčená.</p>
+          <table>
+            <thead><tr><th>Přijato / Stav</th><th>Odesílatel</th><th>Předmět, náhled &amp; přílohy</th><th>Kategorie / ai</th><th>Obsah &amp; odpověď</th></tr></thead>
+            <tbody>{''.join(msg_rows)}</tbody>
+          </table>
+        </div>
+        """
+
+    body = f"""
+    <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">
+      <div class="card" style="margin-bottom:0;padding:12px 14px"><div style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Celkem zpráv</div><strong style="font-size:24px">{stats.get('celkem', 0)}</strong></div>
+      <div class="card" style="margin-bottom:0;padding:12px 14px"><div style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Klienti &amp; Poptávky</div><strong style="font-size:24px;color:#0b5fff">{stats.get('klienti_poptavky', 0)}</strong></div>
+      <div class="card" style="margin-bottom:0;padding:12px 14px"><div style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Faktury (OCR)</div><strong style="font-size:24px;color:#0f766e">{stats.get('faktura_ocr', 0)}</strong></div>
+      <div class="card" style="margin-bottom:0;padding:12px 14px"><div style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Koncepty ke schválení</div><strong style="font-size:24px;color:#b45309">{stats.get('koncepty_cekajici', 0)}</strong></div>
+      <div class="card" style="margin-bottom:0;padding:12px 14px"><div style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Automatické</div><strong style="font-size:24px">{stats.get('automat_notifikace', 0)}</strong></div>
+      <div class="card" style="margin-bottom:0;padding:12px 14px"><div style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">CaMeL příznak</div><strong style="font-size:24px;color:{'#b91c1c' if stats.get('camel_flagged', 0) else '#0f766e'}">{stats.get('camel_flagged', 0)}</strong></div>
+    </div>
+
+    <div class="card" style="margin-top:14px">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <div class="row">{tabs_html}</div>
+        <form method="post" action="{_esc(p)}/posta/synchronizovat" style="margin:0">
+          <button class="btn" type="submit">Načíst nové e-maily teď</button>
+        </form>
+      </div>
+      <form method="get" action="{_esc(p)}/posta" class="row" style="margin-bottom:10px">
+        <input type="hidden" name="filtr" value="{_esc(filtr)}">
+        <input name="q" type="search" value="{_esc(search_q)}" placeholder="Hledat odesílatele, předmět, text nebo OCR ID faktury..." style="max-width:440px">
+        <button class="btn btn-sec" type="submit">Hledat</button>
+        {f'<a class="btn btn-sec" href="{_esc(p)}/posta?filtr={_esc(filtr)}">Zrušit filtr</a>' if search_q else ''}
+      </form>
+      <details>
+        <summary style="cursor:pointer;font-weight:600;color:#0b5fff">Napsat nový e-mail z info@polarita.cz (Režim A — přes schválení jednatele 1001)</summary>
+        <form method="post" action="{_esc(p)}/posta/koncept" style="margin-top:10px">
+          <input type="hidden" name="action" value="create_new">
+          <div class="fgrid">
+            <div><label>Příjemce (To)</label><input name="to_addr" type="email" required placeholder="klient@firma.cz"></div>
+            <div><label>Předmět</label><input name="subject" type="text" required placeholder="Nabídka revize elektroinstalace — Polarita s.r.o."></div>
+          </div>
+          <div style="margin-bottom:10px">
+            <label style="display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:4px">Text nového e-mailu</label>
+            <textarea name="body_text" rows="5" required placeholder="Dobrý den,&#10;&#10;...&#10;&#10;S pozdravem,&#10;Polarita s.r.o.&#10;Tel.: +420 217 217 314 | info@polarita.cz"></textarea>
+          </div>
+          <button class="btn" type="submit">Uložit nový e-mail jako koncept ke schválení (Režim A)</button>
+        </form>
+      </details>
+    </div>
+
+    {pending_section_html}
+    {messages_section_html}
+    {history_section_html}
+    """
+    return _html_resp(
+        status_code,
+        _render_page(
+            "Pošta info@polarita.cz",
+            "Ostrá firemní schránka Forpsi (read-only IMAP) · Režim A schvalované odesílání",
+            body,
+            prefix=prefix,
+            profile=profile,
+            flash=flash,
+            flash_kind=flash_kind,
+        ),
+    )
