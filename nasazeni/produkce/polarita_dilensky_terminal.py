@@ -2,7 +2,7 @@
 """Dílenský terminál rozváděčů a půjčovna měřidel/elektrocentrál (S4 / Blok 16, krok M-14).
 
 Čistý Python 3.10+ (pouze standardní knihovna), bez externích závislostí.
-Implementuje specifikaci `balicky/S4-dilensky-terminal-a-pujcovna/README.md` (`Polarita-4.1`):
+Implementuje specifikaci `balicky/S4-dilensky-terminal-a-pujcovna/README.md` (`Polarita-4.2`):
   1. Dílenský kiosk kompletace a kusového ověření rozváděčů dle platné normy pro
      rozváděče nízkého napětí (registr `3502`, bez oteplení v kusové zkoušce):
      - operace `Start / Pauza / Stop` ke spisu `POL-RRRR-NNNNN` (max 1 běžící na osobu),
@@ -38,7 +38,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
-RELEASE_TAG = "Polarita-4.1"
+RELEASE_TAG = "Polarita-4.2"
 
 CASE_ID_RE = re.compile(r"^POL-[0-9]{4}-[0-9]{5}$")
 INSTRUMENT_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{2,47}$")

@@ -1,4 +1,4 @@
-# Přepínací příručka do ostrého provozu — Polarita s.r.o. (Verze 4.1)
+# Přepínací příručka do ostrého provozu — Polarita s.r.o. (Verze 4.2)
 
 Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáze 2 a Fáze 3** pro jednatele `STAT-1001` (Václav Šercl) na základě stavu VM `polarita-hq` ke **2. prosinci 2026 (Fáze 1 dokončena na 100 %, rozhodnutí jednatele k Fázi 2 zaznamenána)**.
 

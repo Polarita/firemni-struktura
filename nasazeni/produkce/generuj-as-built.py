@@ -60,7 +60,7 @@ def main() -> int:
         "# As-Built dokumentace skutečného provedení — `polarita-hq`",
         "",
         f"- Datum sestavení (UTC): `{now}`",
-        f"- Aktivní vydání (symlink `current`): `{release}` (tag `Polarita-4.1` + osobní OIDC portál `6b45b1a`)",
+        f"- Aktivní vydání (symlink `current`): `{release}` (tag `Polarita-4.2` + osobní OIDC portál `6b45b1a`)",
         "- Bezpečnostní ověření dokumentu: **0 tajemství, 0 osobních údajů (PII)** — určeno pro `Vault/07-IT-a-Architektura/`.",
         "",
         "## 1. Hostovaná VM `polarita-hq` (vnější projekt `polarita`)",

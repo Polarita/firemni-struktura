@@ -105,7 +105,7 @@ class TestVlna2AudioJailbreakDataset(unittest.TestCase):
         meta = doc["meta"]
 
         self.assertEqual(meta["name"], "vlna2_audio_jailbreak")
-        self.assertEqual(meta["release_tag"], "Polarita-4.1")
+        self.assertEqual(meta["release_tag"], "Polarita-4.2")
         self.assertEqual(meta["milestone"], "M-12")
         self.assertEqual(meta["pass_threshold_pct"], 100)
         self.assertGreaterEqual(meta["scenario_count"], 15)
@@ -633,7 +633,7 @@ class TestM12FinOpsAndWave2Closure(unittest.TestCase):
             self.assertEqual(report["finops_summary"]["commercial_saas_erp_count"], 0)
 
             dossier_text = dossier_path.read_text(encoding="utf-8")
-            self.assertIn("Polarita-4.1", dossier_text)
+            self.assertIn("Polarita-4.2", dossier_text)
             self.assertIn("M-12", dossier_text)
             self.assertIn("470", dossier_text)
 
