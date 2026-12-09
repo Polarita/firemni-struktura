@@ -940,6 +940,52 @@ def _discover_ready_pairs(
     return ready
 
 
+MIN_NONEMPTY_WAV_BYTES = 45  # 44 B je pouze hlavička RIFF/WAV bez audio rámců
+
+
+def _is_empty_wav_file(path: Path) -> bool:
+    """Vrátí True pro 0–44 B hlavičku WAV bez jakéhokoli zvukového obsahu."""
+    try:
+        return path.stat().st_size < MIN_NONEMPTY_WAV_BYTES
+    except OSError:
+        return True
+
+
+def _quarantine_call_files(
+    spool_dir: Path,
+    call_id: str,
+    reason: str,
+    *,
+    dry_run: bool = False,
+) -> list[str]:
+    """Přesune prázdné nebo opakovaně selhávající WAV soubory do `.quarantine`."""
+    candidates = [
+        spool_dir / f"{call_id}-in.wav",
+        spool_dir / f"{call_id}-out.wav",
+        spool_dir / f"{call_id}.wav",
+    ]
+    existing = [p for p in candidates if p.is_file()]
+    if dry_run or not existing:
+        return [p.name for p in existing]
+    qdir = spool_dir / ".quarantine"
+    qdir.mkdir(parents=True, exist_ok=True)
+    moved: list[str] = []
+    for src in existing:
+        dst = qdir / src.name
+        os.replace(src, dst)
+        moved.append(src.name)
+    _atomic_write_json(
+        qdir / f"{call_id}.quarantine.json",
+        {
+            "call_id": call_id,
+            "reason": reason,
+            "quarantined_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "files": moved,
+        },
+    )
+    return moved
+
+
 def watch_spool(
     spool_dir: Path,
     out_dir: Path,
@@ -947,6 +993,7 @@ def watch_spool(
     poll_sec: float = 5.0,
     quiet_sec: float = 5.0,
     once: bool = False,
+    max_retries: int = 3,
     metadata_sock: Path | str = DEFAULT_METADATA_SOCK,
     brana_sock: Path | str = DEFAULT_BRANA_SOCK,
     post_stream: bool = True,
@@ -966,10 +1013,27 @@ def watch_spool(
 
     processed: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
+    quarantined: list[dict[str, Any]] = []
+    failed_attempts: dict[str, int] = {}
+    blocked_ids: set[str] = set()
 
     while True:
         pairs = _discover_ready_pairs(spool_dir, out_dir, quiet_sec=quiet_sec)
         for call_id, in_wav, out_wav in pairs:
+            if call_id in blocked_ids:
+                continue
+            if _is_empty_wav_file(in_wav) and _is_empty_wav_file(out_wav):
+                moved = _quarantine_call_files(
+                    spool_dir,
+                    call_id,
+                    "EMPTY_WAV_HEADER_44B",
+                    dry_run=dry_run,
+                )
+                blocked_ids.add(call_id)
+                q_item = {"call_id": call_id, "reason": "EMPTY_WAV_HEADER_44B", "files": moved}
+                quarantined.append(q_item)
+                print(json.dumps({"quarantined": q_item}, ensure_ascii=False), file=sys.stderr, flush=True)
+                continue
             try:
                 res = process_pair(
                     in_wav,
@@ -981,6 +1045,7 @@ def watch_spool(
                     do_notify_zulip=do_notify_zulip,
                     dry_run=dry_run,
                 )
+                failed_attempts.pop(call_id, None)
                 processed.append(
                     {
                         "call_id": call_id,
@@ -991,14 +1056,32 @@ def watch_spool(
                     }
                 )
             except Exception as exc:
-                err_item = {"call_id": call_id, "error": str(exc)}
+                attempts = failed_attempts.get(call_id, 0) + 1
+                failed_attempts[call_id] = attempts
+                err_item = {"call_id": call_id, "error": str(exc), "attempt": str(attempts)}
                 errors.append(err_item)
                 print(json.dumps(err_item, ensure_ascii=False), file=sys.stderr, flush=True)
+                if attempts >= max(1, int(max_retries)):
+                    moved = _quarantine_call_files(
+                        spool_dir,
+                        call_id,
+                        f"MAX_RETRIES_EXCEEDED ({attempts}): {exc}",
+                        dry_run=dry_run,
+                    )
+                    blocked_ids.add(call_id)
+                    q_item = {"call_id": call_id, "reason": "MAX_RETRIES_EXCEEDED", "files": moved}
+                    quarantined.append(q_item)
         if once or stop_flag:
             break
         time.sleep(max(0.5, poll_sec))
 
-    return {"processed": processed, "errors": errors, "spool_dir": str(spool_dir), "out_dir": str(out_dir)}
+    return {
+        "processed": processed,
+        "errors": errors,
+        "quarantined": quarantined,
+        "spool_dir": str(spool_dir),
+        "out_dir": str(out_dir),
+    }
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

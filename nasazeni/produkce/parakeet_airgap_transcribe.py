@@ -416,11 +416,6 @@ def transcribe_call(
 
     t_start = time.monotonic()
     airgap = check_airgap_network()
-    active_recognizer = (
-        recognizer
-        if recognizer is not None
-        else load_parakeet_recognizer(model_dir=model_dir, num_threads=num_threads)
-    )
 
     jobs: list[tuple[str, str, str | Path]] = []
     if single_wav is not None:
@@ -431,20 +426,48 @@ def transcribe_call(
         if out_wav is not None:
             jobs.append(("out", SPEAKER_OUT, out_wav))
 
-    all_segments: list[dict[str, Any]] = []
+    prepared: list[tuple[str, str, float, list[tuple[float, float, Any]]]] = []
     channels_processed: list[str] = []
     durations: list[float] = []
+    has_speech_chunks = False
 
     for channel_name, speaker_label, path in jobs:
-        chan_segments, chan_duration = transcribe_channel(
-            active_recognizer,
-            audio_path=path,
-            channel=channel_name,
-            speaker=speaker_label,
-        )
+        samples_f32, chan_duration = resample_audio_to_16k_mono_f32(path)
+        chunks = segment_pcm_by_energy(samples_f32, sample_rate=SAMPLE_RATE)
+        prepared.append((channel_name, speaker_label, chan_duration, chunks))
         channels_processed.append(channel_name)
         durations.append(chan_duration)
-        all_segments.extend(chan_segments)
+        if chunks:
+            has_speech_chunks = True
+
+    all_segments: list[dict[str, Any]] = []
+    if has_speech_chunks:
+        active_recognizer = (
+            recognizer
+            if recognizer is not None
+            else load_parakeet_recognizer(model_dir=model_dir, num_threads=num_threads)
+        )
+        for channel_name, speaker_label, _chan_duration, chunks in prepared:
+            for start_sec, end_sec, chunk_samples in chunks:
+                stream = active_recognizer.create_stream()
+                stream.accept_waveform(SAMPLE_RATE, chunk_samples)
+                if hasattr(active_recognizer, "decode_stream"):
+                    active_recognizer.decode_stream(stream)
+                else:
+                    active_recognizer.decode(stream)
+                text = str(getattr(stream.result, "text", "")).strip()
+                if not text:
+                    continue
+                all_segments.append(
+                    {
+                        "channel": channel_name,
+                        "speaker": speaker_label,
+                        "start_sec": round(start_sec, 3),
+                        "end_sec": round(end_sec, 3),
+                        "timestamp": format_timestamp(start_sec),
+                        "text": text,
+                    }
+                )
 
     all_segments.sort(
         key=lambda seg: (

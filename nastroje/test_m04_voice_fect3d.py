@@ -118,6 +118,31 @@ class TestParakeetTranscriber(unittest.TestCase):
             self.assertFalse(res_fail["airgap_ok"])
             self.assertEqual(res_fail["interfaces"], ["eth0", "lo"])
 
+    def test_transcribe_call_skips_model_load_for_empty_44b_wav(self) -> None:
+        import wave
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p_in = Path(tmp) / "empty-in.wav"
+            p_out = Path(tmp) / "empty-out.wav"
+            for p in (p_in, p_out):
+                with wave.open(str(p), "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(8000)
+                    wf.writeframes(b"")
+                self.assertEqual(p.stat().st_size, 44)
+
+            with mock.patch.object(
+                parakeet,
+                "load_parakeet_recognizer",
+                side_effect=AssertionError("Model nesmí být načten pro prázdný 44B WAV!"),
+            ):
+                res = parakeet.transcribe_call(in_wav=p_in, out_wav=p_out, call_id="empty-01")
+            self.assertEqual(res["segments"], [])
+            self.assertEqual(res["full_text"], "")
+            self.assertEqual(res["duration_sec"], 0.0)
+
 
 class TestFect3DDaemon(unittest.TestCase):
     """Testy démona FECT 3D, Kanálu R a obálky Spoken CaMeL."""
@@ -252,6 +277,54 @@ class TestFect3DDaemon(unittest.TestCase):
                 self.assertEqual(lh_dossier["C"]["retention_days"], "LEGAL_HOLD_IMMUTABLE")
                 self.assertGreater(len(lh_dossier["C"]["legal_hold_reasons"]), 0)
                 self.assertEqual(lh_dossier["T"]["quotes"][0]["timestamp"], "#t=01:05")
+
+    def test_watch_spool_quarantines_empty_44b_wav_without_running_parakeet(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spool = Path(tmp) / "spool"
+            out = Path(tmp) / "out"
+            spool.mkdir()
+            out.mkdir()
+            for suffix in ("-in.wav", "-out.wav", ".wav"):
+                (spool / f"empty-call{suffix}").write_bytes(b"RIFF" + b"\x00" * 40)
+
+            with mock.patch.object(
+                fect3d,
+                "process_pair",
+                side_effect=AssertionError("process_pair nesmí být voláno pro 44B prázdný WAV!"),
+            ):
+                res = fect3d.watch_spool(spool, out, quiet_sec=0.0, once=True)
+
+            self.assertEqual(len(res["quarantined"]), 1)
+            self.assertEqual(res["quarantined"][0]["reason"], "EMPTY_WAV_HEADER_44B")
+            self.assertTrue((spool / ".quarantine" / "empty-call-in.wav").is_file())
+            self.assertTrue((spool / ".quarantine" / "empty-call.quarantine.json").is_file())
+            self.assertFalse((spool / "empty-call-in.wav").exists())
+
+    def test_watch_spool_quarantines_after_max_retries(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            spool = Path(tmp) / "spool"
+            out = Path(tmp) / "out"
+            spool.mkdir()
+            out.mkdir()
+            for suffix in ("-in.wav", "-out.wav"):
+                (spool / f"bad-call{suffix}").write_bytes(b"RIFF" + b"\x01" * 200)
+
+            with mock.patch.object(
+                fect3d,
+                "process_pair",
+                side_effect=RuntimeError("ffmpeg corrupt stream"),
+            ) as mocked:
+                res = fect3d.watch_spool(spool, out, quiet_sec=0.0, once=True, max_retries=1)
+
+            self.assertEqual(mocked.call_count, 1)
+            self.assertEqual(len(res["errors"]), 1)
+            self.assertEqual(len(res["quarantined"]), 1)
+            self.assertEqual(res["quarantined"][0]["reason"], "MAX_RETRIES_EXCEEDED")
+            self.assertTrue((spool / ".quarantine" / "bad-call-in.wav").is_file())
 
 
 class TestVoiceRetention(unittest.TestCase):
