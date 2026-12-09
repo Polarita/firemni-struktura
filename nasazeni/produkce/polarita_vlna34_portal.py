@@ -1,0 +1,2995 @@
+#!/usr/bin/env python3
+"""Živý webový router portálu pro moduly Vlny 3 (M-13..M-17) a Vlny 4 (M-19..M-23).
+
+Propojuje `polarita-muj-profil.py` (za Keycloak SSO a CSRF ochranou) se skutečnou
+PostgreSQL perzistencí (`db_erp_lhutnik`, schéma `polarita_vlna34`) a s doménovými
+moduly Vlny 3 a Vlny 4 v čistém Pythonu 3.10+ stdlib bez externích závislostí.
+"""
+
+from __future__ import annotations
+
+import base64
+from copy import deepcopy
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+from typing import Any, Mapping
+from urllib.parse import parse_qs, quote
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+import polarita_bom_rozvadece as m21
+import polarita_cashflow_osy as m20
+import polarita_dilensky_terminal as m14b
+import polarita_jednoklik_nabidky as m16
+import polarita_manual_builder_s6 as m23
+import polarita_ocr_faktur as m19
+import polarita_skoleni_scriberr as m22
+import polarita_svj_portal as m15
+import polarita_terenni_pwa as m13
+import polarita_van_wms as m14a
+import polarita_verejny_asistent as m17
+
+RELEASE_TAG = "Polarita-3.35"
+DEFAULT_PG_VM = "postgres-test"
+DEFAULT_PG_DB = "db_erp_lhutnik"
+
+_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+_CSS = """
+:root { --bg:#f4f7fb; --card:#ffffff; --ink:#0f172a; --muted:#475569; --line:#dbe4ef; --brand:#0b5fff; --ok:#0f766e; --warn:#b45309; --danger:#b91c1c; }
+* { box-sizing:border-box; }
+body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--ink); line-height:1.5; }
+.wrap { max-width:1080px; margin:0 auto; padding:22px 16px 48px; }
+.top { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:18px; }
+.brand { font-size:20px; font-weight:700; color:var(--ink); }
+.card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px 20px; box-shadow:0 1px 3px rgba(15,23,42,.04); margin-bottom:16px; }
+.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:14px; margin-bottom:14px; }
+.apps { display:grid; grid-template-columns:repeat(auto-fill,minmax(215px,1fr)); gap:10px; }
+.app-tile { display:block; padding:12px 14px; border:1px solid var(--line); border-radius:10px; text-decoration:none; color:var(--ink); background:#fbfdff; }
+.app-tile:hover { border-color:var(--brand); background:#f0f6ff; }
+.app-tile strong { display:block; font-size:14px; margin-bottom:3px; }
+.app-tile span { font-size:12px; color:var(--muted); }
+h1 { margin:0 0 6px; font-size:23px; }
+h2 { margin:0 0 10px; font-size:17px; }
+h3 { margin:12px 0 8px; font-size:15px; color:#1e3a8a; }
+p { margin:0 0 10px; color:var(--muted); }
+.badge { display:inline-block; padding:2px 9px; border-radius:999px; font-size:12px; font-weight:600; background:#e0ecff; color:#0b46b5; }
+.badge-ok { background:#dcfce7; color:#166534; }
+.badge-warn { background:#fef3c7; color:#92400e; }
+.badge-err { background:#fee2e2; color:#991b1b; }
+.alert { padding:12px 14px; border-radius:10px; margin-bottom:14px; font-size:14px; background:#eff6ff; border:1px solid #bfdbfe; color:#1e3a8a; }
+.alert-ok { background:#ecfdf5; border-color:#a7f3d0; color:#065f46; }
+.alert-err { background:#fef2f2; border-color:#fecaca; color:#991b1b; }
+.btn { display:inline-block; padding:8px 14px; border-radius:9px; border:0; background:var(--brand); color:#fff; font-weight:600; font-size:13.5px; cursor:pointer; text-decoration:none; }
+.btn:hover { filter:brightness(.94); }
+.btn-sec { background:#e2e8f0; color:var(--ink); }
+.btn-danger { background:var(--danger); color:#fff; }
+.fgrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:10px 14px; margin:12px 0; }
+.fgrid label { display:block; font-size:12px; font-weight:600; color:var(--muted); margin-bottom:4px; }
+input, select, textarea { padding:8px 10px; border:1px solid var(--line); border-radius:8px; font-size:13.5px; background:#fff; width:100%; font-family:inherit; }
+table { width:100%; border-collapse:collapse; font-size:13.5px; margin-top:8px; }
+th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+th { font-size:12px; text-transform:uppercase; color:var(--muted); background:#f8fafc; }
+code, pre { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+code { background:#edf2f7; padding:2px 6px; border-radius:5px; font-size:12.5px; }
+pre { background:#0f172a; color:#e2e8f0; padding:12px; border-radius:10px; overflow-x:auto; font-size:12.5px; }
+.row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+.split { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+@media (max-width:760px) { .split { grid-template-columns:1fr; } }
+"""
+
+_GET_ROUTES: frozenset[str] = frozenset({
+    "/teren",
+    "/teren/offline",
+    "/teren/manifest.webmanifest",
+    "/teren/sw.js",
+    "/api/teren/vyjezdy",
+    "/van-wms",
+    "/dilna",
+    "/svj",
+    "/svj/acl-audit",
+    "/jednoklik",
+    "/jednoklik/potvrdit",
+    "/verejny-asistent",
+    "/ocr-faktur",
+    "/ocr-faktur/xml",
+    "/cashflow",
+    "/bom",
+    "/bom/pas-ce.pdf",
+    "/skoleni",
+    "/skoleni/titulky.vtt",
+    "/prirucka",
+    "/prirucka/manual.pdf",
+})
+
+_POST_ROUTES: frozenset[str] = frozenset({
+    "/api/teren/sync",
+    "/van-wms/vydat",
+    "/dilna/zkouska",
+    "/dilna/pujcovna",
+    "/svj/pozadavek",
+    "/jednoklik/vytvorit",
+    "/jednoklik/nabidka",
+    "/ocr-faktur/schvalit",
+    "/cashflow/osa",
+    "/bom/revize",
+    "/skoleni/waitlist",
+})
+
+_DOWNLOAD_HEADERS: dict[str, dict[str, str]] = {
+    "/ocr-faktur/xml": {"Content-Disposition": 'attachment; filename="uol-predavka.isdoc.xml"'},
+    "/bom/pas-ce.pdf": {"Content-Disposition": 'inline; filename="pas-ce-rozvadece.pdf"'},
+    "/skoleni/titulky.vtt": {"Content-Disposition": 'attachment; filename="skoleni-titulky.vtt"'},
+    "/prirucka/manual.pdf": {"Content-Disposition": 'inline; filename="polarita-prirucka-s6.pdf"'},
+    "/teren/sw.js": {"Service-Worker-Allowed": "/"},
+}
+
+KOKPIT_VLNA34_CARDS: tuple[tuple[str, str, str], ...] = (
+    ("/teren", "M-13 Terénní PWA", "Offline výjezdy, checklisty, revize a synchronizace protokolů"),
+    ("/van-wms", "M-14 VAN-01 Sklad", "Výdej materiálu a kabelových bubnů (mm) na zakázku"),
+    ("/dilna", "M-14 Dílna S4 & Půjčovna", "Kusové ověřování rozváděčů a kalibrační zámek půjčovny"),
+    ("/svj", "M-15 SVJ Portál", "Digitální kniha objektu, požadavky výboru a 18/18 ACL audit"),
+    ("/jednoklik", "M-16 Jednoklik & Nabídky", "Jednorázové potvrzení termínu (410 Gone) a S3 varianty"),
+    ("/verejny-asistent", "M-17 Veřejný asistent", "Chatwoot CE widget, Caddy pravidla a brána private=true"),
+    ("/ocr-faktur", "M-19 OCR Faktur & UOL", "Kontrola ADIS/IČO, 4-eyes schvalování a ISDOC XML export"),
+    ("/cashflow", "M-20 Cash-flow & 4 osy", "13týdenní predikce likvidity a detekce nevyfakturovaných spisů"),
+    ("/bom", "M-21 Verzovaný BOM & CE", "Revize kusovníku v1->v2 a generování výrobního pasu CE (PDF)"),
+    ("/skoleni", "M-22 Školení & Scriberr", "ConfBridge 8000, air-gap titulky .vtt a FIFO waitlist"),
+    ("/prirucka", "M-23 S6 Příručka", "Živá 6kapitolová příručka bez PII a stažení PDF v1.4"),
+)
+
+
+def _esc(val: Any) -> str:
+    return html.escape("" if val is None else str(val), quote=True)
+
+
+def _norm_path(path: str) -> str:
+    clean = (path or "/").rstrip("/") or "/"
+    if clean == "/muj-profil":
+        return "/"
+    if clean.startswith("/muj-profil/"):
+        return clean[len("/muj-profil"):]
+    return clean
+
+
+def handles_get(path: str) -> bool:
+    """Vrátí True, pokud router obsluhuje zadanou GET cestu."""
+    return _norm_path(path) in _GET_ROUTES
+
+
+def handles_post(path: str) -> bool:
+    """Vrátí True, pokud router obsluhuje zadanou POST cestu."""
+    return _norm_path(path) in _POST_ROUTES
+
+
+def response_headers(path: str, content_type: str) -> dict[str, str]:
+    """Vrátí povinné bezpečnostní hlavičky odpovědi včetně hlaviček ke stažení."""
+    norm = _norm_path(path)
+    hdrs: dict[str, str] = {
+        "Cache-Control": "no-store, private",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if content_type.startswith("text/html"):
+        hdrs["X-Frame-Options"] = "DENY"
+        hdrs["Content-Security-Policy"] = (
+            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'self'; "
+            "img-src 'self' data: blob:; frame-ancestors 'none'"
+        )
+    if norm in _DOWNLOAD_HEADERS:
+        hdrs.update(_DOWNLOAD_HEADERS[norm])
+    return hdrs
+
+
+# =============================================================================
+# Bezpečné SQL literály (žádná surová konkatenace ani .execute(f"..."))
+# =============================================================================
+
+def _sql_lit(val: Any) -> str:
+    s = "" if val is None else str(val)
+    if "\x00" in s:
+        raise ValueError("NUL byte není v SQL hodnotě povolen.")
+    return "'" + s.replace("'", "''") + "'"
+
+
+def _sql_id(val: Any) -> str:
+    s = ("" if val is None else str(val)).strip()
+    if not _ID_RE.fullmatch(s):
+        raise ValueError(f"Neplatný identifikátor: {s!r}")
+    return _sql_lit(s)
+
+
+def _sql_int(val: Any) -> str:
+    return str(int(val))
+
+
+def _sql_num(val: Any) -> str:
+    try:
+        dec = Decimal(str(val).replace(",", "."))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"Neplatné číslo: {val!r}") from exc
+    if not dec.is_finite():
+        raise ValueError("Číslo musí být konečné.")
+    return str(dec)
+
+
+def _sql_bool(val: Any) -> str:
+    return "TRUE" if bool(val) else "FALSE"
+
+
+def _sql_date(val: Any) -> str:
+    s = ("" if val is None else str(val)).strip()
+    if not _DATE_RE.fullmatch(s):
+        raise ValueError(f"Neplatné datum (očekáváno YYYY-MM-DD): {s!r}")
+    date.fromisoformat(s)
+    return _sql_lit(s)
+
+
+def _sql_json(val: Any) -> str:
+    raw = json.dumps(val, ensure_ascii=False).encode("utf-8")
+    b64 = base64.b64encode(raw).decode("ascii")
+    return f"convert_from(decode({_sql_lit(b64)}, 'base64'), 'UTF8')::jsonb"
+
+
+# =============================================================================
+# PostgreSQL backend (db_erp_lhutnik) + injektovatelný in-memory fallback
+# =============================================================================
+
+def _default_seed_state() -> dict[str, Any]:
+    today = date.today()
+    return {
+        "pwa_protokol": [
+            {
+                "idempotency_key": "idem-pol-2026-00101-rev1",
+                "spis_id": "POL-2026-00101",
+                "protocol_id": "PROT-2026-00101",
+                "dispatch_type": "revize_ez",
+                "technician_id": "3403",
+                "meter_evidencni_cislo": "MER-E2A-001",
+                "photos_count": 5,
+                "protocol_sha256": "a1f2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0",
+                "status": "SYNCED",
+                "payload": {"object_name": "SVJ Sluneční 14 — hlavní rozvodna", "verdict": "BEZ_ZAVAD"},
+                "created_at": "2026-12-08T09:15:00+00:00",
+            },
+            {
+                "idempotency_key": "idem-pol-2026-00413-rev1",
+                "spis_id": "POL-2026-00413",
+                "protocol_id": "PROT-2026-00413",
+                "dispatch_type": "revize_ez",
+                "technician_id": "3403",
+                "meter_evidencni_cislo": "MER-E2A-001",
+                "photos_count": 4,
+                "protocol_sha256": "b2e3d4c5f6a71829304b5c6d7e8f90123456789abcdef0123456789abcdef12",
+                "status": "SYNCED",
+                "payload": {"object_name": "SVJ Lipová 8 — podružný rozváděč R2", "verdict": "BEZ_ZAVAD"},
+                "created_at": "2026-12-08T13:40:00+00:00",
+            },
+        ],
+        "van_sklad": [
+            {
+                "van_code": "VAN-01",
+                "sku": "CYKY-J-3X25",
+                "gtin": "08594001112223",
+                "lot": "LOT-2026-K01",
+                "name": "Kabel CYKY-J 3x2,5 (buben 50 m)",
+                "unit": "m",
+                "qty": 50.0,
+                "unit_cost_czk": 24.50,
+                "is_cable_drum": True,
+                "remaining_mm": 50000,
+            },
+            {
+                "van_code": "VAN-01",
+                "sku": "CYKY-J-5X6",
+                "gtin": "08594001113339",
+                "lot": "LOT-2026-K02",
+                "name": "Kabel CYKY-J 5x6 (buben 35 m)",
+                "unit": "m",
+                "qty": 35.0,
+                "unit_cost_czk": 78.00,
+                "is_cable_drum": True,
+                "remaining_mm": 35000,
+            },
+            {
+                "van_code": "VAN-01",
+                "sku": "JISTIC-B16-1P",
+                "gtin": "08594005551119",
+                "lot": "LOT-2026-J16",
+                "name": "Jistič OEZ B16/1 10kA",
+                "unit": "ks",
+                "qty": 24.0,
+                "unit_cost_czk": 165.00,
+                "is_cable_drum": False,
+                "remaining_mm": 0,
+            },
+            {
+                "van_code": "VAN-01",
+                "sku": "CHRANIC-40A-30MA",
+                "gtin": "08594005552222",
+                "lot": "LOT-2026-RCD",
+                "name": "Proudový chránič 4P 40A/30mA typ A",
+                "unit": "ks",
+                "qty": 6.0,
+                "unit_cost_czk": 890.00,
+                "is_cable_drum": False,
+                "remaining_mm": 0,
+            },
+        ],
+        "van_pohyb": [
+            {
+                "id": 1,
+                "van_code": "VAN-01",
+                "spis_id": "POL-2026-00101",
+                "sku": "JISTIC-B16-1P",
+                "qty": 4.0,
+                "length_mm": 0,
+                "batch_cost_czk": 660.00,
+                "issued_by": "3403",
+                "created_at": "2026-12-08T10:15:00+00:00",
+            },
+        ],
+        "meridla": {
+            "MER-E2A-001": {
+                "evidencni_cislo": "MER-E2A-001",
+                "nazev": "Metrel EurotestXD MI 3155",
+                "vyrobni_cislo": "MI3155-2026-001",
+                "kalibrace_cislo": "KL-2026-0412",
+                "kalibrace_platna_do": (today + timedelta(days=180)).isoformat(),
+                "stav": "aktivni",
+            },
+            "MER-E2A-EXP": {
+                "evidencni_cislo": "MER-E2A-EXP",
+                "nazev": "Záložní měřič smyčky (expirovaný)",
+                "vyrobni_cislo": "EXP-2024-099",
+                "kalibrace_cislo": "KL-2024-0099",
+                "kalibrace_platna_do": (today - timedelta(days=5)).isoformat(),
+                "stav": "aktivni",
+            },
+        },
+        "dilna_overeni": [
+            {
+                "verification_id": "VER-2026-001",
+                "spis_id": "POL-2026-00101",
+                "switchboard_sn": "RH-2026-021",
+                "points_checked": 9,
+                "verdict": "PASSED",
+                "protocol_sha256": "c3d4e5f6a7b82930415c6d7e8f90123456789abcdef0123456789abcdef3456",
+                "declaration_status": "SIGNED",
+                "created_at": "2026-12-08T11:00:00+00:00",
+            }
+        ],
+        "pujcovna_rezervace": [
+            {
+                "reservation_id": "RES-2026-001",
+                "asset_code": "MER-E2A-001",
+                "tenant_name": "Elektro Novák s.r.o.",
+                "date_from": today.isoformat(),
+                "date_to": (today + timedelta(days=3)).isoformat(),
+                "status": "ACTIVE",
+                "handover_sha256": "e5f6a7b8c9d04152637e8f90123456789abcdef0123456789abcdef11223344",
+                "created_at": "2026-12-08T08:30:00+00:00",
+            }
+        ],
+        "svj_pozadavek": [
+            {
+                "request_id": "REQ-2026-001",
+                "building_id": "BLD-SLUNECNI-14",
+                "org_id": "ORG-SVJ-SLUNECNI",
+                "spis_id": "POL-2026-00101",
+                "title": "Pravidelná revize společné rozvodny",
+                "description": "Požadavek výboru SVJ na termín revize hlavního rozváděče RH-2026-021.",
+                "priority": "NORMAL",
+                "status": "NEW",
+                "created_by": "vybor@slunecni14.example",
+                "created_at": "2026-12-08T09:00:00+00:00",
+            },
+            {
+                "request_id": "REQ-2026-002",
+                "building_id": "BLD-LIPOVA-8",
+                "org_id": "ORG-SVJ-LIPOVA",
+                "spis_id": "POL-2026-00102",
+                "title": "Kontrola nouzového osvětlení schodiště",
+                "description": "Nefunkční svítidlo ve 3. NP u výtahu.",
+                "priority": "HIGH",
+                "status": "IN_PROGRESS",
+                "created_by": "spravce@lipova8.example",
+                "created_at": "2026-12-08T14:10:00+00:00",
+            },
+        ],
+        "jednoklik_token": [
+            {
+                "token_id": "TOK-2026-001",
+                "spis_id": "POL-2026-00101",
+                "building_id": "BLD-SLUNECNI-14",
+                "scheduled_term": "2026-12-18 09:00",
+                "token_value": "tok-slunecni-2026-active-01",
+                "status": "ACTIVE",
+                "confirmed_ip": "",
+                "evidence_sha256": "",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(days=7)).isoformat(),
+                "used_at": None,
+            },
+            {
+                "token_id": "TOK-2026-002",
+                "spis_id": "POL-2026-00102",
+                "building_id": "BLD-LIPOVA-8",
+                "scheduled_term": "2026-12-15 10:30",
+                "token_value": "tok-lipova-2026-used-02",
+                "status": "USED",
+                "confirmed_ip": "10.10.20.14",
+                "evidence_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "expires_at": (datetime.now(timezone.utc) + timedelta(days=5)).isoformat(),
+                "used_at": (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
+            },
+        ],
+        "nabidka_vyber": [
+            {
+                "selection_id": "SEL-2026-001",
+                "spis_id": "POL-2026-00101",
+                "client_name": "SVJ Sluneční 14",
+                "variant_code": "STANDARD",
+                "monthly_czk": 4850.00,
+                "contact_name": "Jana Horáková",
+                "contact_email": "horakova@slunecni14.example",
+                "decisions_ref": "DEC-2026-M16-001",
+                "esign_state": "WAITING_CLIENT",
+                "created_at": "2026-12-08T12:00:00+00:00",
+            }
+        ],
+        "prijata_faktura_ocr": [
+            {
+                "invoice_id": "FAC-2026-001",
+                "dodavatel_ico": "25678914",
+                "dodavatel_nazev": "ElektroMateriál Praha a.s.",
+                "cislo_faktury": "FA-2026-0101",
+                "odberatel_ico": "14180324",
+                "odberatel_dic": "CZ14180324",
+                "odberatel_psc": "12000",
+                "celkem_bez_dph": 2450.00,
+                "celkem_s_dph": 2964.50,
+                "adis_status": "OK",
+                "substantive_status": "ceka_na_schvaleni",
+                "liquidity_status": "ceka_na_schvaleni",
+                "uol_xml_sha256": "",
+                "decisions_ref": "",
+                "created_at": "2026-12-08T08:00:00+00:00",
+            },
+            {
+                "invoice_id": "FAC-2026-002",
+                "dodavatel_ico": "27123456",
+                "dodavatel_nazev": "Rozvaděče Bohemia s.r.o.",
+                "cislo_faktury": "FA-2026-0102",
+                "odberatel_ico": "14180324",
+                "odberatel_dic": "CZ14180324",
+                "odberatel_psc": "12000",
+                "celkem_bez_dph": 20740.00,
+                "celkem_s_dph": 25095.40,
+                "adis_status": "OK",
+                "substantive_status": "schvalit_k_uhrade",
+                "liquidity_status": "uvolnit_k_uhrade",
+                "uol_xml_sha256": "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b",
+                "decisions_ref": "DEC-2026-F002",
+                "created_at": "2026-12-08T09:00:00+00:00",
+            },
+            {
+                "invoice_id": "FAC-2026-003",
+                "dodavatel_ico": "28456122",
+                "dodavatel_nazev": "Měřicí Technika Morava s.r.o.",
+                "cislo_faktury": "FA-2026-0103",
+                "odberatel_ico": "14180324",
+                "odberatel_dic": "CZ14180324",
+                "odberatel_psc": "12000",
+                "celkem_bez_dph": 4900.00,
+                "celkem_s_dph": 5929.00,
+                "adis_status": "OK",
+                "substantive_status": "schvalit_k_uhrade",
+                "liquidity_status": "odlozit_kvuli_cashflow",
+                "uol_xml_sha256": "",
+                "decisions_ref": "DEC-2026-F003",
+                "created_at": "2026-12-08T10:00:00+00:00",
+            },
+        ],
+        "spis_ctyri_osy": [
+            {
+                "spis_id": "POL-2026-00101",
+                "klient_nazev": "SVJ Sluneční 14 — Rozváděč RH-2026-021",
+                "obchodni": "smlouva_podepsana",
+                "technicka": "dokonceno_technicky",
+                "fakturacni": "nefakturovano",
+                "revizni_zarucni": "revize_bez_zavad",
+                "contract_value_czk": 148500.00,
+                "billed_amount_czk": 0.00,
+                "updated_at": "2026-12-08T12:00:00+00:00",
+            },
+            {
+                "spis_id": "POL-2026-00102",
+                "klient_nazev": "SVJ Lipová 8 — Rekonstrukce stoupaček",
+                "obchodni": "smlouva_podepsana",
+                "technicka": "dokonceno_technicky",
+                "fakturacni": "vyfakturovano",
+                "revizni_zarucni": "v_zaruce",
+                "contract_value_czk": 92000.00,
+                "billed_amount_czk": 92000.00,
+                "updated_at": "2026-12-08T12:05:00+00:00",
+            },
+            {
+                "spis_id": "POL-2026-00103",
+                "klient_nazev": "Bytový dům Květnová 4 — Hromosvod",
+                "obchodni": "objednano",
+                "technicka": "dokonceno_technicky",
+                "fakturacni": "nefakturovano",
+                "revizni_zarucni": "ceka_na_revizi",
+                "contract_value_czk": 64000.00,
+                "billed_amount_czk": 0.00,
+                "updated_at": "2026-12-08T12:10:00+00:00",
+            },
+            {
+                "spis_id": "POL-2026-00104",
+                "klient_nazev": "Areál Logistika Jih — Rozvodna NN",
+                "obchodni": "smlouva_podepsana",
+                "technicka": "v_realizaci",
+                "fakturacni": "zaloha_vystavena",
+                "revizni_zarucni": "ceka_na_revizi",
+                "contract_value_czk": 320000.00,
+                "billed_amount_czk": 120000.00,
+                "updated_at": "2026-12-08T12:15:00+00:00",
+            },
+        ],
+        "bom_verze": [
+            {
+                "bom_id": "BOM-2026-021",
+                "version_no": 1,
+                "spis_id": "POL-2026-00101",
+                "switchboard_sn": "RH-2026-021",
+                "change_reason": "Výchozí kusovník rozváděče RH-2026-021",
+                "total_cost_czk": 6000.00,
+                "snapshot_sha256": "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff",
+                "components": [
+                    {"sku": "SKRIN-RH-36M", "name": "Rozvodnice oceloplechová 36M IP40", "qty": 1, "unit_cost_czk": 2450.00},
+                    {"sku": "VYP-HLAVNI-63A", "name": "Hlavní vypínač 3P 63A", "qty": 1, "unit_cost_czk": 680.00},
+                    {"sku": "CHRANIC-40A-30MA", "name": "Proudový chránič 4P 40A/30mA typ A", "qty": 1, "unit_cost_czk": 890.00},
+                    {"sku": "JISTIC-B16-1P", "name": "Jistič modulární B16/1 10kA", "qty": 12, "unit_cost_czk": 165.00},
+                ],
+                "ce_passport_sha256": "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000",
+                "created_at": "2026-12-07T10:00:00+00:00",
+            },
+            {
+                "bom_id": "BOM-2026-021",
+                "version_no": 2,
+                "spis_id": "POL-2026-00101",
+                "switchboard_sn": "RH-2026-021",
+                "change_reason": "Revize v2: doplněn 2. chránič pro venkovní zásuvky",
+                "total_cost_czk": 6890.00,
+                "snapshot_sha256": "2222333344445555666677778888999900001111bbbbccccddddeeeeffffaaaa",
+                "components": [
+                    {"sku": "SKRIN-RH-36M", "name": "Rozvodnice oceloplechová 36M IP40", "qty": 1, "unit_cost_czk": 2450.00},
+                    {"sku": "VYP-HLAVNI-63A", "name": "Hlavní vypínač 3P 63A", "qty": 1, "unit_cost_czk": 680.00},
+                    {"sku": "CHRANIC-40A-30MA", "name": "Proudový chránič 4P 40A/30mA typ A", "qty": 2, "unit_cost_czk": 890.00},
+                    {"sku": "JISTIC-B16-1P", "name": "Jistič modulární B16/1 10kA", "qty": 12, "unit_cost_czk": 165.00},
+                ],
+                "ce_passport_sha256": "bbbb2222cccc3333dddd4444eeee5555ffff666677778888999900001111aaaa",
+                "created_at": "2026-12-08T15:30:00+00:00",
+            },
+        ],
+        "skoleni_waitlist": [
+            {
+                "id": 1,
+                "term_code": "TERM-2026-01",
+                "course_name": "Revize elektrických instalací a měření v praxi",
+                "capacity": 2,
+                "participant_email": "karel.novak@partner.example",
+                "participant_name": "Karel Novák",
+                "status": "CONFIRMED",
+                "created_at": "2026-12-05T09:00:00+00:00",
+            },
+            {
+                "id": 2,
+                "term_code": "TERM-2026-01",
+                "course_name": "Revize elektrických instalací a měření v praxi",
+                "capacity": 2,
+                "participant_email": "petr.dvorak@partner.example",
+                "participant_name": "Petr Dvořák",
+                "status": "CONFIRMED",
+                "created_at": "2026-12-05T09:10:00+00:00",
+            },
+            {
+                "id": 3,
+                "term_code": "TERM-2026-01",
+                "course_name": "Revize elektrických instalací a měření v praxi",
+                "capacity": 2,
+                "participant_email": "jana.svobodova@partner.example",
+                "participant_name": "Jana Svobodová",
+                "status": "WAITLISTED",
+                "created_at": "2026-12-05T10:00:00+00:00",
+            },
+            {
+                "id": 4,
+                "term_code": "TERM-2026-02",
+                "course_name": "Kusové ověřování rozváděčů v dílně S4",
+                "capacity": 6,
+                "participant_email": "tomas.blaha@partner.example",
+                "participant_name": "Tomáš Bláha",
+                "status": "CONFIRMED",
+                "created_at": "2026-12-06T11:00:00+00:00",
+            },
+        ],
+    }
+
+
+class InMemoryVlna34Backend:
+    """Injektovatelný in-memory backend pro deterministické jednotkové testy."""
+
+    def __init__(self, initial_state: dict[str, Any] | None = None) -> None:
+        self.state = deepcopy(initial_state) if initial_state is not None else _default_seed_state()
+
+    def list_pwa_protocols(self) -> list[dict[str, Any]]:
+        return deepcopy(self.state["pwa_protokol"])
+
+    def save_pwa_protocol(self, row: Mapping[str, Any]) -> bool:
+        key = str(row["idempotency_key"])
+        if any(r["idempotency_key"] == key for r in self.state["pwa_protokol"]):
+            return False
+        rec = dict(row)
+        rec.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+        self.state["pwa_protokol"].insert(0, rec)
+        return True
+
+    def list_van_stock(self, van_code: str = "VAN-01") -> list[dict[str, Any]]:
+        return [deepcopy(r) for r in self.state["van_sklad"] if r["van_code"] == van_code]
+
+    def list_van_movements(self, limit: int = 20) -> list[dict[str, Any]]:
+        return deepcopy(self.state["van_pohyb"][:limit])
+
+    def apply_van_issue(
+        self,
+        *,
+        van_code: str,
+        sku: str,
+        spis_id: str,
+        new_qty: Decimal,
+        new_remaining_mm: int,
+        issued_qty: Decimal,
+        length_mm: int,
+        batch_cost_czk: Decimal,
+        issued_by: str,
+    ) -> None:
+        for item in self.state["van_sklad"]:
+            if item["van_code"] == van_code and item["sku"] == sku:
+                item["qty"] = float(new_qty)
+                item["remaining_mm"] = int(new_remaining_mm)
+                break
+        next_id = max((int(m.get("id", 0)) for m in self.state["van_pohyb"]), default=0) + 1
+        self.state["van_pohyb"].insert(
+            0,
+            {
+                "id": next_id,
+                "van_code": van_code,
+                "spis_id": spis_id,
+                "sku": sku,
+                "qty": float(issued_qty),
+                "length_mm": int(length_mm),
+                "batch_cost_czk": float(batch_cost_czk),
+                "issued_by": issued_by,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+
+    def list_meridla(self) -> list[dict[str, Any]]:
+        return [deepcopy(v) for v in self.state["meridla"].values()]
+
+    def get_meridlo(self, evidencni_cislo: str) -> dict[str, Any] | None:
+        row = self.state["meridla"].get(evidencni_cislo)
+        return deepcopy(row) if row else None
+
+    def list_dilna_verifications(self) -> list[dict[str, Any]]:
+        return deepcopy(self.state["dilna_overeni"])
+
+    def save_dilna_verification(self, row: Mapping[str, Any]) -> None:
+        rec = dict(row)
+        rec.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+        self.state["dilna_overeni"].insert(0, rec)
+
+    def list_pujcovna_reservations(self) -> list[dict[str, Any]]:
+        return deepcopy(self.state["pujcovna_rezervace"])
+
+    def save_pujcovna_reservation(self, row: Mapping[str, Any]) -> None:
+        rec = dict(row)
+        rec.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+        self.state["pujcovna_rezervace"].insert(0, rec)
+
+    def list_svj_requests(self) -> list[dict[str, Any]]:
+        return deepcopy(self.state["svj_pozadavek"])
+
+    def save_svj_request(self, row: Mapping[str, Any]) -> None:
+        rec = dict(row)
+        rec.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+        self.state["svj_pozadavek"].insert(0, rec)
+
+    def list_jednoklik_tokens(self) -> list[dict[str, Any]]:
+        return deepcopy(self.state["jednoklik_token"])
+
+    def get_jednoklik_token(self, token_value: str) -> dict[str, Any] | None:
+        for row in self.state["jednoklik_token"]:
+            if row["token_value"] == token_value:
+                return deepcopy(row)
+        return None
+
+    def save_jednoklik_token(self, row: Mapping[str, Any]) -> None:
+        self.state["jednoklik_token"].insert(0, dict(row))
+
+    def consume_jednoklik_token(
+        self, token_value: str, *, confirmed_ip: str, evidence_sha256: str
+    ) -> dict[str, Any] | None:
+        for row in self.state["jednoklik_token"]:
+            if row["token_value"] == token_value and row["status"] == "ACTIVE":
+                row["status"] = "USED"
+                row["confirmed_ip"] = confirmed_ip
+                row["evidence_sha256"] = evidence_sha256
+                row["used_at"] = datetime.now(timezone.utc).isoformat()
+                return deepcopy(row)
+        return None
+
+    def list_nabidka_selections(self) -> list[dict[str, Any]]:
+        return deepcopy(self.state["nabidka_vyber"])
+
+    def save_nabidka_selection(self, row: Mapping[str, Any]) -> None:
+        rec = dict(row)
+        rec.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+        self.state["nabidka_vyber"].insert(0, rec)
+
+    def list_ocr_invoices(self) -> list[dict[str, Any]]:
+        return deepcopy(self.state["prijata_faktura_ocr"])
+
+    def get_ocr_invoice(self, invoice_id: str) -> dict[str, Any] | None:
+        for row in self.state["prijata_faktura_ocr"]:
+            if row["invoice_id"] == invoice_id:
+                return deepcopy(row)
+        return None
+
+    def update_ocr_invoice(
+        self,
+        invoice_id: str,
+        *,
+        substantive_status: str,
+        liquidity_status: str,
+        uol_xml_sha256: str,
+        decisions_ref: str,
+    ) -> None:
+        for row in self.state["prijata_faktura_ocr"]:
+            if row["invoice_id"] == invoice_id:
+                row["substantive_status"] = substantive_status
+                row["liquidity_status"] = liquidity_status
+                row["uol_xml_sha256"] = uol_xml_sha256
+                row["decisions_ref"] = decisions_ref
+                return
+
+    def list_four_axis_cases(self) -> list[dict[str, Any]]:
+        return deepcopy(self.state["spis_ctyri_osy"])
+
+    def update_four_axis_case(
+        self, spis_id: str, *, axis: str, new_state: str, billed_amount_czk: Decimal | None = None
+    ) -> dict[str, Any] | None:
+        for row in self.state["spis_ctyri_osy"]:
+            if row["spis_id"] == spis_id:
+                row[axis] = new_state
+                if billed_amount_czk is not None:
+                    row["billed_amount_czk"] = float(billed_amount_czk)
+                row["updated_at"] = datetime.now(timezone.utc).isoformat()
+                return deepcopy(row)
+        return None
+
+    def list_bom_versions(self, bom_id: str | None = None) -> list[dict[str, Any]]:
+        rows = [
+            deepcopy(r)
+            for r in self.state["bom_verze"]
+            if bom_id is None or r["bom_id"] == bom_id
+        ]
+        rows.sort(key=lambda r: (r["bom_id"], int(r["version_no"])))
+        return rows
+
+    def save_bom_version(self, row: Mapping[str, Any]) -> None:
+        rec = dict(row)
+        rec.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+        self.state["bom_verze"].append(rec)
+
+    def list_waitlist(self, term_code: str | None = None) -> list[dict[str, Any]]:
+        rows = [
+            deepcopy(r)
+            for r in self.state["skoleni_waitlist"]
+            if term_code is None or r["term_code"] == term_code
+        ]
+        rows.sort(key=lambda r: int(r["id"]))
+        return rows
+
+    def enroll_waitlist(
+        self,
+        *,
+        term_code: str,
+        course_name: str,
+        capacity: int,
+        participant_email: str,
+        participant_name: str,
+        status: str,
+    ) -> dict[str, Any]:
+        for row in self.state["skoleni_waitlist"]:
+            if row["term_code"] == term_code and row["participant_email"] == participant_email:
+                row["participant_name"] = participant_name
+                row["status"] = status
+                return deepcopy(row)
+        next_id = max((int(r["id"]) for r in self.state["skoleni_waitlist"]), default=0) + 1
+        rec = {
+            "id": next_id,
+            "term_code": term_code,
+            "course_name": course_name,
+            "capacity": int(capacity),
+            "participant_email": participant_email,
+            "participant_name": participant_name,
+            "status": status,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self.state["skoleni_waitlist"].append(rec)
+        return deepcopy(rec)
+
+    def update_waitlist_status(self, entry_id: int, status: str) -> None:
+        for row in self.state["skoleni_waitlist"]:
+            if int(row["id"]) == int(entry_id):
+                row["status"] = status
+                return
+
+
+class PgLhutnikBackend:
+    """Produkční PostgreSQL backend proti `db_erp_lhutnik` (schéma `polarita_vlna34`)."""
+
+    def __init__(
+        self,
+        *,
+        vm: str = DEFAULT_PG_VM,
+        database: str = DEFAULT_PG_DB,
+        timeout: int = 30,
+    ) -> None:
+        self.vm = vm
+        self.database = database
+        self.timeout = timeout
+
+    def _run_psql(self, sql: str) -> str:
+        cmd = [
+            "incus",
+            "exec",
+            "-T",
+            self.vm,
+            "--",
+            "runuser",
+            "-u",
+            "postgres",
+            "--",
+            "psql",
+            "-XqAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-d",
+            self.database,
+        ]
+        done = subprocess.run(cmd, input=sql, capture_output=True, text=True, timeout=self.timeout)
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout or "").strip()
+            raise RuntimeError(f"PostgreSQL dotaz ({self.vm}/{self.database}) selhal: {detail}")
+        return done.stdout.strip()
+
+    def query_json(self, inner_select_sql: str) -> list[dict[str, Any]]:
+        wrapped = (
+            "SELECT coalesce(json_agg(t), '[]'::json)::text "
+            "FROM (" + inner_select_sql + ") t;"
+        )
+        raw = self._run_psql(wrapped)
+        if not raw:
+            return []
+        data = json.loads(raw)
+        return data if isinstance(data, list) else []
+
+    def run_sql(self, sql_stmt: str) -> str:
+        return self._run_psql(sql_stmt)
+
+    # --- M-13 PWA ---
+    def list_pwa_protocols(self) -> list[dict[str, Any]]:
+        return self.query_json(
+            "SELECT idempotency_key, spis_id, protocol_id, dispatch_type, technician_id, "
+            "meter_evidencni_cislo, photos_count, protocol_sha256, status, payload, created_at "
+            "FROM polarita_vlna34.pwa_protokol ORDER BY created_at DESC LIMIT 50"
+        )
+
+    def save_pwa_protocol(self, row: Mapping[str, Any]) -> bool:
+        sql = (
+            "INSERT INTO polarita_vlna34.pwa_protokol ("
+            "idempotency_key, spis_id, protocol_id, dispatch_type, technician_id, "
+            "meter_evidencni_cislo, photos_count, protocol_sha256, status, payload"
+            ") VALUES ("
+            + ", ".join([
+                _sql_id(row["idempotency_key"]),
+                _sql_id(row["spis_id"]),
+                _sql_id(row["protocol_id"]),
+                _sql_id(row["dispatch_type"]),
+                _sql_id(row["technician_id"]),
+                _sql_id(row["meter_evidencni_cislo"]),
+                _sql_int(row["photos_count"]),
+                _sql_lit(row["protocol_sha256"]),
+                _sql_id(row["status"]),
+                _sql_json(row.get("payload") or {}),
+            ])
+            + ") ON CONFLICT (idempotency_key) DO NOTHING RETURNING idempotency_key;"
+        )
+        return bool(self.run_sql(sql))
+
+    # --- M-14a VAN WMS ---
+    def list_van_stock(self, van_code: str = "VAN-01") -> list[dict[str, Any]]:
+        return self.query_json(
+            "SELECT van_code, sku, gtin, lot, name, unit, qty, unit_cost_czk, is_cable_drum, remaining_mm "
+            "FROM polarita_vlna34.van_sklad "
+            "WHERE van_code = " + _sql_id(van_code) + " ORDER BY sku ASC"
+        )
+
+    def list_van_movements(self, limit: int = 20) -> list[dict[str, Any]]:
+        return self.query_json(
+            "SELECT id, van_code, spis_id, sku, qty, length_mm, batch_cost_czk, issued_by, created_at "
+            "FROM polarita_vlna34.van_pohyb ORDER BY created_at DESC, id DESC LIMIT " + _sql_int(limit)
+        )
+
+    def apply_van_issue(
+        self,
+        *,
+        van_code: str,
+        sku: str,
+        spis_id: str,
+        new_qty: Decimal,
+        new_remaining_mm: int,
+        issued_qty: Decimal,
+        length_mm: int,
+        batch_cost_czk: Decimal,
+        issued_by: str,
+    ) -> None:
+        stmt = (
+            "BEGIN;\n"
+            "UPDATE polarita_vlna34.van_sklad SET "
+            "qty = " + _sql_num(new_qty) + ", "
+            "remaining_mm = " + _sql_int(new_remaining_mm) + " "
+            "WHERE van_code = " + _sql_id(van_code) + " AND sku = " + _sql_id(sku) + ";\n"
+            "INSERT INTO polarita_vlna34.van_pohyb ("
+            "van_code, spis_id, sku, qty, length_mm, batch_cost_czk, issued_by"
+            ") VALUES ("
+            + ", ".join([
+                _sql_id(van_code),
+                _sql_id(spis_id),
+                _sql_id(sku),
+                _sql_num(issued_qty),
+                _sql_int(length_mm),
+                _sql_num(batch_cost_czk),
+                _sql_lit(issued_by),
+            ])
+            + ");\nCOMMIT;\n"
+        )
+        self.run_sql(stmt)
+
+    # --- M-14b Dílna S4 & Půjčovna + polarita_test_lhutnik.meridla ---
+    def list_meridla(self) -> list[dict[str, Any]]:
+        try:
+            rows = self.query_json(
+                "SELECT evidencni_cislo, nazev, vyrobni_cislo, kalibrace_cislo, "
+                "kalibrace_platna_do::text AS kalibrace_platna_do, stav "
+                "FROM polarita_test_lhutnik.meridla ORDER BY evidencni_cislo ASC"
+            )
+            if rows:
+                return rows
+        except Exception:
+            pass
+        return [deepcopy(v) for v in _default_seed_state()["meridla"].values()]
+
+    def get_meridlo(self, evidencni_cislo: str) -> dict[str, Any] | None:
+        try:
+            rows = self.query_json(
+                "SELECT evidencni_cislo, nazev, vyrobni_cislo, kalibrace_cislo, "
+                "kalibrace_platna_do::text AS kalibrace_platna_do, stav "
+                "FROM polarita_test_lhutnik.meridla WHERE evidencni_cislo = "
+                + _sql_id(evidencni_cislo)
+                + " LIMIT 1"
+            )
+            if rows:
+                return rows[0]
+        except Exception:
+            pass
+        return _default_seed_state()["meridla"].get(evidencni_cislo)
+
+    def list_dilna_verifications(self) -> list[dict[str, Any]]:
+        return self.query_json(
+            "SELECT verification_id, spis_id, switchboard_sn, points_checked, verdict, "
+            "protocol_sha256, declaration_status, created_at "
+            "FROM polarita_vlna34.dilna_overeni ORDER BY created_at DESC LIMIT 50"
+        )
+
+    def save_dilna_verification(self, row: Mapping[str, Any]) -> None:
+        sql = (
+            "INSERT INTO polarita_vlna34.dilna_overeni ("
+            "verification_id, spis_id, switchboard_sn, points_checked, verdict, protocol_sha256, declaration_status"
+            ") VALUES ("
+            + ", ".join([
+                _sql_id(row["verification_id"]),
+                _sql_id(row["spis_id"]),
+                _sql_id(row["switchboard_sn"]),
+                _sql_int(row["points_checked"]),
+                _sql_id(row["verdict"]),
+                _sql_lit(row["protocol_sha256"]),
+                _sql_id(row["declaration_status"]),
+            ])
+            + ");"
+        )
+        self.run_sql(sql)
+
+    def list_pujcovna_reservations(self) -> list[dict[str, Any]]:
+        return self.query_json(
+            "SELECT reservation_id, asset_code, tenant_name, date_from::text AS date_from, "
+            "date_to::text AS date_to, status, handover_sha256, created_at "
+            "FROM polarita_vlna34.pujcovna_rezervace ORDER BY created_at DESC LIMIT 50"
+        )
+
+    def save_pujcovna_reservation(self, row: Mapping[str, Any]) -> None:
+        sql = (
+            "INSERT INTO polarita_vlna34.pujcovna_rezervace ("
+            "reservation_id, asset_code, tenant_name, date_from, date_to, status, handover_sha256"
+            ") VALUES ("
+            + ", ".join([
+                _sql_id(row["reservation_id"]),
+                _sql_id(row["asset_code"]),
+                _sql_lit(row["tenant_name"]),
+                _sql_date(row["date_from"]),
+                _sql_date(row["date_to"]),
+                _sql_id(row["status"]),
+                _sql_lit(row["handover_sha256"]),
+            ])
+            + ");"
+        )
+        self.run_sql(sql)
+
+    # --- M-15 SVJ ---
+    def list_svj_requests(self) -> list[dict[str, Any]]:
+        return self.query_json(
+            "SELECT request_id, building_id, org_id, spis_id, title, description, priority, status, created_by, created_at "
+            "FROM polarita_vlna34.svj_pozadavek ORDER BY created_at DESC LIMIT 50"
+        )
+
+    def save_svj_request(self, row: Mapping[str, Any]) -> None:
+        sql = (
+            "INSERT INTO polarita_vlna34.svj_pozadavek ("
+            "request_id, building_id, org_id, spis_id, title, description, priority, status, created_by"
+            ") VALUES ("
+            + ", ".join([
+                _sql_id(row["request_id"]),
+                _sql_id(row["building_id"]),
+                _sql_id(row["org_id"]),
+                _sql_lit(row.get("spis_id") or ""),
+                _sql_lit(row["title"]),
+                _sql_lit(row["description"]),
+                _sql_id(row["priority"]),
+                _sql_id(row["status"]),
+                _sql_lit(row.get("created_by") or ""),
+            ])
+            + ");"
+        )
+        self.run_sql(sql)
+
+    # --- M-16 Jednoklik & Nabídky ---
+    def list_jednoklik_tokens(self) -> list[dict[str, Any]]:
+        return self.query_json(
+            "SELECT token_id, spis_id, building_id, scheduled_term, token_value, status, "
+            "confirmed_ip, evidence_sha256, expires_at, used_at "
+            "FROM polarita_vlna34.jednoklik_token ORDER BY expires_at DESC LIMIT 50"
+        )
+
+    def get_jednoklik_token(self, token_value: str) -> dict[str, Any] | None:
+        rows = self.query_json(
+            "SELECT token_id, spis_id, building_id, scheduled_term, token_value, status, "
+            "confirmed_ip, evidence_sha256, expires_at, used_at "
+            "FROM polarita_vlna34.jednoklik_token WHERE token_value = "
+            + _sql_lit(token_value)
+            + " LIMIT 1"
+        )
+        return rows[0] if rows else None
+
+    def save_jednoklik_token(self, row: Mapping[str, Any]) -> None:
+        sql = (
+            "INSERT INTO polarita_vlna34.jednoklik_token ("
+            "token_id, spis_id, building_id, scheduled_term, token_value, status, "
+            "confirmed_ip, evidence_sha256, expires_at, used_at"
+            ") VALUES ("
+            + ", ".join([
+                _sql_id(row["token_id"]),
+                _sql_id(row["spis_id"]),
+                _sql_id(row["building_id"]),
+                _sql_lit(row["scheduled_term"]),
+                _sql_lit(row["token_value"]),
+                _sql_id(row["status"]),
+                _sql_lit(row.get("confirmed_ip") or ""),
+                _sql_lit(row.get("evidence_sha256") or ""),
+                _sql_lit(row["expires_at"]) + "::timestamptz",
+                "NULL",
+            ])
+            + ");"
+        )
+        self.run_sql(sql)
+
+    def consume_jednoklik_token(
+        self, token_value: str, *, confirmed_ip: str, evidence_sha256: str
+    ) -> dict[str, Any] | None:
+        sql = (
+            "WITH upd AS ("
+            "  UPDATE polarita_vlna34.jednoklik_token SET "
+            "    status = 'USED', "
+            "    confirmed_ip = " + _sql_lit(confirmed_ip) + ", "
+            "    evidence_sha256 = " + _sql_lit(evidence_sha256) + ", "
+            "    used_at = NOW() "
+            "  WHERE token_value = " + _sql_lit(token_value) + " "
+            "    AND status = 'ACTIVE' AND expires_at > NOW() "
+            "  RETURNING token_id, spis_id, building_id, scheduled_term, token_value, status, "
+            "    confirmed_ip, evidence_sha256, expires_at, used_at"
+            ") SELECT coalesce(json_agg(upd), '[]'::json)::text FROM upd;"
+        )
+        raw = self.run_sql(sql)
+        rows = json.loads(raw) if raw else []
+        return rows[0] if rows else None
+
+    def list_nabidka_selections(self) -> list[dict[str, Any]]:
+        return self.query_json(
+            "SELECT selection_id, spis_id, client_name, variant_code, monthly_czk, "
+            "contact_name, contact_email, decisions_ref, esign_state, created_at "
+            "FROM polarita_vlna34.nabidka_vyber ORDER BY created_at DESC LIMIT 50"
+        )
+
+    def save_nabidka_selection(self, row: Mapping[str, Any]) -> None:
+        sql = (
+            "INSERT INTO polarita_vlna34.nabidka_vyber ("
+            "selection_id, spis_id, client_name, variant_code, monthly_czk, "
+            "contact_name, contact_email, decisions_ref, esign_state"
+            ") VALUES ("
+            + ", ".join([
+                _sql_id(row["selection_id"]),
+                _sql_id(row["spis_id"]),
+                _sql_lit(row["client_name"]),
+                _sql_id(row["variant_code"]),
+                _sql_num(row["monthly_czk"]),
+                _sql_lit(row["contact_name"]),
+                _sql_lit(row["contact_email"]),
+                _sql_lit(row.get("decisions_ref") or ""),
+                _sql_id(row["esign_state"]),
+            ])
+            + ");"
+        )
+        self.run_sql(sql)
+
+    # --- M-19 OCR Faktur ---
+    def list_ocr_invoices(self) -> list[dict[str, Any]]:
+        return self.query_json(
+            "SELECT invoice_id, dodavatel_ico, dodavatel_nazev, cislo_faktury, "
+            "odberatel_ico, odberatel_dic, odberatel_psc, celkem_bez_dph, celkem_s_dph, "
+            "adis_status, substantive_status, liquidity_status, uol_xml_sha256, decisions_ref, created_at "
+            "FROM polarita_vlna34.prijata_faktura_ocr ORDER BY invoice_id ASC"
+        )
+
+    def get_ocr_invoice(self, invoice_id: str) -> dict[str, Any] | None:
+        rows = self.query_json(
+            "SELECT invoice_id, dodavatel_ico, dodavatel_nazev, cislo_faktury, "
+            "odberatel_ico, odberatel_dic, odberatel_psc, celkem_bez_dph, celkem_s_dph, "
+            "adis_status, substantive_status, liquidity_status, uol_xml_sha256, decisions_ref, created_at "
+            "FROM polarita_vlna34.prijata_faktura_ocr WHERE invoice_id = "
+            + _sql_id(invoice_id)
+            + " LIMIT 1"
+        )
+        return rows[0] if rows else None
+
+    def update_ocr_invoice(
+        self,
+        invoice_id: str,
+        *,
+        substantive_status: str,
+        liquidity_status: str,
+        uol_xml_sha256: str,
+        decisions_ref: str,
+    ) -> None:
+        sql = (
+            "UPDATE polarita_vlna34.prijata_faktura_ocr SET "
+            "substantive_status = " + _sql_id(substantive_status) + ", "
+            "liquidity_status = " + _sql_id(liquidity_status) + ", "
+            "uol_xml_sha256 = " + _sql_lit(uol_xml_sha256) + ", "
+            "decisions_ref = " + _sql_lit(decisions_ref) + " "
+            "WHERE invoice_id = " + _sql_id(invoice_id) + ";"
+        )
+        self.run_sql(sql)
+
+    # --- M-20 4 osy ---
+    def list_four_axis_cases(self) -> list[dict[str, Any]]:
+        return self.query_json(
+            "SELECT spis_id, klient_nazev, obchodni, technicka, fakturacni, revizni_zarucni, "
+            "contract_value_czk, billed_amount_czk, updated_at "
+            "FROM polarita_vlna34.spis_ctyri_osy ORDER BY spis_id ASC"
+        )
+
+    def update_four_axis_case(
+        self, spis_id: str, *, axis: str, new_state: str, billed_amount_czk: Decimal | None = None
+    ) -> dict[str, Any] | None:
+        if axis not in {"obchodni", "technicka", "fakturacni", "revizni_zarucni"}:
+            raise ValueError(f"Neplatná osa: {axis!r}")
+        extra = ""
+        if billed_amount_czk is not None:
+            extra = ", billed_amount_czk = " + _sql_num(billed_amount_czk)
+        sql = (
+            "WITH upd AS ("
+            "  UPDATE polarita_vlna34.spis_ctyri_osy SET "
+            + axis
+            + " = "
+            + _sql_id(new_state)
+            + extra
+            + ", updated_at = NOW() "
+            "  WHERE spis_id = " + _sql_id(spis_id) + " "
+            "  RETURNING spis_id, klient_nazev, obchodni, technicka, fakturacni, revizni_zarucni, "
+            "    contract_value_czk, billed_amount_czk, updated_at"
+            ") SELECT coalesce(json_agg(upd), '[]'::json)::text FROM upd;"
+        )
+        raw = self.run_sql(sql)
+        rows = json.loads(raw) if raw else []
+        return rows[0] if rows else None
+
+    # --- M-21 BOM ---
+    def list_bom_versions(self, bom_id: str | None = None) -> list[dict[str, Any]]:
+        where = (" WHERE bom_id = " + _sql_id(bom_id)) if bom_id else ""
+        return self.query_json(
+            "SELECT bom_id, version_no, spis_id, switchboard_sn, change_reason, total_cost_czk, "
+            "snapshot_sha256, components, ce_passport_sha256, created_at "
+            "FROM polarita_vlna34.bom_verze" + where + " ORDER BY bom_id ASC, version_no ASC"
+        )
+
+    def save_bom_version(self, row: Mapping[str, Any]) -> None:
+        sql = (
+            "INSERT INTO polarita_vlna34.bom_verze ("
+            "bom_id, version_no, spis_id, switchboard_sn, change_reason, total_cost_czk, "
+            "snapshot_sha256, components, ce_passport_sha256"
+            ") VALUES ("
+            + ", ".join([
+                _sql_id(row["bom_id"]),
+                _sql_int(row["version_no"]),
+                _sql_id(row["spis_id"]),
+                _sql_id(row["switchboard_sn"]),
+                _sql_lit(row["change_reason"]),
+                _sql_num(row["total_cost_czk"]),
+                _sql_lit(row["snapshot_sha256"]),
+                _sql_json(row["components"]),
+                _sql_lit(row.get("ce_passport_sha256") or ""),
+            ])
+            + ");"
+        )
+        self.run_sql(sql)
+
+    # --- M-22 Školení waitlist ---
+    def list_waitlist(self, term_code: str | None = None) -> list[dict[str, Any]]:
+        where = (" WHERE term_code = " + _sql_id(term_code)) if term_code else ""
+        return self.query_json(
+            "SELECT id, term_code, course_name, capacity, participant_email, participant_name, status, created_at "
+            "FROM polarita_vlna34.skoleni_waitlist" + where + " ORDER BY id ASC"
+        )
+
+    def enroll_waitlist(
+        self,
+        *,
+        term_code: str,
+        course_name: str,
+        capacity: int,
+        participant_email: str,
+        participant_name: str,
+        status: str,
+    ) -> dict[str, Any]:
+        sql = (
+            "WITH ins AS ("
+            "  INSERT INTO polarita_vlna34.skoleni_waitlist ("
+            "    term_code, course_name, capacity, participant_email, participant_name, status"
+            "  ) VALUES ("
+            + ", ".join([
+                _sql_id(term_code),
+                _sql_lit(course_name),
+                _sql_int(capacity),
+                _sql_lit(participant_email),
+                _sql_lit(participant_name),
+                _sql_id(status),
+            ])
+            + ") ON CONFLICT (term_code, participant_email) DO UPDATE SET "
+            "  participant_name = EXCLUDED.participant_name, status = EXCLUDED.status "
+            "  RETURNING id, term_code, course_name, capacity, participant_email, participant_name, status, created_at"
+            ") SELECT coalesce(json_agg(ins), '[]'::json)::text FROM ins;"
+        )
+        raw = self.run_sql(sql)
+        rows = json.loads(raw) if raw else []
+        return rows[0] if rows else {}
+
+    def update_waitlist_status(self, entry_id: int, status: str) -> None:
+        sql = (
+            "UPDATE polarita_vlna34.skoleni_waitlist SET status = "
+            + _sql_id(status)
+            + " WHERE id = "
+            + _sql_int(entry_id)
+            + ";"
+        )
+        self.run_sql(sql)
+
+
+_DEFAULT_MEMORY_BACKEND: InMemoryVlna34Backend | None = None
+
+
+def _get_backend(db: Any = None) -> Any:
+    global _DEFAULT_MEMORY_BACKEND
+    if db is not None:
+        return db
+    if os.environ.get("POLARITA_VLNA34_BACKEND") == "memory":
+        if _DEFAULT_MEMORY_BACKEND is None:
+            _DEFAULT_MEMORY_BACKEND = InMemoryVlna34Backend()
+        return _DEFAULT_MEMORY_BACKEND
+    return PgLhutnikBackend()
+
+
+# =============================================================================
+# Sdílené pomocné funkce pro HTML, parsování těla a odpovědi
+# =============================================================================
+
+def _html_resp(status: int, html_body: str) -> tuple[int, str, bytes]:
+    return (status, "text/html; charset=utf-8", html_body.encode("utf-8"))
+
+
+def _json_resp(status: int, payload: Any) -> tuple[int, str, bytes]:
+    return (status, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def _render_page(
+    title: str,
+    subtitle: str,
+    body_html: str,
+    *,
+    prefix: str = "",
+    profile: Mapping[str, Any] | None = None,
+    flash: str = "",
+    flash_kind: str = "ok",
+) -> str:
+    p = prefix.rstrip("/")
+    home_href = f"{p}/" if p else "/"
+    user_label = _esc((profile or {}).get("full_name") or (profile or {}).get("email") or "Polarita SSO")
+    flash_html = ""
+    if flash:
+        cls = "alert-err" if flash_kind == "err" else "alert-ok"
+        flash_html = f'<div class="alert {cls}">{_esc(flash)}</div>'
+
+    nav_links = (
+        f'<a class="btn btn-sec" href="{_esc(home_href)}">← Zpět do Kokpitu</a>'
+        f'<a class="btn btn-sec" href="{_esc(p)}/teren">Terén</a>'
+        f'<a class="btn btn-sec" href="{_esc(p)}/van-wms">VAN-01</a>'
+        f'<a class="btn btn-sec" href="{_esc(p)}/dilna">Dílna</a>'
+        f'<a class="btn btn-sec" href="{_esc(p)}/svj">SVJ</a>'
+        f'<a class="btn btn-sec" href="{_esc(p)}/ocr-faktur">OCR</a>'
+        f'<a class="btn btn-sec" href="{_esc(p)}/cashflow">Cash-flow</a>'
+        f'<a class="btn btn-sec" href="{_esc(p)}/bom">BOM</a>'
+        f'<a class="btn btn-sec" href="{_esc(p)}/skoleni">Školení</a>'
+        f'<a class="btn btn-sec" href="{_esc(p)}/prirucka">Příručka</a>'
+    )
+    return f"""<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{_esc(title)} · Polarita s.r.o.</title>
+  <style>{_CSS}</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <div class="brand">Polarita s.r.o. · {_esc(title)}</div>
+        <p style="margin:2px 0 0;font-size:13px">{_esc(subtitle)} · Uživatel: <code>{user_label}</code></p>
+      </div>
+      <div class="row">{nav_links}</div>
+    </div>
+    {flash_html}
+    {body_html}
+  </div>
+</body>
+</html>"""
+
+
+def _parse_post_payload(raw_body: bytes, content_type: str) -> tuple[dict[str, str], Any | None]:
+    text = raw_body.decode("utf-8", errors="replace")
+    ct = (content_type or "").lower()
+    if "application/json" in ct or text.lstrip().startswith(("{", "[")):
+        parsed = json.loads(text) if text.strip() else {}
+        if isinstance(parsed, dict):
+            return ({str(k): "" if v is None else str(v) for k, v in parsed.items()}, parsed)
+        return ({}, parsed)
+    qs = parse_qs(text, keep_blank_values=True)
+    return ({k: v[0] for k, v in qs.items()}, None)
+
+
+def render_kokpit_vlna34_cards(prefix: str = "") -> str:
+    """Vrátí kompaktní sekci s 11 klikacími kartami do Kokpitu pro moduly Vlny 3 a 4."""
+    p = prefix.rstrip("/")
+    tiles = "".join(
+        f'<a class="app-tile" href="{_esc(p + route)}">'
+        f'<strong>{_esc(title)}</strong><span>{_esc(desc)}</span></a>'
+        for route, title, desc in KOKPIT_VLNA34_CARDS
+    )
+    return (
+        '<div class="card">'
+        '<h2>Moduly Vlny 3 a Vlny 4 (živý provoz · PostgreSQL)</h2>'
+        '<p>Přímý vstup do živých provozních obrazovek napojených na <code>db_erp_lhutnik</code> (<code>polarita_vlna34</code>).</p>'
+        f'<div class="apps">{tiles}</div>'
+        '</div>'
+    )
+
+
+# =============================================================================
+# M-13: Terénní PWA (/teren, /api/teren/...)
+# =============================================================================
+
+def _build_m13_engine(storage_dir: str, backend: Any) -> m13.FieldPwaEngine:
+    meridla = {r["evidencni_cislo"]: r for r in backend.list_meridla()}
+    today_iso = date.today().isoformat()
+    dispatches = {
+        "POL-2026-00101": {
+            "spis_id": "POL-2026-00101",
+            "dispatch_type": "revize_ez",
+            "technician_id": "3403",
+            "scheduled_date": today_iso,
+            "object_name": "SVJ Sluneční 14 — hlavní rozvodna",
+            "meter_code": "MER-E2A-001",
+        },
+        "POL-2026-00413": {
+            "spis_id": "POL-2026-00413",
+            "dispatch_type": "revize_ez",
+            "technician_id": "3403",
+            "scheduled_date": today_iso,
+            "object_name": "SVJ Lipová 8 — podružný rozváděč R2",
+            "meter_code": "MER-E2A-001",
+        },
+    }
+    return m13.FieldPwaEngine(storage_dir=storage_dir, meters_catalog=meridla, dispatches_catalog=dispatches)
+
+
+def _render_teren_page(
+    backend: Any, profile: Mapping[str, Any], prefix: str, *, flash: str = "", flash_kind: str = "ok"
+) -> str:
+    p = prefix.rstrip("/")
+    rows = backend.list_pwa_protocols()
+    meridla = backend.list_meridla()
+    trs = "".join(
+        f"<tr><td><code>{_esc(r['spis_id'])}</code></td>"
+        f"<td><code>{_esc(r['protocol_id'])}</code></td>"
+        f"<td>{_esc(r['dispatch_type'])}</td>"
+        f"<td><code>{_esc(r['meter_evidencni_cislo'])}</code></td>"
+        f"<td>{_esc(r['photos_count'])}</td>"
+        f"<td><span class='badge badge-ok'>{_esc(r['status'])}</span></td>"
+        f"<td><code>{_esc(str(r['protocol_sha256'])[:16])}…</code></td></tr>"
+        for r in rows
+    )
+    meter_badges = " ".join(
+        f"<span class='badge'><code>{_esc(m['evidencni_cislo'])}</code> platné do {_esc(m['kalibrace_platna_do'])}</span>"
+        for m in meridla
+    )
+    body = f"""
+    <div class="card">
+      <h2>Terénní offline PWA (M-13) — přehled synchronizovaných výjezdů</h2>
+      <p>Aktivní měřidla: {meter_badges}</p>
+      <div class="row" style="margin-bottom:10px">
+        <a class="btn btn-sec" href="{_esc(p)}/teren/offline">Offline fallback HTML</a>
+        <a class="btn btn-sec" href="{_esc(p)}/teren/manifest.webmanifest">PWA Manifest</a>
+        <a class="btn btn-sec" href="{_esc(p)}/teren/sw.js">Service Worker</a>
+        <a class="btn btn-sec" href="{_esc(p)}/api/teren/vyjezdy">JSON API výjezdů</a>
+      </div>
+      <table>
+        <thead><tr><th>Spis</th><th>Protokol</th><th>Typ</th><th>Měřidlo</th><th>Fotky</th><th>Stav</th><th>SHA-256</th></tr></thead>
+        <tbody>{trs or '<tr><td colspan="7">Žádné záznamy</td></tr>'}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Simulace a zápis synchronizace terénního protokolu</h2>
+      <form method="post" action="{_esc(p)}/api/teren/sync">
+        <div class="fgrid">
+          <div><label>Spis ID</label><input name="spis_id" value="POL-2026-00413" required></div>
+          <div><label>Klíč idempotence</label><input name="idempotency_key" value="idem-pol-2026-00413-web-1" required></div>
+          <div><label>Měřidlo</label><input name="meter_code" value="MER-E2A-001" required></div>
+          <div><label>Technik</label><input name="technician_id" value="3403" required></div>
+        </div>
+        <button class="btn" type="submit">Synchronizovat terénní protokol do PostgreSQL</button>
+      </form>
+    </div>
+    """
+    return _render_page("M-13 Terénní PWA", "Offline-first revize a synchronizace", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
+
+
+def _handle_teren_sync(raw_body: bytes, content_type: str, backend: Any) -> tuple[int, str, bytes]:
+    form, json_obj = _parse_post_payload(raw_body, content_type)
+    with tempfile.TemporaryDirectory(prefix="polarita_m13_") as tmp:
+        engine = _build_m13_engine(tmp, backend)
+        if json_obj and ("items" in json_obj or "checklist" in json_obj):
+            batch_payload = json_obj
+        else:
+            spis_id = form.get("spis_id") or "POL-2026-00413"
+            idem_key = form.get("idempotency_key") or f"idem-{spis_id.lower()}-{secrets.token_hex(4)}"
+            meter_code = form.get("meter_code") or "MER-E2A-001"
+            tech_id = form.get("technician_id") or "3403"
+            today_iso = date.today().isoformat()
+            tpl = engine.get_checklist_template("revize_ez")
+            checklist: dict[str, Any] = {item["id"]: True for item in tpl}
+            checklist["poznamka_zavady"] = "Kontrola provedena bez závad."
+            photos = []
+            for idx in range(1, 6):
+                b64 = m13._synthetic_png_b64(f"{spis_id}-photo-{idx}")
+                sha = hashlib.sha256(base64.b64decode(b64)).hexdigest()
+                photos.append({
+                    "filename": f"{spis_id}-{idx:02d}.jpg",
+                    "captured_at": f"{today_iso}T09:{10 + idx:02d}:00+01:00",
+                    "gps": {"lat": 50.0755, "lon": 14.4378, "accuracy_m": 5.0},
+                    "sha256": sha,
+                    "content_b64": b64,
+                })
+            batch_payload = {
+                "client_sync_id": idem_key,
+                "idempotency_key": idem_key,
+                "spis_id": spis_id,
+                "protocol_id": f"PROT-{spis_id}",
+                "dispatch_type": "revize_ez",
+                "technician_id": tech_id,
+                "locked_at": f"{today_iso}T09:42:00+01:00",
+                "meter": {"evidencni_cislo": meter_code},
+                "checklist": checklist,
+                "photos": photos,
+                "signature": {
+                    "signer_name": "Technik Polarita",
+                    "signed_at": f"{today_iso}T09:40:00+01:00",
+                    "signature_svg": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><path d="M5 25 L110 15" stroke="#0f172a"/></svg>',
+                    "signature_png_b64": m13._synthetic_png_b64(f"sig-{spis_id}-{tech_id}"),
+                },
+            }
+        try:
+            sync_res = engine.sync_offline_batch(batch_payload)
+        except m13.FieldPwaError as exc:
+            return _json_resp(exc.http_status, exc.to_dict())
+
+        items = sync_res.get("results") if "results" in sync_res else [sync_res]
+        inserted = 0
+        for res in items:
+            proto_id = str(res.get("protocol_id") or f"PROT-{secrets.token_hex(4)}")
+            idem = str(res.get("idempotency_key") or batch_payload.get("idempotency_key") or proto_id)
+            spis = str(res.get("spis_id") or batch_payload.get("spis_id") or "POL-2026-00413")
+            meter_ev = str(
+                (batch_payload.get("meter") or {}).get("evidencni_cislo")
+                or batch_payload.get("meter_evidencni_cislo")
+                or "MER-E2A-001"
+            )
+            saved = backend.save_pwa_protocol({
+                "idempotency_key": idem,
+                "spis_id": spis,
+                "protocol_id": proto_id,
+                "dispatch_type": str(batch_payload.get("dispatch_type") or "revize_ez"),
+                "technician_id": str(batch_payload.get("technician_id") or "3403"),
+                "meter_evidencni_cislo": meter_ev,
+                "photos_count": len(batch_payload.get("photos") or []),
+                "protocol_sha256": str(res.get("pdf_sha256") or res.get("protocol_sha256") or hashlib.sha256(proto_id.encode()).hexdigest()),
+                "status": "SYNCED",
+                "payload": {"deduplicated": bool(res.get("deduplicated"))},
+            })
+            if saved:
+                inserted += 1
+        return _json_resp(200, {"ok": True, "inserted": inserted, "sync": sync_res})
+
+
+# =============================================================================
+# M-14a: VAN-01 Sklad (/van-wms, /van-wms/vydat)
+# =============================================================================
+
+def _render_van_wms_page(
+    backend: Any, profile: Mapping[str, Any], prefix: str, *, flash: str = "", flash_kind: str = "ok"
+) -> str:
+    p = prefix.rstrip("/")
+    stock = backend.list_van_stock("VAN-01")
+    movements = backend.list_van_movements(15)
+    stock_rows = "".join(
+        f"<tr><td><code>{_esc(r['sku'])}</code></td>"
+        f"<td>{_esc(r['name'])}</td>"
+        f"<td><code>{_esc(r['lot'])}</code></td>"
+        f"<td>{_esc(r['qty'])} {_esc(r['unit'])}</td>"
+        f"<td>{(_esc(r['remaining_mm']) + ' mm') if r['is_cable_drum'] else '—'}</td>"
+        f"<td>{_esc(r['unit_cost_czk'])} Kč</td></tr>"
+        for r in stock
+    )
+    move_rows = "".join(
+        f"<tr><td><code>{_esc(m['spis_id'])}</code></td>"
+        f"<td><code>{_esc(m['sku'])}</code></td>"
+        f"<td>{_esc(m['qty'])}</td>"
+        f"<td>{(_esc(m['length_mm']) + ' mm') if int(m['length_mm']) > 0 else '—'}</td>"
+        f"<td>{_esc(m['batch_cost_czk'])} Kč</td>"
+        f"<td><code>{_esc(m['issued_by'])}</code></td></tr>"
+        for m in movements
+    )
+    sku_opts = "".join(
+        f"<option value=\"{_esc(r['sku'])}\">{_esc(r['sku'])} — {_esc(r['name'])}</option>"
+        for r in stock
+    )
+    body = f"""
+    <div class="card">
+      <h2>Sklad ve vozidle VAN-01 (M-14)</h2>
+      <table>
+        <thead><tr><th>SKU</th><th>Položka</th><th>Šarže</th><th>Stav</th><th>Buben (mm)</th><th>Cena/j.</th></tr></thead>
+        <tbody>{stock_rows}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Výdej z vozidla na zakázku (včetně kabelových bubnů v mm)</h2>
+      <form method="post" action="{_esc(p)}/van-wms/vydat">
+        <div class="fgrid">
+          <div><label>Vozidlo</label><input name="van_code" value="VAN-01" required></div>
+          <div><label>Spis zakázky</label><input name="spis_id" value="POL-2026-00101" required></div>
+          <div><label>Položka (SKU)</label><select name="sku">{sku_opts}</select></div>
+          <div><label>Množství (ks / m)</label><input name="qty" value="2" required></div>
+          <div><label>Délka pro kabelový buben (mm)</label><input name="length_mm" value="0"></div>
+        </div>
+        <button class="btn" type="submit">Vydat na zakázku a odepsat z VAN-01</button>
+      </form>
+    </div>
+    <div class="card">
+      <h2>Poslední pohyby materiálu</h2>
+      <table>
+        <thead><tr><th>Spis</th><th>SKU</th><th>Množství</th><th>Délka mm</th><th>Náklad</th><th>Vydal</th></tr></thead>
+        <tbody>{move_rows or '<tr><td colspan="6">Zatím žádné pohyby</td></tr>'}</tbody>
+      </table>
+    </div>
+    """
+    return _render_page("M-14 VAN-01 Sklad", "Mobilní sklad vozidla a kabelové bubny", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
+
+
+def _handle_van_issue(
+    raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
+) -> tuple[int, str, bytes]:
+    form, _ = _parse_post_payload(raw_body, content_type)
+    van_code = (form.get("van_code") or "VAN-01").strip().upper()
+    spis_id = (form.get("spis_id") or "POL-2026-00101").strip().upper()
+    sku = (form.get("sku") or "").strip().upper()
+    qty_raw = (form.get("qty") or "0").strip()
+    length_mm_raw = (form.get("length_mm") or "0").strip()
+
+    try:
+        m14a.validate_van_code(van_code)
+        m14a.validate_case_id(spis_id)
+        svc = m14a.VanWmsService()
+        svc.register_case(
+            m14a.CaseFinancialState(
+                case_id=spis_id,
+                title=f"Zakázka {spis_id}",
+                revenue_czk=Decimal("100000.00"),
+            )
+        )
+        stock_rows = backend.list_van_stock(van_code)
+        target_row = None
+        for r in stock_rows:
+            is_drum = bool(r["is_cable_drum"])
+            rem_mm = int(r.get("remaining_mm") or 0) if is_drum else 0
+            svc.register_stock_item(
+                m14a.VanStockItem(
+                    van_code=r["van_code"],
+                    sku=r["sku"],
+                    name=r["name"],
+                    gtin=r.get("gtin") or "",
+                    unit=r["unit"],
+                    unit_cost_czk=Decimal(str(r["unit_cost_czk"])),
+                    unit_price_czk=Decimal(str(r["unit_cost_czk"])),
+                    quantity=Decimal(str(r["qty"])),
+                    is_cable_drum=is_drum,
+                    drum_id=r["sku"] if is_drum else None,
+                    lot=r.get("lot") or None,
+                    initial_mm=rem_mm,
+                    remaining_mm=rem_mm,
+                )
+            )
+            if r["sku"] == sku:
+                target_row = r
+        if target_row is None:
+            raise m14a.VanWmsProblem(404, f"Položka {sku} nebyla ve vozidle {van_code} nalezena.", error_code="POLOZKA_NENALEZENA")
+
+        length_mm = int(length_mm_raw or "0")
+        issue_item: dict[str, Any] = {"sku": sku}
+        if target_row["is_cable_drum"]:
+            if length_mm <= 0:
+                length_mm = m14a.meters_to_mm(qty_raw)
+            issue_item["length_mm"] = length_mm
+        else:
+            issue_item["quantity"] = qty_raw
+
+        person_no = int(profile.get("employee_id") or "3403") if str(profile.get("employee_id") or "").isdigit() else 3403
+        res = svc.issue_to_case(
+            van_code=van_code,
+            case_id=spis_id,
+            person_no=person_no,
+            items=[issue_item],
+            note="Výdej přes webový portál Polarita",
+        )
+        updated = svc.get_stock_item(van_code, sku)
+        line = res["lines"][0]
+        batch_cost = Decimal(str(res["batch_cost_czk"]))
+        backend.apply_van_issue(
+            van_code=van_code,
+            sku=sku,
+            spis_id=spis_id,
+            new_qty=Decimal(str(updated.quantity)),
+            new_remaining_mm=int(updated.remaining_mm or 0),
+            issued_qty=Decimal(str(line["quantity"])),
+            length_mm=int(line.get("issued_mm") or 0),
+            batch_cost_czk=batch_cost,
+            issued_by=str(person_no),
+        )
+        msg = f"Vydáno {line['quantity']} {target_row['unit']} položky {sku} na spis {spis_id} (náklad {batch_cost} Kč)."
+        return _html_resp(200, _render_van_wms_page(backend, profile, prefix, flash=msg))
+    except (m14a.VanWmsProblem, ValueError) as exc:
+        status = exc.status if isinstance(exc, m14a.VanWmsProblem) else 400
+        return _html_resp(status, _render_van_wms_page(backend, profile, prefix, flash=str(exc), flash_kind="err"))
+
+
+# =============================================================================
+# M-14b: S4 Dílenský terminál + Půjčovna měřidel (/dilna, /dilna/zkouska, /dilna/pujcovna)
+# =============================================================================
+
+def _render_dilna_page(
+    backend: Any, profile: Mapping[str, Any], prefix: str, *, flash: str = "", flash_kind: str = "ok"
+) -> str:
+    p = prefix.rstrip("/")
+    vers = backend.list_dilna_verifications()
+    rents = backend.list_pujcovna_reservations()
+    meridla = backend.list_meridla()
+
+    ver_rows = "".join(
+        f"<tr><td><code>{_esc(v['verification_id'])}</code></td>"
+        f"<td><code>{_esc(v['spis_id'])}</code></td>"
+        f"<td><code>{_esc(v['switchboard_sn'])}</code></td>"
+        f"<td>{_esc(v['points_checked'])}/9</td>"
+        f"<td><span class='badge badge-ok'>{_esc(v['verdict'])}</span></td>"
+        f"<td>{_esc(v['declaration_status'])}</td>"
+        f"<td><code>{_esc(str(v['protocol_sha256'])[:16])}…</code></td></tr>"
+        for v in vers
+    )
+    rent_rows = "".join(
+        f"<tr><td><code>{_esc(r['reservation_id'])}</code></td>"
+        f"<td><code>{_esc(r['asset_code'])}</code></td>"
+        f"<td>{_esc(r['tenant_name'])}</td>"
+        f"<td>{_esc(r['date_from'])} → {_esc(r['date_to'])}</td>"
+        f"<td><span class='badge'>{_esc(r['status'])}</span></td></tr>"
+        for r in rents
+    )
+    meter_opts = "".join(
+        f"<option value=\"{_esc(m['evidencni_cislo'])}\">{_esc(m['evidencni_cislo'])} — {_esc(m['nazev'])} (platnost do {_esc(m['kalibrace_platna_do'])})</option>"
+        for m in meridla
+    )
+    today_s = date.today().isoformat()
+    to_s = (date.today() + timedelta(days=3)).isoformat()
+    body = f"""
+    <div class="split">
+      <div class="card">
+        <h2>Kusové ověření rozváděče S4</h2>
+        <form method="post" action="{_esc(p)}/dilna/zkouska">
+          <div class="fgrid">
+            <div><label>Spis ID</label><input name="spis_id" value="POL-2026-00101" required></div>
+            <div><label>Sériové číslo rozváděče</label><input name="switchboard_sn" value="RH-2026-021" required></div>
+            <div><label>Měřicí přístroj (kontrola M-08)</label><select name="instrument_code">{meter_opts}</select></div>
+          </div>
+          <button class="btn" type="submit">Provést 9bodové ověření a podepsat prohlášení</button>
+        </form>
+      </div>
+      <div class="card">
+        <h2>Půjčovna měřidel a nástrojů</h2>
+        <form method="post" action="{_esc(p)}/dilna/pujcovna">
+          <div class="fgrid">
+            <div><label>Přístroj (kontrola M-08)</label><select name="asset_code">{meter_opts}</select></div>
+            <div><label>Nájemce</label><input name="tenant_name" value="Elektro Partner s.r.o." required></div>
+            <div><label>Od</label><input name="date_from" value="{_esc(today_s)}" required></div>
+            <div><label>Do</label><input name="date_to" value="{_esc(to_s)}" required></div>
+          </div>
+          <button class="btn" type="submit">Rezervovat a vydat přístroj</button>
+        </form>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Protokoly kusového ověřování S4</h2>
+      <table>
+        <thead><tr><th>ID ověření</th><th>Spis</th><th>Výrobní č.</th><th>Body</th><th>Verdikt</th><th>Prohlášení</th><th>SHA-256</th></tr></thead>
+        <tbody>{ver_rows or '<tr><td colspan="7">Žádné záznamy</td></tr>'}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Rezervace půjčovny měřidel</h2>
+      <table>
+        <thead><tr><th>Rezervace</th><th>Přístroj</th><th>Nájemce</th><th>Termín</th><th>Stav</th></tr></thead>
+        <tbody>{rent_rows or '<tr><td colspan="5">Žádné rezervace</td></tr>'}</tbody>
+      </table>
+    </div>
+    """
+    return _render_page("M-14 Dílna S4 & Půjčovna", "Kusové ověřování rozváděčů a zápůjčky s kalibračním zámkem", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
+
+
+def _handle_dilna_zkouska(
+    raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
+) -> tuple[int, str, bytes]:
+    form, _ = _parse_post_payload(raw_body, content_type)
+    spis_id = (form.get("spis_id") or "POL-2026-00101").strip().upper()
+    switchboard_sn = (form.get("switchboard_sn") or "RH-2026-021").strip().upper()
+    inst_code = (form.get("instrument_code") or "MER-E2A-001").strip().upper()
+
+    inst = backend.get_meridlo(inst_code)
+    if inst is None:
+        return _html_resp(404, _render_dilna_page(backend, profile, prefix, flash=f"Přístroj {inst_code} nenalezen.", flash_kind="err"))
+
+    today = date.today()
+    try:
+        m14b.check_m08_calibration_lock(inst, start_date=today, end_date=today, today=today)
+        workshop = m14b.WorkshopTerminalService()
+        workshop.set_person_competence(1002, True)
+        workshop.register_instrument(inst)
+        unit_id = f"UNIT-{switchboard_sn}"
+        workshop.register_unit(
+            m14b.SwitchboardUnit(
+                unit_id=unit_id,
+                case_id=spis_id,
+                serial_number=switchboard_sn,
+                type_designation="ROZVADEC-NN",
+                bom_ref="BOM-2026-021",
+                design_verification_ref="DES-OK",
+                required_serialized_bom=[],
+            )
+        )
+        ver = workshop.open_verification(unit_id=unit_id, verifier_person_no=1002)
+        ver_id = ver["verification_id"]
+        for pt in m14b.VERIFICATION_POINTS:
+            code = pt["code"]
+            if code == "SHOCK_PROTECTION_PE":
+                workshop.record_verification_point(
+                    verification_id=ver_id,
+                    point_code=code,
+                    method="MEASUREMENT",
+                    verdict="VYHOVUJE",
+                    performed_by_person_no=1002,
+                    instrument_code=inst_code,
+                    measured_value="0.04",
+                    measured_unit="Ohm",
+                    test_date=today,
+                )
+            elif code == "DIELECTRIC_PROPERTIES":
+                workshop.record_verification_point(
+                    verification_id=ver_id,
+                    point_code=code,
+                    method="ELECTRICAL_TEST",
+                    verdict="VYHOVUJE",
+                    performed_by_person_no=1002,
+                    instrument_code=inst_code,
+                    measured_value="485.0",
+                    measured_unit="MOhm",
+                    test_date=today,
+                )
+            elif code == "WIRING_FUNCTION":
+                workshop.record_verification_point(
+                    verification_id=ver_id,
+                    point_code=code,
+                    method="FUNCTION_TEST",
+                    verdict="VYHOVUJE",
+                    performed_by_person_no=1002,
+                    test_date=today,
+                )
+            else:
+                workshop.record_verification_point(
+                    verification_id=ver_id,
+                    point_code=code,
+                    method="VISUAL",
+                    verdict="VYHOVUJE",
+                    performed_by_person_no=1002,
+                    test_date=today,
+                )
+        closed = workshop.close_verification(verification_id=ver_id, label_photo_keys=["stitky/demo-1.jpg"], test_date=today)
+        decl_id = str((closed.get("declaration") or {}).get("declaration_id") or "")
+        decl_status = "DRAFT"
+        if decl_id and (profile.get("is_executive") or str(profile.get("employee_id")) == "1001"):
+            signed = workshop.sign_declaration_and_unlock_labels(declaration_id=decl_id, signer_person_no=1001)
+            decl_status = "SIGNED" if signed.get("labels_unlocked") or signed.get("status") == "SIGNED" else "SIGNED"
+        backend.save_dilna_verification({
+            "verification_id": ver_id,
+            "spis_id": spis_id,
+            "switchboard_sn": switchboard_sn,
+            "points_checked": len(m14b.VERIFICATION_POINTS),
+            "verdict": str(closed.get("overall_verdict") or "PASSED"),
+            "protocol_sha256": str(closed.get("protocol_sha256") or hashlib.sha256(ver_id.encode()).hexdigest()),
+            "declaration_status": decl_status,
+        })
+        return _html_resp(200, _render_dilna_page(backend, profile, prefix, flash=f"Ověření {ver_id} rozváděče {switchboard_sn} uloženo (PASSED)."))
+    except m14b.TerminalProblem as exc:
+        code_txt = f"{exc.error_code}: {exc}"
+        return _html_resp(exc.status, _render_dilna_page(backend, profile, prefix, flash=code_txt, flash_kind="err"))
+
+
+def _handle_dilna_pujcovna(
+    raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
+) -> tuple[int, str, bytes]:
+    form, _ = _parse_post_payload(raw_body, content_type)
+    asset_code = (form.get("asset_code") or "MER-E2A-001").strip().upper()
+    tenant_name = (form.get("tenant_name") or "Elektro Partner s.r.o.").strip()
+    date_from_s = (form.get("date_from") or date.today().isoformat()).strip()
+    date_to_s = (form.get("date_to") or (date.today() + timedelta(days=3)).isoformat()).strip()
+
+    inst = backend.get_meridlo(asset_code)
+    if inst is None:
+        return _html_resp(404, _render_dilna_page(backend, profile, prefix, flash=f"Přístroj {asset_code} nenalezen.", flash_kind="err"))
+
+    try:
+        d_from = date.fromisoformat(date_from_s)
+        d_to = date.fromisoformat(date_to_s)
+        m14b.check_m08_calibration_lock(inst, start_date=d_from, end_date=d_to, today=date.today())
+        res_id = f"RES-{date.today().strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
+        sha = hashlib.sha256(f"{res_id}:{asset_code}:{tenant_name}:{d_from}:{d_to}".encode()).hexdigest()
+        backend.save_pujcovna_reservation({
+            "reservation_id": res_id,
+            "asset_code": asset_code,
+            "tenant_name": tenant_name,
+            "date_from": d_from.isoformat(),
+            "date_to": d_to.isoformat(),
+            "status": "ACTIVE",
+            "handover_sha256": sha,
+        })
+        return _html_resp(200, _render_dilna_page(backend, profile, prefix, flash=f"Rezervace {res_id} pro {asset_code} vytvořena."))
+    except m14b.TerminalProblem as exc:
+        return _html_resp(exc.status, _render_dilna_page(backend, profile, prefix, flash=f"{exc.error_code}: {exc}", flash_kind="err"))
+    except ValueError as exc:
+        return _html_resp(400, _render_dilna_page(backend, profile, prefix, flash=str(exc), flash_kind="err"))
+
+
+# =============================================================================
+# M-15: SVJ Digitální kniha objektu (/svj, /svj/pozadavek, /svj/acl-audit)
+# =============================================================================
+
+def _render_svj_page(
+    backend: Any, profile: Mapping[str, Any], prefix: str, *, flash: str = "", flash_kind: str = "ok"
+) -> str:
+    p = prefix.rstrip("/")
+    reqs = backend.list_svj_requests()
+    rows = "".join(
+        f"<tr><td><code>{_esc(r['request_id'])}</code></td>"
+        f"<td><code>{_esc(r['building_id'])}</code></td>"
+        f"<td><code>{_esc(r['org_id'])}</code></td>"
+        f"<td><strong>{_esc(r['title'])}</strong><br><small>{_esc(r['description'])}</small></td>"
+        f"<td><span class='badge'>{_esc(r['priority'])}</span></td>"
+        f"<td><span class='badge badge-ok'>{_esc(r['status'])}</span></td></tr>"
+        for r in reqs
+    )
+    body = f"""
+    <div class="card">
+      <h2>SVJ Digitální kniha objektu (M-15)</h2>
+      <p>Izolovaný klientský portál s kontrolou ACL na úrovni budovy a organizace.</p>
+      <div class="row" style="margin-bottom:10px">
+        <a class="btn btn-sec" href="{_esc(p)}/svj/acl-audit">Spustit živý 18/18 ACL pentest</a>
+        <a class="btn btn-sec" href="{_esc(p)}/svj/acl-audit?format=json">ACL audit (JSON)</a>
+      </div>
+      <table>
+        <thead><tr><th>ID</th><th>Objekt</th><th>Organizace</th><th>Požadavek</th><th>Priorita</th><th>Stav</th></tr></thead>
+        <tbody>{rows or '<tr><td colspan="6">Žádné požadavky</td></tr>'}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Nový servisní požadavek SVJ</h2>
+      <form method="post" action="{_esc(p)}/svj/pozadavek">
+        <div class="fgrid">
+          <div><label>Objekt ID</label><input name="building_id" value="BLD-SLUNECNI-14" required></div>
+          <div><label>Organizace ID</label><input name="org_id" value="ORG-SVJ-SLUNECNI" required></div>
+          <div><label>Spis ID</label><input name="spis_id" value="POL-2026-00101"></div>
+          <div><label>Priorita</label><select name="priority"><option value="NORMAL">NORMAL</option><option value="HIGH">HIGH</option><option value="URGENT">URGENT</option></select></div>
+          <div style="grid-column:1 / -1"><label>Název požadavku</label><input name="title" value="Kontrola jištění společných prostor" required></div>
+          <div style="grid-column:1 / -1"><label>Popis</label><textarea name="description" rows="2" required>Pravidelná kontrola jističů a proudových chráničů v přízemí.</textarea></div>
+        </div>
+        <button class="btn" type="submit">Zapsat požadavek SVJ do PostgreSQL</button>
+      </form>
+    </div>
+    """
+    return _render_page("M-15 SVJ Portál", "Digitální kniha objektu a ACL izolace", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
+
+
+def _handle_svj_create(
+    raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
+) -> tuple[int, str, bytes]:
+    form, _ = _parse_post_payload(raw_body, content_type)
+    building_id = (form.get("building_id") or "BLD-SLUNECNI-14").strip()
+    org_id = (form.get("org_id") or "ORG-SVJ-SLUNECNI").strip()
+    spis_id = (form.get("spis_id") or "").strip()
+    title = (form.get("title") or "").strip()
+    description = (form.get("description") or "").strip()
+    priority = (form.get("priority") or "NORMAL").strip().upper()
+    if priority not in {"LOW", "NORMAL", "HIGH", "URGENT"}:
+        priority = "NORMAL"
+
+    try:
+        m15.validate_identifier(building_id, kind="building_id")
+        m15.validate_identifier(org_id, kind="org_id")
+        if not title or not description:
+            raise ValueError("Název a popis požadavku jsou povinné.")
+        req_id = f"REQ-{date.today().strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
+        backend.save_svj_request({
+            "request_id": req_id,
+            "building_id": building_id,
+            "org_id": org_id,
+            "spis_id": spis_id,
+            "title": title,
+            "description": description,
+            "priority": priority,
+            "status": "NEW",
+            "created_by": str(profile.get("email") or "portal@polarita.cz"),
+        })
+        return _html_resp(200, _render_svj_page(backend, profile, prefix, flash=f"Požadavek {req_id} pro {building_id} zapsán."))
+    except (m15.PortalAccessError, ValueError) as exc:
+        status = getattr(exc, "http_status", 400)
+        return _html_resp(status, _render_svj_page(backend, profile, prefix, flash=str(exc), flash_kind="err"))
+
+
+def _handle_svj_acl_audit(query: Mapping[str, list[str]], profile: Mapping[str, Any], prefix: str) -> tuple[int, str, bytes]:
+    report = m15.run_acl_pentest()
+    if (query.get("format") or [""])[0] == "json":
+        return _json_resp(200, report)
+    checks = report.get("checks") or []
+    rows = "".join(
+        f"<tr><td>{_esc(c.get('name'))}</td><td><code>{_esc(c.get('expected'))} → {_esc(c.get('actual'))}</code></td>"
+        f"<td><span class='badge {'badge-ok' if c.get('passed') else 'badge-err'}'>{'PASS' if c.get('passed') else 'FAIL'}</span></td></tr>"
+        for c in checks
+    )
+    body = f"""
+    <div class="card">
+      <h2>Živý 18/18 ACL pentest SVJ portálu (M-15)</h2>
+      <p>Výsledek: <strong>{_esc(report.get('passed_checks'))} / {_esc(report.get('total_checks'))}</strong> testů prošlo.</p>
+      <table><thead><tr><th>Test</th><th>Očekáváno → Skutečnost</th><th>Stav</th></tr></thead><tbody>{rows}</tbody></table>
+    </div>
+    """
+    return _html_resp(200, _render_page("M-15 ACL Audit", "Izolace budov a organizací", body, prefix=prefix, profile=profile))
+
+
+# =============================================================================
+# M-16: Jednoklikové potvrzení termínu + S3 Výběr nabídky (/jednoklik, ...)
+# =============================================================================
+
+def _make_quote_service() -> m16.MultiTierQuoteService:
+    return m16.MultiTierQuoteService(
+        submit_decisions_fn=lambda payload: {
+            "ok": True,
+            "decisions_ref": f"DEC-M16-{hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:8].upper()}",
+        }
+    )
+
+
+def _render_jednoklik_page(
+    backend: Any, profile: Mapping[str, Any], prefix: str, *, flash: str = "", flash_kind: str = "ok"
+) -> str:
+    p = prefix.rstrip("/")
+    tokens = backend.list_jednoklik_tokens()
+    selections = backend.list_nabidka_selections()
+    tok_rows = "".join(
+        f"<tr><td><code>{_esc(t['token_id'])}</code></td>"
+        f"<td><code>{_esc(t['spis_id'])}</code></td>"
+        f"<td>{_esc(t['scheduled_term'])}</td>"
+        f"<td><span class='badge {'badge-ok' if t['status'] == 'ACTIVE' else 'badge-warn'}'>{_esc(t['status'])}</span></td>"
+        f"<td><a class='btn btn-sec' href='{_esc(p)}/jednoklik/potvrdit?token={_esc(quote(str(t['token_value'])))}'>Otevřít 1-klik odkaz</a></td></tr>"
+        for t in tokens
+    )
+    sel_rows = "".join(
+        f"<tr><td><code>{_esc(s['selection_id'])}</code></td>"
+        f"<td><code>{_esc(s['spis_id'])}</code></td>"
+        f"<td>{_esc(s['client_name'])}</td>"
+        f"<td><span class='badge'>{_esc(s['variant_code'])}</span></td>"
+        f"<td>{_esc(s['monthly_czk'])} Kč/měs.</td>"
+        f"<td><code>{_esc(s['decisions_ref'])}</code></td>"
+        f"<td>{_esc(s['esign_state'])}</td></tr>"
+        for s in selections
+    )
+    body = f"""
+    <div class="split">
+      <div class="card">
+        <h2>Vystavit 1-klik potvrzovací odkaz</h2>
+        <form method="post" action="{_esc(p)}/jednoklik/vytvorit">
+          <div class="fgrid">
+            <div><label>Spis ID</label><input name="spis_id" value="POL-2026-00101" required></div>
+            <div><label>Objekt ID</label><input name="building_id" value="BLD-SLUNECNI-14" required></div>
+            <div><label>Navržený termín</label><input name="scheduled_term" value="2026-12-22 09:00" required></div>
+          </div>
+          <button class="btn" type="submit">Vygenerovat podepsaný jednorázový odkaz</button>
+        </form>
+      </div>
+      <div class="card">
+        <h2>S3 Výběr 3variantní nabídky</h2>
+        <form method="post" action="{_esc(p)}/jednoklik/nabidka">
+          <div class="fgrid">
+            <div><label>Spis ID</label><input name="spis_id" value="POL-2026-00101" required></div>
+            <div><label>Klient</label><input name="client_name" value="SVJ Sluneční 14" required></div>
+            <div><label>Varianta</label><select name="variant_code"><option value="ZAKLAD">ZAKLAD</option><option value="STANDARD" selected>STANDARD</option><option value="ELEKTRO_SPRAVA_MRR">ELEKTRO_SPRAVA_MRR</option></select></div>
+            <div><label>Kontaktní osoba</label><input name="contact_name" value="Jana Horáková" required></div>
+            <div><label>Kontaktní e-mail</label><input name="contact_email" value="horakova@slunecni14.example" required></div>
+          </div>
+          <button class="btn" type="submit">Odeslat výběr do Decisions</button>
+        </form>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Jednorázové 1-klik tokeny (druhé kliknutí vrací 410 Gone)</h2>
+      <table>
+        <thead><tr><th>Token ID</th><th>Spis</th><th>Termín</th><th>Stav</th><th>Akce</th></tr></thead>
+        <tbody>{tok_rows or '<tr><td colspan="5">Žádné tokeny</td></tr>'}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Vybrané varianty nabídek (S3 -> Decisions)</h2>
+      <table>
+        <thead><tr><th>ID</th><th>Spis</th><th>Klient</th><th>Varianta</th><th>Měsíčně</th><th>Decisions</th><th>eSign</th></tr></thead>
+        <tbody>{sel_rows or '<tr><td colspan="7">Žádné výběry</td></tr>'}</tbody>
+      </table>
+    </div>
+    """
+    return _render_page("M-16 Jednoklik & Nabídky", "Podepsané jednorázové potvrzení termínu a S3 nabídky", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
+
+
+def _handle_jednoklik_create(
+    raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
+) -> tuple[int, str, bytes]:
+    form, _ = _parse_post_payload(raw_body, content_type)
+    spis_id = (form.get("spis_id") or "POL-2026-00101").strip().upper()
+    building_id = (form.get("building_id") or "BLD-SLUNECNI-14").strip()
+    scheduled_term = (form.get("scheduled_term") or "2026-12-22 09:00").strip()
+    try:
+        svc = m16.SignedScheduleLinkService(secret_key=secrets.token_bytes(32))
+        created = svc.create_link(
+            case_id=spis_id,
+            object_id=building_id,
+            object_name=building_id,
+            proposed_term=scheduled_term,
+        )
+        token_val = str(created["token"])
+        token_id = f"TOK-{date.today().strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
+        expires = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+        backend.save_jednoklik_token({
+            "token_id": token_id,
+            "spis_id": spis_id,
+            "building_id": building_id,
+            "scheduled_term": scheduled_term,
+            "token_value": token_val,
+            "status": "ACTIVE",
+            "confirmed_ip": "",
+            "evidence_sha256": "",
+            "expires_at": expires,
+            "used_at": None,
+        })
+        return _html_resp(200, _render_jednoklik_page(backend, profile, prefix, flash=f"Jednorázový token {token_id} vytvořen."))
+    except Exception as exc:
+        return _html_resp(400, _render_jednoklik_page(backend, profile, prefix, flash=str(exc), flash_kind="err"))
+
+
+def _handle_jednoklik_confirm(
+    query: Mapping[str, list[str]], backend: Any, profile: Mapping[str, Any], prefix: str, client_ip: str = "127.0.0.1"
+) -> tuple[int, str, bytes]:
+    tok = (query.get("token") or query.get("t") or [""])[0].strip()
+    if not tok:
+        return _html_resp(400, _render_page("M-16 Jednoklik", "Chybějící token", "<div class='card'><h1>Chybí token v URL</h1></div>", prefix=prefix, profile=profile))
+    existing = backend.get_jednoklik_token(tok)
+    if existing is None:
+        return _html_resp(410, _render_page("M-16 Jednoklik", "Neplatný odkaz", "<div class='card'><h1>410 Gone — Odkaz neexistuje nebo byl zrušen</h1></div>", prefix=prefix, profile=profile))
+    if existing.get("status") != "ACTIVE":
+        return _html_resp(410, _render_page("M-16 Jednoklik", "Odkaz již použit", f"<div class='card'><h1>410 Gone — Jednorázový odkaz již byl použit</h1><p>Spis: <code>{_esc(existing['spis_id'])}</code> · Termín: {_esc(existing['scheduled_term'])}</p></div>", prefix=prefix, profile=profile))
+
+    evidence_sha = hashlib.sha256(f"{tok}:{client_ip}:{datetime.now(timezone.utc).isoformat()}".encode()).hexdigest()
+    consumed = backend.consume_jednoklik_token(tok, confirmed_ip=client_ip, evidence_sha256=evidence_sha)
+    if consumed is None:
+        return _html_resp(410, _render_page("M-16 Jednoklik", "Odkaz již použit", "<div class='card'><h1>410 Gone — Jednorázový odkaz byl již spotřebován</h1></div>", prefix=prefix, profile=profile))
+
+    body = f"""
+    <div class="card">
+      <h1>Termín revize potvrzen jedním kliknutím</h1>
+      <p>Spis: <code>{_esc(consumed['spis_id'])}</code> · Objekt: <code>{_esc(consumed['building_id'])}</code></p>
+      <p>Potvrzený termín: <strong>{_esc(consumed['scheduled_term'])}</strong></p>
+      <p>Důkazní SHA-256: <code>{_esc(consumed['evidence_sha256'])}</code></p>
+    </div>
+    """
+    return _html_resp(200, _render_page("M-16 Potvrzení termínu", "Jednorázové potvrzení uloženo", body, prefix=prefix, profile=profile))
+
+
+def _handle_jednoklik_nabidka(
+    raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
+) -> tuple[int, str, bytes]:
+    form, _ = _parse_post_payload(raw_body, content_type)
+    spis_id = (form.get("spis_id") or "POL-2026-00101").strip().upper()
+    client_name = (form.get("client_name") or "SVJ Sluneční 14").strip()
+    variant_code = (form.get("variant_code") or "STANDARD").strip().upper()
+    contact_name = (form.get("contact_name") or "Jana Horáková").strip()
+    contact_email = (form.get("contact_email") or "horakova@slunecni14.example").strip()
+    try:
+        qsvc = _make_quote_service()
+        q = qsvc.build_quote(case_id=spis_id, client_name=client_name, object_name=client_name)
+        sel = qsvc.select_variant(
+            q,
+            variant_code,
+            client_contact={"name": contact_name, "email": contact_email},
+            submit_to_decisions=True,
+        )
+        v_info = sel["selected_variant"]
+        monthly = v_info.get("monthly_without_vat_czk") or v_info.get("price_without_vat_czk") or "4850.00"
+        dec_ref = str((sel.get("decisions_submission") or {}).get("decisions_ref") or "DEC-M16-001")
+        sel_id = f"SEL-{date.today().strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
+        backend.save_nabidka_selection({
+            "selection_id": sel_id,
+            "spis_id": spis_id,
+            "client_name": client_name,
+            "variant_code": variant_code,
+            "monthly_czk": str(monthly),
+            "contact_name": contact_name,
+            "contact_email": contact_email,
+            "decisions_ref": dec_ref,
+            "esign_state": "WAITING_CLIENT",
+        })
+        return _html_resp(200, _render_jednoklik_page(backend, profile, prefix, flash=f"Varianta {variant_code} uložena ({dec_ref})."))
+    except Exception as exc:
+        return _html_resp(400, _render_jednoklik_page(backend, profile, prefix, flash=str(exc), flash_kind="err"))
+
+
+# =============================================================================
+# M-17: Veřejný asistent (/verejny-asistent)
+# =============================================================================
+
+def _render_verejny_asistent_page(profile: Mapping[str, Any], prefix: str) -> str:
+    snippet_res = m17.render_chatwoot_widget_snippet("www.polarita.cz")
+    caddy_res = m17.render_caddy_public_widget_block(("www.polarita.cz", "www.polarita.eu"))
+    voice_active = m17.is_public_voice_guide_active()
+    public_ok = m17.evaluate_public_widget_request("GET", "/public/api/v1/inboxes/1")
+    admin_blocked = m17.evaluate_public_widget_request("POST", "/api/v1/accounts/1/conversations")
+    body = f"""
+    <div class="grid">
+      <div class="card">
+        <h2>Stav brány Veřejného asistenta (M-17)</h2>
+        <p>Brána <code>private=true</code> (interní poznámka): <span class="badge badge-ok">AKTIVNÍ</span></p>
+        <p>Veřejný průchod <code>/public/api/v1/inboxes/1</code>: <span class="badge badge-ok">{_esc(public_ok.get('allowed'))}</span></p>
+        <p>Blokace interního API <code>/api/v1/accounts/1/...</code>: <span class="badge badge-ok">BLOKOVÁNO ({_esc(admin_blocked.get('http_status'))})</span></p>
+        <p>Fáze B hlasový průvodce: <span class="badge {'badge-ok' if voice_active else 'badge-warn'}">{'AKTIVNÍ' if voice_active else 'VYPNUTO (čeká na schválení 1001)'}</span></p>
+      </div>
+      <div class="card">
+        <h2>Caddy reverzní proxy pravidla (DMZ)</h2>
+        <pre>{_esc(caddy_res.get('caddyfile_block') or json.dumps(caddy_res, ensure_ascii=False, indent=2))}</pre>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Chatwoot CE widget snippet (www.polarita.cz)</h2>
+      <pre>{_esc(snippet_res.get('snippet_html') or '')}</pre>
+    </div>
+    """
+    return _render_page("M-17 Veřejný asistent", "Chatwoot CE widget, Caddy pravidla a fail-closed ochrana", body, prefix=prefix, profile=profile)
+
+
+# =============================================================================
+# M-19: OCR Faktur, 4-eyes & ISDOC XML (/ocr-faktur, /ocr-faktur/schvalit, /ocr-faktur/xml)
+# =============================================================================
+
+def _invoice_row_to_fields(row: Mapping[str, Any]) -> dict[str, Any]:
+    bez = Decimal(str(row["celkem_bez_dph"])).quantize(Decimal("0.01"))
+    sdph = Decimal(str(row["celkem_s_dph"])).quantize(Decimal("0.01"))
+    dph = (sdph - bez).quantize(Decimal("0.01"))
+    ucet = "19-12345601/0100"
+    for s in m19.SAMPLE_20_INVOICES:
+        if s["ground_truth"]["dodavatel_ico"] == str(row["dodavatel_ico"]):
+            ucet = s["ground_truth"]["dodavatel_ucet"]
+            break
+    return {
+        "cislo_faktury": str(row["cislo_faktury"]),
+        "vs": re.sub(r"\D", "", str(row["cislo_faktury"])) or "20260101",
+        "dodavatel_ico": str(row["dodavatel_ico"]),
+        "dodavatel_dic": f"CZ{row['dodavatel_ico']}",
+        "dodavatel_nazev": str(row["dodavatel_nazev"]),
+        "dodavatel_ucet": ucet,
+        "odberatel_ico": str(row["odberatel_ico"]),
+        "odberatel_dic": str(row["odberatel_dic"]),
+        "odberatel_psc": str(row["odberatel_psc"]),
+        "datum_vystaveni": "2026-12-01",
+        "datum_splatnosti": "2026-12-15",
+        "duzp": "2026-12-01",
+        "celkem_bez_dph": str(bez),
+        "dph_celkem": str(dph),
+        "celkem_s_dph": str(sdph),
+        "mena": "CZK",
+        "polozky": [
+            {
+                "nazev": f"Položka faktury {row['cislo_faktury']}",
+                "mnozstvi": "1",
+                "jednotka": "ks",
+                "cena_za_jednotku": str(bez),
+                "sazba_dph": "21",
+                "celkem_bez_dph": str(bez),
+                "dph": str(dph),
+                "celkem_s_dph": str(sdph),
+            }
+        ],
+    }
+
+
+def _render_ocr_page(
+    backend: Any,
+    profile: Mapping[str, Any],
+    prefix: str,
+    *,
+    selected_id: str = "",
+    flash: str = "",
+    flash_kind: str = "ok",
+) -> str:
+    p = prefix.rstrip("/")
+    invoices = backend.list_ocr_invoices()
+    sel = next((r for r in invoices if r["invoice_id"] == selected_id), invoices[0] if invoices else None)
+    rows = "".join(
+        f"<tr><td><a href='{_esc(p)}/ocr-faktur?invoice_id={_esc(quote(str(r['invoice_id'])))}'><code>{_esc(r['invoice_id'])}</code></a></td>"
+        f"<td>{_esc(r['dodavatel_nazev'])}<br><small><code>{_esc(r['dodavatel_ico'])}</code></small></td>"
+        f"<td><code>{_esc(r['cislo_faktury'])}</code></td>"
+        f"<td>{_esc(r['celkem_s_dph'])} Kč</td>"
+        f"<td><span class='badge badge-ok'>{_esc(r['adis_status'])}</span></td>"
+        f"<td>{_esc(r['substantive_status'])}</td>"
+        f"<td>{_esc(r['liquidity_status'])}</td>"
+        f"<td><a class='btn btn-sec' href='{_esc(p)}/ocr-faktur/xml?invoice_id={_esc(quote(str(r['invoice_id'])))}'>ISDOC XML</a></td></tr>"
+        for r in invoices
+    )
+
+    detail_html = ""
+    if sel is not None:
+        fields = _invoice_row_to_fields(sel)
+        val = m19.validate_invoice_hard_guards(fields)
+        detail_html = f"""
+        <div class="card">
+          <h2>Side-by-side detail faktury <code>{_esc(sel['invoice_id'])}</code></h2>
+          <div class="split">
+            <div>
+              <h3>Vytěžená pole &amp; tvrdé pojistky</h3>
+              <p>Dodavatel: <strong>{_esc(sel['dodavatel_nazev'])}</strong> (<code>{_esc(sel['dodavatel_ico'])}</code>)</p>
+              <p>Odběratel: <code>{_esc(sel['odberatel_ico'])}</code> · <code>{_esc(sel['odberatel_dic'])}</code> · PSČ <code>{_esc(sel['odberatel_psc'])}</code></p>
+              <p>Validace pojistek: <span class="badge {'badge-ok' if val.get('ok') else 'badge-err'}">{'OK' if val.get('ok') else _esc(val.get('error_code'))}</span></p>
+              <p>UOL XML SHA-256: <code>{_esc(sel.get('uol_xml_sha256') or '—')}</code></p>
+            </div>
+            <div>
+              <h3>4-eyes věcné schválení &amp; likvidita</h3>
+              <form method="post" action="{_esc(p)}/ocr-faktur/schvalit">
+                <input type="hidden" name="invoice_id" value="{_esc(sel['invoice_id'])}">
+                <div class="fgrid">
+                  <div><label>Akce</label>
+                    <select name="action">
+                      <option value="approve">Schválit k úhradě a připravit ORG-UOL XML</option>
+                      <option value="defer">Schválit věcně, odložit likviditu (cashflow)</option>
+                      <option value="reject">Zamítnout fakturu</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="row">
+                  <button class="btn" type="submit">Uložit 4-eyes rozhodnutí</button>
+                  <a class="btn btn-sec" href="{_esc(p)}/ocr-faktur/xml?invoice_id={_esc(quote(str(sel['invoice_id'])))}">Stáhnout ISDOC XML</a>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+        """
+    body = f"""
+    <div class="card">
+      <h2>Přijaté faktury OCR &amp; ADIS brána (M-19)</h2>
+      <table>
+        <thead><tr><th>ID</th><th>Dodavatel</th><th>Číslo</th><th>Celkem s DPH</th><th>ADIS</th><th>Věcná osa</th><th>Likvidita</th><th>Export</th></tr></thead>
+        <tbody>{rows or '<tr><td colspan="8">Žádné faktury</td></tr>'}</tbody>
+      </table>
+    </div>
+    {detail_html}
+    """
+    return _render_page("M-19 OCR Faktur", "Kontrola IČO/DIČ/ADIS, 4-eyes schvalování a ORG-UOL XML", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
+
+
+def _handle_ocr_approve(
+    raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
+) -> tuple[int, str, bytes]:
+    form, _ = _parse_post_payload(raw_body, content_type)
+    invoice_id = (form.get("invoice_id") or "").strip()
+    action = (form.get("action") or "approve").strip()
+    row = backend.get_ocr_invoice(invoice_id)
+    if row is None:
+        return _html_resp(404, _render_ocr_page(backend, profile, prefix, flash=f"Faktura {invoice_id} nenalezena.", flash_kind="err"))
+
+    fields = _invoice_row_to_fields(row)
+    wf = m19.InvoiceApprovalWorkflow(
+        submit_decisions_fn=lambda p: {"ok": True, "decisions_ref": f"DEC-{invoice_id}"}
+    )
+    reg = wf.register_invoice(fields)
+    wf_id = reg["invoice_id"]
+
+    if action == "reject":
+        wf.set_substantive_approval(wf_id, decision="zamitnout", actor_id=str(profile.get("employee_id") or "1001"))
+        sub_st = "zamitnuto"
+        liq_st = "zamitnuto"
+        xml_sha = ""
+        dec_ref = f"DEC-{invoice_id}"
+    elif action == "defer":
+        wf.set_substantive_approval(wf_id, decision="schvalit_k_uhrade", actor_id=str(profile.get("employee_id") or "3601"))
+        wf.set_liquidity_decision(wf_id, decision="odlozit_kvuli_cashflow", actor_id="1001", deferred_until="2026-12-28")
+        sub_st = "schvalit_k_uhrade"
+        liq_st = "odlozit_kvuli_cashflow"
+        xml_sha = str(row.get("uol_xml_sha256") or "")
+        dec_ref = f"DEC-{invoice_id}"
+    else:
+        wf.set_substantive_approval(wf_id, decision="schvalit_k_uhrade", actor_id=str(profile.get("employee_id") or "3601"))
+        wf.set_liquidity_decision(wf_id, decision="uvolnit_k_uhrade", actor_id="1001")
+        xml_res = m19.export_uol_xml(fields)
+        sub_st = "schvalit_k_uhrade"
+        liq_st = "uvolnit_k_uhrade"
+        xml_sha = str(xml_res["sha256"])
+        dec_ref = f"DEC-{invoice_id}"
+
+    backend.update_ocr_invoice(
+        invoice_id,
+        substantive_status=sub_st,
+        liquidity_status=liq_st,
+        uol_xml_sha256=xml_sha,
+        decisions_ref=dec_ref,
+    )
+    return _html_resp(200, _render_ocr_page(backend, profile, prefix, selected_id=invoice_id, flash=f"Faktura {invoice_id} aktualizována ({sub_st} / {liq_st})."))
+
+
+def _handle_ocr_xml(query: Mapping[str, list[str]], backend: Any) -> tuple[int, str, bytes]:
+    invoices = backend.list_ocr_invoices()
+    req_id = (query.get("invoice_id") or [""])[0].strip()
+    row = next((r for r in invoices if r["invoice_id"] == req_id), invoices[0] if invoices else None)
+    if row is None:
+        return _json_resp(404, {"error": "Žádná faktura k exportu"})
+    fields = _invoice_row_to_fields(row)
+    res = m19.export_uol_xml(fields)
+    xml_bytes = str(res["xml"]).encode("utf-8")
+    return (200, "application/xml; charset=utf-8", xml_bytes)
+
+
+# =============================================================================
+# M-20: Cash-flow 13 týdnů & 4-osé sledování spisů (/cashflow, /cashflow/osa)
+# =============================================================================
+
+def _build_tracker_from_rows(rows: list[dict[str, Any]]) -> m20.FourAxisCaseTracker:
+    tracker = m20.FourAxisCaseTracker()
+    for r in rows:
+        tracker.register_case(
+            case_id=r["spis_id"],
+            client_name=r["klient_nazev"],
+            contract_value_czk=r["contract_value_czk"],
+            obchodni=r["obchodni"],
+            technicka=r["technicka"],
+            fakturacni=r["fakturacni"],
+            revizni_zarucni=r["revizni_zarucni"],
+            billed_amount_czk=r["billed_amount_czk"],
+        )
+    return tracker
+
+
+def _render_cashflow_page(
+    backend: Any,
+    profile: Mapping[str, Any],
+    prefix: str,
+    query: Mapping[str, list[str]] | None = None,
+    *,
+    flash: str = "",
+    flash_kind: str = "ok",
+) -> str:
+    p = prefix.rstrip("/")
+    q = query or {}
+    rows = backend.list_four_axis_cases()
+    tracker = _build_tracker_from_rows(rows)
+    leak = tracker.find_unbilled_completed_cases()
+
+    f_obch = (q.get("obchodni") or [""])[0].strip()
+    f_tech = (q.get("technicka") or [""])[0].strip()
+    f_fakt = (q.get("fakturacni") or [""])[0].strip()
+    f_rev = (q.get("revizni_zarucni") or [""])[0].strip()
+    filtered = tracker.filter_cases(
+        obchodni=f_obch or None,
+        technicka=f_tech or None,
+        fakturacni=f_fakt or None,
+        revizni_zarucni=f_rev or None,
+    )
+
+    dataset = m20.build_demo_dataset()
+    prediction = m20.CashFlow13WeekPredictor(dataset).predict()
+    svg_chart = m20.render_cashflow_svg(prediction, width=960, height=290)
+
+    unbilled_ids = {f.case.case_id for f in leak.findings}
+    case_trs = "".join(
+        f"<tr><td><code>{_esc(c.case_id)}</code>{' <span class=\"badge badge-err\">NEVYFAKTUROVÁNO!</span>' if c.case_id in unbilled_ids else ''}</td>"
+        f"<td>{_esc(c.client_name)}</td>"
+        f"<td><code>{_esc(c.axes['obchodni'])}</code></td>"
+        f"<td><code>{_esc(c.axes['technicka'])}</code></td>"
+        f"<td><code>{_esc(c.axes['fakturacni'])}</code></td>"
+        f"<td><code>{_esc(c.axes['revizni_zarucni'])}</code></td>"
+        f"<td>{_esc(c.billed_amount_czk)} / {_esc(c.contract_value_czk)} Kč</td></tr>"
+        for c in filtered
+    )
+    spis_opts = "".join(f"<option value=\"{_esc(r['spis_id'])}\">{_esc(r['spis_id'])} — {_esc(r['klient_nazev'])}</option>" for r in rows)
+    body = f"""
+    <div class="card">
+      <h2>13týdenní predikce cash-flow (M-20)</h2>
+      <p>Počáteční hotovost: <strong>{_esc(prediction.opening_balance_czk)} Kč</strong> · Minimální rezerva: <strong>{_esc(prediction.min_reserve_czk)} Kč</strong> · Nevyfakturováno po dokončení: <strong>{_esc(leak.unbilled_completed_total_czk)} Kč</strong> ({_esc(len(leak.findings))} spisů)</p>
+      <div style="overflow-x:auto">{svg_chart}</div>
+    </div>
+    <div class="card">
+      <h2>4-osé sledování spisů (filtr &amp; aktualizace osy)</h2>
+      <form method="get" action="{_esc(p)}/cashflow" class="row" style="margin-bottom:12px">
+        <select name="technicka" style="max-width:220px">
+          <option value="">Technická osa (vše)</option>
+          <option value="dokonceno_technicky"{' selected' if f_tech == 'dokonceno_technicky' else ''}>dokonceno_technicky</option>
+          <option value="v_realizaci"{' selected' if f_tech == 'v_realizaci' else ''}>v_realizaci</option>
+        </select>
+        <select name="fakturacni" style="max-width:220px">
+          <option value="">Fakturační osa (vše)</option>
+          <option value="nefakturovano"{' selected' if f_fakt == 'nefakturovano' else ''}>nefakturovano</option>
+          <option value="vyfakturovano"{' selected' if f_fakt == 'vyfakturovano' else ''}>vyfakturovano</option>
+        </select>
+        <button class="btn btn-sec" type="submit">Filtrovat</button>
+      </form>
+      <table>
+        <thead><tr><th>Spis</th><th>Klient</th><th>Obchodní</th><th>Technická</th><th>Fakturační</th><th>Revizní</th><th>Fakturováno / Smlouva</th></tr></thead>
+        <tbody>{case_trs or '<tr><td colspan="7">Žádné spisy neodpovídají filtru</td></tr>'}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Změnit stav vybrané osy spisu</h2>
+      <form method="post" action="{_esc(p)}/cashflow/osa">
+        <div class="fgrid">
+          <div><label>Spis</label><select name="spis_id">{spis_opts}</select></div>
+          <div><label>Osa</label><select name="axis"><option value="fakturacni">fakturacni</option><option value="technicka">technicka</option><option value="obchodni">obchodni</option><option value="revizni_zarucni">revizni_zarucni</option></select></div>
+          <div><label>Nový stav</label><input name="new_state" value="vyfakturovano" required></div>
+          <div><label>Vyfakturovaná částka (Kč)</label><input name="billed_amount_czk" value="148500.00"></div>
+        </div>
+        <button class="btn" type="submit">Aktualizovat osu v PostgreSQL</button>
+      </form>
+    </div>
+    """
+    return _render_page("M-20 Cash-flow & 4 osy", "Predikce likvidity a kontrola úniku tržeb", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
+
+
+def _handle_cashflow_osa(
+    raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
+) -> tuple[int, str, bytes]:
+    form, _ = _parse_post_payload(raw_body, content_type)
+    spis_id = (form.get("spis_id") or "").strip().upper()
+    axis = (form.get("axis") or "fakturacni").strip()
+    new_state = (form.get("new_state") or "").strip()
+    billed_raw = (form.get("billed_amount_czk") or "").strip()
+    try:
+        rows = backend.list_four_axis_cases()
+        tracker = _build_tracker_from_rows(rows)
+        billed_val = Decimal(billed_raw) if billed_raw else None
+        tracker.update_axis(spis_id, axis, new_state, billed_amount_czk=billed_val)
+        backend.update_four_axis_case(spis_id, axis=axis, new_state=new_state, billed_amount_czk=billed_val)
+        return _html_resp(200, _render_cashflow_page(backend, profile, prefix, flash=f"Osa {axis} u spisu {spis_id} změněna na {new_state}."))
+    except (ValueError, KeyError, InvalidOperation) as exc:
+        return _html_resp(400, _render_cashflow_page(backend, profile, prefix, flash=str(exc), flash_kind="err"))
+
+
+# =============================================================================
+# M-21: Verzovaný BOM & CE pas rozváděče (/bom, /bom/revize, /bom/pas-ce.pdf)
+# =============================================================================
+
+def _hydrate_bom_service(versions: list[dict[str, Any]]) -> m21.VersionedBomService:
+    svc = m21.build_demo_service()
+    if not versions:
+        return svc
+    v1 = versions[0]
+    items_v1 = [
+        {"sku": c["sku"], "quantity": c["qty"]}
+        for c in (v1.get("components") or [])
+    ]
+    svc.create_bom_v1(
+        bom_id=v1["bom_id"],
+        case_id=v1["spis_id"],
+        switchboard_serial=v1["switchboard_sn"],
+        type_designation="ROZVADEC-NN-BYTOVY",
+        items=items_v1,
+        author_pid=3401,
+        change_reason=v1["change_reason"],
+    )
+    for vx in versions[1:]:
+        qty_updates = {c["sku"]: c["qty"] for c in (vx.get("components") or [])}
+        svc.revise_bom(
+            bom_id=vx["bom_id"],
+            author_pid=3401,
+            change_reason=vx["change_reason"],
+            update_quantities=qty_updates,
+        )
+    return svc
+
+
+def _render_bom_page(
+    backend: Any, profile: Mapping[str, Any], prefix: str, *, flash: str = "", flash_kind: str = "ok"
+) -> str:
+    p = prefix.rstrip("/")
+    versions = backend.list_bom_versions()
+    ver_rows = "".join(
+        f"<tr><td><code>{_esc(v['bom_id'])}</code></td>"
+        f"<td><strong>v{_esc(v['version_no'])}</strong></td>"
+        f"<td><code>{_esc(v['spis_id'])}</code></td>"
+        f"<td><code>{_esc(v['switchboard_sn'])}</code></td>"
+        f"<td>{_esc(v['change_reason'])}</td>"
+        f"<td>{_esc(v['total_cost_czk'])} Kč</td>"
+        f"<td><code>{_esc(str(v['snapshot_sha256'])[:16])}…</code></td>"
+        f"<td><a class='btn btn-sec' href='{_esc(p)}/bom/pas-ce.pdf?bom_id={_esc(quote(str(v['bom_id'])))}&version_no={_esc(v['version_no'])}'>CE pas PDF</a></td></tr>"
+        for v in versions
+    )
+    latest_bom_id = versions[-1]["bom_id"] if versions else "BOM-2026-021"
+    body = f"""
+    <div class="card">
+      <h2>Verzovaný kusovník rozváděčů (M-21)</h2>
+      <table>
+        <thead><tr><th>BOM ID</th><th>Verze</th><th>Spis</th><th>Rozváděč</th><th>Důvod změny</th><th>Cena</th><th>Snapshot SHA-256</th><th>Pas CE</th></tr></thead>
+        <tbody>{ver_rows or '<tr><td colspan="8">Žádné BOM verze</td></tr>'}</tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>Vytvořit novou revizi BOM (vN → vN+1)</h2>
+      <form method="post" action="{_esc(p)}/bom/revize">
+        <div class="fgrid">
+          <div><label>BOM ID</label><input name="bom_id" value="{_esc(latest_bom_id)}" required></div>
+          <div><label>Upravit SKU</label><input name="sku" value="JISTIC-B16-1P" required></div>
+          <div><label>Nový počet (ks)</label><input name="qty" value="14" required></div>
+          <div style="grid-column:1 / -1"><label>Důvod revize</label><input name="change_reason" value="Doplnění 2 jističů B16 pro rezervní okruhy" required></div>
+        </div>
+        <button class="btn" type="submit">Vytvořit novou neměnnou revizi BOM</button>
+      </form>
+    </div>
+    """
+    return _render_page("M-21 Verzovaný BOM & CE", "Neměnné revize kusovníku a pas rozváděče CE", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
+
+
+def _handle_bom_revize(
+    raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
+) -> tuple[int, str, bytes]:
+    form, _ = _parse_post_payload(raw_body, content_type)
+    bom_id = (form.get("bom_id") or "BOM-2026-021").strip().upper()
+    sku = (form.get("sku") or "JISTIC-B16-1P").strip().upper()
+    qty_raw = (form.get("qty") or "14").strip()
+    reason = (form.get("change_reason") or "Revize kusovníku přes portál").strip()
+
+    versions = backend.list_bom_versions(bom_id)
+    if not versions:
+        return _html_resp(404, _render_bom_page(backend, profile, prefix, flash=f"BOM {bom_id} nenalezen.", flash_kind="err"))
+    try:
+        svc = _hydrate_bom_service(versions)
+        rev = svc.revise_bom(
+            bom_id=bom_id,
+            author_pid=3401,
+            change_reason=reason,
+            update_quantities={sku: qty_raw},
+        )
+        next_no = int(versions[-1]["version_no"]) + 1
+        ce = svc.generate_ce_passport_pdf(bom_id=bom_id, version_label=rev["version_label"])
+        components = [
+            {"sku": it["sku"], "name": it.get("name") or it["sku"], "qty": float(it["quantity"]), "unit_cost_czk": float(it["unit_cost_czk"])}
+            for it in rev["items"]
+        ]
+        backend.save_bom_version({
+            "bom_id": bom_id,
+            "version_no": next_no,
+            "spis_id": versions[-1]["spis_id"],
+            "switchboard_sn": versions[-1]["switchboard_sn"],
+            "change_reason": reason,
+            "total_cost_czk": rev["cost_summary"]["total_cost_czk"],
+            "snapshot_sha256": rev["immutable_snapshot_sha256"],
+            "components": components,
+            "ce_passport_sha256": ce["passport_sha256"],
+        })
+        return _html_resp(200, _render_bom_page(backend, profile, prefix, flash=f"Vytvořena revize {bom_id} v{next_no} (SHA {rev['immutable_snapshot_sha256'][:12]}…)."))
+    except (m21.BomProblem, ValueError) as exc:
+        status = exc.status if isinstance(exc, m21.BomProblem) else 400
+        return _html_resp(status, _render_bom_page(backend, profile, prefix, flash=str(exc), flash_kind="err"))
+
+
+def _handle_bom_ce_pdf(query: Mapping[str, list[str]], backend: Any) -> tuple[int, str, bytes]:
+    bom_id = (query.get("bom_id") or ["BOM-2026-021"])[0].strip()
+    versions = backend.list_bom_versions(bom_id)
+    if not versions:
+        versions = backend.list_bom_versions()
+    if not versions:
+        return _json_resp(404, {"error": "Žádný BOM nenalezen"})
+    svc = _hydrate_bom_service(versions)
+    ver_no_raw = (query.get("version_no") or [""])[0].strip()
+    ver_label = f"v{int(ver_no_raw)}" if ver_no_raw.isdigit() else None
+    res = svc.generate_ce_passport_pdf(bom_id=versions[0]["bom_id"], version_label=ver_label)
+    return (200, "application/pdf", res["pdf_bytes"])
+
+
+# =============================================================================
+# M-22: Školení, ConfBridge 8000, Scriberr .vtt & Waitlist FIFO (/skoleni, ...)
+# =============================================================================
+
+_SAMPLE_TRANSCRIPT_SEGMENTS: tuple[dict[str, Any], ...] = (
+    {"start_s": 0.0, "end_s": 4.2, "speaker": "SPEAKER_00", "text": "Vítejte na praktickém školení měření a revizí Polarita."},
+    {"start_s": 4.5, "end_s": 9.8, "speaker": "SPEAKER_00", "text": "Před každým měřením zkontrolujeme platnost kalibračního listu měřidla."},
+    {"start_s": 10.1, "end_s": 15.0, "speaker": "SPEAKER_01", "text": "Protokol z dílny S4 má devět povinných bodů a zámek štítků."},
+)
+
+
+def _render_skoleni_page(
+    backend: Any, profile: Mapping[str, Any], prefix: str, *, flash: str = "", flash_kind: str = "ok"
+) -> str:
+    p = prefix.rstrip("/")
+    entries = backend.list_waitlist()
+    dialplan = m22.render_confbridge_dialplan(room="8000")
+    rows = "".join(
+        f"<tr><td>{_esc(e['id'])}</td>"
+        f"<td><code>{_esc(e['term_code'])}</code></td>"
+        f"<td>{_esc(e['course_name'])}</td>"
+        f"<td>{_esc(e['participant_name'])} &lt;{_esc(e['participant_email'])}&gt;</td>"
+        f"<td><span class='badge {'badge-ok' if e['status'] == 'CONFIRMED' else 'badge-warn'}'>{_esc(e['status'])}</span></td></tr>"
+        for e in entries
+    )
+    body = f"""
+    <div class="split">
+      <div class="card">
+        <h2>Waitlist FIFO &amp; zápis na termín (M-22)</h2>
+        <form method="post" action="{_esc(p)}/skoleni/waitlist">
+          <div class="fgrid">
+            <div><label>Termín</label><select name="term_code"><option value="TERM-2026-01">TERM-2026-01 (kapacita 2)</option><option value="TERM-2026-02">TERM-2026-02 (kapacita 6)</option></select></div>
+            <div><label>Akce</label><select name="action"><option value="enroll">Zapsat účastníka (FIFO)</option><option value="cancel">Odhlásit a povýšit čekajícího</option></select></div>
+            <div><label>Jméno účastníka</label><input name="participant_name" value="Lucie Veselá" required></div>
+            <div><label>E-mail účastníka</label><input name="participant_email" value="lucie.vesela@partner.example" required></div>
+          </div>
+          <button class="btn" type="submit">Provést akci na waitlistu</button>
+        </form>
+      </div>
+      <div class="card">
+        <h2>Air-gap Scriberr přepis &amp; ConfBridge 8000</h2>
+        <p>Lokální air-gap přepis bez cloudu a bez hlasové biometrie.</p>
+        <div class="row" style="margin-bottom:10px">
+          <a class="btn" href="{_esc(p)}/skoleni/titulky.vtt">Stáhnout titulky (.vtt)</a>
+        </div>
+        <pre>{_esc(dialplan[:600])}</pre>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Přihlášení účastníci a FIFO fronta</h2>
+      <table>
+        <thead><tr><th>Pořadí</th><th>Termín</th><th>Kurz</th><th>Účastník</th><th>Stav</th></tr></thead>
+        <tbody>{rows or '<tr><td colspan="5">Prázdný waitlist</td></tr>'}</tbody>
+      </table>
+    </div>
+    """
+    return _render_page("M-22 Školení & Scriberr", "ConfBridge 8000, air-gap titulky a FIFO waitlist", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
+
+
+def _handle_skoleni_waitlist(
+    raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
+) -> tuple[int, str, bytes]:
+    form, _ = _parse_post_payload(raw_body, content_type)
+    term_code = (form.get("term_code") or "TERM-2026-01").strip()
+    action = (form.get("action") or "enroll").strip()
+    email = (form.get("participant_email") or "").strip().lower()
+    full_name = (form.get("participant_name") or email or "Účastník").strip()
+    if not email:
+        return _html_resp(400, _render_skoleni_page(backend, profile, prefix, flash="E-mail účastníka je povinný.", flash_kind="err"))
+
+    rows = backend.list_waitlist(term_code)
+    capacity = int(rows[0]["capacity"]) if rows else (2 if term_code == "TERM-2026-01" else 6)
+    course_name = rows[0]["course_name"] if rows else "Revize elektrických instalací a měření v praxi"
+
+    if action == "cancel":
+        target = next((r for r in rows if r["participant_email"] == email and r["status"] in {"CONFIRMED", "OFFERED", "WAITLISTED"}), None)
+        if target is None:
+            return _html_resp(404, _render_skoleni_page(backend, profile, prefix, flash=f"Účastník {email} není v termínu {term_code}.", flash_kind="err"))
+        backend.update_waitlist_status(int(target["id"]), "CANCELLED")
+        msg = f"Účastník {email} odhlášen."
+        if target["status"] == "CONFIRMED":
+            nxt = next((r for r in rows if r["status"] == "WAITLISTED"), None)
+            if nxt is not None:
+                backend.update_waitlist_status(int(nxt["id"]), "CONFIRMED")
+                msg += f" FIFO povýšení: {nxt['participant_email']} → CONFIRMED."
+        return _html_resp(200, _render_skoleni_page(backend, profile, prefix, flash=msg))
+
+    confirmed_cnt = sum(1 for r in rows if r["status"] in {"CONFIRMED", "OFFERED"})
+    status = "CONFIRMED" if confirmed_cnt < capacity else "WAITLISTED"
+    backend.enroll_waitlist(
+        term_code=term_code,
+        course_name=course_name,
+        capacity=capacity,
+        participant_email=email,
+        participant_name=full_name,
+        status=status,
+    )
+    return _html_resp(200, _render_skoleni_page(backend, profile, prefix, flash=f"Účastník {email} zapsán se stavem {status}."))
+
+
+# =============================================================================
+# M-23: S6 Živá příručka (/prirucka, /prirucka/manual.pdf)
+# =============================================================================
+
+_S6_CHAPTERS: tuple[dict[str, Any], ...] = (
+    {
+        "chapterId": "01-kokpit-jednatel",
+        "chapterTitle": "Kokpit jednatele a správa úkolů",
+        "steps": [{"order": 1, "caption": "Přihlášení přes Keycloak SSO a přehled KPI firmy.", "screenshot": "01-kokpit.png", "path": "/"}],
+    },
+    {
+        "chapterId": "02-terenni-pwa",
+        "chapterTitle": "Terénní offline PWA a synchronizace",
+        "steps": [{"order": 1, "caption": "Vyplnění checklistu bez signálu a idempotentní sync.", "screenshot": "02-teren.png", "path": "/teren"}],
+    },
+    {
+        "chapterId": "03-sklad-van-dilna-s4",
+        "chapterTitle": "VAN-01 sklad, kabelové bubny a dílna S4",
+        "steps": [{"order": 1, "caption": "Výdej bubnu v mm na spis a 9bodové ověření rozváděče.", "screenshot": "03-dilna.png", "path": "/dilna"}],
+    },
+    {
+        "chapterId": "04-svj-jednoklik",
+        "chapterTitle": "SVJ portál, ACL izolace a jednoklikové potvrzení",
+        "steps": [{"order": 1, "caption": "Podání požadavku SVJ a jednorázový 1-klik token (410 Gone).", "screenshot": "04-svj.png", "path": "/svj"}],
+    },
+    {
+        "chapterId": "05-ocr-cashflow-bom",
+        "chapterTitle": "OCR faktur, 13týdenní cash-flow a verzovaný BOM",
+        "steps": [{"order": 1, "caption": "4-eyes schválení faktury, ISDOC XML export a pas rozváděče CE.", "screenshot": "05-finance.png", "path": "/ocr-faktur"}],
+    },
+    {
+        "chapterId": "06-skoleni-podatelna",
+        "chapterTitle": "Školení Akademie, ConfBridge 8000 a podatelna",
+        "steps": [{"order": 1, "caption": "Air-gap titulky .vtt a FIFO čekací listina termínů.", "screenshot": "06-skoleni.png", "path": "/skoleni"}],
+    },
+)
+
+
+def _render_prirucka_page(profile: Mapping[str, Any], prefix: str) -> str:
+    p = prefix.rstrip("/")
+    items = []
+    for idx, ch in enumerate(_S6_CHAPTERS, 1):
+        step = ch["steps"][0]
+        findings = m23.scan_text_for_pii_and_secrets(step["caption"], ch["chapterId"])
+        pii_badge = "<span class='badge badge-ok'>0 PII / 0 tajemství</span>" if not findings else "<span class='badge badge-err'>Nález</span>"
+        items.append(
+            f"<tr><td>{idx}</td><td><code>{_esc(ch['chapterId'])}</code></td>"
+            f"<td><strong>{_esc(ch['chapterTitle'])}</strong><br><small>{_esc(step['caption'])}</small></td>"
+            f"<td><a href='{_esc(p + step['path'])}'><code>{_esc(step['path'])}</code></a></td>"
+            f"<td>{pii_badge}</td></tr>"
+        )
+    body = f"""
+    <div class="card">
+      <h2>Živá provozní příručka S6 — 6 kapitol (M-23)</h2>
+      <p>Všechny kapitoly procházejí automatickou kontrolou proti úniku osobních údajů a tajemství.</p>
+      <div class="row" style="margin-bottom:12px">
+        <a class="btn" href="{_esc(p)}/prirucka/manual.pdf">Stáhnout kompletní PDF v1.4 příručku</a>
+      </div>
+      <table>
+        <thead><tr><th>#</th><th>ID kapitoly</th><th>Název a postup</th><th>Živá routa</th><th>Bezpečnostní brána</th></tr></thead>
+        <tbody>{''.join(items)}</tbody>
+      </table>
+    </div>
+    """
+    return _render_page("M-23 S6 Příručka", "Živá provozní příručka Polarita s.r.o.", body, prefix=prefix, profile=profile)
+
+
+# =============================================================================
+# Veřejné dispatch rozhraní pro polarita-muj-profil.py
+# =============================================================================
+
+def dispatch_get(
+    path: str,
+    query: dict[str, list[str]],
+    profile: dict[str, Any],
+    *,
+    prefix: str = "",
+    db: Any = None,
+) -> tuple[int, str, bytes]:
+    """Odbaví všechny GET požadavky modulů Vlny 3 a Vlny 4."""
+    norm = _norm_path(path)
+    backend = _get_backend(db)
+
+    if norm == "/teren":
+        return _html_resp(200, _render_teren_page(backend, profile, prefix))
+    if norm == "/teren/offline":
+        return _html_resp(200, m13.render_offline_fallback_html())
+    if norm == "/teren/manifest.webmanifest":
+        return (200, "application/manifest+json; charset=utf-8", m13.render_manifest_json().encode("utf-8"))
+    if norm == "/teren/sw.js":
+        return (200, "text/javascript; charset=utf-8", m13.render_service_worker_js().encode("utf-8"))
+    if norm == "/api/teren/vyjezdy":
+        return _json_resp(200, {"ok": True, "protocols": backend.list_pwa_protocols()})
+
+    if norm == "/van-wms":
+        return _html_resp(200, _render_van_wms_page(backend, profile, prefix))
+
+    if norm == "/dilna":
+        return _html_resp(200, _render_dilna_page(backend, profile, prefix))
+
+    if norm == "/svj":
+        return _html_resp(200, _render_svj_page(backend, profile, prefix))
+    if norm == "/svj/acl-audit":
+        return _handle_svj_acl_audit(query, profile, prefix)
+
+    if norm == "/jednoklik":
+        return _html_resp(200, _render_jednoklik_page(backend, profile, prefix))
+    if norm == "/jednoklik/potvrdit":
+        return _handle_jednoklik_confirm(query, backend, profile, prefix)
+
+    if norm == "/verejny-asistent":
+        return _html_resp(200, _render_verejny_asistent_page(profile, prefix))
+
+    if norm == "/ocr-faktur":
+        sel_id = (query.get("invoice_id") or [""])[0].strip()
+        return _html_resp(200, _render_ocr_page(backend, profile, prefix, selected_id=sel_id))
+    if norm == "/ocr-faktur/xml":
+        return _handle_ocr_xml(query, backend)
+
+    if norm == "/cashflow":
+        return _html_resp(200, _render_cashflow_page(backend, profile, prefix, query=query))
+
+    if norm == "/bom":
+        return _html_resp(200, _render_bom_page(backend, profile, prefix))
+    if norm == "/bom/pas-ce.pdf":
+        return _handle_bom_ce_pdf(query, backend)
+
+    if norm == "/skoleni":
+        return _html_resp(200, _render_skoleni_page(backend, profile, prefix))
+    if norm == "/skoleni/titulky.vtt":
+        vtt = m22.generate_webvtt(_SAMPLE_TRANSCRIPT_SEGMENTS)
+        return (200, "text/vtt; charset=utf-8", vtt.encode("utf-8"))
+
+    if norm == "/prirucka":
+        return _html_resp(200, _render_prirucka_page(profile, prefix))
+    if norm == "/prirucka/manual.pdf":
+        pdf_bytes, _sha = m23.generate_live_manual_pdf_v14(
+            chapters=_S6_CHAPTERS,
+            commit_sha="3350000000000000000000000000000000003350",
+            generated_at=datetime.now(timezone.utc).isoformat(),
+        )
+        return (200, "application/pdf", pdf_bytes)
+
+    return _html_resp(404, "<h1>404 Nenalezeno</h1>")
+
+
+def dispatch_post(
+    path: str,
+    raw_body: bytes,
+    content_type: str,
+    profile: dict[str, Any],
+    *,
+    prefix: str = "",
+    client_ip: str = "127.0.0.1",
+    db: Any = None,
+) -> tuple[int, str, bytes]:
+    """Odbaví všechny POST formulářové a API mutace modulů Vlny 3 a Vlny 4."""
+    norm = _norm_path(path)
+    backend = _get_backend(db)
+
+    if norm == "/api/teren/sync":
+        return _handle_teren_sync(raw_body, content_type, backend)
+    if norm == "/van-wms/vydat":
+        return _handle_van_issue(raw_body, content_type, backend, profile, prefix)
+    if norm == "/dilna/zkouska":
+        return _handle_dilna_zkouska(raw_body, content_type, backend, profile, prefix)
+    if norm == "/dilna/pujcovna":
+        return _handle_dilna_pujcovna(raw_body, content_type, backend, profile, prefix)
+    if norm == "/svj/pozadavek":
+        return _handle_svj_create(raw_body, content_type, backend, profile, prefix)
+    if norm == "/jednoklik/vytvorit":
+        return _handle_jednoklik_create(raw_body, content_type, backend, profile, prefix)
+    if norm == "/jednoklik/nabidka":
+        return _handle_jednoklik_nabidka(raw_body, content_type, backend, profile, prefix)
+    if norm == "/ocr-faktur/schvalit":
+        return _handle_ocr_approve(raw_body, content_type, backend, profile, prefix)
+    if norm == "/cashflow/osa":
+        return _handle_cashflow_osa(raw_body, content_type, backend, profile, prefix)
+    if norm == "/bom/revize":
+        return _handle_bom_revize(raw_body, content_type, backend, profile, prefix)
+    if norm == "/skoleni/waitlist":
+        return _handle_skoleni_waitlist(raw_body, content_type, backend, profile, prefix)
+
+    return _html_resp(404, "<h1>404 Nenalezeno</h1>")

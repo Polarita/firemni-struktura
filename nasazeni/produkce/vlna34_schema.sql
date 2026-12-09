@@ -1,0 +1,315 @@
+-- Polarita s.r.o. (Polarita-3.35) — Vlna 3 + Vlna 4 produkční PostgreSQL schéma (db_erp_lhutnik)
+-- Idempotentní DDL + seedovací data pro živý webový portál (`polarita_vlna34_portal.py`).
+
+CREATE SCHEMA IF NOT EXISTS polarita_vlna34;
+
+-- 1. M-13: Terénní offline PWA — synchronizované revizní a servisní protokoly
+CREATE TABLE IF NOT EXISTS polarita_vlna34.pwa_protokol (
+    idempotency_key       TEXT PRIMARY KEY,
+    spis_id               TEXT NOT NULL,
+    protocol_id           TEXT NOT NULL,
+    dispatch_type         TEXT NOT NULL,
+    technician_id         TEXT NOT NULL,
+    meter_evidencni_cislo TEXT NOT NULL,
+    photos_count          INTEGER NOT NULL DEFAULT 0,
+    protocol_sha256       TEXT NOT NULL,
+    status                TEXT NOT NULL DEFAULT 'SYNCED',
+    payload               JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pwa_protokol_spis ON polarita_vlna34.pwa_protokol (spis_id);
+
+-- 2. M-14: Sklad ve vozidle (VAN-01) a pohyby na zakázku
+CREATE TABLE IF NOT EXISTS polarita_vlna34.van_sklad (
+    van_code       TEXT NOT NULL,
+    sku            TEXT NOT NULL,
+    gtin           TEXT NOT NULL DEFAULT '',
+    lot            TEXT NOT NULL DEFAULT '',
+    name           TEXT NOT NULL,
+    unit           TEXT NOT NULL DEFAULT 'ks',
+    qty            NUMERIC(12,3) NOT NULL DEFAULT 0,
+    unit_cost_czk  NUMERIC(12,2) NOT NULL DEFAULT 0,
+    is_cable_drum  BOOLEAN NOT NULL DEFAULT FALSE,
+    remaining_mm   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (van_code, sku)
+);
+
+CREATE TABLE IF NOT EXISTS polarita_vlna34.van_pohyb (
+    id             BIGSERIAL PRIMARY KEY,
+    van_code       TEXT NOT NULL,
+    spis_id        TEXT NOT NULL,
+    sku            TEXT NOT NULL,
+    qty            NUMERIC(12,3) NOT NULL DEFAULT 0,
+    length_mm      INTEGER NOT NULL DEFAULT 0,
+    batch_cost_czk NUMERIC(12,2) NOT NULL DEFAULT 0,
+    issued_by      TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_van_pohyb_spis ON polarita_vlna34.van_pohyb (spis_id, created_at DESC);
+
+-- 3. M-14: Dílenský terminál S4 + půjčovna měřidel
+CREATE TABLE IF NOT EXISTS polarita_vlna34.dilna_overeni (
+    verification_id    TEXT PRIMARY KEY,
+    spis_id            TEXT NOT NULL,
+    switchboard_sn     TEXT NOT NULL,
+    points_checked     INTEGER NOT NULL DEFAULT 0,
+    verdict            TEXT NOT NULL DEFAULT 'PASSED',
+    protocol_sha256    TEXT NOT NULL,
+    declaration_status TEXT NOT NULL DEFAULT 'SIGNED',
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS polarita_vlna34.pujcovna_rezervace (
+    reservation_id  TEXT PRIMARY KEY,
+    asset_code      TEXT NOT NULL,
+    tenant_name     TEXT NOT NULL,
+    date_from       DATE NOT NULL,
+    date_to         DATE NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'ACTIVE',
+    handover_sha256 TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 4. M-15: SVJ klientský portál — digitální kniha objektu a požadavky
+CREATE TABLE IF NOT EXISTS polarita_vlna34.svj_pozadavek (
+    request_id   TEXT PRIMARY KEY,
+    building_id  TEXT NOT NULL,
+    org_id       TEXT NOT NULL,
+    spis_id      TEXT NOT NULL DEFAULT '',
+    title        TEXT NOT NULL,
+    description  TEXT NOT NULL,
+    priority     TEXT NOT NULL DEFAULT 'NORMAL',
+    status       TEXT NOT NULL DEFAULT 'NEW',
+    created_by   TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_svj_pozadavek_bld ON polarita_vlna34.svj_pozadavek (building_id, created_at DESC);
+
+-- 5. M-16: Jednoklikové potvrzení termínu + S3 výběr nabídky
+CREATE TABLE IF NOT EXISTS polarita_vlna34.jednoklik_token (
+    token_id        TEXT PRIMARY KEY,
+    spis_id         TEXT NOT NULL,
+    building_id     TEXT NOT NULL,
+    scheduled_term  TEXT NOT NULL,
+    token_value     TEXT NOT NULL UNIQUE,
+    status          TEXT NOT NULL DEFAULT 'ACTIVE',
+    confirmed_ip    TEXT NOT NULL DEFAULT '',
+    evidence_sha256 TEXT NOT NULL DEFAULT '',
+    expires_at      TIMESTAMPTZ NOT NULL,
+    used_at         TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS polarita_vlna34.nabidka_vyber (
+    selection_id   TEXT PRIMARY KEY,
+    spis_id        TEXT NOT NULL,
+    client_name    TEXT NOT NULL,
+    variant_code   TEXT NOT NULL,
+    monthly_czk    NUMERIC(12,2) NOT NULL DEFAULT 0,
+    contact_name   TEXT NOT NULL,
+    contact_email  TEXT NOT NULL,
+    decisions_ref  TEXT NOT NULL DEFAULT '',
+    esign_state    TEXT NOT NULL DEFAULT 'WAITING_CLIENT',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 6. M-19: Přijaté faktury OCR, ADIS/4-eyes schvalování a ISDOC XML předávka
+CREATE TABLE IF NOT EXISTS polarita_vlna34.prijata_faktura_ocr (
+    invoice_id         TEXT PRIMARY KEY,
+    dodavatel_ico      TEXT NOT NULL,
+    dodavatel_nazev    TEXT NOT NULL,
+    cislo_faktury      TEXT NOT NULL,
+    odberatel_ico      TEXT NOT NULL,
+    odberatel_dic      TEXT NOT NULL,
+    odberatel_psc      TEXT NOT NULL,
+    celkem_bez_dph     NUMERIC(12,2) NOT NULL,
+    celkem_s_dph       NUMERIC(12,2) NOT NULL,
+    adis_status        TEXT NOT NULL DEFAULT 'OK',
+    substantive_status TEXT NOT NULL DEFAULT 'ceka_na_schvaleni',
+    liquidity_status   TEXT NOT NULL DEFAULT 'ceka_na_schvaleni',
+    uol_xml_sha256     TEXT NOT NULL DEFAULT '',
+    decisions_ref      TEXT NOT NULL DEFAULT '',
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 7. M-20: 4-osé sledování spisů (obchodní, technická, fakturační, revizní/záruční)
+CREATE TABLE IF NOT EXISTS polarita_vlna34.spis_ctyri_osy (
+    spis_id            TEXT PRIMARY KEY,
+    klient_nazev       TEXT NOT NULL,
+    obchodni           TEXT NOT NULL,
+    technicka          TEXT NOT NULL,
+    fakturacni         TEXT NOT NULL,
+    revizni_zarucni    TEXT NOT NULL,
+    contract_value_czk NUMERIC(12,2) NOT NULL DEFAULT 0,
+    billed_amount_czk  NUMERIC(12,2) NOT NULL DEFAULT 0,
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 8. M-21: Verzovaný BOM rozváděčů + CE pas
+CREATE TABLE IF NOT EXISTS polarita_vlna34.bom_verze (
+    bom_id             TEXT NOT NULL,
+    version_no         INTEGER NOT NULL,
+    spis_id            TEXT NOT NULL,
+    switchboard_sn     TEXT NOT NULL,
+    change_reason      TEXT NOT NULL,
+    total_cost_czk     NUMERIC(12,2) NOT NULL DEFAULT 0,
+    snapshot_sha256    TEXT NOT NULL,
+    components         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    ce_passport_sha256 TEXT NOT NULL DEFAULT '',
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (bom_id, version_no)
+);
+
+-- 9. M-22: Školení Akademie — kapacita termínu a FIFO čekací listina
+CREATE TABLE IF NOT EXISTS polarita_vlna34.skoleni_waitlist (
+    id                BIGSERIAL PRIMARY KEY,
+    term_code         TEXT NOT NULL,
+    course_name       TEXT NOT NULL,
+    capacity          INTEGER NOT NULL,
+    participant_email TEXT NOT NULL,
+    participant_name  TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'CONFIRMED',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (term_code, participant_email)
+);
+
+-- =============================================================================
+-- Idempotentní seedování živých dat Polarita s.r.o.
+-- =============================================================================
+
+INSERT INTO polarita_vlna34.pwa_protokol (
+    idempotency_key, spis_id, protocol_id, dispatch_type, technician_id,
+    meter_evidencni_cislo, photos_count, protocol_sha256, status, payload
+) VALUES
+    (
+        'idem-pol-2026-00101-rev1',
+        'POL-2026-00101',
+        'PROT-2026-00101',
+        'revize_ez',
+        '3403',
+        'MER-E2A-001',
+        5,
+        'a1f2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0',
+        'SYNCED',
+        '{"object_name":"SVJ Sluneční 14 — hlavní rozvodna","verdict":"BEZ_ZAVAD","offline_dictation":true}'::jsonb
+    ),
+    (
+        'idem-pol-2026-00413-rev1',
+        'POL-2026-00413',
+        'PROT-2026-00413',
+        'revize_ez',
+        '3403',
+        'MER-E2A-001',
+        4,
+        'b2e3d4c5f6a71829304b5c6d7e8f90123456789abcdef0123456789abcdef12',
+        'SYNCED',
+        '{"object_name":"SVJ Lipová 8 — podružný rozváděč R2","verdict":"BEZ_ZAVAD","offline_dictation":false}'::jsonb
+    )
+ON CONFLICT (idempotency_key) DO NOTHING;
+
+INSERT INTO polarita_vlna34.van_sklad (
+    van_code, sku, gtin, lot, name, unit, qty, unit_cost_czk, is_cable_drum, remaining_mm
+) VALUES
+    ('VAN-01', 'CYKY-J-3X25', '08594001112223', 'LOT-2026-K01', 'Kabel CYKY-J 3x2,5 (buben 50 m)', 'm', 50.000, 24.50, TRUE, 50000),
+    ('VAN-01', 'CYKY-J-5X6',  '08594001113339', 'LOT-2026-K02', 'Kabel CYKY-J 5x6 (buben 35 m)',   'm', 35.000, 78.00, TRUE, 35000),
+    ('VAN-01', 'JISTIC-B16-1P', '08594005551119', 'LOT-2026-J16', 'Jistič OEZ B16/1 10kA',         'ks', 24.000, 165.00, FALSE, 0),
+    ('VAN-01', 'CHRANIC-40A-30MA', '08594005552222', 'LOT-2026-RCD', 'Proudový chránič 4P 40A/30mA typ A', 'ks', 6.000, 890.00, FALSE, 0),
+    ('VAN-01', 'SVORKA-EKV-10', '08594005553335', 'LOT-2026-SV', 'Ekvipotenciální svorkovnice EPS', 'ks', 12.000, 145.00, FALSE, 0)
+ON CONFLICT (van_code, sku) DO NOTHING;
+
+INSERT INTO polarita_vlna34.van_pohyb (
+    van_code, spis_id, sku, qty, length_mm, batch_cost_czk, issued_by
+)
+SELECT 'VAN-01', 'POL-2026-00101', 'JISTIC-B16-1P', 4.000, 0, 660.00, '3403'
+WHERE NOT EXISTS (
+    SELECT 1 FROM polarita_vlna34.van_pohyb
+    WHERE van_code = 'VAN-01' AND spis_id = 'POL-2026-00101' AND sku = 'JISTIC-B16-1P'
+);
+
+INSERT INTO polarita_vlna34.dilna_overeni (
+    verification_id, spis_id, switchboard_sn, points_checked, verdict, protocol_sha256, declaration_status
+) VALUES
+    ('VER-2026-001', 'POL-2026-00101', 'RH-2026-021', 9, 'PASSED', 'c3d4e5f6a7b82930415c6d7e8f90123456789abcdef0123456789abcdef3456', 'SIGNED'),
+    ('VER-2026-002', 'POL-2026-00102', 'RH-2026-022', 9, 'PASSED', 'd4e5f6a7b8c93041526d7e8f90123456789abcdef0123456789abcdef7890ab', 'SIGNED')
+ON CONFLICT (verification_id) DO NOTHING;
+
+INSERT INTO polarita_vlna34.pujcovna_rezervace (
+    reservation_id, asset_code, tenant_name, date_from, date_to, status, handover_sha256
+) VALUES
+    ('RES-2026-001', 'MER-E2A-001', 'Elektro Novák s.r.o.', CURRENT_DATE, CURRENT_DATE + 3, 'ACTIVE', 'e5f6a7b8c9d04152637e8f90123456789abcdef0123456789abcdef11223344'),
+    ('RES-2026-002', 'MER-E2A-002', 'SVJ Sluneční 14', CURRENT_DATE - 10, CURRENT_DATE - 7, 'RETURNED', 'f6a7b8c9d0e15263748f90123456789abcdef0123456789abcdef55667788')
+ON CONFLICT (reservation_id) DO NOTHING;
+
+INSERT INTO polarita_vlna34.svj_pozadavek (
+    request_id, building_id, org_id, spis_id, title, description, priority, status, created_by
+) VALUES
+    ('REQ-2026-001', 'BLD-SLUNECNI-14', 'ORG-SVJ-SLUNECNI', 'POL-2026-00101', 'Pravidelná revize společné rozvodny', 'Požadavek výboru SVJ na termín revize hlavního rozváděče RH-2026-021.', 'NORMAL', 'NEW', 'vybor@slunecni14.example'),
+    ('REQ-2026-002', 'BLD-LIPOVA-8',    'ORG-SVJ-LIPOVA',   'POL-2026-00102', 'Kontrola nouzového osvětlení schodiště', 'Nefunkční svítidlo ve 3. NP u výtahu.', 'HIGH', 'IN_PROGRESS', 'spravce@lipova8.example')
+ON CONFLICT (request_id) DO NOTHING;
+
+INSERT INTO polarita_vlna34.jednoklik_token (
+    token_id, spis_id, building_id, scheduled_term, token_value, status, confirmed_ip, evidence_sha256, expires_at, used_at
+) VALUES
+    ('TOK-2026-001', 'POL-2026-00101', 'BLD-SLUNECNI-14', '2026-12-18 09:00', 'tok-slunecni-2026-active-01', 'ACTIVE', '', '', NOW() + INTERVAL '7 days', NULL),
+    ('TOK-2026-002', 'POL-2026-00102', 'BLD-LIPOVA-8',    '2026-12-15 10:30', 'tok-lipova-2026-used-02',   'USED', '10.10.20.14', '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', NOW() + INTERVAL '5 days', NOW() - INTERVAL '1 day')
+ON CONFLICT (token_id) DO NOTHING;
+
+INSERT INTO polarita_vlna34.nabidka_vyber (
+    selection_id, spis_id, client_name, variant_code, monthly_czk, contact_name, contact_email, decisions_ref, esign_state
+) VALUES
+    ('SEL-2026-001', 'POL-2026-00101', 'SVJ Sluneční 14', 'STANDARD', 4850.00, 'Jana Horáková', 'horakova@slunecni14.example', 'DEC-2026-M16-001', 'WAITING_CLIENT')
+ON CONFLICT (selection_id) DO NOTHING;
+
+INSERT INTO polarita_vlna34.prijata_faktura_ocr (
+    invoice_id, dodavatel_ico, dodavatel_nazev, cislo_faktury,
+    odberatel_ico, odberatel_dic, odberatel_psc,
+    celkem_bez_dph, celkem_s_dph, adis_status, substantive_status, liquidity_status, uol_xml_sha256, decisions_ref
+) VALUES
+    ('FAC-2026-001', '25678914', 'ElektroMateriál Praha a.s.', 'FA-2026-0101', '14180324', 'CZ14180324', '12000', 2450.00, 2964.50, 'OK', 'ceka_na_schvaleni', 'ceka_na_schvaleni', '', ''),
+    ('FAC-2026-002', '27123456', 'Rozvaděče Bohemia s.r.o.', 'FA-2026-0102', '14180324', 'CZ14180324', '12000', 20740.00, 25095.40, 'OK', 'schvalit_k_uhrade', 'uvolnit_k_uhrade', '9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b', 'DEC-2026-F002'),
+    ('FAC-2026-003', '28456122', 'Měřicí Technika Morava s.r.o.', 'FA-2026-0103', '14180324', 'CZ14180324', '12000', 4900.00, 5929.00, 'OK', 'schvalit_k_uhrade', 'odlozit_kvuli_cashflow', '', 'DEC-2026-F003')
+ON CONFLICT (invoice_id) DO NOTHING;
+
+INSERT INTO polarita_vlna34.spis_ctyri_osy (
+    spis_id, klient_nazev, obchodni, technicka, fakturacni, revizni_zarucni, contract_value_czk, billed_amount_czk
+) VALUES
+    ('POL-2026-00101', 'SVJ Sluneční 14 — Rozváděč RH-2026-021', 'smlouva_podepsana', 'dokonceno_technicky', 'nefakturovano', 'revize_bez_zavad', 148500.00, 0.00),
+    ('POL-2026-00102', 'SVJ Lipová 8 — Rekonstrukce stoupaček', 'smlouva_podepsana', 'dokonceno_technicky', 'vyfakturovano', 'v_zaruce', 92000.00, 92000.00),
+    ('POL-2026-00103', 'Bytový dům Květnová 4 — Hromosvod', 'objednano', 'dokonceno_technicky', 'nefakturovano', 'ceka_na_revizi', 64000.00, 0.00),
+    ('POL-2026-00104', 'Areál Logistika Jih — Rozvodna NN', 'smlouva_podepsana', 'v_realizaci', 'zaloha_vystavena', 'ceka_na_revizi', 320000.00, 120000.00)
+ON CONFLICT (spis_id) DO NOTHING;
+
+INSERT INTO polarita_vlna34.bom_verze (
+    bom_id, version_no, spis_id, switchboard_sn, change_reason, total_cost_czk, snapshot_sha256, components, ce_passport_sha256
+) VALUES
+    (
+        'BOM-2026-021',
+        1,
+        'POL-2026-00101',
+        'RH-2026-021',
+        'Výchozí kusovník rozváděče RH-2026-021',
+        6000.00,
+        '1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff',
+        '[{"sku":"SKRIN-RH-36M","name":"Rozvodnice oceloplechová 36M IP40","qty":1,"unit_cost_czk":2450.00},{"sku":"VYP-HLAVNI-63A","name":"Hlavní vypínač 3P 63A","qty":1,"unit_cost_czk":680.00},{"sku":"CHRANIC-40A-30MA","name":"Proudový chránič 4P 40A/30mA typ A","qty":1,"unit_cost_czk":890.00},{"sku":"JISTIC-B16-1P","name":"Jistič modulární B16/1 10kA","qty":12,"unit_cost_czk":165.00}]'::jsonb,
+        'aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000'
+    ),
+    (
+        'BOM-2026-021',
+        2,
+        'POL-2026-00101',
+        'RH-2026-021',
+        'Revize v2: doplněn 2. chránič pro venkovní zásuvky',
+        6890.00,
+        '2222333344445555666677778888999900001111bbbbccccddddeeeeffffaaaa',
+        '[{"sku":"SKRIN-RH-36M","name":"Rozvodnice oceloplechová 36M IP40","qty":1,"unit_cost_czk":2450.00},{"sku":"VYP-HLAVNI-63A","name":"Hlavní vypínač 3P 63A","qty":1,"unit_cost_czk":680.00},{"sku":"CHRANIC-40A-30MA","name":"Proudový chránič 4P 40A/30mA typ A","qty":2,"unit_cost_czk":890.00},{"sku":"JISTIC-B16-1P","name":"Jistič modulární B16/1 10kA","qty":12,"unit_cost_czk":165.00}]'::jsonb,
+        'bbbb2222cccc3333dddd4444eeee5555ffff666677778888999900001111aaaa'
+    )
+ON CONFLICT (bom_id, version_no) DO NOTHING;
+
+INSERT INTO polarita_vlna34.skoleni_waitlist (
+    term_code, course_name, capacity, participant_email, participant_name, status
+) VALUES
+    ('TERM-2026-01', 'Revize elektrických instalací a měření v praxi', 2, 'karel.novak@partner.example', 'Karel Novák', 'CONFIRMED'),
+    ('TERM-2026-01', 'Revize elektrických instalací a měření v praxi', 2, 'petr.dvorak@partner.example', 'Petr Dvořák', 'CONFIRMED'),
+    ('TERM-2026-01', 'Revize elektrických instalací a měření v praxi', 2, 'jana.svobodova@partner.example', 'Jana Svobodová', 'WAITLISTED'),
+    ('TERM-2026-02', 'Kusové ověřování rozváděčů v dílně S4', 6, 'tomas.blaha@partner.example', 'Tomáš Bláha', 'CONFIRMED')
+ON CONFLICT (term_code, participant_email) DO NOTHING;
