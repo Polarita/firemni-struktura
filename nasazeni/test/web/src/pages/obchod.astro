@@ -27,7 +27,28 @@
       <button id="novy" type="button">Začít nový nákup</button>
     </section>
     <button id="opakovat" type="button" hidden>Načíst znovu</button>
+    <!--email_off-->
+    <section id="kontakt-24-7" aria-labelledby="kontakt-24-7-nadpis">
+      <h2 id="kontakt-24-7-nadpis">Kontakt 24/7</h2>
+      <div class="kontakt-grid">
+        <div>
+          <strong>Recepce 24/7</strong> (Anna Sedláčková, ai)<br />
+          <a href="tel:+420217217314">+420 217 217 314</a> · <a href="mailto:info@polarita.cz">info@polarita.cz</a>
+        </div>
+        <div>
+          <strong>Servis &amp; Revize</strong> (Lukáš Král, ai)<br />
+          <a href="tel:+420217217315">+420 217 217 315</a> · <a href="mailto:servis@polarita.cz">servis@polarita.cz</a>
+        </div>
+      </div>
+      <div class="polarita-ai-disclosure" data-domain="www.polarita.eu" data-ai-disclosure="true" data-private-draft-only="true" role="note">
+        Veřejný ai asistent (Polarita · E-shop elektromateriálu a wallboxů): online chat i telefonní linky 24/7 využívají ai asistenci — každý návrh odpovědi od ai vzniká jako soukromý návrh (<code>private=true</code>) pro obchodní tým.
+      </div>
+    </section>
   </main>
+  <footer>
+    <span>Polarita s.r.o. · Ejpovice · <a href="tel:+420217217314">+420 217 217 314</a> · <a href="mailto:info@polarita.cz">info@polarita.cz</a> · <a href="mailto:servis@polarita.cz">servis@polarita.cz</a></span>
+  </footer>
+  <!--/email_off-->
   <style>
     :root{font-family:Inter,system-ui,sans-serif;color:#1c2d35;background:#f4f5ef;line-height:1.5}
     body{margin:0}header{padding:1rem max(1.3rem,calc((100vw - 47rem)/2));background:#163a38;color:white;font-weight:650}
@@ -37,5 +58,38 @@
     button{font:inherit;font-weight:600;padding:.7rem 1rem;background:#175d4d;color:white;border:0;border-radius:.25rem;cursor:pointer}
     button:disabled{opacity:.55;cursor:wait}button:focus-visible{outline:3px solid #9c6100;outline-offset:3px}
     #stav:empty{display:none}
+    .kontakt-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:.9rem;margin-bottom:.9rem}
+    .kontakt-grid a,footer a{color:#163a38;font-weight:600}
+    .polarita-ai-disclosure{padding:.75rem 1rem;background:#eef3ee;border-left:4px solid #163a38;font-size:.92rem;color:#243b34}
+    footer{max-width:47rem;margin:1.5rem auto 2.5rem;padding:1rem 1.3rem 0;border-top:1px solid #c6d1c8;color:#3d5148;font-size:.92rem}
   </style>
+  <script is:inline data-polarita-widget="chatwoot-ce">
+    window.chatwootSettings = {
+      position: "right",
+      locale: "cs",
+      type: "expanded_bubble",
+      launcherTitle: "Chat s ai asistencí",
+      hideMessageBubble: false,
+      showPopoutButton: false,
+      aiDisclosureVisible: true,
+      privateDraftOnly: true,
+      voiceGuideEnabled: false
+    };
+    (function(d, t) {
+      var BASE_URL = window.location.origin;
+      var g = d.createElement(t), s = d.getElementsByTagName(t)[0];
+      g.src = BASE_URL + "/packs/js/sdk.js";
+      g.defer = true;
+      g.async = true;
+      s.parentNode.insertBefore(g, s);
+      g.onload = function() {
+        if (window.chatwootSDK) {
+          window.chatwootSDK.run({
+            websiteToken: "VaVknopdx4mLPiaHTGspATiB",
+            baseUrl: BASE_URL
+          });
+        }
+      };
+    })(document, "script");
+  </script>
 </body></html>

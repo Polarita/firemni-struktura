@@ -4,7 +4,10 @@ interface Props { title: string; description: string; schema?: Record<string, un
 const {title, description, schema = []} = Astro.props;
 const base = import.meta.env.BASE_URL;
 const structured = JSON.stringify({"@context":"https://schema.org","@graph":[
-  {"@type":"Organization","@id":"https://polarita.cz/#firma","name":"Polarita s.r.o."},
+  {"@type":"Organization","@id":"https://polarita.cz/#firma","name":"Polarita s.r.o.","email":"info@polarita.cz","telephone":"+420 217 217 314","contactPoint":[
+    {"@type":"ContactPoint","contactType":"customer service","name":"Recepce 24/7 (Anna Sedláčková, ai)","telephone":"+420217217314","email":"info@polarita.cz","availableLanguage":["cs"]},
+    {"@type":"ContactPoint","contactType":"technical support","name":"Servis & Revize (Lukáš Král, ai)","telephone":"+420217217315","email":"servis@polarita.cz","availableLanguage":["cs"]}
+  ]},
   {"@type":"LocalBusiness","name":"Polarita · Praha","branchCode":"101","parentOrganization":{"@id":"https://polarita.cz/#firma"},"address":{"@type":"PostalAddress","addressLocality":"Praha","addressCountry":"CZ"}},
   ...schema
 ]}).replace(/</g,"\\u003c");
@@ -13,12 +16,65 @@ const structured = JSON.stringify({"@context":"https://schema.org","@graph":[
 <title>{title} | Polarita</title><meta name="description" content={description}/><meta name="robots" content="noindex,nofollow"/>
 <script type="application/ld+json" set:html={structured}></script><script is:inline defer src={base+"souhlas.js"}></script></head>
 <body><a class="skip" href="#obsah">Přeskočit na obsah</a>
-<header><a href={base} class="brand">Polarita</a><nav aria-label="Hlavní nabídka"><a href={base+"#cenik"}>Ceník</a><a href={base+"prevzeti-sanonu/"}>Převzetí šanonů</a></nav></header>
-<main id="obsah"><slot/></main><footer><span>Polarita s.r.o. · Praha</span>
+<header><a href={base} class="brand">Polarita</a><nav aria-label="Hlavní nabídka"><a href={base+"#cenik"}>Ceník</a><a href={base+"prevzeti-sanonu/"}>Převzetí šanonů</a><a href="#kontakt-24-7">Kontakt 24/7</a></nav></header>
+<main id="obsah"><slot/></main>
+<!--email_off-->
+<section id="kontakt-24-7" class="kontakt-24-7" aria-labelledby="kontakt-24-7-nadpis">
+  <h2 id="kontakt-24-7-nadpis">Kontakt 24/7</h2>
+  <div class="kontakt-grid">
+    <article class="kontakt-karta">
+      <h3>Recepce 24/7</h3>
+      <p>Anna Sedláčková (ai)</p>
+      <p><a class="kontakt-tel" href="tel:+420217217314">+420 217 217 314</a></p>
+      <p><a href="mailto:info@polarita.cz">info@polarita.cz</a></p>
+    </article>
+    <article class="kontakt-karta">
+      <h3>Servis &amp; Revize</h3>
+      <p>Lukáš Král (ai)</p>
+      <p><a class="kontakt-tel" href="tel:+420217217315">+420 217 217 315</a></p>
+      <p><a href="mailto:servis@polarita.cz">servis@polarita.cz</a></p>
+    </article>
+  </div>
+  <div class="polarita-ai-disclosure" data-domain="www.polarita.cz" data-ai-disclosure="true" data-private-draft-only="true" role="note">
+    Veřejný ai asistent (Polarita · Elektro, revize a správa objektů): online chat i telefonní linky 24/7 využívají ai asistenci — každý návrh odpovědi od ai vzniká jako soukromý návrh (<code>private=true</code>) pro kontrolu odpovědného pracovníka.
+  </div>
+</section>
+<footer><span>Polarita s.r.o. · Praha · <a href="tel:+420217217314">+420 217 217 314</a> · <a href="mailto:info@polarita.cz">info@polarita.cz</a></span>
+<!--/email_off-->
 <details id="reklamni-souhlas" hidden>
   <summary>Nastavení reklamního měření</summary>
   <p>Zde můžete nastavit souhlas s reklamním měřením. Svou volbu můžete kdykoli změnit.</p>
   <p><output aria-live="polite">Reklamní měření je vypnuté.</output></p>
   <button type="button" data-volba="granted">Povolit měření</button>
   <button type="button" data-volba="denied">Odmítnout měření</button>
-</details></footer></body></html>
+</details></footer>
+<script is:inline data-polarita-widget="chatwoot-ce">
+  window.chatwootSettings = {
+    position: "right",
+    locale: "cs",
+    type: "expanded_bubble",
+    launcherTitle: "Chat s ai asistencí",
+    hideMessageBubble: false,
+    showPopoutButton: false,
+    aiDisclosureVisible: true,
+    privateDraftOnly: true,
+    voiceGuideEnabled: false
+  };
+  (function(d, t) {
+    var BASE_URL = window.location.origin;
+    var g = d.createElement(t), s = d.getElementsByTagName(t)[0];
+    g.src = BASE_URL + "/packs/js/sdk.js";
+    g.defer = true;
+    g.async = true;
+    s.parentNode.insertBefore(g, s);
+    g.onload = function() {
+      if (window.chatwootSDK) {
+        window.chatwootSDK.run({
+          websiteToken: "JUfThgi8y6tMvBrZmV8LTHS5",
+          baseUrl: BASE_URL
+        });
+      }
+    };
+  })(document, "script");
+</script>
+</body></html>

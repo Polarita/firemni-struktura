@@ -22,6 +22,8 @@ class Stranka(HTMLParser):
             if attr.get("src") == "/web-test/souhlas.js" and "defer" in attr and set(attr) == {"src", "defer"}:
                 self.cmp += 1
                 return
+            if attr.get("data-polarita-widget") == "chatwoot-ce" and "src" not in attr:
+                return
             if "src" in attr or attr.get("type") != "application/ld+json":
                 raise ValueError("Neočekávaný spustitelný skript ve statické stránce.")
             self.in_schema = True

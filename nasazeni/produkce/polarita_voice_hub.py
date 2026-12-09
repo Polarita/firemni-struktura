@@ -11,6 +11,11 @@ Běží na `polarita-hq` (`10.239.32.1:18212`, přístupný výhradně z izolova
      (`Kanál R = FAIL_CLOSED`, `Spoken CaMeL`), uloží úkol do PostgreSQL
      (`db_erp_lhutnik`, `polarita_vlna34.voice_call_tasks`), odešle zprávu do příslušného
      kanálu v Zulipu a založí sledovatelný úkol pro přiřazeného `ai` zaměstnance.
+  4. `/lookup-case`: bezpečný Read-Only dotaz do `db_erp_lhutnik` (`spis_ctyri_osy`,
+     `pwa_protokol`, `svj_pozadavek`) bez citlivých finančních částek a PII.
+  5. `/schedule-callback`: zapíše strukturovaný požadavek na zpětné volání do
+     `polarita_vlna34.voice_call_tasks` (`category = 'zpetne_volani'`) a odešle
+     upozornění do příslušného kanálu v Zulipu.
 """
 
 from __future__ import annotations
@@ -18,7 +23,6 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hmac
-import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -29,6 +33,7 @@ import subprocess
 import sys
 import unicodedata
 from typing import Any
+import uuid
 
 DEFAULT_HOST = os.environ.get("POLARITA_VOICE_HUB_HOST", "10.239.32.1")
 DEFAULT_PORT = int(os.environ.get("POLARITA_VOICE_HUB_PORT", "18212"))
@@ -43,6 +48,8 @@ DEFAULT_COMPANY_ID = os.environ.get("POLARITA_COMPANY_ID", "13f88077-751a-43e1-9
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 ROOM_RE = re.compile(r"^owner-[0-9a-f]{6,24}$")
 SAFE_DIGITS_RE = re.compile(r"^[0-9]{7,15}$")
+CASE_ID_RE = re.compile(r"^POL-\d{4}-\d{4,6}$", re.IGNORECASE)
+BUILDING_CODE_RE = re.compile(r"^BLD-[A-Z0-9-]{2,40}$", re.IGNORECASE)
 
 CATEGORY_SPECS: tuple[dict[str, Any], ...] = (
     {
@@ -324,7 +331,7 @@ def set_bridge_room(
 
 def _psql_exec(db: str, sql: str, postgres_ct: str = DEFAULT_POSTGRES_CT) -> str:
     proc = subprocess.run(
-        ["incus", "exec", postgres_ct, "--", "su", "-", "postgres", "-c", f"psql -v ON_ERROR_STOP=1 -t -A -d {db}"],
+        ["incus", "exec", "-T", postgres_ct, "--", "su", "-", "postgres", "-c", f"psql -v ON_ERROR_STOP=1 -t -A -d {db}"],
         input=sql.encode("utf-8"),
         capture_output=True,
         timeout=15,
@@ -345,36 +352,487 @@ def _sql_lit(val: Any) -> str:
     return "'" + str(val).replace("'", "''") + "'"
 
 
-class _UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, sock_path: str, timeout: int = 10) -> None:
-        super().__init__("localhost", timeout=timeout)
-        self._sock_path = sock_path
-
-    def connect(self) -> None:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(self.timeout)
-        s.connect(self._sock_path)
-        self.sock = s
+def _sql_ilike_pattern(fragment: str) -> str:
+    escaped = (
+        str(fragment or "")
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+    return _sql_lit(f"%{escaped}%")
 
 
-def notify_zulip_via_brana(stream: str, topic: str, content: str, brana_sock: str = DEFAULT_BRANA_SOCK) -> dict[str, Any]:
+def _psql_exec_ro(target_db: str, select_sql: str, postgres_ct: str = DEFAULT_POSTGRES_CT) -> str:
+    """Spustí striktně Read-Only SQL dotaz (PostgreSQL `TRANSACTION READ ONLY`)."""
+    wrapped = f"BEGIN TRANSACTION READ ONLY;\n{select_sql}\nCOMMIT;\n"
+    return _psql_exec(target_db, wrapped, postgres_ct=postgres_ct)
+
+
+def _format_case_summary_cs(case_item: dict[str, Any]) -> str:
+    spis_id = str(case_item.get("case_id") or "")
+    label = str(case_item.get("label") or "").strip()
+    axes = case_item.get("four_axes") or {}
+    parts: list[str] = [f"Spis {spis_id}" + (f" ({label})" if label else "")]
+    if axes:
+        parts.append(
+            "stav 4 os: "
+            f"obchodní={axes.get('obchodni', 'nezadano')}, "
+            f"technická={axes.get('technicka', 'nezadano')}, "
+            f"fakturační={axes.get('fakturacni', 'nezadano')}, "
+            f"revizní/záruční={axes.get('revizni_zarucni', 'nezadano')}"
+        )
+    protocols = case_item.get("protocols") or []
+    if protocols:
+        latest_p = protocols[0]
+        verdict = latest_p.get("verdict") or latest_p.get("status") or ""
+        p_desc = f"poslední protokol {latest_p.get('protocol_id', '')}"
+        if verdict:
+            p_desc += f" ({verdict})"
+        if latest_p.get("created_at"):
+            p_desc += f" ze dne {str(latest_p['created_at'])[:10]}"
+        parts.append(p_desc)
+    requests = case_item.get("svj_requests") or []
+    if requests:
+        latest_r = requests[0]
+        r_desc = (
+            f"požadavek {latest_r.get('request_id', '')}"
+            + (f" [{latest_r.get('building_id')}]" if latest_r.get("building_id") else "")
+            + f": {latest_r.get('title', '')} (stav {latest_r.get('status', '')})"
+        )
+        parts.append(r_desc)
+    return "; ".join(parts) + "."
+
+
+def _sanitize_case_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Ponechá výhradně povolená bezpečná pole (žádné finanční částky ani PII)."""
+    axes_raw = row.get("four_axes") if isinstance(row.get("four_axes"), dict) else None
+    four_axes = (
+        {
+            "obchodni": str(axes_raw.get("obchodni") or ""),
+            "technicka": str(axes_raw.get("technicka") or ""),
+            "fakturacni": str(axes_raw.get("fakturacni") or ""),
+            "revizni_zarucni": str(axes_raw.get("revizni_zarucni") or ""),
+        }
+        if axes_raw
+        else {}
+    )
+    safe_protocols: list[dict[str, Any]] = []
+    for p in row.get("protocols") or []:
+        if not isinstance(p, dict):
+            continue
+        safe_protocols.append(
+            {
+                "protocol_id": str(p.get("protocol_id") or ""),
+                "dispatch_type": str(p.get("dispatch_type") or ""),
+                "technician_id": str(p.get("technician_id") or ""),
+                "status": str(p.get("status") or ""),
+                "verdict": str(p.get("verdict") or ""),
+                "object_name": str(p.get("object_name") or ""),
+                "created_at": str(p.get("created_at") or ""),
+            }
+        )
+    safe_requests: list[dict[str, Any]] = []
+    for r in row.get("svj_requests") or []:
+        if not isinstance(r, dict):
+            continue
+        safe_requests.append(
+            {
+                "request_id": str(r.get("request_id") or ""),
+                "building_id": str(r.get("building_id") or ""),
+                "title": str(r.get("title") or ""),
+                "priority": str(r.get("priority") or ""),
+                "status": str(r.get("status") or ""),
+                "created_at": str(r.get("created_at") or ""),
+            }
+        )
+    out = {
+        "case_id": str(row.get("case_id") or ""),
+        "label": str(row.get("label") or ""),
+        "updated_at": str(row.get("updated_at") or ""),
+        "four_axes": four_axes,
+        "protocols": safe_protocols[:3],
+        "svj_requests": safe_requests[:3],
+    }
+    out["summary_cs"] = _format_case_summary_cs(out)
+    return out
+
+
+def lookup_case_status_ro(
+    payload: dict[str, Any],
+    *,
+    postgres_ct: str = DEFAULT_POSTGRES_CT,
+    query_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Bezpečný Read-Only dotaz do `db_erp_lhutnik` (spis, 4 osy, revizní protokol, SVJ požadavek)."""
+    raw_query = str(
+        payload.get("case_id")
+        or payload.get("building_code")
+        or payload.get("query")
+        or ""
+    ).strip()[:80]
+    caller_phone = str(payload.get("caller_phone") or "").strip()
+    caller_name = str(payload.get("caller_name") or "").strip()
+    caller_company = str(payload.get("caller_company") or "").strip()
+    caller_identified = bool(caller_phone or caller_name or caller_company)
+
+    if len(raw_query) < 3:
+        return {
+            "ok": False,
+            "found": False,
+            "read_only": True,
+            "reason": "query_too_short",
+            "message": "Zadejte prosím číslo spisu (např. POL-2026-00101), kód budovy nebo název objektu.",
+        }
+
+    is_exact_case = bool(CASE_ID_RE.match(raw_query))
+    is_building_code = bool(BUILDING_CODE_RE.match(raw_query))
+
+    if not is_exact_case and not is_building_code and not caller_identified:
+        return {
+            "ok": True,
+            "found": False,
+            "read_only": True,
+            "reason": "caller_not_identified",
+            "message": (
+                "Pro vyhledání podle části adresy potřebuji identifikovaného volajícího "
+                "nebo přesné číslo spisu (např. POL-2026-00101)."
+            ),
+        }
+
+    if is_exact_case:
+        norm = raw_query.upper()
+        match_mode = "case_id"
+        spis_filter = f"UPPER(s.spis_id) = {_sql_lit(norm)}"
+        fallback_where = f"UPPER(p.spis_id) = {_sql_lit(norm)}"
+        limit_n = 1
+    elif is_building_code:
+        norm = raw_query.upper()
+        match_mode = "building_code"
+        spis_filter = (
+            "EXISTS (SELECT 1 FROM polarita_vlna34.svj_pozadavek r "
+            f"WHERE r.spis_id = s.spis_id AND UPPER(r.building_id) = {_sql_lit(norm)})"
+        )
+        fallback_where = "FALSE"
+        limit_n = 3
+    else:
+        match_mode = "address_identified"
+        pat = _sql_ilike_pattern(raw_query)
+        spis_filter = (
+            f"(s.klient_nazev ILIKE {pat} ESCAPE '\\' "
+            "OR EXISTS (SELECT 1 FROM polarita_vlna34.svj_pozadavek r "
+            f"WHERE r.spis_id = s.spis_id AND (r.building_id ILIKE {pat} ESCAPE '\\' OR r.title ILIKE {pat} ESCAPE '\\')) "
+            "OR EXISTS (SELECT 1 FROM polarita_vlna34.pwa_protokol p "
+            f"WHERE p.spis_id = s.spis_id AND COALESCE(p.payload->>'object_name', '') ILIKE {pat} ESCAPE '\\'))"
+        )
+        fallback_where = f"COALESCE(p.payload->>'object_name', '') ILIKE {pat} ESCAPE '\\'"
+        limit_n = 3
+
+    sql = f"""
+WITH matched_cases AS (
+    SELECT
+        s.spis_id AS case_id,
+        s.klient_nazev AS label,
+        s.updated_at,
+        json_build_object(
+            'obchodni', s.obchodni,
+            'technicka', s.technicka,
+            'fakturacni', s.fakturacni,
+            'revizni_zarucni', s.revizni_zarucni
+        ) AS four_axes,
+        COALESCE(
+            (
+                SELECT json_agg(
+                    json_build_object(
+                        'protocol_id', p.protocol_id,
+                        'dispatch_type', p.dispatch_type,
+                        'technician_id', p.technician_id,
+                        'status', p.status,
+                        'verdict', COALESCE(p.payload->>'verdict', ''),
+                        'object_name', COALESCE(p.payload->>'object_name', ''),
+                        'created_at', p.created_at
+                    ) ORDER BY p.created_at DESC
+                )
+                FROM (
+                    SELECT protocol_id, dispatch_type, technician_id, status, payload, created_at
+                    FROM polarita_vlna34.pwa_protokol
+                    WHERE spis_id = s.spis_id
+                    ORDER BY created_at DESC
+                    LIMIT 3
+                ) p
+            ),
+            '[]'::json
+        ) AS protocols,
+        COALESCE(
+            (
+                SELECT json_agg(
+                    json_build_object(
+                        'request_id', r.request_id,
+                        'building_id', r.building_id,
+                        'title', r.title,
+                        'priority', r.priority,
+                        'status', r.status,
+                        'created_at', r.created_at
+                    ) ORDER BY r.created_at DESC
+                )
+                FROM (
+                    SELECT request_id, building_id, title, priority, status, created_at
+                    FROM polarita_vlna34.svj_pozadavek
+                    WHERE spis_id = s.spis_id
+                    ORDER BY created_at DESC
+                    LIMIT 3
+                ) r
+            ),
+            '[]'::json
+        ) AS svj_requests
+    FROM polarita_vlna34.spis_ctyri_osy s
+    WHERE {spis_filter}
+    ORDER BY s.updated_at DESC
+    LIMIT {limit_n}
+),
+fallback_protocols AS (
+    SELECT
+        p.spis_id AS case_id,
+        COALESCE(p.payload->>'object_name', p.spis_id) AS label,
+        p.created_at AS updated_at,
+        '{{}}'::json AS four_axes,
+        json_build_array(
+            json_build_object(
+                'protocol_id', p.protocol_id,
+                'dispatch_type', p.dispatch_type,
+                'technician_id', p.technician_id,
+                'status', p.status,
+                'verdict', COALESCE(p.payload->>'verdict', ''),
+                'object_name', COALESCE(p.payload->>'object_name', ''),
+                'created_at', p.created_at
+            )
+        ) AS protocols,
+        '[]'::json AS svj_requests
+    FROM polarita_vlna34.pwa_protokol p
+    WHERE {fallback_where}
+      AND NOT EXISTS (SELECT 1 FROM matched_cases mc WHERE mc.case_id = p.spis_id)
+    ORDER BY p.created_at DESC
+    LIMIT {limit_n}
+),
+combined AS (
+    SELECT * FROM matched_cases
+    UNION ALL
+    SELECT * FROM fallback_protocols
+)
+SELECT COALESCE(jsonb_agg(to_jsonb(combined)), '[]'::jsonb)::text FROM combined;
+"""
+    exec_fn = query_fn or (lambda target_db, q: _psql_exec_ro(target_db, q, postgres_ct=postgres_ct))
+    raw_out = exec_fn("db_erp_lhutnik", sql)
+    rows_raw: list[Any] = []
+    if raw_out:
+        # Odstraníme řádky transakčních stavů `BEGIN` / `COMMIT` a parsujeme celý JSON blok (i víceřádkový).
+        body_lines = [
+            ln for ln in raw_out.splitlines()
+            if ln.strip() not in ("", "BEGIN", "COMMIT")
+        ]
+        joined = "\n".join(body_lines).strip()
+        if joined:
+            parsed = json.loads(joined)
+            if isinstance(parsed, list):
+                rows_raw = parsed
+
+    cases = [_sanitize_case_row(r) for r in rows_raw if isinstance(r, dict)]
+    if not cases:
+        return {
+            "ok": True,
+            "found": False,
+            "read_only": True,
+            "match_mode": match_mode,
+            "query": raw_query,
+            "cases": [],
+            "message": f"Pro dotaz '{raw_query}' nebyl v ERP/Lhůtníku nalezen žádný záznam.",
+        }
+
+    return {
+        "ok": True,
+        "found": True,
+        "read_only": True,
+        "match_mode": match_mode,
+        "query": raw_query,
+        "count": len(cases),
+        "case": cases[0],
+        "cases": cases,
+        "summary_cs": " ".join(c["summary_cs"] for c in cases),
+    }
+
+
+def schedule_callback_task(
+    payload: dict[str, Any],
+    *,
+    postgres_ct: str = DEFAULT_POSTGRES_CT,
+    brana_sock: str = DEFAULT_BRANA_SOCK,
+    enable_external: bool = True,
+) -> dict[str, Any]:
+    """Zapíše požadavek na zpětné volání do `voice_call_tasks` (`zpetne_volani`) a pošle upozornění do Zulipu."""
+    caller_phone = str(payload.get("caller_phone") or "").strip()[:40]
+    caller_name = str(payload.get("caller_name") or "").strip()[:120]
+    preferred_time = str(payload.get("preferred_time") or "").strip()[:160] or "co nejdříve v pracovní době"
+    topic = str(payload.get("topic") or "").strip()[:600]
+    if not topic:
+        raise ValueError("Chybí téma zpětného volání (topic).")
+
+    calling_agent_id = str(payload.get("agent_id") or "3602").strip()
+    if calling_agent_id not in AGENT_NAMES:
+        calling_agent_id = "3602"
+    calling_persona = AGENT_NAMES[calling_agent_id]
+
+    cls = classify_live_call({"caller_transcript": topic, "ai_transcript": ""})
+    req_owner = str(payload.get("assigned_owner_id") or payload.get("target_agent_id") or "").strip()
+    if req_owner in AGENT_NAMES:
+        owner_id = req_owner
+    elif cls["category"] != "obecny_dotaz":
+        owner_id = cls["recommended_owner"]
+    else:
+        owner_id = calling_agent_id if calling_agent_id != "3602" else "3602"
+
+    owner_name = AGENT_NAMES[owner_id]
+    target_stream = AGENT_STREAMS.get(owner_id, "16-finance-a-kancelar")
+    priority = cls["priority"] if cls["priority"] in ("P1", "P2") else "P3"
+    legal_hold = bool(cls["legal_hold"])
+
+    base_call = re.sub(r"[^0-9a-zA-Z_-]", "", str(payload.get("call_id") or ""))[:28]
+    cb_suffix = uuid.uuid4().hex[:8]
+    cb_call_id = f"cb-{base_call}-{cb_suffix}" if base_call else f"cb-{uuid.uuid4().hex[:16]}"
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    who = (
+        f"{caller_name} ({caller_phone})"
+        if caller_name and caller_phone
+        else (caller_name or caller_phone or "neznámý volající")
+    )
+    caller_tr = f"Zpětné volání · Preferovaný čas: {preferred_time} · Téma: {topic}"
+    ai_tr = f"Naplánováno zpětné volání pro {owner_name} ({owner_id}) v preferovaném čase: {preferred_time}."
+    dialogue_list = [
+        {
+            "t_s": 0.0,
+            "ts": "00:00",
+            "role": "system",
+            "speaker": "Zpětné volání",
+            "text": f"Požadavek na zpětné volání ({preferred_time}) → {owner_name} ({owner_id}): {topic}",
+            "interrupted": False,
+            "callback": {
+                "caller_phone": caller_phone,
+                "caller_name": caller_name,
+                "preferred_time": preferred_time,
+                "topic": topic,
+                "assigned_owner_id": owner_id,
+                "assigned_owner_name": owner_name,
+                "requested_at": now_iso,
+            },
+        }
+    ]
+
+    saved_in_pg = False
+    zulip_res: dict[str, Any] = {"ok": False, "skipped": True}
+
+    if enable_external:
+        dialogue_json_str = json.dumps(dialogue_list, ensure_ascii=False)
+        sql = f"""
+INSERT INTO polarita_vlna34.voice_call_tasks (
+    call_id, transfer_hop, caller_phone, caller_name, agent_id, persona_name,
+    transferred_to, category, priority, assigned_owner_id, assigned_owner_name,
+    target_stream, legal_hold, duration_s, caller_transcript, ai_transcript,
+    dialogue_json, paperclip_issue_id, status
+) VALUES (
+    {_sql_lit(cb_call_id)}, 0, {_sql_lit(caller_phone)}, {_sql_lit(caller_name)},
+    {_sql_lit(calling_agent_id)}, {_sql_lit(calling_persona)}, NULL,
+    'zpetne_volani', {_sql_lit(priority)}, {_sql_lit(owner_id)},
+    {_sql_lit(owner_name)}, {_sql_lit(target_stream)}, {_sql_lit(legal_hold)},
+    0.0, {_sql_lit(caller_tr)}, {_sql_lit(ai_tr)},
+    {_sql_lit(dialogue_json_str)}::jsonb, NULL, 'open'
+)
+ON CONFLICT (call_id, transfer_hop) DO UPDATE SET
+    caller_transcript = EXCLUDED.caller_transcript,
+    ai_transcript = EXCLUDED.ai_transcript,
+    dialogue_json = EXCLUDED.dialogue_json;
+"""
+        _psql_exec("db_erp_lhutnik", sql, postgres_ct=postgres_ct)
+        saved_in_pg = True
+
+        zulip_msg = (
+            f"**Naplánováno zpětné volání (`{priority}` · `zpetne_volani`)**\n"
+            f"- **Volající:** {sanitize_spoken_camel(who)}\n"
+            f"- **Preferovaný čas:** {sanitize_spoken_camel(preferred_time)}\n"
+            f"- **Přiřazený kolega:** `{owner_id}` **{owner_name}**\n"
+            f"- **Téma:** {sanitize_spoken_camel(topic)}\n"
+            f"- **Zaznamenal:** {calling_persona} (`{calling_agent_id}`) | **ID:** `{cb_call_id}`\n\n"
+            f"Přehled hovorů a úkolů: https://firma.polarita.cz/hovory"
+        )
+        zulip_res = notify_zulip_via_brana(
+            stream=target_stream,
+            topic=f"zpetne-volani-{cb_call_id[-10:]}",
+            content=zulip_msg,
+            brana_sock=brana_sock,
+            agent_id=owner_id,
+        )
+
+    return {
+        "ok": True,
+        "status": "scheduled",
+        "callback_id": cb_call_id,
+        "category": "zpetne_volani",
+        "priority": priority,
+        "legal_hold": legal_hold,
+        "caller_phone": caller_phone,
+        "caller_name": caller_name,
+        "preferred_time": preferred_time,
+        "topic": topic,
+        "assigned_owner_id": owner_id,
+        "assigned_owner_name": owner_name,
+        "target_stream": target_stream,
+        "saved_in_pg": saved_in_pg,
+        "zulip": zulip_res,
+    }
+
+
+def notify_zulip_via_brana(
+    stream: str,
+    topic: str,
+    content: str,
+    brana_sock: str = DEFAULT_BRANA_SOCK,
+    *,
+    agent_id: str = "3602",
+) -> dict[str, Any]:
+    """Odešle zprávu do Zulipu přes unix socket `brana.sock` (newline-delimited JSON protokol)."""
     if not Path(brana_sock).exists():
         return {"ok": False, "reason": "brana_sock_missing"}
+    sender_id = agent_id if agent_id in AGENT_NAMES else "3602"
     payload = {
-        "agent_id": "3602",
-        "action": "zulip_send",
-        "params": {"stream": stream, "topic": topic[:60], "content": content[:3500]},
+        "app": "zulip",
+        "action": "send_message",
+        "args": {"stream": stream, "topic": topic[:60], "content": content[:3500]},
+        "agent_id": sender_id,
     }
-    conn = _UnixHTTPConnection(brana_sock, timeout=10)
     try:
-        conn.request("POST", "/call", body=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={"Content-Type": "application/json"})
-        resp = conn.getresponse()
-        raw = resp.read().decode("utf-8", errors="replace")
-        return {"ok": resp.status < 300, "status": resp.status, "body": raw[:300]}
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(12.0)
+            s.connect(brana_sock)
+            s.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+            chunks: list[bytes] = []
+            while True:
+                buf = s.recv(65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+                if b"\n" in buf:
+                    break
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not raw:
+            return {"ok": False, "error": "empty_brana_response"}
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return {
+                "ok": bool(parsed.get("ok")),
+                "data": parsed.get("data"),
+                "error": parsed.get("error"),
+            }
+        return {"ok": False, "body": raw[:300]}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
-    finally:
-        conn.close()
 
 
 def create_paperclip_issue_for_call(
@@ -487,6 +945,7 @@ def record_post_call_task(
                 topic=f"hovor-{call_id[-12:]}" if call_id else "hovor",
                 content=zulip_msg,
                 brana_sock=brana_sock,
+                agent_id=cls["recommended_owner"],
             )
 
     saved_in_pg = False
@@ -588,7 +1047,17 @@ def make_handler(expected_token: str) -> type[BaseHTTPRequestHandler]:
                     res = record_post_call_task(data)
                     self._send_json(200, res)
                     return
+                if self.path == "/lookup-case":
+                    res = lookup_case_status_ro(data)
+                    self._send_json(200, res)
+                    return
+                if self.path == "/schedule-callback":
+                    res = schedule_callback_task(data)
+                    self._send_json(200, res)
+                    return
                 self._send_json(404, {"error": "not_found"})
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
 

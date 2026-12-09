@@ -119,7 +119,13 @@ COMPANY_DIRECTORY_PROMPT_CS = (
     "PRAVIDLO ROZPOZNÁNÍ VOLAJÍCÍHO: Hlasové otisky (biometrii) kvůli ochraně osobních údajů (GDPR) "
     "neukládáme — pokud se volající zeptá na zapamatování hlasu, slušně to vysvětli a nabídni mu, "
     "že si uložíš jeho jméno k telefonnímu číslu pomocí nástroje `remember_caller`, takže ho příště "
-    "hned poznáš podle čísla."
+    "hned poznáš podle čísla. "
+    "PRAVIDLO PRO DOTAZY DO ERP/LHŮTNÍKU: Pokud se volající ptá na stav spisu/zakázky (např. POL-2026-00101), "
+    "revizního protokolu nebo SVJ požadavku podle čísla spisu, kódu budovy či adresy, zavolej nástroj "
+    "`lookup_case_status(query)` a přečti volajícímu pouze bezpečný stav z vrácené odpovědi (nikdy nevymýšlej "
+    "údaje ani nesděluj ceny). "
+    "PRAVIDLO PRO ZPĚTNÉ VOLÁNÍ: Pokud volající požádá, aby mu někdo zavolal zpět v konkrétní čas, potvrď "
+    "téma a preferovaný čas a OKAMŽITĚ zavolej nástroj `schedule_callback(preferred_time, topic, target_agent_id)`."
 )
 
 _BASE_SECURITY_RULES_CS = (
@@ -389,7 +395,7 @@ class CallerDirectory:
 
 
 def build_live_tool_declarations(*, include_owner_screen: bool = True) -> list[dict[str, Any]]:
-    """Vrátí deklarace živých nástrojů pro Gemini 4 Live (`transfer_to_agent`, `remember_caller`, `screen_owner_transfer`)."""
+    """Vrátí deklarace živých nástrojů pro Gemini 4 Live (`transfer_to_agent`, `remember_caller`, `lookup_case_status`, `schedule_callback`, `screen_owner_transfer`)."""
     decls: list[dict[str, Any]] = [
         {
             "name": "transfer_to_agent",
@@ -437,6 +443,49 @@ def build_live_tool_declarations(*, include_owner_screen: bool = True) -> list[d
                     },
                 },
                 "required": ["name"],
+            },
+        },
+        {
+            "name": "lookup_case_status",
+            "description": (
+                "Bezpečný Read-Only dotaz do ERP/Lhůtníku Polarity na stav spisu/zakázky, "
+                "revizního protokolu nebo SVJ požadavku podle čísla spisu (např. 'POL-2026-00101'), "
+                "kódu budovy (např. 'BLD-SLUNECNI-14') nebo části adresy identifikovaného volajícího."
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": {
+                        "type": "STRING",
+                        "description": "Číslo spisu (např. 'POL-2026-00101'), kód budovy nebo název/adresa objektu.",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "schedule_callback",
+            "description": (
+                "Zapíše strukturovaný požadavek na zpětné volání pro volajícího a upozorní "
+                "příslušného kolegu v interním komunikačním kanálu Polarity."
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "preferred_time": {
+                        "type": "STRING",
+                        "description": "Preferovaný den a čas zpětného volání (např. 'zítra mezi 9:00 a 11:00').",
+                    },
+                    "topic": {
+                        "type": "STRING",
+                        "description": "Stručné a věcné téma zpětného volání.",
+                    },
+                    "target_agent_id": {
+                        "type": "STRING",
+                        "description": "4místné ID cílového kolegy z adresáře (např. '3403', '3405', '3601'); volitelné.",
+                    },
+                },
+                "required": ["preferred_time", "topic"],
             },
         },
     ]
@@ -524,6 +573,86 @@ def post_voice_hub_sync(path: str, payload: dict[str, Any], *, timeout: float = 
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
         return json.loads(raw) if raw.strip() else {}
+
+
+def execute_lookup_case_tool(
+    query: str,
+    *,
+    caller_phone: str = "",
+    caller_name: str = "",
+    caller_company: str = "",
+    agent_id: str = "3602",
+    post_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Zavolá Read-Only endpoint `/lookup-case` na `polarita-voice-hub`."""
+    q = str(query or "").strip()
+    if not q:
+        return {
+            "status": "error",
+            "found": False,
+            "message": "Chybí číslo spisu, kód budovy nebo název objektu pro vyhledání.",
+        }
+    fn = post_fn or post_voice_hub_sync
+    payload = {
+        "query": q,
+        "caller_phone": caller_phone,
+        "caller_name": caller_name,
+        "caller_company": caller_company,
+        "agent_id": agent_id,
+    }
+    try:
+        res = fn("/lookup-case", payload, timeout=8.0)
+        if not isinstance(res, dict):
+            return {"status": "error", "found": False, "message": "Neplatná odpověď z ERP hubu."}
+        return res
+    except Exception as exc:
+        return {
+            "status": "error",
+            "found": False,
+            "message": f"Nepodařilo se spojit s ERP/Lhůtníkem ({exc}). Nabídni prosím zapsání požadavku nebo zpětné volání.",
+        }
+
+
+def execute_schedule_callback_tool(
+    preferred_time: str,
+    topic: str,
+    target_agent_id: str = "",
+    *,
+    call_id: str = "",
+    caller_phone: str = "",
+    caller_name: str = "",
+    agent_id: str = "3602",
+    post_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Zavolá endpoint `/schedule-callback` na `polarita-voice-hub`."""
+    t_str = str(topic or "").strip()
+    pref_str = str(preferred_time or "").strip() or "co nejdříve v pracovní době"
+    target_str = str(target_agent_id or "").strip()
+    if not t_str:
+        return {
+            "status": "error",
+            "message": "Chybí téma zpětného volání — zeptej se prosím volajícího, čeho se hovor týká.",
+        }
+    fn = post_fn or post_voice_hub_sync
+    payload = {
+        "call_id": call_id,
+        "caller_phone": caller_phone,
+        "caller_name": caller_name,
+        "preferred_time": pref_str,
+        "topic": t_str,
+        "assigned_owner_id": target_str,
+        "agent_id": agent_id,
+    }
+    try:
+        res = fn("/schedule-callback", payload, timeout=8.0)
+        if not isinstance(res, dict):
+            return {"status": "error", "message": "Neplatná odpověď při plánování zpětného volání."}
+        return res
+    except Exception as exc:
+        return {
+            "status": "error",
+            "message": f"Nepodařilo se uložit zpětné volání ({exc}). Zaznamenej prosím kontakt v přepisu hovoru.",
+        }
 
 
 def format_mmss(seconds: float) -> str:
@@ -2325,7 +2454,7 @@ class VoiceAgentServer:
 
     async def _notify_post_call_task(self, record: dict[str, Any]) -> None:
         try:
-            await asyncio.to_thread(post_voice_hub_sync, "/post-call-task", record, timeout=12.0)
+            await asyncio.to_thread(post_voice_hub_sync, "/post-call-task", record, timeout=30.0)
         except Exception as exc:
             print(f"post_call_task warn: {exc}", file=sys.stderr, flush=True)
 
@@ -2773,7 +2902,7 @@ class VoiceAgentServer:
                             call_stop.set()
                             break
 
-                        # Zpracování živých nástrojů (transfer_to_agent, remember_caller)
+                        # Zpracování živých nástrojů (transfer_to_agent, remember_caller, lookup_case_status, schedule_callback, screen_owner_transfer)
                         tool_call = msg.get("toolCall")
                         if tool_call and isinstance(tool_call.get("functionCalls"), list):
                             responses: list[dict[str, Any]] = []
@@ -2800,14 +2929,6 @@ class VoiceAgentServer:
                                             }
                                         )
                                     else:
-                                        append_dialogue_turn(
-                                            leg_dialogue,
-                                            role="system",
-                                            speaker="Prověření 1001",
-                                            text=f"Jednatel Václav Šercl (1001) nespojil hovor: {screen_state.get('owner_message', 'zaneprázdněn')}",
-                                            t_s=time.monotonic() - t_call_start,
-                                            force_new=True,
-                                        )
                                         responses.append(
                                             {
                                                 "id": fc_id,
@@ -2944,14 +3065,6 @@ class VoiceAgentServer:
                                                 }
                                             )
                                     else:
-                                        append_dialogue_turn(
-                                            leg_dialogue,
-                                            role="system",
-                                            speaker="Prověření 1001",
-                                            text=f"Jednatel Václav Šercl (1001) nespojil hovor: {screen_state.get('owner_message', 'zaneprázdněn')}",
-                                            t_s=time.monotonic() - t_call_start,
-                                            force_new=True,
-                                        )
                                         responses.append(
                                             {
                                                 "id": fc_id,
@@ -2962,6 +3075,72 @@ class VoiceAgentServer:
                                                 },
                                             }
                                         )
+                                elif fc_name == "lookup_case_status":
+                                    q_text = str(fc_args.get("query") or "").strip()
+                                    hub_res = await asyncio.to_thread(
+                                        execute_lookup_case_tool,
+                                        q_text,
+                                        caller_phone=caller_phone,
+                                        caller_name=str((known_caller or {}).get("name") or ""),
+                                        caller_company=str((known_caller or {}).get("company") or ""),
+                                        agent_id=current_persona["agent_id"],
+                                    )
+                                    found_flag = bool(hub_res.get("found"))
+                                    append_dialogue_turn(
+                                        leg_dialogue,
+                                        role="system",
+                                        speaker="ERP/Lhůtník RO",
+                                        text=(
+                                            f"Read-Only dotaz '{q_text}': "
+                                            + (
+                                                f"nalezeno ({hub_res.get('count', 1)})"
+                                                if found_flag
+                                                else str(hub_res.get("message") or "nenalezeno")
+                                            )
+                                        ),
+                                        t_s=time.monotonic() - t_call_start,
+                                        force_new=True,
+                                    )
+                                    responses.append(
+                                        {
+                                            "id": fc_id,
+                                            "name": fc_name,
+                                            "response": hub_res,
+                                        }
+                                    )
+                                elif fc_name == "schedule_callback":
+                                    pref_time = str(fc_args.get("preferred_time") or "").strip()
+                                    cb_topic = str(fc_args.get("topic") or "").strip()
+                                    cb_target = str(fc_args.get("target_agent_id") or "").strip()
+                                    hub_res = await asyncio.to_thread(
+                                        execute_schedule_callback_tool,
+                                        pref_time,
+                                        cb_topic,
+                                        cb_target,
+                                        call_id=call_uuid,
+                                        caller_phone=caller_phone,
+                                        caller_name=str((known_caller or {}).get("name") or ""),
+                                        agent_id=current_persona["agent_id"],
+                                    )
+                                    append_dialogue_turn(
+                                        leg_dialogue,
+                                        role="system",
+                                        speaker="Zpětné volání",
+                                        text=(
+                                            f"Naplánováno zpětné volání ({hub_res.get('preferred_time', pref_time)}) "
+                                            f"→ {hub_res.get('assigned_owner_name', cb_target or current_persona['name'])} "
+                                            f"({hub_res.get('assigned_owner_id', cb_target or current_persona['agent_id'])}): {cb_topic}"
+                                        ),
+                                        t_s=time.monotonic() - t_call_start,
+                                        force_new=True,
+                                    )
+                                    responses.append(
+                                        {
+                                            "id": fc_id,
+                                            "name": fc_name,
+                                            "response": hub_res,
+                                        }
+                                    )
                             if responses:
                                 try:
                                     await client.send_tool_response(responses)

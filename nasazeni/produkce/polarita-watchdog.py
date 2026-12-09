@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Minutový provozní watchdog Polarita s.r.o. (krok M-03 Master plánu).
+"""Minutový provozní watchdog Polarita s.r.o. (krok M-03 Master plánu + B3 infra hlídka).
 
 Čistý Python 3 (pouze standardní knihovna, bez externích pip balíčků).
-Provádí 3 deterministické hlídky a odesílá deduplikované alerty / RESOLVED
-hlášení do interního Zulipu (`#17-it-secops`, téma `watchdog`):
+Provádí 4 deterministické hlídky a odesílá deduplikované alerty / RESOLVED
+hlášení do interního Zulipu (`#17-it-secops`, téma `watchdog`) a u kritických
+stavů deduplikovaně také na Telegram přes `polarita-telegram-posli`:
   1. `check_stuck_agents`: zaseklé `heartbeat_runs` (`running` > 25 min) a agenti
      ve stavu `paused` / `pausing` bez otevřeného `budget_incidents` (> 15 min).
   2. `check_transcription_queue`: fronta nahrávek v `/var/spool/asterisk/monitor`
@@ -11,6 +12,11 @@ hlášení do interního Zulipu (`#17-it-secops`, téma `watchdog`):
      adresář před nasazením M-04/M-07, vrací čistý stav `ok`).
   3. `check_finops_quota`: otevřené `budget_incidents`, individuální čerpání
      kvóty agenta >= 90 % a celofiremní měsíční útrata >= 80 % ze stropu 470 USD.
+  4. `check_infra_health`: zátěž `load_5m > 10.0` (hystereze `RESOLVED` < 8.0),
+     dostupná RAM < 400 MiB nebo swap > 85 %, `Odorik SIP` registrace v
+     `asterisk-test` < 3 (`Registered`) a HTTP dostupnost
+     `https://akademie.polarita.cz/login/index.php` a `https://firma.polarita.cz/`
+     (timeout > 6 s nebo HTTP >= 500 / 000).
 """
 
 from __future__ import annotations
@@ -27,21 +33,49 @@ import re
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 DEFAULT_CREDS_PATH = Path("/etc/polarita/agent-brana/brana-creds")
 DEFAULT_SPOOL_DIR = "/var/spool/asterisk/monitor"
 DEFAULT_STATE_PATH = "/var/lib/polarita-watchdog/state.json"
 DEFAULT_LOG_PATH = "/var/lib/polarita-watchdog/watchdog.jsonl"
+DEFAULT_TELEGRAM_BIN = os.environ.get("POLARITA_TELEGRAM_BIN", "/usr/local/bin/polarita-telegram-posli")
+DEFAULT_ASTERISK_CONTAINER = os.environ.get("POLARITA_ASTERISK_VM", "asterisk-test")
 ZULIP_BASE_URL = "http://127.0.0.1:18465/api/v1"
 ZULIP_STREAM = "17-it-secops"
 ZULIP_TOPIC = "watchdog"
 AUDIO_SUFFIXES = {".wav", ".ogg", ".flac"}
+
+TELEGRAM_SERVICE_NAME = "Watchdog - polarita-hq"
+TELEGRAM_SERVICE_RE = re.compile(r"^[\w .:/()\-áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]{1,160}$")
+TELEGRAM_DETAIL_MAX_LEN = 380
+TELEGRAM_ALLOWED_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("CRITICAL", "PROBLEM"),
+        ("DOWN", "PROBLEM"),
+        ("WARNING", "PROBLEM"),
+        ("OK", "RECOVERY"),
+        ("UP", "RECOVERY"),
+        ("INFO", "TEST"),
+    }
+)
+INFRA_HTTP_TARGETS: tuple[tuple[str, str], ...] = (
+    ("akademie", "https://akademie.polarita.cz/login/index.php"),
+    ("firma", "https://firma.polarita.cz/"),
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Vrací 3xx odpověď přímo bez následování přesměrování na SSO."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        return None
 
 
 def utc_now() -> datetime:
@@ -510,6 +544,281 @@ def check_finops_quota(
     }
 
 
+def parse_loadavg(raw_text: str) -> dict[str, float]:
+    """Načte hodnoty load average (1m, 5m, 15m) z textu `/proc/loadavg`."""
+    parts = raw_text.strip().split()
+    if len(parts) < 3:
+        raise ValueError(f"Neplatný formát /proc/loadavg: {raw_text!r}")
+    return {
+        "load_1m": round(float(parts[0]), 2),
+        "load_5m": round(float(parts[1]), 2),
+        "load_15m": round(float(parts[2]), 2),
+    }
+
+
+def parse_meminfo(raw_text: str) -> dict[str, float]:
+    """Vypočte dostupnou RAM (MiB) a využití swapu (%) z `/proc/meminfo`."""
+    vals_kib: dict[str, float] = {}
+    for line in raw_text.splitlines():
+        if ":" not in line:
+            continue
+        key, rest = line.split(":", 1)
+        parts = rest.strip().split()
+        if not parts:
+            continue
+        try:
+            vals_kib[key.strip()] = float(parts[0])
+        except ValueError:
+            continue
+
+    mem_total_mib = vals_kib.get("MemTotal", 0.0) / 1024.0
+    mem_avail_kib = vals_kib.get("MemAvailable")
+    if mem_avail_kib is None:
+        mem_avail_kib = vals_kib.get("MemFree", 0.0) + vals_kib.get("Buffers", 0.0) + vals_kib.get("Cached", 0.0)
+    mem_available_mib = mem_avail_kib / 1024.0
+
+    swap_total = vals_kib.get("SwapTotal", 0.0)
+    swap_free = vals_kib.get("SwapFree", 0.0)
+    swap_used_pct = ((swap_total - swap_free) / swap_total * 100.0) if swap_total > 0.0 else 0.0
+    return {
+        "mem_total_mib": round(mem_total_mib, 1),
+        "mem_available_mib": round(mem_available_mib, 1),
+        "swap_total_mib": round(swap_total / 1024.0, 1),
+        "swap_used_pct": round(max(0.0, min(100.0, swap_used_pct)), 1),
+    }
+
+
+def parse_odorik_sip_registrations(raw_output: str, expected: int = 3) -> dict[str, Any]:
+    """Vyhodnotí počet `Registered` trunků Odorik z `pjsip show registrations`."""
+    registered: list[str] = []
+    unregistered: list[str] = []
+    for line in raw_output.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("<") or stripped.startswith("=") or stripped.startswith("Objects"):
+            continue
+        if "odorik" not in stripped.lower():
+            continue
+        name = stripped.split()[0]
+        if re.search(r"\bRegistered\b", stripped):
+            registered.append(name)
+        else:
+            unregistered.append(name)
+    return {
+        "registered": len(registered),
+        "expected": expected,
+        "registrations": registered,
+        "unregistered": unregistered,
+    }
+
+
+def probe_http_url(name: str, url: str, timeout: float = 6.0) -> dict[str, Any]:
+    """Ověří HTTP dostupnost cílového URL s timeoutem (HTTP < 500 = OK, >= 500 / 000 = chyba)."""
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    req = urllib.request.Request(url, method="GET", headers={"User-Agent": "Polarita-Watchdog/1.0"})
+    t0 = time.monotonic()
+    status_code = 0
+    error: str | None = None
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status_code = int(getattr(resp, "status", 200) or 200)
+    except urllib.error.HTTPError as exc:
+        status_code = int(exc.code)
+        if status_code >= 500:
+            error = f"HTTP {status_code}"
+    except Exception as exc:  # noqa: BLE001
+        status_code = 0
+        error = f"{type(exc).__name__}: {exc}"
+    elapsed_s = round(time.monotonic() - t0, 2)
+    if elapsed_s > timeout and error is None:
+        error = f"timeout {elapsed_s:.2f}s > {timeout:.1f}s"
+    return {
+        "name": name,
+        "url": url,
+        "status_code": status_code,
+        "elapsed_s": elapsed_s,
+        "error": error,
+    }
+
+
+def collect_infra_snapshot(
+    *,
+    asterisk_container: str = DEFAULT_ASTERISK_CONTAINER,
+    http_timeout: float = 6.0,
+    http_probe_fn: Callable[[str, str, float], dict[str, Any]] = probe_http_url,
+    http_targets: tuple[tuple[str, str], ...] = INFRA_HTTP_TARGETS,
+) -> dict[str, Any]:
+    """Nasbírá živý infrastrukturní snímek hostitele `polarita-hq`."""
+    try:
+        load_info = parse_loadavg(Path("/proc/loadavg").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        l1, l5, l15 = os.getloadavg()
+        load_info = {"load_1m": round(l1, 2), "load_5m": round(l5, 2), "load_15m": round(l15, 2)}
+
+    try:
+        mem_info = parse_meminfo(Path("/proc/meminfo").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        mem_info = {"mem_total_mib": 0.0, "mem_available_mib": 0.0, "swap_total_mib": 0.0, "swap_used_pct": 0.0}
+
+    sip_registered: int | None = None
+    sip_error: str | None = None
+    try:
+        done = subprocess.run(
+            ["incus", "exec", "-T", asterisk_container, "--", "asterisk", "-rx", "pjsip show registrations"],
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if done.returncode != 0:
+            raise RuntimeError((done.stderr or done.stdout or f"exit={done.returncode}").strip())
+        parsed_sip = parse_odorik_sip_registrations(done.stdout)
+        sip_registered = int(parsed_sip["registered"])
+    except Exception as exc:  # noqa: BLE001
+        sip_error = f"{type(exc).__name__}: {exc}"
+
+    http_probes = [http_probe_fn(name, url, http_timeout) for name, url in http_targets]
+    return {
+        **load_info,
+        **mem_info,
+        "sip_registered": sip_registered,
+        "sip_error": sip_error,
+        "http_probes": http_probes,
+    }
+
+
+def check_infra_health(
+    snapshot: dict[str, Any],
+    *,
+    prev_active_alerts: dict[str, Any] | None = None,
+    load_5m_crit: float = 10.0,
+    load_5m_recover: float = 8.0,
+    mem_min_mib: float = 400.0,
+    swap_max_pct: float = 85.0,
+    sip_expected: int = 3,
+    http_timeout_s: float = 6.0,
+) -> dict[str, Any]:
+    """Hlídka 4: Zdraví infrastruktury (`load_5m`, RAM/swap, Odorik SIP, HTTP weby)."""
+    alerts: list[dict[str, Any]] = []
+    prev_active = prev_active_alerts if isinstance(prev_active_alerts, dict) else {}
+
+    # 1. Load average 5m s hysterezí (> 10.0 alert, < 8.0 RESOLVED)
+    load_5m = snapshot.get("load_5m")
+    if load_5m is not None:
+        load_5m_val = float(load_5m)
+        was_active = "infra-load-5m" in prev_active
+        if load_5m_val > float(load_5m_crit) or (was_active and load_5m_val >= float(load_5m_recover)):
+            alerts.append(
+                {
+                    "fingerprint": "infra-load-5m",
+                    "check": "infra_health",
+                    "severity": "critical",
+                    "summary": (
+                        f"Vysoká zátěž polarita-hq: load_5m={load_5m_val:.2f} "
+                        f"(práh > {load_5m_crit:.1f}, obnova < {load_5m_recover:.1f})"
+                    ),
+                    "details": {
+                        "load_5m": round(load_5m_val, 2),
+                        "threshold_crit": load_5m_crit,
+                        "threshold_recover": load_5m_recover,
+                    },
+                }
+            )
+
+    # 2. RAM < 400 MiB / Swap > 85 %
+    mem_avail = snapshot.get("mem_available_mib")
+    if mem_avail is not None:
+        mem_val = float(mem_avail)
+        if mem_val < float(mem_min_mib):
+            alerts.append(
+                {
+                    "fingerprint": "infra-mem-low",
+                    "check": "infra_health",
+                    "severity": "critical",
+                    "summary": f"Nízká dostupná RAM polarita-hq: {mem_val:.0f} MiB (< {mem_min_mib:.0f} MiB)",
+                    "details": {"mem_available_mib": round(mem_val, 1), "min_mib": mem_min_mib},
+                }
+            )
+
+    swap_pct = snapshot.get("swap_used_pct")
+    if swap_pct is not None:
+        swap_val = float(swap_pct)
+        if swap_val > float(swap_max_pct):
+            alerts.append(
+                {
+                    "fingerprint": "infra-swap-high",
+                    "check": "infra_health",
+                    "severity": "critical",
+                    "summary": f"Vysoké využití swapu polarita-hq: {swap_val:.1f} % (> {swap_max_pct:.0f} %)",
+                    "details": {"swap_used_pct": round(swap_val, 1), "max_pct": swap_max_pct},
+                }
+            )
+
+    # 3. Odorik SIP registrace v asterisk-test (< 3 Registered)
+    sip_error = snapshot.get("sip_error")
+    sip_reg = snapshot.get("sip_registered")
+    if sip_error or sip_reg is None or int(sip_reg) < int(sip_expected):
+        reg_display = "chyba" if sip_reg is None else str(int(sip_reg))
+        err_suffix = f" ({sip_error})" if sip_error else ""
+        alerts.append(
+            {
+                "fingerprint": "infra-odorik-sip",
+                "check": "infra_health",
+                "severity": "critical",
+                "summary": (
+                    f"Odorik SIP registrace v asterisk-test: {reg_display}/{sip_expected} Registered{err_suffix}"
+                ),
+                "details": {
+                    "registered": sip_reg,
+                    "expected": sip_expected,
+                    "error": sip_error,
+                },
+            }
+        )
+
+    # 4. HTTP dostupnost akademie.polarita.cz a firma.polarita.cz
+    for probe in snapshot.get("http_probes") or []:
+        if not isinstance(probe, dict):
+            continue
+        name = str(probe.get("name") or "web").strip()
+        url = str(probe.get("url") or "").strip()
+        code = int(probe.get("status_code") or 0)
+        elapsed = float(probe.get("elapsed_s") or 0.0)
+        err = probe.get("error")
+        is_failed = bool(err) or code == 0 or code >= 500 or elapsed > float(http_timeout_s)
+        if is_failed:
+            code_str = f"{code:03d}" if code == 0 else str(code)
+            reason = str(err) if err else (f"HTTP {code_str}" if (code == 0 or code >= 500) else f"timeout {elapsed:.2f}s")
+            alerts.append(
+                {
+                    "fingerprint": f"infra-http:{name}",
+                    "check": "infra_health",
+                    "severity": "critical",
+                    "summary": f"Web {url} nedostupný/pomalý: HTTP {code_str}, {elapsed:.2f} s ({reason})",
+                    "details": {
+                        "name": name,
+                        "url": url,
+                        "status_code": code,
+                        "elapsed_s": round(elapsed, 2),
+                        "error": err,
+                    },
+                }
+            )
+
+    return {
+        "check": "infra_health",
+        "status": "alert" if alerts else "ok",
+        "alerts": alerts,
+        "metrics": {
+            "load_5m": snapshot.get("load_5m"),
+            "mem_available_mib": snapshot.get("mem_available_mib"),
+            "swap_used_pct": snapshot.get("swap_used_pct"),
+            "sip_registered": snapshot.get("sip_registered"),
+            "sip_error": snapshot.get("sip_error"),
+            "http_probes": snapshot.get("http_probes") or [],
+        },
+    }
+
+
 def reconcile_alert_state(
     state: dict[str, Any],
     current_alerts: list[dict[str, Any]],
@@ -532,6 +841,7 @@ def reconcile_alert_state(
                 {
                     "fingerprint": fp,
                     "check": prev.get("check", ""),
+                    "severity": prev.get("severity", "warning"),
                     "summary": prev.get("summary", fp),
                     "first_seen_ts": prev.get("first_seen_ts"),
                     "resolved_ts": now_ts,
@@ -619,6 +929,67 @@ def format_resolved_message(resolved: list[dict[str, Any]], now_iso: str) -> str
     for r in resolved:
         lines.append(f"- `{r['fingerprint']}` — {r['summary']}")
     return "\n".join(lines)
+
+
+def sanitize_telegram_service(service: str) -> str:
+    """Validuje název služby pro `telegram_odesli.py` (pouze ASCII `-`, délka <= 160)."""
+    cleaned = service.replace("—", "-").replace("–", "-").replace("·", "-").strip()
+    cleaned = re.sub(r"[^\w .:/()\-áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()[:160]
+    if not cleaned or not TELEGRAM_SERVICE_RE.fullmatch(cleaned):
+        raise ValueError(f"Neplatný název služby pro Telegram: {service!r}")
+    return cleaned
+
+
+def format_telegram_detail(
+    items: list[dict[str, Any]],
+    *,
+    resolved: bool = False,
+    max_len: int = TELEGRAM_DETAIL_MAX_LEN,
+) -> str:
+    """Sestaví kompaktní Telegram detail přísně `<= 380` znaků."""
+    prefix = "OBNOVENO: " if resolved else "ALERT: "
+    parts = [f"{item.get('fingerprint', '?')}: {item.get('summary', '')}" for item in items]
+    text = re.sub(r"\s+", " ", prefix + "; ".join(parts)).strip()
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 3].rstrip() + "..."
+
+
+def send_telegram_alert(
+    service: str,
+    status: str,
+    kind: str,
+    detail: str,
+    *,
+    telegram_bin: str | Path = DEFAULT_TELEGRAM_BIN,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Odešle kritický alert nebo RESOLVED zprávu na Telegram přes `polarita-telegram-posli`."""
+    clean_service = sanitize_telegram_service(service)
+    if (status, kind) not in TELEGRAM_ALLOWED_PAIRS:
+        raise ValueError(f"Nepovolený pár Telegram stav/druh: {(status, kind)!r}")
+    clean_detail = re.sub(r"\s+", " ", detail).strip()
+    if len(clean_detail) > TELEGRAM_DETAIL_MAX_LEN:
+        clean_detail = clean_detail[: TELEGRAM_DETAIL_MAX_LEN - 3].rstrip() + "..."
+
+    done = subprocess.run(
+        [str(telegram_bin), clean_service, status, kind, clean_detail],
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+    if done.returncode != 0:
+        err = (done.stderr or done.stdout or f"exit={done.returncode}").strip()
+        raise RuntimeError(f"polarita-telegram-posli selhal: {err}")
+    return {
+        "service": clean_service,
+        "status": status,
+        "kind": kind,
+        "detail_len": len(clean_detail),
+        "stdout": (done.stdout or "").strip(),
+    }
 
 
 def fetch_db_snapshots(creds: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -748,6 +1119,26 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
 
     state_path = Path(args.state_file)
     prev_state = load_state(state_path)
+    prev_active = prev_state.get("active_alerts") if isinstance(prev_state, dict) else {}
+
+    if not getattr(args, "skip_infra", False):
+        infra_snapshot = collect_infra_snapshot(
+            asterisk_container=getattr(args, "asterisk_container", DEFAULT_ASTERISK_CONTAINER),
+            http_timeout=float(getattr(args, "http_timeout", 6.0)),
+        )
+        infra_res = check_infra_health(
+            infra_snapshot,
+            prev_active_alerts=prev_active if isinstance(prev_active, dict) else {},
+            load_5m_crit=float(getattr(args, "load_5m_crit", 10.0)),
+            load_5m_recover=float(getattr(args, "load_5m_recover", 8.0)),
+            mem_min_mib=float(getattr(args, "mem_min_mib", 400.0)),
+            swap_max_pct=float(getattr(args, "swap_max_pct", 85.0)),
+            sip_expected=int(getattr(args, "sip_expected", 3)),
+            http_timeout_s=float(getattr(args, "http_timeout", 6.0)),
+        )
+        checks["infra_health"] = infra_res
+        all_alerts.extend(infra_res["alerts"])
+
     new_state, alerts_to_send, resolved_alerts = reconcile_alert_state(
         prev_state,
         all_alerts,
@@ -757,6 +1148,12 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
 
     zulip_results: list[dict[str, Any]] = []
     zulip_errors: list[str] = []
+    telegram_results: list[dict[str, Any]] = []
+    telegram_errors: list[str] = []
+
+    critical_to_send = [a for a in alerts_to_send if a.get("severity") == "critical"]
+    critical_resolved = [r for r in resolved_alerts if r.get("severity") == "critical"]
+    tg_bin = getattr(args, "telegram_bin", DEFAULT_TELEGRAM_BIN)
 
     if not args.dry_run:
         if alerts_to_send:
@@ -769,6 +1166,32 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
                 zulip_results.append(send_zulip_message(creds, format_resolved_message(resolved_alerts, now_iso)))
             except Exception as exc:  # noqa: BLE001
                 zulip_errors.append(f"resolved: {type(exc).__name__}: {exc}")
+        if critical_to_send:
+            try:
+                telegram_results.append(
+                    send_telegram_alert(
+                        TELEGRAM_SERVICE_NAME,
+                        "CRITICAL",
+                        "PROBLEM",
+                        format_telegram_detail(critical_to_send, resolved=False),
+                        telegram_bin=tg_bin,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                telegram_errors.append(f"alert: {type(exc).__name__}: {exc}")
+        if critical_resolved:
+            try:
+                telegram_results.append(
+                    send_telegram_alert(
+                        TELEGRAM_SERVICE_NAME,
+                        "OK",
+                        "RECOVERY",
+                        format_telegram_detail(critical_resolved, resolved=True),
+                        telegram_bin=tg_bin,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                telegram_errors.append(f"resolved: {type(exc).__name__}: {exc}")
         save_state(state_path, new_state)
 
     overall_status = "alert" if all_alerts else "ok"
@@ -785,6 +1208,8 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
         "checks": checks,
         "zulip_sent": zulip_results,
         "zulip_errors": zulip_errors,
+        "telegram_sent": telegram_results,
+        "telegram_errors": telegram_errors,
     }
 
     if not args.dry_run:
@@ -797,6 +1222,7 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
                 "alerts_sent": [a["fingerprint"] for a in alerts_to_send],
                 "resolved": [r["fingerprint"] for r in resolved_alerts],
                 "zulip_errors": zulip_errors,
+                "telegram_errors": telegram_errors,
                 "pg_error": pg_error,
             },
         )
@@ -834,6 +1260,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--company-cap-cents", type=int, default=47000)
     parser.add_argument("--agent-warn-pct", type=float, default=90.0)
     parser.add_argument("--company-warn-pct", type=float, default=80.0)
+    parser.add_argument("--load-5m-crit", type=float, default=10.0)
+    parser.add_argument("--load-5m-recover", type=float, default=8.0)
+    parser.add_argument("--mem-min-mib", type=float, default=400.0)
+    parser.add_argument("--swap-max-pct", type=float, default=85.0)
+    parser.add_argument("--sip-expected", type=int, default=3)
+    parser.add_argument("--http-timeout", type=float, default=6.0)
+    parser.add_argument("--asterisk-container", default=DEFAULT_ASTERISK_CONTAINER)
+    parser.add_argument("--telegram-bin", default=DEFAULT_TELEGRAM_BIN)
+    parser.add_argument("--skip-infra", action="store_true", help="Přeskočí 4. infrastrukturní hlídku.")
     return parser
 
 

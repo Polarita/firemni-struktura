@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""Jednotkové testy (unittest, stdlib) pro B2 (ranní briefing) a B3 (infra watchdog).
+
+Testované moduly:
+  - nasazeni/produkce/polarita-ranni-briefing.py
+  - nasazeni/produkce/polarita-watchdog.py
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import importlib.util
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+BRIEFING_PATH = ROOT / "nasazeni" / "produkce" / "polarita-ranni-briefing.py"
+WATCHDOG_PATH = ROOT / "nasazeni" / "produkce" / "polarita-watchdog.py"
+
+# Shodný validátor služby z nasazeni/produkce/telegram_odesli.py
+TELEGRAM_SERVICE_REGEX = re.compile(r"^[\w .:/()\-áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]{1,160}$")
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Nelze načíst modul z {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _sample_briefing_snapshot(*, healthy: bool = True) -> dict:
+    return {
+        "generated_at_utc": "2026-12-09T06:00:00+00:00",
+        "generated_at_prague": "09.12.2026 07:00",
+        "date_cs": "09.12.2026",
+        "decisions": {
+            "pending_count": 2,
+            "items": [
+                {"id": "dec-1", "type": "propose_stock_issue", "created_at": "2026-12-08T14:00:00Z"},
+                {"id": "dec-2", "type": "propose_spis_vazba", "created_at": "2026-12-08T16:30:00Z"},
+            ],
+            "error": None,
+        },
+        "calls": {
+            "unique_calls_24h": 3,
+            "segments_24h": 5,
+            "total_duration_s": 245.5,
+            "callers": ["Václav Šercl", "SVJ Sluneční 14"],
+            "tasks_24h": 2,
+            "open_tasks": 2,
+            "recent_tasks": [
+                {"id": 1, "caller_name": "Václav Šercl", "category": "pravni_isds", "priority": "P2", "status": "open"}
+            ],
+            "portal_url": "https://firma.polarita.cz/hovory",
+            "jsonl_error": None,
+            "tasks_error": None,
+        },
+        "deadlines": {
+            "plan_due_14d": [
+                {"kod": "TEST-D1-PREDPIS", "popis": "Kontrola", "pristi_kontrola": "2026-12-01", "po_lhute": True}
+            ],
+            "revize_due_14d": [],
+            "meridla_due_14d": [],
+            "deadlines_total_14d": 1,
+            "svj_open": [
+                {"request_id": "REQ-2026-001", "title": "Pravidelná revize", "priority": "NORMAL", "status": "NEW"},
+                {"request_id": "REQ-2026-002", "title": "Nouzové osvětlení", "priority": "HIGH", "status": "IN_PROGRESS"},
+            ],
+            "svj_open_count": 2,
+            "error": None,
+        },
+        "cashflow": {
+            "invoices_total_count": 3,
+            "invoices_total_czk": 33988.90,
+            "pending_approval_count": 1,
+            "pending_approval_czk": 2964.50,
+            "ready_to_pay_count": 1,
+            "ready_to_pay_czk": 25095.40,
+            "deferred_count": 1,
+            "deferred_czk": 5929.00,
+            "contract_total_czk": 624500.00,
+            "billed_total_czk": 212000.00,
+            "unbilled_total_czk": 412500.00,
+            "ready_to_bill_cases": 2,
+            "error": None,
+        },
+        "server": {
+            "load_1m": 1.2 if healthy else 14.5,
+            "load_5m": 1.4 if healthy else 11.8,
+            "load_15m": 1.1 if healthy else 9.2,
+            "mem_total_mib": 8360.0,
+            "mem_available_mib": 1520.0 if healthy else 310.0,
+            "swap_total_mib": 6143.0,
+            "swap_used_pct": 22.0 if healthy else 89.5,
+            "sip": {
+                "registered": 3 if healthy else 2,
+                "expected": 3,
+                "ok": healthy,
+                "registrations": ["odorik-796321-reg", "odorik-796322-reg", "odorik-796323-reg"] if healthy else ["odorik-796321-reg", "odorik-796322-reg"],
+                "unregistered": [] if healthy else ["odorik-796323-reg"],
+                "error": None,
+            },
+            "http_probes": [
+                {
+                    "name": "akademie",
+                    "url": "https://akademie.polarita.cz/login/index.php",
+                    "status_code": 200 if healthy else 0,
+                    "elapsed_s": 0.42 if healthy else 6.02,
+                    "ok": healthy,
+                    "error": None if healthy else "TimeoutError: timed out",
+                },
+                {
+                    "name": "firma",
+                    "url": "https://firma.polarita.cz/",
+                    "status_code": 302,
+                    "elapsed_s": 0.35,
+                    "ok": True,
+                    "error": None,
+                },
+            ],
+            "all_http_ok": healthy,
+            "healthy": healthy,
+        },
+    }
+
+
+class TestRanniBriefingB2(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.mod = _load_module("polarita_ranni_briefing_test", BRIEFING_PATH)
+
+    def test_parse_live_calls_jsonl_filters_24h(self) -> None:
+        now = datetime(2026, 12, 9, 6, 0, tzinfo=timezone.utc)
+        lines = [
+            json.dumps(
+                {
+                    "timestamp": (now - timedelta(hours=2)).isoformat(),
+                    "call_id": "call-1",
+                    "caller_name": "Václav Šercl",
+                    "duration_s": 42.5,
+                }
+            ),
+            json.dumps(
+                {
+                    "timestamp": (now - timedelta(hours=1)).isoformat(),
+                    "call_id": "call-1",
+                    "caller_name": "Václav Šercl",
+                    "duration_s": 30.0,
+                }
+            ),
+            json.dumps(
+                {
+                    "timestamp": (now - timedelta(hours=30)).isoformat(),
+                    "call_id": "call-old",
+                    "caller_name": "Starý hovor",
+                    "duration_s": 99.0,
+                }
+            ),
+            "not-valid-json",
+        ]
+        res = self.mod.parse_live_calls_jsonl("\n".join(lines), now_utc=now, window_hours=24)
+        self.assertEqual(res["unique_calls_24h"], 1)
+        self.assertEqual(res["segments_24h"], 2)
+        self.assertEqual(res["total_duration_s"], 72.5)
+        self.assertEqual(res["callers"], ["Václav Šercl"])
+
+    def test_parse_meminfo_loadavg_and_sip(self) -> None:
+        mem_txt = (
+            "MemTotal:        8560640 kB\n"
+            "MemFree:          204800 kB\n"
+            "MemAvailable:    1536000 kB\n"
+            "SwapTotal:       6291456 kB\n"
+            "SwapFree:        4718592 kB\n"
+        )
+        mem = self.mod.parse_meminfo(mem_txt)
+        self.assertEqual(mem["mem_available_mib"], 1500.0)
+        self.assertEqual(mem["swap_used_pct"], 25.0)
+
+        load = self.mod.parse_loadavg("1.23 2.34 3.45 1/500 12345\n")
+        self.assertEqual(load["load_5m"], 2.34)
+
+        sip_ok_out = (
+            " <Registration/ServerURI> <Auth> <Status>\n"
+            "==========================================\n"
+            " odorik-796321-reg/sip:sip.odorik.cz:6688 odorik-796321-auth Registered (exp. 400s)\n"
+            " odorik-796322-reg/sip:sip.odorik.cz:6688 odorik-796322-auth Registered (exp. 400s)\n"
+            " odorik-796323-reg/sip:sip.odorik.cz:6688 odorik-796323-auth Registered (exp. 400s)\n"
+        )
+        sip_ok = self.mod.parse_odorik_sip_registrations(sip_ok_out, expected=3)
+        self.assertTrue(sip_ok["ok"])
+        self.assertEqual(sip_ok["registered"], 3)
+
+        sip_bad_out = sip_ok_out.replace("odorik-796323-auth Registered", "odorik-796323-auth Rejected")
+        sip_bad = self.mod.parse_odorik_sip_registrations(sip_bad_out, expected=3)
+        self.assertFalse(sip_bad["ok"])
+        self.assertEqual(sip_bad["registered"], 2)
+
+    def test_telegram_card_strict_validation_rules(self) -> None:
+        snap_ok = _sample_briefing_snapshot(healthy=True)
+        card = self.mod.format_telegram_card(snap_ok)
+        self.assertNotIn("—", card["service"])
+        self.assertNotIn("–", card["service"])
+        self.assertIsNotNone(TELEGRAM_SERVICE_REGEX.fullmatch(card["service"]))
+        self.assertIn((card["status"], card["kind"]), self.mod.TELEGRAM_ALLOWED_PAIRS)
+        self.assertEqual((card["status"], card["kind"]), ("INFO", "TEST"))
+        self.assertLessEqual(len(card["detail"]), 380)
+        self.assertIn("https://firma.polarita.cz/hovory", card["detail"])
+
+        # Zhoršený stav musí dát WARNING/PROBLEM a detail vždy <= 380
+        snap_bad = _sample_briefing_snapshot(healthy=False)
+        card_bad = self.mod.format_telegram_card(snap_bad)
+        self.assertEqual((card_bad["status"], card_bad["kind"]), ("WARNING", "PROBLEM"))
+        self.assertLessEqual(len(card_bad["detail"]), 380)
+
+        # Sanitizer nahradí dlouhou pomlčku za ASCII pomlčku
+        sanitized = self.mod.sanitize_telegram_service("Ranní briefing — Anna · 3602")
+        self.assertNotIn("—", sanitized)
+        self.assertIsNotNone(TELEGRAM_SERVICE_REGEX.fullmatch(sanitized))
+
+        # Oříznutí dlouhého detailu přesně na <= 380
+        long_detail = self.mod.truncate_telegram_detail("A" * 500, max_len=380)
+        self.assertEqual(len(long_detail), 380)
+        self.assertTrue(long_detail.endswith("..."))
+
+    def test_zulip_briefing_contains_all_five_sections(self) -> None:
+        md = self.mod.format_zulip_briefing(_sample_briefing_snapshot(healthy=True))
+        for expected_fragment in (
+            "Anna Sedláčková (ai · 3602 · tajemnik)",
+            "Decisions",
+            "https://firma.polarita.cz/hovory",
+            "db_erp_lhutnik",
+            "polarita_vlna34",
+            "3/3 Registered",
+            "https://akademie.polarita.cz/login/index.php",
+            "https://firma.polarita.cz/",
+        ):
+            self.assertIn(expected_fragment, md)
+
+    def test_dry_run_vs_send_and_brana_fallback(self) -> None:
+        snap = _sample_briefing_snapshot(healthy=True)
+        tg_calls: list[dict] = []
+        zulip_calls: list[dict] = []
+
+        def fake_tg(card, **kwargs):
+            tg_calls.append(dict(card))
+            return {"ok": True}
+
+        def fake_zulip(content, **kwargs):
+            zulip_calls.append({"content": content, **kwargs})
+            return {"ok": True}
+
+        dry = self.mod.run_briefing(send=False, snapshot=snap, telegram_sender=fake_tg, zulip_sender=fake_zulip)
+        self.assertEqual(dry["mode"], "dry-run")
+        self.assertEqual(tg_calls, [])
+        self.assertEqual(zulip_calls, [])
+        self.assertLessEqual(dry["telegram_detail_len"], 380)
+
+        live = self.mod.run_briefing(send=True, snapshot=snap, telegram_sender=fake_tg, zulip_sender=fake_zulip)
+        self.assertEqual(live["mode"], "send")
+        self.assertEqual(live["errors"], [])
+        self.assertEqual(len(tg_calls), 1)
+        self.assertEqual(len(zulip_calls), 1)
+        self.assertEqual(zulip_calls[0]["stream"], "11-vedeni")
+        self.assertEqual(zulip_calls[0]["topic"], "denni-prehled")
+        self.assertEqual(zulip_calls[0]["agent_id"], "3602")
+
+        # Test fallbacku 3602 -> 3101 na brana.sock při PermissionError pro kanál 11-vedeni
+        attempted: list[str] = []
+
+        def fake_brana(app, action, args, *, agent_id, sock_path):
+            attempted.append(agent_id)
+            if agent_id == "3602":
+                raise RuntimeError("Agent 3602 nesmí psát do cizího kanálu '11-vedeni'.")
+            return {"result": "success", "id": 123}
+
+        res = self.mod.send_zulip_briefing("Test zpráva", brana_fn=fake_brana)
+        self.assertTrue(res["ok"])
+        self.assertEqual(attempted, ["3602", "3101"])
+        self.assertEqual(res["delivered_agent_id"], "3101")
+
+    def test_send_telegram_card_invokes_positional_cli(self) -> None:
+        card = self.mod.format_telegram_card(_sample_briefing_snapshot(healthy=True))
+        with patch.object(self.mod.subprocess, "run") as mock_run:
+            mock_run.return_value = argparse.Namespace(returncode=0, stdout="OK\n", stderr="")
+            res = self.mod.send_telegram_card(card, telegram_bin="/usr/local/bin/polarita-telegram-posli")
+        self.assertTrue(res["ok"])
+        cmd = mock_run.call_args.args[0]
+        self.assertEqual(cmd[0], "/usr/local/bin/polarita-telegram-posli")
+        self.assertEqual(cmd[1], card["service"])
+        self.assertEqual(cmd[2], "INFO")
+        self.assertEqual(cmd[3], "TEST")
+        self.assertLessEqual(len(cmd[4]), 380)
+
+
+class TestWatchdogInfraB3(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.wd = _load_module("polarita_watchdog_b3_test", WATCHDOG_PATH)
+
+    def _healthy_snapshot(self) -> dict:
+        return {
+            "load_1m": 1.2,
+            "load_5m": 1.5,
+            "load_15m": 1.3,
+            "mem_total_mib": 8360.0,
+            "mem_available_mib": 1450.0,
+            "swap_total_mib": 6143.0,
+            "swap_used_pct": 25.0,
+            "sip_registered": 3,
+            "sip_error": None,
+            "http_probes": [
+                {
+                    "name": "akademie",
+                    "url": "https://akademie.polarita.cz/login/index.php",
+                    "status_code": 200,
+                    "elapsed_s": 0.45,
+                    "error": None,
+                },
+                {
+                    "name": "firma",
+                    "url": "https://firma.polarita.cz/",
+                    "status_code": 302,
+                    "elapsed_s": 0.31,
+                    "error": None,
+                },
+            ],
+        }
+
+    def test_infra_health_ok(self) -> None:
+        res = self.wd.check_infra_health(self._healthy_snapshot())
+        self.assertEqual(res["check"], "infra_health")
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["alerts"], [])
+
+    def test_load_5m_hysteresis_and_resolved(self) -> None:
+        state: dict = {"active_alerts": {}}
+
+        # 1. load_5m = 11.2 (> 10.0) -> CRITICAL alert
+        s1 = self._healthy_snapshot()
+        s1["load_5m"] = 11.2
+        r1 = self.wd.check_infra_health(s1, prev_active_alerts=state["active_alerts"])
+        self.assertEqual([a["fingerprint"] for a in r1["alerts"]], ["infra-load-5m"])
+        state, to_send1, resolved1 = self.wd.reconcile_alert_state(state, r1["alerts"], now_ts=1000.0, cooldown_minutes=30)
+        self.assertEqual(len(to_send1), 1)
+        self.assertEqual(resolved1, [])
+
+        # 2. load_5m = 8.9 (mezi 8.0 a 10.0, alert byl aktivní) -> NEsmí spadnout do RESOLVED, cooldown brání spamu
+        s2 = self._healthy_snapshot()
+        s2["load_5m"] = 8.9
+        r2 = self.wd.check_infra_health(s2, prev_active_alerts=state["active_alerts"])
+        self.assertEqual([a["fingerprint"] for a in r2["alerts"]], ["infra-load-5m"])
+        state, to_send2, resolved2 = self.wd.reconcile_alert_state(state, r2["alerts"], now_ts=1300.0, cooldown_minutes=30)
+        self.assertEqual(to_send2, [])
+        self.assertEqual(resolved2, [])
+
+        # 3. load_5m = 7.4 (< 8.0) -> RESOLVED se zachovanou critical závažností
+        s3 = self._healthy_snapshot()
+        s3["load_5m"] = 7.4
+        r3 = self.wd.check_infra_health(s3, prev_active_alerts=state["active_alerts"])
+        self.assertEqual(r3["alerts"], [])
+        state, to_send3, resolved3 = self.wd.reconcile_alert_state(state, r3["alerts"], now_ts=1600.0, cooldown_minutes=30)
+        self.assertEqual(to_send3, [])
+        self.assertEqual(len(resolved3), 1)
+        self.assertEqual(resolved3[0]["fingerprint"], "infra-load-5m")
+        self.assertEqual(resolved3[0]["severity"], "critical")
+
+    def test_ram_swap_sip_and_http_alerts(self) -> None:
+        bad = self._healthy_snapshot()
+        bad["mem_available_mib"] = 320.0
+        bad["swap_used_pct"] = 91.5
+        bad["sip_registered"] = 2
+        bad["http_probes"] = [
+            {
+                "name": "akademie",
+                "url": "https://akademie.polarita.cz/login/index.php",
+                "status_code": 0,
+                "elapsed_s": 6.1,
+                "error": "TimeoutError: timed out",
+            },
+            {
+                "name": "firma",
+                "url": "https://firma.polarita.cz/",
+                "status_code": 502,
+                "elapsed_s": 0.9,
+                "error": "HTTP 502",
+            },
+        ]
+        res = self.wd.check_infra_health(bad)
+        self.assertEqual(res["status"], "alert")
+        fps = {a["fingerprint"] for a in res["alerts"]}
+        self.assertEqual(
+            fps,
+            {"infra-mem-low", "infra-swap-high", "infra-odorik-sip", "infra-http:akademie", "infra-http:firma"},
+        )
+        for alert in res["alerts"]:
+            self.assertEqual(alert["severity"], "critical")
+
+    def test_run_once_sends_zulip_and_deduplicated_telegram(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            creds_file = tmp_path / "brana-creds.json"
+            creds_file.write_text(
+                json.dumps(
+                    {
+                        "pg_ro_host": "127.0.0.1",
+                        "pg_ro_password": "test",
+                        "zulip_bots": {"3701": {"email": "b@polarita.test", "api_key": "k"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_file = tmp_path / "state.json"
+            log_file = tmp_path / "watchdog.jsonl"
+
+            parser = self.wd.build_parser()
+            args = parser.parse_args(
+                [
+                    "--once",
+                    "--creds-file",
+                    str(creds_file),
+                    "--spool-dir",
+                    str(tmp_path / "no-spool"),
+                    "--state-file",
+                    str(state_file),
+                    "--log-file",
+                    str(log_file),
+                    "--cooldown-minutes",
+                    "30",
+                ]
+            )
+
+            snap_bad = self._healthy_snapshot()
+            snap_bad["load_5m"] = 12.5
+            snap_bad["sip_registered"] = 1
+
+            snap_ok = self._healthy_snapshot()
+            snap_ok["load_5m"] = 5.0
+            snap_ok["sip_registered"] = 3
+
+            t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
+            t1 = t0 + timedelta(minutes=5)
+            t2 = t0 + timedelta(minutes=10)
+
+            zulip_msgs: list[str] = []
+            tg_calls: list[tuple[str, str, str, str]] = []
+
+            def fake_zulip(creds, content, **kwargs):
+                zulip_msgs.append(content)
+                return {"bot_pid": "3701", "stream": "17-it-secops", "topic": "watchdog"}
+
+            def fake_tg(service, status, kind, detail, **kwargs):
+                self.assertNotIn("—", service)
+                self.assertIsNotNone(TELEGRAM_SERVICE_REGEX.fullmatch(service))
+                self.assertLessEqual(len(detail), 380)
+                tg_calls.append((service, status, kind, detail))
+                return {"service": service, "status": status, "kind": kind, "detail_len": len(detail)}
+
+            with (
+                patch.object(self.wd, "fetch_db_snapshots", return_value=([], [], [])),
+                patch.object(self.wd, "send_zulip_message", side_effect=fake_zulip),
+                patch.object(self.wd, "send_telegram_alert", side_effect=fake_tg),
+            ):
+                # Běh 1 (t0): nový kritický stav -> 1× Zulip + 1× Telegram PROBLEM
+                with (
+                    patch.object(self.wd, "utc_now", return_value=t0),
+                    patch.object(self.wd, "collect_infra_snapshot", return_value=snap_bad),
+                ):
+                    rep1 = self.wd.run_once(args)
+                self.assertEqual(rep1["status"], "alert")
+                self.assertEqual(len(zulip_msgs), 1)
+                self.assertEqual(len(tg_calls), 1)
+                self.assertEqual(tg_calls[0][1:3], ("CRITICAL", "PROBLEM"))
+
+                # Běh 2 (t0 + 5 min): stále problém v cooldownu -> 0 nových zpráv (žádný spam!)
+                with (
+                    patch.object(self.wd, "utc_now", return_value=t1),
+                    patch.object(self.wd, "collect_infra_snapshot", return_value=snap_bad),
+                ):
+                    rep2 = self.wd.run_once(args)
+                self.assertEqual(rep2["status"], "alert")
+                self.assertEqual(len(zulip_msgs), 1)
+                self.assertEqual(len(tg_calls), 1)
+
+                # Běh 3 (t0 + 10 min): obnova -> 1× Zulip RESOLVED + 1× Telegram RECOVERY
+                with (
+                    patch.object(self.wd, "utc_now", return_value=t2),
+                    patch.object(self.wd, "collect_infra_snapshot", return_value=snap_ok),
+                ):
+                    rep3 = self.wd.run_once(args)
+                self.assertEqual(rep3["status"], "ok")
+                self.assertEqual(len(zulip_msgs), 2)
+                self.assertIn("[RESOLVED]", zulip_msgs[1])
+                self.assertEqual(len(tg_calls), 2)
+                self.assertEqual(tg_calls[1][1:3], ("OK", "RECOVERY"))
+
+
+if __name__ == "__main__":
+    unittest.main()

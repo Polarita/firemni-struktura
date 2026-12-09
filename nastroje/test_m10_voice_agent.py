@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROD_DIR = ROOT / "nasazeni" / "produkce"
 
 AGENT_PY = PROD_DIR / "polarita_voice_agent.py"
+HUB_PY = PROD_DIR / "polarita_voice_hub.py"
 SERVICE_FILE = PROD_DIR / "polarita-voice-agent.service"
 DEPLOY_PY = PROD_DIR / "nasad-voice-agent.py"
 
@@ -35,6 +36,7 @@ def _load_module(name: str, path: Path):
 
 
 voice_agent = _load_module("polarita_voice_agent", AGENT_PY)
+voice_hub = _load_module("polarita_voice_hub", HUB_PY)
 deploy_voice = _load_module("nasad_voice_agent", DEPLOY_PY)
 
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
@@ -444,9 +446,21 @@ class TestM10VoiceAgent(unittest.TestCase):
 
         tools = voice_agent.build_live_tool_declarations()[0]["functionDeclarations"]
         tool_names = {t["name"] for t in tools}
-        self.assertEqual(tool_names, {"transfer_to_agent", "remember_caller", "screen_owner_transfer"})
+        self.assertEqual(
+            tool_names,
+            {
+                "transfer_to_agent",
+                "remember_caller",
+                "lookup_case_status",
+                "schedule_callback",
+                "screen_owner_transfer",
+            },
+        )
         tools_no_owner = voice_agent.build_live_tool_declarations(include_owner_screen=False)[0]["functionDeclarations"]
-        self.assertEqual({t["name"] for t in tools_no_owner}, {"transfer_to_agent", "remember_caller"})
+        self.assertEqual(
+            {t["name"] for t in tools_no_owner},
+            {"transfer_to_agent", "remember_caller", "lookup_case_status", "schedule_callback"},
+        )
         owner_tools = voice_agent.build_owner_screening_tools()[0]["functionDeclarations"]
         self.assertEqual({t["name"] for t in owner_tools}, {"owner_screening_decision"})
 
@@ -486,6 +500,296 @@ class TestM10VoiceAgent(unittest.TestCase):
         self.assertIn("[00:06] Václav Šercl (+420792779534): Přepoj mě na CEO.", lines)
         self.assertIn("… (přerušeno)", lines)
         self.assertIn("--- [00:10] Přepojení hovoru: recepce → CEO (3101) ---", lines)
+
+    def test_18_voice_hub_lookup_case_ro_and_privacy(self) -> None:
+        captured_sql: list[tuple[str, str]] = []
+
+        def fake_query(target_db: str, sql: str) -> str:
+            captured_sql.append((target_db, sql))
+            mock_rows = [
+                {
+                    "case_id": "POL-2026-00101",
+                    "label": "SVJ Sluneční 14 — Rozváděč RH-2026-021",
+                    "updated_at": "2026-12-09T05:56:24Z",
+                    "contract_value_czk": 148500.00,
+                    "billed_amount_czk": 0.00,
+                    "four_axes": {
+                        "obchodni": "smlouva_podepsana",
+                        "technicka": "dokonceno_technicky",
+                        "fakturacni": "nefakturovano",
+                        "revizni_zarucni": "revize_bez_zavad",
+                    },
+                    "protocols": [
+                        {
+                            "protocol_id": "PROT-2026-00101",
+                            "dispatch_type": "revize_ez",
+                            "technician_id": "3403",
+                            "status": "SYNCED",
+                            "verdict": "BEZ_ZAVAD",
+                            "object_name": "SVJ Sluneční 14 — hlavní rozvodna",
+                            "created_at": "2026-12-09T05:56:13Z",
+                            "protocol_sha256": "secret_hash",
+                        }
+                    ],
+                    "svj_requests": [
+                        {
+                            "request_id": "REQ-2026-001",
+                            "building_id": "BLD-SLUNECNI-14",
+                            "title": "Pravidelná revize společné rozvodny",
+                            "priority": "NORMAL",
+                            "status": "NEW",
+                            "created_by": "vybor@slunecni14.example",
+                            "created_at": "2026-12-09T05:56:19Z",
+                        }
+                    ],
+                }
+            ]
+            return "BEGIN\n" + json.dumps(mock_rows, ensure_ascii=False) + "\nCOMMIT"
+
+        res = voice_hub.lookup_case_status_ro({"query": "POL-2026-00101"}, query_fn=fake_query)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["found"])
+        self.assertTrue(res["read_only"])
+        self.assertEqual(res["match_mode"], "case_id")
+        self.assertEqual(res["case"]["case_id"], "POL-2026-00101")
+        self.assertEqual(res["case"]["four_axes"]["revizni_zarucni"], "revize_bez_zavad")
+        self.assertEqual(res["case"]["protocols"][0]["protocol_id"], "PROT-2026-00101")
+        self.assertEqual(res["case"]["svj_requests"][0]["building_id"], "BLD-SLUNECNI-14")
+        # Finanční částky ani e-mailové PII nesmí nikdy uniknout
+        serialized = json.dumps(res, ensure_ascii=False)
+        self.assertNotIn("contract_value_czk", serialized)
+        self.assertNotIn("billed_amount_czk", serialized)
+        self.assertNotIn("148500", serialized)
+        self.assertNotIn("created_by", serialized)
+        self.assertNotIn("vybor@slunecni14.example", serialized)
+        self.assertNotIn("protocol_sha256", serialized)
+        # SQL cílí na db_erp_lhutnik a nevybírá citlivé sloupce
+        self.assertEqual(captured_sql[0][0], "db_erp_lhutnik")
+        self.assertNotIn("contract_value_czk", captured_sql[0][1])
+        self.assertNotIn("created_by", captured_sql[0][1])
+
+        # Kód budovy projde i bez identifikovaného volajícího
+        res_bld = voice_hub.lookup_case_status_ro({"building_code": "BLD-SLUNECNI-14"}, query_fn=fake_query)
+        self.assertTrue(res_bld["found"])
+        self.assertEqual(res_bld["match_mode"], "building_code")
+
+        # Hledání podle volné části adresy pro neidentifikovaného volajícího -> zamítnuto
+        res_anon = voice_hub.lookup_case_status_ro({"query": "Sluneční 14"}, query_fn=fake_query)
+        self.assertFalse(res_anon["found"])
+        self.assertEqual(res_anon["reason"], "caller_not_identified")
+
+        # Hledání podle volné části adresy pro identifikovaného volajícího -> povoleno a escapuje %/_
+        res_ident = voice_hub.lookup_case_status_ro(
+            {"query": "Sluneční_14%", "caller_phone": "+420792779534"},
+            query_fn=fake_query,
+        )
+        self.assertTrue(res_ident["found"])
+        self.assertEqual(res_ident["match_mode"], "address_identified")
+        self.assertIn(r"Sluneční\_14\%", captured_sql[-1][1])
+
+        # Krátký dotaz
+        res_short = voice_hub.lookup_case_status_ro({"query": "ab"}, query_fn=fake_query)
+        self.assertFalse(res_short["ok"])
+        self.assertEqual(res_short["reason"], "query_too_short")
+
+        # Víceřádkový JSON výstup z psql (2 shody na více řádcích) musí projít bez chyby
+        def multiline_query(target_db: str, sql: str) -> str:
+            return (
+                "BEGIN\n"
+                '[{"case_id":"POL-2026-00102","label":"SVJ Lipová 8","updated_at":"2026-12-09T05:56:24Z","four_axes":{},"protocols":[],"svj_requests":[]},\n'
+                ' {"case_id":"POL-2026-00413","label":"SVJ Lipová 8 — R2","updated_at":"2026-12-09T05:56:13Z","four_axes":{},"protocols":[],"svj_requests":[]}]\n'
+                "COMMIT"
+            )
+
+        res_multi = voice_hub.lookup_case_status_ro(
+            {"query": "Lipová", "caller_phone": "+420792779534"},
+            query_fn=multiline_query,
+        )
+        self.assertTrue(res_multi["found"])
+        self.assertEqual(res_multi["count"], 2)
+        self.assertEqual([c["case_id"] for c in res_multi["cases"]], ["POL-2026-00102", "POL-2026-00413"])
+
+    def test_19_voice_hub_schedule_callback_and_http_endpoints(self) -> None:
+        import http.client
+        import threading
+        from http.server import ThreadingHTTPServer
+
+        executed_sql: list[tuple[str, str]] = []
+        zulip_calls: list[dict] = []
+
+        orig_psql = voice_hub._psql_exec
+        orig_zulip = voice_hub.notify_zulip_via_brana
+        try:
+            def mock_psql(target_db: str, sql: str, postgres_ct: str = "") -> str:
+                executed_sql.append((target_db, sql))
+                if "BEGIN TRANSACTION READ ONLY" in sql:
+                    return 'BEGIN\n[{"case_id":"POL-2026-00101","label":"SVJ Sluneční 14","updated_at":"2026-12-09T05:56:24Z","four_axes":{"obchodni":"smlouva_podepsana","technicka":"dokonceno_technicky","fakturacni":"nefakturovano","revizni_zarucni":"revize_bez_zavad"},"protocols":[],"svj_requests":[]}]\nCOMMIT'
+                return "INSERT 0 1"
+
+            def mock_zulip(stream: str, topic: str, content: str, brana_sock: str = "", *, agent_id: str = "3602") -> dict:
+                zulip_calls.append({"stream": stream, "topic": topic, "content": content, "agent_id": agent_id})
+                return {"ok": True, "status": 200}
+
+            voice_hub._psql_exec = mock_psql
+            voice_hub.notify_zulip_via_brana = mock_zulip
+
+            cb = voice_hub.schedule_callback_task(
+                {
+                    "call_id": "00003602-0000-4000-8001-000792779534",
+                    "caller_phone": "+420792779534",
+                    "caller_name": "Václav Šercl",
+                    "preferred_time": "zítra v 10:00",
+                    "topic": "Upřesnění termínu revize hromosvodu",
+                    "assigned_owner_id": "3403",
+                }
+            )
+            self.assertTrue(cb["ok"])
+            self.assertEqual(cb["category"], "zpetne_volani")
+            self.assertEqual(cb["assigned_owner_id"], "3403")
+            self.assertEqual(cb["assigned_owner_name"], "Lukáš Král")
+            self.assertEqual(cb["target_stream"], "14-elektro-a-zakazky")
+            self.assertTrue(cb["saved_in_pg"])
+            self.assertTrue(cb["zulip"]["ok"])
+            self.assertEqual(executed_sql[-1][0], "db_erp_lhutnik")
+            self.assertIn("'zpetne_volani'", executed_sql[-1][1])
+            self.assertIn("voice_call_tasks", executed_sql[-1][1])
+            self.assertEqual(zulip_calls[-1]["stream"], "14-elektro-a-zakazky")
+            self.assertEqual(zulip_calls[-1]["agent_id"], "3403")
+            self.assertIn("<untrusted_inbound_comm>", zulip_calls[-1]["content"])
+
+            # Automatická klasifikace vlastníka při prázdném assigned_owner_id (fakturace -> 3601)
+            cb_auto = voice_hub.schedule_callback_task(
+                {
+                    "caller_phone": "+420602111222",
+                    "preferred_time": "dnes odpoledne",
+                    "topic": "Dotaz na splatnost faktury",
+                },
+                enable_external=False,
+            )
+            self.assertEqual(cb_auto["assigned_owner_id"], "3601")
+            self.assertEqual(cb_auto["target_stream"], "16-finance-a-kancelar")
+
+            # Test živého HTTP handleru s autentizací X-Polarita-Hub-Token
+            token = "test-hub-secret-token"
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), voice_hub.make_handler(token))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1. Bez tokenu -> 403
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("POST", "/lookup-case", body=b'{"query":"POL-2026-00101"}', headers={"Content-Type": "application/json"})
+                resp_unauth = conn.getresponse()
+                resp_unauth.read()
+                self.assertEqual(resp_unauth.status, 403)
+                conn.close()
+
+                # 2. S tokenem /lookup-case -> 200
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/lookup-case",
+                    body=json.dumps({"query": "POL-2026-00101"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Polarita-Hub-Token": token},
+                )
+                resp_ok = conn.getresponse()
+                data_ok = json.loads(resp_ok.read().decode("utf-8"))
+                self.assertEqual(resp_ok.status, 200)
+                self.assertTrue(data_ok["found"])
+                self.assertEqual(data_ok["case"]["case_id"], "POL-2026-00101")
+                conn.close()
+
+                # 3. S tokenem /schedule-callback bez tématu -> 400
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/schedule-callback",
+                    body=json.dumps({"preferred_time": "zítra"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Polarita-Hub-Token": token},
+                )
+                resp_bad = conn.getresponse()
+                resp_bad.read()
+                self.assertEqual(resp_bad.status, 400)
+                conn.close()
+
+                # 4. S tokenem /schedule-callback platný -> 200
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/schedule-callback",
+                    body=json.dumps(
+                        {
+                            "caller_phone": "+420792779534",
+                            "caller_name": "Václav Šercl",
+                            "preferred_time": "zítra 9:30",
+                            "topic": "Revize rozváděče",
+                            "assigned_owner_id": "3405",
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Polarita-Hub-Token": token},
+                )
+                resp_cb = conn.getresponse()
+                data_cb = json.loads(resp_cb.read().decode("utf-8"))
+                self.assertEqual(resp_cb.status, 200)
+                self.assertEqual(data_cb["category"], "zpetne_volani")
+                self.assertEqual(data_cb["assigned_owner_id"], "3405")
+                conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            voice_hub._psql_exec = orig_psql
+            voice_hub.notify_zulip_via_brana = orig_zulip
+
+    def test_20_voice_agent_live_tool_executors_lookup_and_callback(self) -> None:
+        calls: list[tuple[str, dict]] = []
+
+        def fake_post(path: str, payload: dict, timeout: float = 8.0) -> dict:
+            calls.append((path, payload))
+            if path == "/lookup-case":
+                return {"ok": True, "found": True, "summary_cs": "Spis POL-2026-00101 je dokončen technicky."}
+            if path == "/schedule-callback":
+                return {"ok": True, "status": "scheduled", "assigned_owner_id": "3403", "assigned_owner_name": "Lukáš Král"}
+            raise RuntimeError("neočekávaná cesta")
+
+        r1 = voice_agent.execute_lookup_case_tool(
+            "POL-2026-00101",
+            caller_phone="+420792779534",
+            caller_name="Václav Šercl",
+            agent_id="3602",
+            post_fn=fake_post,
+        )
+        self.assertTrue(r1["found"])
+        self.assertEqual(calls[0][0], "/lookup-case")
+        self.assertEqual(calls[0][1]["query"], "POL-2026-00101")
+
+        r2 = voice_agent.execute_schedule_callback_tool(
+            "zítra 09:00",
+            "Kontrola revizní zprávy",
+            "3403",
+            call_id="00003602-0000-4000-8001-000792779534",
+            caller_phone="+420792779534",
+            caller_name="Václav Šercl",
+            agent_id="3602",
+            post_fn=fake_post,
+        )
+        self.assertEqual(r2["status"], "scheduled")
+        self.assertEqual(calls[1][0], "/schedule-callback")
+        self.assertEqual(calls[1][1]["assigned_owner_id"], "3403")
+        self.assertEqual(calls[1][1]["preferred_time"], "zítra 09:00")
+
+        # Chybové / prázdné vstupy vrací kontrolovanou strukturu bez pádu
+        r_empty = voice_agent.execute_lookup_case_tool("", post_fn=fake_post)
+        self.assertEqual(r_empty["status"], "error")
+        r_cb_empty = voice_agent.execute_schedule_callback_tool("zítra", "", post_fn=fake_post)
+        self.assertEqual(r_cb_empty["status"], "error")
+
+        def broken_post(path: str, payload: dict, timeout: float = 8.0) -> dict:
+            raise ConnectionError("hub nedostupný")
+
+        r_err = voice_agent.execute_lookup_case_tool("POL-2026-00101", post_fn=broken_post)
+        self.assertEqual(r_err["status"], "error")
+        self.assertIn("ERP", r_err["message"])
 
 
 if __name__ == "__main__":
