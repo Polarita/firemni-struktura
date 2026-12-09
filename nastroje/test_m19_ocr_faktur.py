@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """Jednotkové testy (unittest, stdlib) pro krok M-19:
-`ai` OCR přijatých faktur, kontrola PSČ/IČO, `ADIS` a 4-eyes schvalování pro `ORG-UOL` (`Polarita-4.4`).
+`ai` OCR přijatých faktur, kontrola PSČ/IČO, `ADIS` a 4-eyes schvalování pro `ORG-UOL` (`Polarita-4.5`).
 
 Testovaný modul:
   - nasazeni/produkce/polarita_ocr_faktur.py

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """Jednotkové testy (unittest, stdlib) pro krok M-20:
-13týdenní predikce cash-flow a 4 samostatné osy stavu zakázky (`Polarita-4.4`).
+13týdenní predikce cash-flow a 4 samostatné osy stavu zakázky (`Polarita-4.5`).
 
 Testovaný modul:
   - nasazeni/produkce/polarita_cashflow_osy.py
@@ -491,7 +491,7 @@ class TestM20FourAxisCaseTracker(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"stderr: {proc.stderr}")
         payload = json.loads(proc.stdout)
         self.assertEqual(payload["step"], "M-20")
-        self.assertEqual(payload["release"], "Polarita-4.4")
+        self.assertEqual(payload["release"], "Polarita-4.5")
         self.assertTrue(payload["dod_passed"])
         self.assertTrue(all(payload["dod_checks"].values()))
 
