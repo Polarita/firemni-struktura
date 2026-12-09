@@ -1140,8 +1140,8 @@ def render_profile_page(
               <div style="font-size:12.5px;color:#cbd5e1;margin-top:4px">Osobní adresa: <code style="background:rgba(255,255,255,.15);color:#fff">/{esc(slug)}</code> · klapka <code style="background:rgba(255,255,255,.15);color:#fff">{esc(emp_id)}</code> · {esc(profile['email'])}</div>
             </div>
             <div class="row" style="margin:0">
-              <a class="btn" style="background:#2563eb" href="{phone_web_url}">Telefonní seznam</a>
-              <a class="btn" style="background:rgba(255,255,255,.15)" href="{phone_pdf_url}" target="_blank" rel="noopener">Seznam PDF</a>
+              <a class="btn" style="background:#2563eb" href="{phone_web_url}" target="_blank" rel="noopener noreferrer">Telefonní seznam</a>
+              <a class="btn" style="background:rgba(255,255,255,.15)" href="{phone_pdf_url}" target="_blank" rel="noopener noreferrer">Seznam PDF</a>
             </div>
           </div>
         </div>
@@ -1157,12 +1157,12 @@ def render_profile_page(
             <strong style="font-size:24px;margin:2px 0;color:#1d4ed8">{m['ai_live']}/{m['ai_total']} LIVE</strong>
             <span>Právě pracuje: {m['ai_running']} · aktivní hlídky: {m['routines_active']}</span>
           </a>
-          <a class="app-tile" href="{phone_web_url}" style="{vm_style}">
+          <a class="app-tile" href="{phone_web_url}" target="_blank" rel="noopener noreferrer" style="{vm_style}">
             <span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#475569">Telefon &amp; záznamník 9999</span>
             <strong style="font-size:24px;margin:2px 0">{m['vm9999_msgs']} zpráv</strong>
             <span>Připojených telefonů: {m['sip_avail']} · poslech na 9002</span>
           </a>
-          <a class="app-tile" href="{dohled_url}" style="{chk_style}">
+          <a class="app-tile" href="{dohled_url}" target="_blank" rel="noopener noreferrer" style="{chk_style}">
             <span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#475569">Stav služeb (Checkmk)</span>
             <strong style="font-size:24px;margin:2px 0">{m['chk_ok']}/{m['chk_total']} OK</strong>
             <span>Upozornění: {m['chk_warn']} · výpadky: {m['chk_down']}</span>
@@ -1204,7 +1204,7 @@ def render_profile_page(
                     href = dohled_url
                 else:
                     href = APPS_CATALOG[k]["url"]
-                blank = ' target="_blank" rel="noopener"' if href.startswith("http") or k == "telefon_pdf" else ""
+                blank = ' target="_blank" rel="noopener noreferrer"'
                 g_tiles.append(
                     f'<a class="app-tile" href="{esc(href)}"{blank}>'
                     f'<strong>{esc(APPS_CATALOG[k]["title"])}</strong><span>{esc(APPS_CATALOG[k]["desc"])}</span></a>'
@@ -1251,7 +1251,7 @@ def render_profile_page(
         <p style="margin:2px 0 0;font-size:13px">Jednotný personalizovaný firemní portál (Keycloak SSO · 4místná číselná soustava)</p>
       </div>
       <div class="row" style="margin:0">
-        {f'<a class="btn btn-sec" href="{esc(PORTAL_ORIGIN)}/prehled">Ředitelství</a>' if profile["is_executive"] else f'<a class="btn btn-sec" href="{phone_web_url}">Telefonní seznam</a>'}
+        {f'<a class="btn btn-sec" href="{esc(PORTAL_ORIGIN)}/prehled" target="_blank" rel="noopener noreferrer">Ředitelství</a>' if profile["is_executive"] else f'<a class="btn btn-sec" href="{phone_web_url}" target="_blank" rel="noopener noreferrer">Telefonní seznam</a>'}
         <a class="btn btn-sec" href="{signout_url}">Odhlásit se</a>
       </div>
     </div>

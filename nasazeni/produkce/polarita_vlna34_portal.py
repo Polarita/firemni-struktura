@@ -1428,7 +1428,7 @@ def render_kokpit_vlna34_cards(prefix: str = "") -> str:
     """Vrátí kompaktní sekci s 11 klikacími kartami do Kokpitu pro moduly Vlny 3 a 4."""
     p = prefix.rstrip("/")
     tiles = "".join(
-        f'<a class="app-tile" href="{_esc(p + route)}">'
+        f'<a class="app-tile" href="{_esc(p + route)}" target="_blank" rel="noopener noreferrer">'
         f'<strong>{_esc(title)}</strong><span>{_esc(desc)}</span></a>'
         for route, title, desc in KOKPIT_VLNA34_CARDS
     )
