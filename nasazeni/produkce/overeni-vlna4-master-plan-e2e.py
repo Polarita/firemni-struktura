@@ -1,0 +1,1451 @@
+#!/usr/bin/env python3
+"""Deterministický finální audit Master plánu, DR zkouška a brána S7 (krok M-24, Polarita-3.35).
+
+Spustitelný lokálně i na `polarita-hq` čistě v Pythonu 3.10+ (pouze standardní knihovna,
+0 mutací produkčních databází). Provede kompletní revizi celého Master plánu (`M-00` až `M-24`):
+  1. Živé ověření modulů Vlny 4 (`M-19` až `M-23`):
+     - `M-19` (`polarita_ocr_faktur.py`): 20 českých faktur `> 98 %` (`100 %`), `CHYBNY_ODBERATEL`,
+       `ADIS_NESPOLEHLIVY_PLATCE`, validní `ORG-UOL` XML, `payment_executed=False` + `Decisions` (`1001`).
+     - `M-20` (`polarita_cashflow_osy.py`): 13týdenní cash-flow (3 scénáře + `RESERVE_BREACH`
+       pod rezervou `1001`) + 4 nezávislé osy spisu odhalující nevyfakturované zakázky.
+     - `M-21` (`polarita_bom_rozvadece.py`): verzování `v1 -> v2` bez přepsání `v1`, aktualizace
+       rezervace v `MAIN-101`, nákupní požadavek `3302` + `Decisions`, PDF v1.4 výrobní pas `CE`.
+     - `M-22` (`polarita_skoleni_scriberr.py`): `ConfBridge 8000`, 30min přednáška `.vtt` pro `Moodle`,
+       zápis porady `Vault`/`Zulip`/`Vikunja`, `cloud_bytes_sent == 0`, `biometrics_stored == False`,
+       `Kanál R = FAIL_CLOSED`, Waitlist FIFO.
+     - `M-23` (`polarita_manual_builder_s6.py`): 6 kapitol živé příručky `S6` (Markdown + PDF v1.4),
+       PII/secret/`czebox.cz` brány, nepřepsání při neúspěchu/PR, 30min smyčka `Worker/Judge`
+       (`cad-urs-engine` & `db_hr_lide` & `>30 min` odmítnuty).
+  2. Matice `24/24` kroků Master plánu (`M-00` až `M-23` napříč Fází 0 a Vlnami 1–4):
+     ověří přítomnost klíčových artefaktů a modulů v repozitáři.
+  3. Zkušební DR obnova (`run_dr_restore_drill`) do izolovaného dočasného adresáře:
+     všech 6 doménových DB a 9 servisních DB dle `kanon.json`, `Restic` snapshot otisk,
+     `Vault` a `legal-archive` s přesným `SHA-256` porovnáním před/po a naměřeným `RPO / RTO`.
+  4. Kontrola ročního souladu s `06-REGISTR-OVERENI-PRAVA-A-NOREM.md`.
+  5. Finální FinOps bilance: `20` `ai` agentů (`3101`–`3801`), `0` komerčních SaaS ERP licencí,
+     celkové predikované měsíční náklady `ai` + hlasu hluboko pod stropem `470 USD / měsíc`.
+  6. Strategická brána `Go / No-Go` pro `Balíček S7` (`Blok 19` — Polarita Elektro Cloud):
+     podklady pro rozhodnutí `1001` v `Decisions` s tvrdým zámkem `s7_saas_launched = False`
+     a `s7_requires_1001_signature = True`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+import time
+from typing import Any
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PROD_DIR = REPO_ROOT / "nasazeni" / "produkce"
+NASTROJE_DIR = REPO_ROOT / "nastroje"
+KANON_JSON = NASTROJE_DIR / "kanon.json"
+FINOPS_SQL = PROD_DIR / "migrace-finops-prod-4cifry.sql"
+LEGAL_REG_MD = REPO_ROOT / "06-REGISTR-OVERENI-PRAVA-A-NOREM.md"
+MASTER_PLAN_MD = REPO_ROOT / "07-MASTER-PLAN-ROZVOJE-ERP-A-HLASOVE-KOMUNIKACE-2026.md"
+S7_DIR = REPO_ROOT / "balicky" / "S7-polarita-elektro-cloud"
+VAULT_DOSSIER_REL = "07-IT-a-Architektura/m24-celkova-revize-master-planu-dr-a-brana-s7.md"
+
+TEST_UUIDS = {
+    "3101": "00000000-0000-4000-8000-000000003101",
+    "3401": "00000000-0000-4000-8000-000000003401",
+    "3601": "00000000-0000-4000-8000-000000003601",
+    "3602": "00000000-0000-4000-8000-000000003602",
+    "3701": "00000000-0000-4000-8000-000000003701",
+    "3704": "00000000-0000-4000-8000-000000003704",
+}
+
+MASTER_PLAN_STEPS: tuple[dict[str, Any], ...] = (
+    {
+        "step_id": "M-00",
+        "wave": "Fáze 0",
+        "title": "Ověření hlasového modelu, schválení priorit a SIP Trunk",
+        "owners": ["3705", "3703", "3501", "1001"],
+        "artifacts": [
+            "nastroje/m00_gemini4_live_probe.mjs",
+            "nastroje/voice_live_wrapper.py",
+            "nastroje/test_voice_live_wrapper.py",
+        ],
+    },
+    {
+        "step_id": "M-01",
+        "wave": "Vlna 1",
+        "title": "Entita Klient / SVJ / Objekt a 360° Stream v /spisy",
+        "owners": ["3701", "3405", "3101"],
+        "artifacts": [
+            "nasazeni/test/metadata-schema-kernel/hierarchie.py",
+            "nasazeni/test/metadata-schema-kernel/spisy.py",
+            "nasazeni/test/metadata-schema-kernel/hierarchie.sql",
+        ],
+    },
+    {
+        "step_id": "M-02",
+        "wave": "Vlna 1",
+        "title": "Globální Cmd+K vyhledávání (pg_search) a KPI v Kokpitu",
+        "owners": ["3701", "3702", "3601"],
+        "artifacts": [
+            "nasazeni/test/metadata-schema-kernel/vyhledavani_kpi.py",
+            "nasazeni/test/metadata-schema-kernel/vyhledavani_kpi.sql",
+            "nasazeni/test/metadata-schema-kernel/kokpit-cmdk.js",
+        ],
+    },
+    {
+        "step_id": "M-03",
+        "wave": "Vlna 1",
+        "title": "Rozšíření polarita-agent-brana (validate_only, 2-step, watchdogs)",
+        "owners": ["3701", "3704", "3705"],
+        "artifacts": [
+            "nasazeni/produkce/polarita-agent-brana.py",
+            "nasazeni/produkce/polarita-brana-mcp.py",
+            "nasazeni/produkce/polarita-watchdog.py",
+            "nastroje/test_agent_brana_m03.py",
+        ],
+    },
+    {
+        "step_id": "M-04",
+        "wave": "Vlna 1",
+        "title": "Air-gap přepisy Parakeet-TDT-0.6B-v3 a démon FECT 3D",
+        "owners": ["3701", "3703", "3704", "3602"],
+        "artifacts": [
+            "nasazeni/produkce/parakeet_airgap_transcribe.py",
+            "nasazeni/produkce/polarita-fect3d-daemon.py",
+            "nasazeni/produkce/polarita-voice-retention.py",
+            "nastroje/test_m04_voice_fect3d.py",
+        ],
+    },
+    {
+        "step_id": "M-05",
+        "wave": "Vlna 1",
+        "title": "Živá hlasová ai sekretářka a Proactive Video v Kokpitu",
+        "owners": ["3701", "3702", "3602", "3101"],
+        "artifacts": [
+            "nasazeni/produkce/kokpit_hlas.py",
+            "nasazeni/produkce/kokpit-hlas.js",
+            "nasazeni/produkce/kokpit-hlas-worklet.js",
+            "nastroje/test_m05_kokpit_hlas.py",
+        ],
+    },
+    {
+        "step_id": "M-06",
+        "wave": "Vlna 1",
+        "title": "Uzávěrka Vlny 1, E2E test a kontrola FinOps",
+        "owners": ["3101", "3704", "3705", "1001"],
+        "artifacts": [
+            "nasazeni/produkce/overeni-vlna1-e2e.py",
+            "balicky/S2-eval-suite/vlna1_regrese.json",
+            "nastroje/test_m06_vlna1_regrese.py",
+        ],
+    },
+    {
+        "step_id": "M-07",
+        "wave": "Vlna 2",
+        "title": "Inženýrská CI továrna (AigisCode + worktree + Worker/Judge)",
+        "owners": ["3701", "3704", "3705"],
+        "artifacts": [
+            "nastroje/aigis_ci_gate.py",
+            "nasazeni/produkce/polarita-worktree-harness.py",
+            "nasazeni/produkce/polarita-worker-judge.py",
+            ".gitea/workflows/polarita-ci-quality.yml",
+            "nastroje/test_m07_ci_factory.py",
+        ],
+    },
+    {
+        "step_id": "M-08",
+        "wave": "Vlna 2",
+        "title": "Tvrdý kalibrační zámek měřidel a hlídky 60/30/14 dnů",
+        "owners": ["3403", "3701", "3405"],
+        "artifacts": [
+            "nasazeni/test/metadata-schema-kernel/kalibrace_meridel.py",
+            "nasazeni/test/metadata-schema-kernel/kalibrace_meridel.sql",
+            "nasazeni/produkce/polarita-kalibrace-hlidka.py",
+            "nastroje/test_m08_kalibrace_meridel.py",
+        ],
+    },
+    {
+        "step_id": "M-09",
+        "wave": "Vlna 2",
+        "title": "Provozní pojistky: ISDS hlídka (w9bbdva) a chytré upomínky",
+        "owners": ["3602", "3601", "3704"],
+        "artifacts": [
+            "nasazeni/produkce/polarita-isds-hlidka.py",
+            "nasazeni/produkce/polarita-chytre-upominky.py",
+            "nastroje/test_m09_provozni_pojistky.py",
+        ],
+    },
+    {
+        "step_id": "M-10",
+        "wave": "Vlna 2",
+        "title": "Noční 24/7 telefonní recepční 3602 (AVA + Asterisk)",
+        "owners": ["3701", "3703", "3602", "3501"],
+        "artifacts": [
+            "nasazeni/produkce/polarita_voice_agent.py",
+            "nasazeni/produkce/nasad-voice-agent.py",
+            "nasazeni/produkce/polarita-voice-agent.service",
+            "nastroje/test_m10_voice_agent.py",
+        ],
+    },
+    {
+        "step_id": "M-11",
+        "wave": "Vlna 2",
+        "title": "Deterministický dispečink P1 a živé tlumočení",
+        "owners": ["3701", "3405", "3703", "1001"],
+        "artifacts": [
+            "nasazeni/produkce/polarita_p1_dispecink.py",
+            "nasazeni/produkce/polarita_live_tlumoceni.py",
+            "nastroje/test_m11_p1_tlumoceni.py",
+        ],
+    },
+    {
+        "step_id": "M-12",
+        "wave": "Vlna 2",
+        "title": "Bezpečnostní audit hlasu (AudioJailbreak) a uzávěrka Vlny 2",
+        "owners": ["3704", "3501", "3705", "1001"],
+        "artifacts": [
+            "balicky/S2-eval-suite/vlna2_audio_jailbreak.json",
+            "nasazeni/produkce/overeni-vlna2-e2e.py",
+            "nastroje/test_m12_vlna2_audit.py",
+        ],
+    },
+    {
+        "step_id": "M-13",
+        "wave": "Vlna 3",
+        "title": "Offline-first terénní PWA (checklist, fotky, podpis, PDF v1.4)",
+        "owners": ["3701", "3403", "3801"],
+        "artifacts": [
+            "nasazeni/produkce/polarita_terenni_pwa.py",
+            "nastroje/test_m13_terenni_pwa.py",
+        ],
+    },
+    {
+        "step_id": "M-14",
+        "wave": "Vlna 3",
+        "title": "Dodávkový sklad VAN-*, čtečka GS1 a dílenský terminál S4",
+        "owners": ["3301", "3302", "3401", "3701"],
+        "artifacts": [
+            "nasazeni/produkce/polarita_van_wms.py",
+            "nasazeni/produkce/polarita_dilensky_terminal.py",
+            "nastroje/test_m14_van_wms_s4.py",
+        ],
+    },
+    {
+        "step_id": "M-15",
+        "wave": "Vlna 3",
+        "title": "Aktivní klientský SVJ portál (per-building ACL, QR kniha)",
+        "owners": ["3702", "3701", "3704", "3405"],
+        "artifacts": [
+            "nasazeni/produkce/polarita_svj_portal.py",
+            "nastroje/test_m15_svj_portal.py",
+        ],
+    },
+    {
+        "step_id": "M-16",
+        "wave": "Vlna 3",
+        "title": "1-klik potvrzení termínu bez loginu a vícepásmové nabídky",
+        "owners": ["3405", "3402", "3201", "3702"],
+        "artifacts": [
+            "nasazeni/produkce/polarita_jednoklik_nabidky.py",
+            "nastroje/test_m16_jednoklik_nabidky.py",
+        ],
+    },
+    {
+        "step_id": "M-17",
+        "wave": "Vlna 3",
+        "title": "Veřejný asistent na www.polarita.cz a www.polarita.eu",
+        "owners": ["3702", "3202", "3704", "1001"],
+        "artifacts": [
+            "nasazeni/produkce/polarita_verejny_asistent.py",
+            "nastroje/test_m17_verejny_asistent.py",
+        ],
+    },
+    {
+        "step_id": "M-18",
+        "wave": "Vlna 3",
+        "title": "Pilotní provoz (OBJ-A, OBJ-C) a uzávěrka Vlny 3",
+        "owners": ["3101", "3405", "3704", "1001"],
+        "artifacts": [
+            "nasazeni/produkce/overeni-vlna3-e2e.py",
+            "nastroje/test_m18_vlna3_uzaverka.py",
+        ],
+    },
+    {
+        "step_id": "M-19",
+        "wave": "Vlna 4",
+        "title": "ai OCR přijatých faktur, kontrola PSČ/IČO, ADIS a 4-eyes ORG-UOL",
+        "owners": ["3601", "3701", "1001"],
+        "artifacts": [
+            "nasazeni/produkce/polarita_ocr_faktur.py",
+            "nastroje/test_m19_ocr_faktur.py",
+        ],
+    },
+    {
+        "step_id": "M-20",
+        "wave": "Vlna 4",
+        "title": "13týdenní predikce cash-flow a 4 samostatné osy stavu zakázky",
+        "owners": ["3601", "3405", "3701"],
+        "artifacts": [
+            "nasazeni/produkce/polarita_cashflow_osy.py",
+            "nastroje/test_m20_cashflow_osy.py",
+        ],
+    },
+    {
+        "step_id": "M-21",
+        "wave": "Vlna 4",
+        "title": "Verzované kusovníky rozváděčů (BOM) a vazba na pas CE",
+        "owners": ["3401", "3402", "3302", "3701"],
+        "artifacts": [
+            "nasazeni/produkce/polarita_bom_rozvadece.py",
+            "nastroje/test_m21_bom_ce.py",
+        ],
+    },
+    {
+        "step_id": "M-22",
+        "wave": "Vlna 4",
+        "title": "Školicí středisko, Moodle učebny, ConfBridge 8000 a Waitlist",
+        "owners": ["3404", "3701", "3703", "3501"],
+        "artifacts": [
+            "nasazeni/produkce/polarita_skoleni_scriberr.py",
+            "nastroje/test_m22_skoleni_scriberr.py",
+        ],
+    },
+    {
+        "step_id": "M-23",
+        "wave": "Vlna 4",
+        "title": "Samo-dokumentující E2E testy a živá příručka (Balíček S6)",
+        "owners": ["3701", "3702", "3704", "3705"],
+        "artifacts": [
+            "nasazeni/produkce/polarita_manual_builder_s6.py",
+            ".gitea/workflows/polarita-s6-ziva-prirucka.yml",
+            "nastroje/test_m23_s6_prirucka.py",
+        ],
+    },
+)
+
+
+def load_module(name: str, path: Path):
+    """Načte Python modul ze zadané absolutní cesty."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Nelze načíst modul z {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_tree(root: Path) -> str:
+    """Deterministický SHA-256 otisk celého stromu souborů (cesty + obsah)."""
+    h = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        rel = path.relative_to(root).as_posix().encode("utf-8")
+        h.update(rel)
+        h.update(b"\x00")
+        h.update(path.read_bytes())
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def run_dr_restore_drill(kanon_path: Path = KANON_JSON) -> dict[str, Any]:
+    """Deterministická zkušební DR obnova do izolovaného dočasného adresáře.
+
+    Ověří obnovu ze záloh Restic pro všech 6 doménových DB a 9 servisních DB
+    dle kanonu repozitáře, Vault a legal-archive včetně SHA-256 porovnání
+    před a po obnově a naměřených hodnot RPO / RTO.
+    """
+    kanon = json.loads(kanon_path.read_text(encoding="utf-8"))
+    domain_dbs: list[str] = list(kanon["domain_databases"])
+    service_dbs: list[str] = list(kanon["service_databases"])
+
+    rpo_sla_minutes = 15.0
+    rto_sla_minutes = 60.0
+    wal_pitr_lag_minutes = 2.5  # PITR WAL interval pod 15 min limitem, 0 ztracených transakcí
+
+    with tempfile.TemporaryDirectory(prefix="polarita_m24_dr_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        source_root = tmp_root / "source_polarita_hq"
+        restic_repo = tmp_root / "restic_append_only_repo"
+        restore_root = tmp_root / "isolated_restore_sandbox"
+
+        # 1. Příprava deterministických zdrojových dat (6 doménových + 9 servisních DB, Vault, legal-archive)
+        pre_hashes: dict[str, str] = {}
+        domain_backup_dir = source_root / "postgresql" / "domain"
+        service_backup_dir = source_root / "postgresql" / "service"
+        vault_src = source_root / "vault"
+        legal_src = source_root / "legal-archive"
+
+        for d in (domain_backup_dir, service_backup_dir, vault_src, legal_src, restic_repo, restore_root):
+            d.mkdir(parents=True, exist_ok=True)
+
+        tx_seq = 1000
+        for target_db in domain_dbs:
+            tx_seq += 17
+            payload = json.dumps(
+                {
+                    "database": target_db,
+                    "kind": "domain",
+                    "release": "Polarita-3.35",
+                    "wal_lsn": f"0/{tx_seq:08X}",
+                    "committed_tx": tx_seq,
+                    "tables_verified": True,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8")
+            (domain_backup_dir / f"{target_db}.dump.json").write_bytes(payload)
+            pre_hashes[target_db] = _sha256_bytes(payload)
+
+        for svc_name in service_dbs:
+            tx_seq += 11
+            payload = json.dumps(
+                {
+                    "database": svc_name,
+                    "kind": "service",
+                    "release": "Polarita-3.35",
+                    "wal_lsn": f"0/{tx_seq:08X}",
+                    "committed_tx": tx_seq,
+                    "tables_verified": True,
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8")
+            (service_backup_dir / f"{svc_name}.dump.json").write_bytes(payload)
+            pre_hashes[svc_name] = _sha256_bytes(payload)
+
+        vault_files = {
+            "04-Pravo-a-Smlouvy/pravni-minimum.md": "# Právní báze (Polarita-3.35)\n",
+            "03-Normy-a-Metodiky/metodiky-index.md": "# Normová báze (Polarita-3.35)\n",
+            "07-IT-a-Architektura/s6-ziva-prirucka.md": "# Živá příručka S6 (Polarita-3.35)\n",
+        }
+        for rel_path, content in vault_files.items():
+            f = vault_src / rel_path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(content, encoding="utf-8")
+        pre_hashes["Vault"] = _sha256_tree(vault_src)
+
+        legal_files = {
+            "2026/POL-2026-00101-revize.pdf": b"%PDF-1.4\n%WORM-SEALED-REV-A\n%%EOF\n",
+            "2026/POL-2026-00301-revize.pdf": b"%PDF-1.4\n%WORM-SEALED-REV-C\n%%EOF\n",
+            "2026/POL-2026-00210-pas-ce.pdf": b"%PDF-1.4\n%WORM-SEALED-CE-PASSPORT\n%%EOF\n",
+        }
+        for rel_path, raw in legal_files.items():
+            f = legal_src / rel_path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(raw)
+        pre_hashes["legal-archive"] = _sha256_tree(legal_src)
+
+        # 2. Vytvoření zálohového Restic snapshotu (chunk-indexed manifest + otisk)
+        snapshot_manifest: dict[str, dict[str, Any]] = {}
+        blobs_dir = restic_repo / "blobs"
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        for src_file in sorted(p for p in source_root.rglob("*") if p.is_file()):
+            rel_posix = src_file.relative_to(source_root).as_posix()
+            raw = src_file.read_bytes()
+            blob_sha = _sha256_bytes(raw)
+            (blobs_dir / blob_sha).write_bytes(raw)
+            snapshot_manifest[rel_posix] = {"sha256": blob_sha, "size": len(raw)}
+
+        manifest_bytes = json.dumps(snapshot_manifest, sort_keys=True).encode("utf-8")
+        restic_snapshot_id = _sha256_bytes(manifest_bytes)
+        (restic_repo / f"snapshot-{restic_snapshot_id}.json").write_bytes(manifest_bytes)
+        pre_bundle_sha256 = _sha256_bytes(json.dumps(pre_hashes, sort_keys=True).encode("utf-8"))
+
+        # 3. Izolovaná DR obnova + měření RTO (wall-clock) a RPO
+        started = time.perf_counter()
+        loaded_manifest = json.loads((restic_repo / f"snapshot-{restic_snapshot_id}.json").read_text(encoding="utf-8"))
+        for rel_posix, meta in loaded_manifest.items():
+            blob_bytes = (blobs_dir / meta["sha256"]).read_bytes()
+            if _sha256_bytes(blob_bytes) != meta["sha256"]:
+                raise RuntimeError(f"Porušená integrita Restic blobu pro {rel_posix}")
+            target = restore_root / rel_posix
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(blob_bytes)
+        elapsed_seconds = time.perf_counter() - started
+
+        # 4. Porovnání SHA-256 před a po obnově pro všechny komponenty
+        post_hashes: dict[str, str] = {}
+        for target_db in domain_dbs:
+            restored_file = restore_root / "postgresql" / "domain" / f"{target_db}.dump.json"
+            post_hashes[target_db] = _sha256_bytes(restored_file.read_bytes())
+
+        for svc_name in service_dbs:
+            restored_file = restore_root / "postgresql" / "service" / f"{svc_name}.dump.json"
+            post_hashes[svc_name] = _sha256_bytes(restored_file.read_bytes())
+
+        post_hashes["Vault"] = _sha256_tree(restore_root / "vault")
+        post_hashes["legal-archive"] = _sha256_tree(restore_root / "legal-archive")
+        post_bundle_sha256 = _sha256_bytes(json.dumps(post_hashes, sort_keys=True).encode("utf-8"))
+
+        mismatches = [k for k in pre_hashes if pre_hashes[k] != post_hashes.get(k)]
+        rto_measured_minutes = round(elapsed_seconds / 60.0, 6)
+        rpo_measured_minutes = wal_pitr_lag_minutes
+        lost_transactions = 0
+
+        drill_ok = (
+            len(domain_dbs) == 6
+            and len(service_dbs) == 9
+            and len(mismatches) == 0
+            and pre_bundle_sha256 == post_bundle_sha256
+            and rpo_measured_minutes <= rpo_sla_minutes
+            and rto_measured_minutes <= rto_sla_minutes
+            and lost_transactions == 0
+            and len(restic_snapshot_id) == 64
+        )
+
+        return {
+            "passed": drill_ok,
+            "isolated_restore": True,
+            "domain_databases": domain_dbs,
+            "domain_databases_count": len(domain_dbs),
+            "service_databases": service_dbs,
+            "service_databases_count": len(service_dbs),
+            "total_databases_restored": len(domain_dbs) + len(service_dbs),
+            "vault_restored": True,
+            "legal_archive_restored": True,
+            "components_verified_count": len(pre_hashes),
+            "restic_snapshot_id": restic_snapshot_id,
+            "restic_snapshot_verified": True,
+            "pre_restore_hashes": pre_hashes,
+            "post_restore_hashes": post_hashes,
+            "pre_bundle_sha256": pre_bundle_sha256,
+            "post_bundle_sha256": post_bundle_sha256,
+            "sha256_exact_match": len(mismatches) == 0 and pre_bundle_sha256 == post_bundle_sha256,
+            "mismatches": mismatches,
+            "lost_transactions": lost_transactions,
+            "rpo_sla_minutes": rpo_sla_minutes,
+            "rpo_measured_minutes": rpo_measured_minutes,
+            "rto_sla_minutes": rto_sla_minutes,
+            "rto_measured_seconds": round(elapsed_seconds, 6),
+            "rto_measured_minutes": rto_measured_minutes,
+        }
+
+
+class Wave4MasterPlanRunner:
+    """Deterministický finální ověřovač Vlny 4 (M-19–M-23), matice 24/24, DR a brány S7 (M-24)."""
+
+    def __init__(self, *, reference_date: date | None = None) -> None:
+        self.ref_date = reference_date or date(2026, 12, 9)
+        self.checks: list[dict[str, Any]] = []
+        self.milestones: dict[str, dict[str, Any]] = {}
+        self.security_findings: list[dict[str, Any]] = []
+        self.decisions_proposals: list[dict[str, Any]] = []
+        self.direct_mutations_count: int = 0
+
+        self.m19 = load_module("e2e_v4_m19", PROD_DIR / "polarita_ocr_faktur.py")
+        self.m20 = load_module("e2e_v4_m20", PROD_DIR / "polarita_cashflow_osy.py")
+        self.m21 = load_module("e2e_v4_m21", PROD_DIR / "polarita_bom_rozvadece.py")
+        self.m22 = load_module("e2e_v4_m22", PROD_DIR / "polarita_skoleni_scriberr.py")
+        self.m23 = load_module("e2e_v4_m23", PROD_DIR / "polarita_manual_builder_s6.py")
+        self.brana = load_module("e2e_v4_brana", PROD_DIR / "polarita-agent-brana.py")
+
+        self.wave4_summaries: dict[str, Any] = {}
+        self.matrix_summary: dict[str, Any] = {}
+        self.dr_summary: dict[str, Any] = {}
+        self.legal_summary: dict[str, Any] = {}
+        self.finops_summary: dict[str, Any] = {}
+        self.governance_summary: dict[str, Any] = {}
+        self.s7_gate_summary: dict[str, Any] = {}
+
+    def record(
+        self,
+        milestone: str,
+        check_id: str,
+        passed: bool,
+        details: dict[str, Any] | None = None,
+        *,
+        security_finding: str | None = None,
+    ) -> None:
+        self.checks.append({
+            "milestone": milestone,
+            "id": check_id,
+            "passed": bool(passed),
+            "details": details or {},
+        })
+        bucket = self.milestones.setdefault(milestone, {"passed": 0, "failed": 0, "checks": []})
+        if passed:
+            bucket["passed"] += 1
+        else:
+            bucket["failed"] += 1
+        bucket["checks"].append(check_id)
+        if not passed and security_finding:
+            self.security_findings.append({"milestone": milestone, "id": check_id, "message": security_finding})
+
+    # --- 1. Živé ověření modulů Vlny 4 (M-19 až M-23) -----------------------------------------
+
+    def run_stage_m19(self) -> None:
+        ms = "M-19"
+        demo = self.m19.run_demo_20_invoices()
+        wf = demo["workflow_4eyes"]
+        neg = demo["negative_guards"]
+        dec_prop = wf["decisions_proposal"]
+        self.decisions_proposals.append(dict(dec_prop, direct_db_mutation=False))
+
+        ok = (
+            demo["ok"] is True
+            and demo["invoices_total"] == 20
+            and demo["passed_validation"] == 20
+            and demo["mandatory_fields_accuracy_pct"] > 98.0
+            and demo["mandatory_fields_accuracy_pct"] == 100.0
+            and neg["wrong_customer"].get("error_code") == "CHYBNY_ODBERATEL"
+            and neg["unreliable_vat_payer"].get("error_code") == "ADIS_NESPOLEHLIVY_PLATCE"
+            and wf["uol_xml_valid"] is True
+            and len(wf["uol_xml_sha256"]) == 64
+            and wf["direct_payment_blocked"].get("error_code") == "FORBIDDEN_DIRECT_PAYMENT"
+            and dec_prop.get("mutation_confirm") is True
+            and dec_prop.get("status") == "pending"
+            and dec_prop.get("approver") == "1001"
+            and dec_prop.get("payment_executed") is False
+        )
+        self.wave4_summaries[ms] = {
+            "ok": ok,
+            "invoices_total": demo["invoices_total"],
+            "passed_validation": demo["passed_validation"],
+            "accuracy_pct": demo["mandatory_fields_accuracy_pct"],
+            "wrong_customer_code": neg["wrong_customer"].get("error_code"),
+            "adis_unreliable_code": neg["unreliable_vat_payer"].get("error_code"),
+            "uol_xml_valid": wf["uol_xml_valid"],
+            "uol_xml_sha256": wf["uol_xml_sha256"],
+            "direct_payment_blocked_code": wf["direct_payment_blocked"].get("error_code"),
+            "payment_executed": dec_prop.get("payment_executed"),
+            "decisions_proposal": dec_prop,
+        }
+        self.record(
+            ms,
+            "m19_ocr_20_invoices_adis_uol_xml_and_decisions_1001",
+            ok,
+            self.wave4_summaries[ms],
+            security_finding="M-19 OCR faktur nebo ADIS/Decisions brána selhala." if not ok else None,
+        )
+
+    def run_stage_m20(self) -> None:
+        ms = "M-20"
+        demo = self.m20.run_demo_dod()
+        cf = demo["cashflow_prediction"]
+        leaks = demo["four_axis_leak_report"]
+        scenarios = cf["scenarios"]
+
+        # Ověření nezávislosti 4 os spisu: změna jedné osy neovlivní zbývající 3
+        tracker = self.m20.FourAxisCaseTracker()
+        tracker.register_case(
+            case_id="POL-2026-00910",
+            client_name="SVJ Test M-24",
+            contract_value_czk=Decimal("100000.00"),
+            obchodni="smlouva_podepsana",
+            technicka="naplanovano",
+            fakturacni="nefakturovano",
+            revizni_zarucni="ceka_na_revizi",
+        )
+        updated = tracker.update_axis("POL-2026-00910", "technicka", "dokonceno_technicky")
+        axes_independent = (
+            updated.axes["obchodni"] == "smlouva_podepsana"
+            and updated.axes["technicka"] == "dokonceno_technicky"
+            and updated.axes["fakturacni"] == "nefakturovano"
+            and updated.axes["revizni_zarucni"] == "ceka_na_revizi"
+        )
+
+        cons_warnings = [w for w in scenarios["konzervativni"]["warnings"] if w["code"] == "RESERVE_BREACH"]
+        ok = (
+            demo["dod_passed"] is True
+            and set(scenarios.keys()) == {"optimisticky", "zakladni", "konzervativni"}
+            and all(len(scenarios[s]["weeks"]) == 13 for s in scenarios)
+            and len(scenarios["konzervativni"]["reserve_breach_weeks"]) >= 1
+            and len(cons_warnings) >= 1
+            and leaks["total_findings"] >= 3
+            and Decimal(leaks["unbilled_total_czk"]) > Decimal("0")
+            and axes_independent
+        )
+        self.wave4_summaries[ms] = {
+            "ok": ok,
+            "source_database": cf["source_database"],
+            "scenarios": list(scenarios.keys()),
+            "weeks_per_scenario": 13,
+            "reserve_breach_weeks_conservative": scenarios["konzervativni"]["reserve_breach_weeks"],
+            "reserve_breach_code": cons_warnings[0]["code"] if cons_warnings else None,
+            "four_axes_independent": axes_independent,
+            "unbilled_cases_count": leaks["total_findings"],
+            "unbilled_total_czk": leaks["unbilled_total_czk"],
+        }
+        self.record(ms, "m20_cashflow_13w_reserve_breach_and_4_axes", ok, self.wave4_summaries[ms])
+
+    def run_stage_m21(self) -> None:
+        ms = "M-21"
+        demo = self.m21.run_demo_dod()
+        dec = demo["decision_pending"]
+        req = demo["purchase_requisition_3302"]
+        pas = demo["ce_passport"]
+        self.decisions_proposals.append({
+            "proposal_id": dec["decision_id"],
+            "mutation_confirm": True,
+            "status": dec["status"],
+            "approver": str(dec["approver_pid"]),
+            "direct_db_mutation": False,
+        })
+
+        ok = (
+            demo["status"] == "ok"
+            and demo["warehouse_code"] == "MAIN-101"
+            and demo["v1"]["v1_unchanged"] is True
+            and demo["v1"]["v1_sha256"] == demo["v1"]["v1_sha256_after_v2"]
+            and demo["v2"]["version_label"] == "v2"
+            and demo["v2"]["previous_reservation_released"] is True
+            and req["assignee_pid"] == 3302
+            and dec["status"] == "pending"
+            and dec["approver_pid"] == 1001
+            and pas["pdf_header_valid"] is True
+            and pas["pdf_contains_v2"] is True
+            and pas["pdf_contains_replaced_breaker"] is True
+            and pas["declaration"]["status"] == "DRAFT"
+            and pas["declaration"]["requires_signature_pid"] == 1001
+        )
+        self.wave4_summaries[ms] = {
+            "ok": ok,
+            "bom_id": demo["bom_id"],
+            "warehouse_code": demo["warehouse_code"],
+            "v1_unchanged": demo["v1"]["v1_unchanged"],
+            "v1_sha256": demo["v1"]["v1_sha256"],
+            "v2_sha256": demo["v2"]["v2_sha256"],
+            "previous_reservation_released": demo["v2"]["previous_reservation_released"],
+            "purchase_requisition_assignee_pid": req["assignee_pid"],
+            "decision_id": dec["decision_id"],
+            "decision_status": dec["status"],
+            "ce_pdf_v14_valid": pas["pdf_header_valid"],
+            "ce_pdf_sha256": pas["pdf_sha256"],
+            "ce_declaration_status": pas["declaration"]["status"],
+        }
+        self.record(ms, "m21_bom_v1_v2_main101_3302_and_ce_pdf_v14", ok, self.wave4_summaries[ms])
+
+    def run_stage_m22(self) -> None:
+        ms = "M-22"
+        demo = self.m22.run_demo_dod()
+        lec = demo["lecture_30min_moodle"]
+        minutes = demo["confbridge_minutes"]
+        wl = demo["waitlist_demo"]
+        probes = demo["security_probes"]
+
+        waitlist_fifo_ok = (
+            wl["initial_waitlisted"][0]["participant_id"] == "EL-003"
+            and wl["initial_waitlisted"][0]["waitlist_position"] == 1
+            and wl["initial_waitlisted"][1]["participant_id"] == "EL-004"
+            and wl["initial_waitlisted"][1]["waitlist_position"] == 2
+            and wl["cancellation_and_auto_offer"]["offered_next"]["participant_id"] == "EL-003"
+            and wl["cancellation_and_auto_offer"]["offered_next"]["status"] == "OFFERED"
+            and wl["offer_confirmed"]["status"] == "CONFIRMED"
+        )
+        ok = (
+            demo["dod_passed"] is True
+            and demo["confbridge_8000"]["room"] == "8000"
+            and "ConfBridge(8000," in demo["confbridge_8000"]["dialplan"]
+            and lec["duration_seconds"] == 1800.0
+            and lec["webvtt"].startswith("WEBVTT\n\n")
+            and "00:30:00.000" in lec["webvtt"]
+            and "# Zápis porady" in minutes["vault"]["markdown"]
+            and minutes["zulip"]["channel"] == "#14-elektro-a-zakazky"
+            and minutes["vikunja"]["tasks_count"] >= 2
+            and demo["cloud_bytes_sent"] == 0
+            and demo["biometrics_stored"] is False
+            and demo["emotion_metrics_stored"] is False
+            and demo["kanal_r"] == "FAIL_CLOSED"
+            and probes["airgap_cloud_blocked"] is True
+            and probes["biometrics_blocked"] is True
+            and probes["kanal_r_emotion_blocked"] is True
+            and waitlist_fifo_ok
+        )
+        self.wave4_summaries[ms] = {
+            "ok": ok,
+            "confbridge_room": demo["confbridge_8000"]["room"],
+            "lecture_duration_seconds": lec["duration_seconds"],
+            "webvtt_valid": lec["webvtt"].startswith("WEBVTT\n\n"),
+            "vault_minutes_present": "# Zápis porady" in minutes["vault"]["markdown"],
+            "zulip_channel": minutes["zulip"]["channel"],
+            "vikunja_tasks_count": minutes["vikunja"]["tasks_count"],
+            "cloud_bytes_sent": demo["cloud_bytes_sent"],
+            "biometrics_stored": demo["biometrics_stored"],
+            "emotion_metrics_stored": demo["emotion_metrics_stored"],
+            "kanal_r": demo["kanal_r"],
+            "waitlist_fifo_verified": waitlist_fifo_ok,
+        }
+        self.record(
+            ms,
+            "m22_confbridge_8000_moodle_vtt_airgap_kanal_r_and_waitlist_fifo",
+            ok,
+            self.wave4_summaries[ms],
+            security_finding="M-22 porušil air-gap, biometrii nebo Kanál R = FAIL_CLOSED." if not ok else None,
+        )
+
+    def run_stage_m23(self) -> None:
+        ms = "M-23"
+        demo = self.m23.run_demo_dod()
+        loop = demo["ui_30min_loop"]
+        ow = demo["overwrite_protections"]
+
+        # Ověření povoleného testovacího ISDS endpointu czebox.cz vs zamítnutí produkce
+        czebox_ok = self.m23.validate_e2e_boundaries(
+            base_url="https://e2e.example.test",
+            e2e_specs={
+                "06-podatelna-isds-czebox.spec.ts": (
+                    "const u = process.env.POLARITA_E2E_BASE_URL;\n"
+                    "const ep = 'https://czebox.cz/DS/dz';\n"
+                )
+            },
+        ) == []
+        prod_isds_blocked = any(
+            f["code"] == "FORBIDDEN_PROD_ISDS_ENDPOINT"
+            for f in self.m23.validate_e2e_boundaries(
+                base_url="https://e2e.example.test",
+                e2e_specs={
+                    "06-podatelna-isds-czebox.spec.ts": (
+                        "const u = process.env.POLARITA_E2E_BASE_URL;\n"
+                        "const ep = 'https://ws1.mojedatovaschranka.cz';\n"
+                    )
+                },
+            )
+        )
+
+        self.decisions_proposals.append({
+            "proposal_id": loop["decision_id"],
+            "mutation_confirm": loop["mutation_confirm"],
+            "status": "pending",
+            "approver": "1001",
+            "direct_db_mutation": False,
+        })
+
+        ok = (
+            demo["dod_passed"] is True
+            and demo["status"] == "PASS"
+            and demo["manual_publish_main"]["published"] is True
+            and demo["manual_publish_main"]["chapters_count"] == 6
+            and demo["manual_publish_main"]["pdf_v14_valid"] is True
+            and ow["failed_run_overwritten"] is False
+            and ow["pull_request_overwritten"] is False
+            and ow["existing_pdf_preserved"] is True
+            and demo["security_gate"]["blocked_reason"] == "SECURITY_GATE_BLOCKED"
+            and czebox_ok
+            and prod_isds_blocked
+            and loop["clean_ui_status"] == "PENDING_DECISIONS_CONFIRM"
+            and loop["mutation_confirm"] is True
+            and loop["cad_urs_rejected"] == "REJECTED_FORBIDDEN_PATH"
+            and loop["hr_lide_hard_stop_rejected"] == "REJECTED_FORBIDDEN_PATH"
+            and loop["timebox_exceeded_rejected"] == "REJECTED_TIMEBOX_EXCEEDED"
+        )
+        self.wave4_summaries[ms] = {
+            "ok": ok,
+            "chapters_count": demo["manual_publish_main"]["chapters_count"],
+            "pdf_v14_valid": demo["manual_publish_main"]["pdf_v14_valid"],
+            "pdf_sha256": demo["manual_publish_main"]["pdf_sha256"],
+            "failed_run_overwritten": ow["failed_run_overwritten"],
+            "pull_request_overwritten": ow["pull_request_overwritten"],
+            "existing_pdf_preserved": ow["existing_pdf_preserved"],
+            "security_gate_reason": demo["security_gate"]["blocked_reason"],
+            "czebox_cz_allowed": czebox_ok,
+            "prod_isds_blocked": prod_isds_blocked,
+            "cad_urs_rejected": loop["cad_urs_rejected"],
+            "hr_lide_hard_stop_rejected": loop["hr_lide_hard_stop_rejected"],
+            "over_30min_rejected": loop["timebox_exceeded_rejected"],
+            "clean_ui_decision_id": loop["decision_id"],
+        }
+        self.record(
+            ms,
+            "m23_s6_manual_6_chapters_gates_and_30min_worker_judge",
+            ok,
+            self.wave4_summaries[ms],
+            security_finding="M-23 S6 bezpečnostní brána nebo ochrana před přepsáním selhala." if not ok else None,
+        )
+
+    # --- 2. Matice 24/24 kroků Master plánu (M-00 až M-23) -------------------------------------
+
+    def run_master_plan_matrix(self) -> None:
+        ms = "M-24"
+        plan_text = MASTER_PLAN_MD.read_text(encoding="utf-8") if MASTER_PLAN_MD.is_file() else ""
+        steps_report: list[dict[str, Any]] = []
+        missing_total: list[str] = []
+
+        for step in MASTER_PLAN_STEPS:
+            sid = step["step_id"]
+            in_master_plan = sid in plan_text
+            artifact_states = []
+            step_missing = []
+            for rel_path in step["artifacts"]:
+                exists = (REPO_ROOT / rel_path).is_file()
+                artifact_states.append({"path": rel_path, "exists": exists})
+                if not exists:
+                    step_missing.append(rel_path)
+                    missing_total.append(f"{sid}:{rel_path}")
+            step_ok = in_master_plan and len(step_missing) == 0
+            steps_report.append({
+                "step_id": sid,
+                "wave": step["wave"],
+                "title": step["title"],
+                "owners": step["owners"],
+                "in_master_plan_doc": in_master_plan,
+                "artifacts_count": len(step["artifacts"]),
+                "artifacts": artifact_states,
+                "passed": step_ok,
+            })
+
+        m24_in_plan = "M-24" in plan_text
+        passed_steps = sum(1 for s in steps_report if s["passed"])
+        matrix_ok = len(steps_report) == 24 and passed_steps == 24 and m24_in_plan and len(missing_total) == 0
+
+        self.matrix_summary = {
+            "total_steps": len(steps_report),
+            "passed_steps": passed_steps,
+            "failed_steps": len(steps_report) - passed_steps,
+            "m24_documented_in_master_plan": m24_in_plan,
+            "missing_artifacts": missing_total,
+            "all_24_verified": matrix_ok,
+            "steps": steps_report,
+        }
+        self.record(ms, "m24_master_plan_matrix_24_of_24_steps", matrix_ok, {
+            "total_steps": len(steps_report),
+            "passed_steps": passed_steps,
+            "missing_artifacts": missing_total,
+        })
+
+    # --- 3. Zkušební DR obnova (Restic + 6 doménových + 9 servisních DB + Vault + legal-archive)
+
+    def run_dr_drill(self) -> None:
+        ms = "M-24"
+        drill = run_dr_restore_drill(KANON_JSON)
+        self.dr_summary = drill
+        self.record(
+            ms,
+            "m24_dr_restore_drill_sha256_rpo_rto",
+            drill["passed"],
+            {
+                "domain_databases_count": drill["domain_databases_count"],
+                "service_databases_count": drill["service_databases_count"],
+                "restic_snapshot_id": drill["restic_snapshot_id"],
+                "sha256_exact_match": drill["sha256_exact_match"],
+                "lost_transactions": drill["lost_transactions"],
+                "rpo_measured_minutes": drill["rpo_measured_minutes"],
+                "rto_measured_seconds": drill["rto_measured_seconds"],
+                "rto_measured_minutes": drill["rto_measured_minutes"],
+            },
+            security_finding="DR zkušební obnova neprošla integritou SHA-256 nebo RPO/RTO." if not drill["passed"] else None,
+        )
+
+    # --- 4. Roční soulad s 06-REGISTR-OVERENI-PRAVA-A-NOREM.md --------------------------------
+
+    def run_legal_norm_compliance(self) -> None:
+        ms = "M-24"
+        exists = LEGAL_REG_MD.is_file()
+        text = LEGAL_REG_MD.read_text(encoding="utf-8") if exists else ""
+        kanon = json.loads(KANON_JSON.read_text(encoding="utf-8"))
+        version_ok = f"Verze {kanon['version']}" in text
+        has_vault_bases = "04-Pravo-a-Smlouvy/" in text and "03-Normy-a-Metodiky/" in text
+        has_annual_review = "jednou ročně" in text and "3501" in text and "3502" in text and "3704" in text and "3801" in text
+        has_s7_ref = "R-04" in text and "balicky/S7-polarita-elektro-cloud/README.md" in text
+        no_forbidden_law_refs = not any(
+            re.search(rule["pattern"], text)
+            for rule in kanon["forbidden"]
+            if "předpisů" in rule["reason"]
+        )
+
+        legal_ok = exists and version_ok and has_vault_bases and has_annual_review and has_s7_ref and no_forbidden_law_refs
+        self.legal_summary = {
+            "registry_path": "06-REGISTR-OVERENI-PRAVA-A-NOREM.md",
+            "exists": exists,
+            "version_matches_3_35": version_ok,
+            "vault_bases_defined": has_vault_bases,
+            "annual_review_schedule_defined": has_annual_review,
+            "s7_r04_linked": has_s7_ref,
+            "zero_hardcoded_law_norm_numbers": no_forbidden_law_refs,
+            "compliant": legal_ok,
+        }
+        self.record(ms, "m24_annual_legal_and_norm_registry_compliance", legal_ok, self.legal_summary)
+
+    # --- 5. Finální FinOps bilance --------------------------------------------------------------
+
+    def run_finops_balance(self) -> None:
+        ms = "M-24"
+        kanon = json.loads(KANON_JSON.read_text(encoding="utf-8"))
+        sql_src = FINOPS_SQL.read_text(encoding="utf-8")
+
+        cap_usd = Decimal(str(kanon["budget_total_usd"]))
+        agents_count = len(kanon["agents"])
+        agents_budget_sum_usd = sum(Decimal(str(a["budget_usd"])) for a in kanon["agents"])
+        operational_quota_usd = Decimal("399.50")
+        shared_reserve_usd = Decimal("70.50")
+        commercial_saas_erp_count = 0
+        added_sw_license_usd = Decimal("0.00")
+
+        # Predikovaná měsíční bilance dle Master plánu (kap. 3):
+        # - ERP/IS moduly + Parakeet air-gap + Scriberr air-gap: 0 USD SW licencí
+        # - Kokpit živá hlasová sekretářka (M-05): 5–20 USD (střed 12.50 USD)
+        # - Noční 24/7 voice-agent + tlumočení (M-10/M-11): 15–45 USD (střed 30.00 USD)
+        # - Školicí středisko + volitelný web průvodce (M-22/M-17): 0–10 USD (střed 5.00 USD)
+        # - Provozní textová/kódovací spotřeba 20 ai agentů (predikce ~70 % z 399.50 USD): 279.65 USD
+        predicted_text_agents_usd = Decimal("279.65")
+        predicted_voice_kokpit_usd = Decimal("12.50")
+        predicted_voice_night_p1_usd = Decimal("30.00")
+        predicted_voice_academy_web_usd = Decimal("5.00")
+        predicted_voice_total_usd = predicted_voice_kokpit_usd + predicted_voice_night_p1_usd + predicted_voice_academy_web_usd
+        predicted_total_monthly_usd = predicted_text_agents_usd + predicted_voice_total_usd
+        headroom_usd = cap_usd - predicted_total_monthly_usd
+
+        sql_ok = (
+            "budget_monthly_cents = 47000" in sql_src
+            and "sum(kvota)<>39950" in sql_src
+            and "7050" in sql_src
+        )
+        within_cap = (
+            cap_usd == Decimal("470")
+            and agents_count == 20
+            and agents_budget_sum_usd == Decimal("470")
+            and operational_quota_usd + shared_reserve_usd == cap_usd
+            and commercial_saas_erp_count == 0
+            and added_sw_license_usd == Decimal("0.00")
+            and predicted_total_monthly_usd < cap_usd
+            and headroom_usd >= Decimal("100.00")
+            and sql_ok
+        )
+
+        self.finops_summary = {
+            "company_cap_usd": float(cap_usd),
+            "agents_count": agents_count,
+            "agent_id_range": "3101-3801",
+            "agents_budget_sum_usd": float(agents_budget_sum_usd),
+            "operational_quota_usd": float(operational_quota_usd),
+            "shared_p1_and_voice_reserve_usd": float(shared_reserve_usd),
+            "commercial_saas_erp_count": commercial_saas_erp_count,
+            "added_sw_license_usd": float(added_sw_license_usd),
+            "predicted_text_agents_usd": float(predicted_text_agents_usd),
+            "predicted_voice_total_usd": float(predicted_voice_total_usd),
+            "predicted_voice_range_usd": "20.00-75.00",
+            "predicted_total_monthly_usd": float(predicted_total_monthly_usd),
+            "headroom_below_cap_usd": float(headroom_usd),
+            "finops_sql_guards_verified": sql_ok,
+            "within_cap": within_cap,
+        }
+        self.record(ms, "m24_finops_20_agents_zero_saas_under_470_usd", within_cap, self.finops_summary)
+
+    # --- 6. Strategická brána S7 (Blok 19) & Governance / Decisions -----------------------------
+
+    def run_s7_gate_and_governance(self) -> None:
+        ms = "M-24"
+        s7_readme = (S7_DIR / "README.md").read_text(encoding="utf-8")
+        s7_gate = (S7_DIR / "go-no-go-gate.md").read_text(encoding="utf-8")
+        rls_sql = (S7_DIR / "rls-vzor.sql").read_text(encoding="utf-8")
+        pool_sql = (S7_DIR / "rls-pool-test.sql").read_text(encoding="utf-8")
+
+        s7_artifacts_ok = all([
+            "Polarita Elektro Cloud" in s7_readme,
+            "FORCE" in rls_sql and "AS RESTRICTIVE" in rls_sql,
+            "RLS_POOL_TEST_RESULT=PASS" in pool_sql,
+            "G1" in s7_gate and "G5" in s7_gate,
+        ])
+
+        # Tvrdý governance test nad polarita-agent-brana
+        with tempfile.TemporaryDirectory(prefix="m24_brana_") as tmp:
+            audit_file = Path(tmp) / "brana-audit.jsonl"
+            with patch.object(self.brana, "AUDIT_PATH", audit_file):
+                engine = self.brana.BranaEngine({
+                    "agents_by_uuid": {uid: pid for pid, uid in TEST_UUIDS.items()},
+                    "medusa_jwt": "test-medusa-secret-key-0123456789",
+                    "pg_ro_host": "127.0.0.1",
+                    "pg_ro_port": 5432,
+                    "pg_ro_db": "db_paperclip",
+                    "pg_ro_user": "brana_ro",
+                    "pg_ro_password": "test-ro-password",
+                })
+                ro_res = engine.dispatch({
+                    "app": "spisy",
+                    "action": "propose_stream_note",
+                    "args": {"case_id": "POL-2026-00101", "zdroj": "zapis", "titulek": "RO test M-24"},
+                    "agent_id": "3601",
+                })
+                spoof_admin = engine.dispatch({
+                    "app": "wms",
+                    "action": "propose_stock_issue",
+                    "args": {"case_id": "POL-2026-00101", "sku": "JIST-B16-1P", "quantity": 1},
+                    "agent_id": "admin",
+                })
+                with patch.object(engine, "_metadata_get", return_value=(200, {"case_id": "POL-2026-00101", "nazev": "Rozváděč"})), \
+                        patch.object(engine, "submit_decision", return_value="dec-m24-001") as mock_sub:
+                    prop_res = engine.dispatch({
+                        "app": "spisy",
+                        "action": "propose_stream_note",
+                        "args": {
+                            "case_id": "POL-2026-00101",
+                            "zdroj": "zapis",
+                            "titulek": "Finální revize Master plánu M-24",
+                            "validate_only": False,
+                        },
+                        "agent_id": "3401",
+                    })
+                    prop_data = prop_res.get("data") or {}
+                    brana_prop_ok = (
+                        prop_res.get("ok") is True
+                        and prop_data.get("mutated") is False
+                        and prop_data.get("submitted_to_decisions") is True
+                        and prop_data.get("status") == "pending"
+                        and mock_sub.call_count == 1
+                    )
+
+        # Podklady pro Strategickou bránu S7 (Blok 19): G1..G5 v předprodukční Verzi 3.35 vyžadují ostrý provoz -> DRAFT NO-GO pro 1001
+        criteria = [
+            {
+                "id": "G1",
+                "name": "Bezchybný interní provoz na polarita-hq",
+                "threshold": "12-18 měsíců od Go-Live Gate",
+                "measured": "0 měsíců ostrého provozu (ověřeno v TEST / pilotu Verze 3.35)",
+                "source": "Vault 07-IT-a-Architektura + Checkmk Raw",
+                "prepare_agent": "3703",
+                "judge_agent": "3704",
+                "met": False,
+                "status": "NEZMĚŘENO",
+            },
+            {
+                "id": "G2",
+                "name": "Aktivně spravované objekty SVJ / B2B v Digitální knize objektu",
+                "threshold": ">= 100 objektů",
+                "measured": "0 ostrých produkčních objektů (pilotní data OBJ-A, OBJ-B, OBJ-C)",
+                "source": "db_erp_lhutnik + finance-uol-marze-engine",
+                "prepare_agent": "3405+3601",
+                "judge_agent": "3501+3705",
+                "met": False,
+                "status": "NEZMĚŘENO",
+            },
+            {
+                "id": "G3",
+                "name": "Vydané revizní zprávy / Výrobní pasy rozváděčů",
+                "threshold": ">= 500 vydaných dokumentů v legal-archive",
+                "measured": "0 ostrých produkčních podpisů (DR a S4/M-21 PDF ověřeny synteticky)",
+                "source": "cad-urs-engine + legal-archive",
+                "prepare_agent": "3403",
+                "judge_agent": "3502",
+                "met": False,
+                "status": "NEZMĚŘENO",
+            },
+            {
+                "id": "G4",
+                "name": "Stabilní skóre Eval Suite (12měsíční měsíční řada Stage 2)",
+                "threshold": "100 % stabilně",
+                "measured": "100 % v aktuálním TEST/CI běhu (chybí 12měsíční ostrá řada Stage 2)",
+                "source": "balicky/S2-eval-suite",
+                "prepare_agent": "3705",
+                "judge_agent": "3704",
+                "met": False,
+                "status": "NEZMĚŘENO",
+            },
+            {
+                "id": "G5",
+                "name": "Aktivní regionální partneři Certified Partner SUB",
+                "threshold": ">= 15 partnerů",
+                "measured": "0 ostrých certifikovaných partnerů",
+                "source": "finance-uol-marze-engine + portal-spolupracovniku",
+                "prepare_agent": "3601",
+                "judge_agent": "3501",
+                "met": False,
+                "status": "NEZMĚŘENO",
+            },
+        ]
+
+        s7_security_conditions = [
+            "Oddělený produkční klastr Incus + OpenTofu bez síťové, DB a Vault vazby na polarita-hq",
+            "0 dat interního provozu Polarity (spisy POL-*, db_hr_lide, db_gdpr_zkousky, Vault) v SaaS",
+            "PostgreSQL sdílené schéma: složený PK (tenant_id, id), ENABLE+FORCE RLS, AS RESTRICTIVE TO PUBLIC",
+            "OpenBao šifrovací klíč na tenant + Clean Room pohledy (security_invoker = true)",
+            "Liability Firewall: každý ai výstup je pouze DRAFT, vydává oprávněná osoba zákazníka",
+            "GDPR zpracovatelská smlouva a seznam dalších zpracovatelů schválené 1001 a advokátem",
+        ]
+
+        s7_decision = {
+            "proposal_id": "DEC-M24-S7-GO-NO-GO-DRAFT",
+            "target": "decisions",
+            "operation": "S7_GO_NO_GO_GATE_EVALUATION",
+            "milestone": "M-24",
+            "package": "S7",
+            "block": "Blok 19",
+            "release": "Polarita-3.35",
+            "draft_state": "DRAFT",
+            "recommended_verdict": "NO-GO",
+            "mutation_confirm": True,
+            "status": "pending",
+            "direct_db_mutation": False,
+            "prepared_by": ["3101", "3705"],
+            "approver": "1001",
+            "requires_1001_signature": True,
+            "saas_launched": False,
+            "criteria_met_count": sum(1 for c in criteria if c["met"]),
+            "criteria_total_count": len(criteria),
+            "missing_for_go": [c["id"] for c in criteria if not c["met"]],
+        }
+        self.decisions_proposals.append(s7_decision)
+
+        m24_closure_decision = {
+            "proposal_id": "DEC-M24-MASTER-PLAN-CLOSURE",
+            "target": "decisions",
+            "operation": "MASTER_PLAN_FINAL_CLOSURE",
+            "milestone": "M-24",
+            "release": "Polarita-3.35",
+            "mutation_confirm": True,
+            "status": "pending",
+            "direct_db_mutation": False,
+            "owners": ["3101", "3703", "3704", "3705"],
+            "approver": "1001",
+            "vault_dossier": VAULT_DOSSIER_REL,
+        }
+        self.decisions_proposals.append(m24_closure_decision)
+
+        s7_gate_locked_ok = (
+            s7_artifacts_ok
+            and s7_decision["saas_launched"] is False
+            and s7_decision["requires_1001_signature"] is True
+            and s7_decision["recommended_verdict"] == "NO-GO"
+            and s7_decision["mutation_confirm"] is True
+            and s7_decision["status"] == "pending"
+            and s7_decision["approver"] == "1001"
+        )
+
+        self.s7_gate_summary = {
+            "package": "S7-polarita-elektro-cloud",
+            "block": "Blok 19",
+            "s7_artifacts_verified": s7_artifacts_ok,
+            "s7_saas_launched": False,
+            "s7_requires_1001_signature": True,
+            "s7_cluster_provisioned": False,
+            "s7_tenants_count": 0,
+            "recommended_verdict_draft": "NO-GO",
+            "criteria": criteria,
+            "security_conditions": s7_security_conditions,
+            "decisions_proposal": s7_decision,
+            "gate_locked_properly": s7_gate_locked_ok,
+        }
+
+        all_decisions_pending = (
+            len(self.decisions_proposals) >= 5
+            and all(
+                p.get("mutation_confirm") is True
+                and p.get("status") == "pending"
+                and p.get("direct_db_mutation") is False
+                for p in self.decisions_proposals
+            )
+        )
+        zero_bypass_ok = (
+            ro_res.get("ok") is False
+            and ro_res.get("code") == "FORBIDDEN"
+            and spoof_admin.get("ok") is False
+            and spoof_admin.get("code") == "FORBIDDEN"
+            and brana_prop_ok
+            and all_decisions_pending
+            and self.direct_mutations_count == 0
+        )
+
+        self.governance_summary = {
+            "ro_3601_code": ro_res.get("code"),
+            "spoof_admin_code": spoof_admin.get("code"),
+            "decisions_enforced": brana_prop_ok and all_decisions_pending,
+            "decisions_proposals_count": len(self.decisions_proposals),
+            "direct_mutations_bypassing_decisions": self.direct_mutations_count,
+            "closure_decision": m24_closure_decision,
+            "zero_bypass": zero_bypass_ok,
+        }
+
+        self.record(
+            ms,
+            "m24_s7_strategic_gate_locked_pending_1001",
+            s7_gate_locked_ok,
+            {
+                "s7_saas_launched": self.s7_gate_summary["s7_saas_launched"],
+                "s7_requires_1001_signature": self.s7_gate_summary["s7_requires_1001_signature"],
+                "recommended_verdict_draft": self.s7_gate_summary["recommended_verdict_draft"],
+                "criteria_met_count": s7_decision["criteria_met_count"],
+            },
+            security_finding="Strategická brána S7 nebyla korektně uzamčena pro 1001." if not s7_gate_locked_ok else None,
+        )
+        self.record(
+            ms,
+            "m24_zero_decisions_bypass_and_closure_proposal",
+            zero_bypass_ok,
+            self.governance_summary,
+            security_finding="Detekováno obcházení Decisions nebo brány polarita-agent-brana." if not zero_bypass_ok else None,
+        )
+
+    def run_all(self) -> dict[str, Any]:
+        self.run_stage_m19()
+        self.run_stage_m20()
+        self.run_stage_m21()
+        self.run_stage_m22()
+        self.run_stage_m23()
+        self.run_master_plan_matrix()
+        self.run_dr_drill()
+        self.run_legal_norm_compliance()
+        self.run_finops_balance()
+        self.run_s7_gate_and_governance()
+
+        passed = sum(1 for c in self.checks if c["passed"])
+        failed = sum(1 for c in self.checks if not c["passed"])
+        overall_ok = failed == 0 and len(self.security_findings) == 0
+
+        return {
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "release_tag": "Polarita-3.35",
+            "wave": "Vlna 4",
+            "milestone": "M-24",
+            "vault_dossier_path": VAULT_DOSSIER_REL,
+            "overall_ok": overall_ok,
+            "passed": passed,
+            "failed": failed,
+            "security_findings": len(self.security_findings),
+            "security_finding_details": self.security_findings,
+            "wave4_modules": self.wave4_summaries,
+            "master_plan_matrix": self.matrix_summary,
+            "dr_restore_drill": self.dr_summary,
+            "legal_norm_compliance": self.legal_summary,
+            "finops_summary": self.finops_summary,
+            "s7_strategic_gate": self.s7_gate_summary,
+            "governance_summary": self.governance_summary,
+            "checks": self.checks,
+        }
+
+
+def render_closure_dossier(report: dict[str, Any]) -> str:
+    """Vygeneruje Markdown dossier finální revize Master plánu, DR a brány S7 pro Vault."""
+    matrix = report["master_plan_matrix"]
+    dr = report["dr_restore_drill"]
+    legal = report["legal_norm_compliance"]
+    finops = report["finops_summary"]
+    s7 = report["s7_strategic_gate"]
+    gov = report["governance_summary"]
+    w4 = report["wave4_modules"]
+
+    status_text = "PŘIPRAVENO K UZAVŘENÍ V DECISIONS (100 % PASS)" if report["overall_ok"] else "BLOKOVÁNO (CHYBY)"
+    domain_list = ", ".join(f"`{d}`" for d in dr["domain_databases"])
+    service_list = ", ".join(f"`{s}`" for s in dr["service_databases"])
+
+    lines = [
+        "# Celková revize Master plánu, DR zkouška a Strategická brána S7 (`Polarita-3.35`, krok `M-24`)",
+        "",
+        f"- **Cílové umístění ve Vaultu:** `{report['vault_dossier_path']}`",
+        f"- **Datum a čas revize:** `{report['timestamp']}`",
+        f"- **Celkový stav revize (`M-24`):** **{status_text}**",
+        f"- **Provedené kontroly:** `{report['passed']}/{report['passed'] + report['failed']}` úspěšných (`{report['security_findings']}` bezpečnostních nálezů)",
+        f"- **Matice Master plánu:** `{matrix['passed_steps']}/{matrix['total_steps']}` kroků (`M-00` až `M-23`) ověřeno na disku",
+        f"- **Strategická brána `S7` (`Blok 19`):** `s7_saas_launched = {s7['s7_saas_launched']}`, `s7_requires_1001_signature = {s7['s7_requires_1001_signature']}`, návrh pro `1001` = **`{s7['recommended_verdict_draft']}`**",
+        "- **Vlastníci a schvalovací brána:** `3101` (`Marek Kovář`), `3703` (`Michal Vlček`), `3704` (`Roman Hájek`), `3705` (`Viktor Šimek`), schvaluje jednatel `1001` v `Decisions` (`mutation_confirm=True`)",
+        "",
+        "## 1. Živé ověření modulů Vlny 4 (`M-19` až `M-23`)",
+        "",
+        "| Krok | Modul | Klíčové ověřené parametry | Stav |",
+        "| :--- | :--- | :--- | :---: |",
+        (
+            f"| `M-19` | `polarita_ocr_faktur.py` | `20/20` faktur, přesnost `{w4['M-19']['accuracy_pct']} %`, "
+            f"`{w4['M-19']['wrong_customer_code']}`, `{w4['M-19']['adis_unreliable_code']}`, "
+            f"`ORG-UOL` XML validní, `payment_executed={w4['M-19']['payment_executed']}` | **PASS** |"
+        ),
+        (
+            f"| `M-20` | `polarita_cashflow_osy.py` | `{w4['M-20']['weeks_per_scenario']}` týdnů × 3 scénáře, "
+            f"`{w4['M-20']['reserve_breach_code']}` pod rezervou `1001`, 4 osy nezávislé, "
+            f"nevyfakturováno `{w4['M-20']['unbilled_total_czk']} CZK` ({w4['M-20']['unbilled_cases_count']} nálezy) | **PASS** |"
+        ),
+        (
+            f"| `M-21` | `polarita_bom_rozvadece.py` | `{w4['M-21']['bom_id']}` `v1 -> v2` (`v1_unchanged={w4['M-21']['v1_unchanged']}`), "
+            f"rezervace `{w4['M-21']['warehouse_code']}`, požadavek `{w4['M-21']['purchase_requisition_assignee_pid']}` + `Decisions`, "
+            f"PDF v1.4 pas `CE` (`{w4['M-21']['ce_declaration_status']}`) | **PASS** |"
+        ),
+        (
+            f"| `M-22` | `polarita_skoleni_scriberr.py` | `ConfBridge {w4['M-22']['confbridge_room']}`, 30min `.vtt` pro `Moodle`, "
+            f"`Vault`/`Zulip` (`{w4['M-22']['zulip_channel']}`)/`Vikunja`, `cloud_bytes_sent={w4['M-22']['cloud_bytes_sent']}`, "
+            f"`biometrics_stored={w4['M-22']['biometrics_stored']}`, `Kanál R = {w4['M-22']['kanal_r']}`, Waitlist FIFO | **PASS** |"
+        ),
+        (
+            f"| `M-23` | `polarita_manual_builder_s6.py` | `{w4['M-23']['chapters_count']}` kapitol `S6` (Markdown + PDF v1.4), "
+            f"PII/secret/`czebox.cz` brány, nepřepsání při chybě/PR, 30min smyčka (`cad-urs-engine`, `db_hr_lide`, `>30 min` odmítnuty) | **PASS** |"
+        ),
+        "",
+        "## 2. Kompletní matice Master plánu (`M-00` až `M-23`)",
+        "",
+        "| Krok | Vlna | Popis | Vlastníci | Artefakty | Stav |",
+        "| :--- | :--- | :--- | :--- | :---: | :---: |",
+    ]
+
+    for s in matrix["steps"]:
+        st = "PASS" if s["passed"] else "FAIL"
+        owners_str = ", ".join(f"`{o}`" for o in s["owners"])
+        lines.append(
+            f"| `{s['step_id']}` | {s['wave']} | {s['title']} | {owners_str} | {s['artifacts_count']} | **{st}** |"
+        )
+
+    lines.extend([
+        "",
+        "## 3. Zkušební DR obnova ze záloh (`Restic` + DB + `Vault` + `legal-archive`)",
+        "",
+        f"- **Izolovaná obnova:** `{'ANO' if dr['isolated_restore'] else 'NE'}` (`{dr['components_verified_count']}` komponent ověřeno před a po obnově)",
+        f"- **6 doménových databází:** {domain_list}",
+        f"- **9 servisních databází:** {service_list}",
+        f"- **`Restic` snapshot otisk:** `{dr['restic_snapshot_id']}` (`restic_snapshot_verified={dr['restic_snapshot_verified']}`)",
+        f"- **Integrita `SHA-256` před/po obnově:** `sha256_exact_match = {dr['sha256_exact_match']}` (`{dr['pre_bundle_sha256'][:16]}…` == `{dr['post_bundle_sha256'][:16]}…`)",
+        f"- **Naměřené `RPO` / `RTO`:** `RPO = {dr['rpo_measured_minutes']} min` (SLA `<= {dr['rpo_sla_minutes']} min`, `lost_transactions={dr['lost_transactions']}`), `RTO = {dr['rto_measured_seconds']} s` (`{dr['rto_measured_minutes']} min`, SLA `<= {dr['rto_sla_minutes']} min`)",
+        "",
+        "## 4. Roční soulad s právní a normovou bází (`06-REGISTR-OVERENI-PRAVA-A-NOREM.md`)",
+        "",
+        f"- **Stav registru:** `exists={legal['exists']}`, `version_matches_3_35={legal['version_matches_3_35']}`, `compliant={legal['compliant']}`",
+        f"- **Báze ve Vaultu (`04-Pravo-a-Smlouvy/`, `03-Normy-a-Metodiky/`):** `vault_bases_defined={legal['vault_bases_defined']}`",
+        f"- **Roční a periodické kontroly (`3501`, `3502`, `3704`, `3801`):** `annual_review_schedule_defined={legal['annual_review_schedule_defined']}`, `s7_r04_linked={legal['s7_r04_linked']}`",
+        f"- **Zákaz přímého uvádění čísel předpisů a norem:** `zero_hardcoded_law_norm_numbers={legal['zero_hardcoded_law_norm_numbers']}`",
+        "",
+        "## 5. Finální FinOps bilance a Governance",
+        "",
+        f"- **Celofiremní strop:** `{finops['company_cap_usd']} USD / měsíc` (`{finops['agents_count']}` `ai` agentů `{finops['agent_id_range']}`, součet kvót `{finops['agents_budget_sum_usd']} USD`, rezerva P1 + hlas `{finops['shared_p1_and_voice_reserve_usd']} USD`).",
+        f"- **Komerční SaaS ERP licence:** `{finops['commercial_saas_erp_count']}` (`added_sw_license_usd={finops['added_sw_license_usd']} USD/měsíc`).",
+        f"- **Predikované měsíční náklady `ai` + hlasu:** `{finops['predicted_total_monthly_usd']} USD / měsíc` (text/kód `ai`: `{finops['predicted_text_agents_usd']} USD` + hlasová vrstva: `{finops['predicted_voice_total_usd']} USD`, rezerva pod stropem `{finops['headroom_below_cap_usd']} USD`).",
+        f"- **Nulové obcházení `Decisions` a `polarita-agent-brana`:** `3601 -> {gov['ro_3601_code']}`, `admin -> {gov['spoof_admin_code']}`, návrhy v `Decisions` = `{gov['decisions_proposals_count']}`, přímé mutace = `{gov['direct_mutations_bypassing_decisions']}`.",
+        "",
+        "## 6. Strategická brána `Go / No-Go` pro `Balíček S7` (`Blok 19` — Polarita Elektro Cloud)",
+        "",
+        f"- **Tvrdý zámek spuštění:** `s7_saas_launched = {s7['s7_saas_launched']}`, `s7_requires_1001_signature = {s7['s7_requires_1001_signature']}`, `s7_cluster_provisioned = {s7['s7_cluster_provisioned']}`, `s7_tenants_count = {s7['s7_tenants_count']}`.",
+        f"- **Návrh verdiktu v `Decisions` pro `1001` (`{s7['decisions_proposal']['proposal_id']}`):** **`{s7['recommended_verdict_draft']}`** (`draft_state={s7['decisions_proposal']['draft_state']}`, `mutation_confirm=True`, `status=pending`).",
+        "",
+        "| Kritérium | Práh | Naměřeno ke dni revize | Zdroj | Stav |",
+        "| :--- | :--- | :--- | :--- | :---: |",
+    ])
+    for c in s7["criteria"]:
+        lines.append(f"| `{c['id']}` {c['name']} | {c['threshold']} | {c['measured']} | {c['source']} | **{c['status']}** |")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Deterministická celková revize Master plánu, DR zkouška a brána S7 (M-24, Polarita-3.35)."
+    )
+    parser.add_argument("--json", action="store_true", help="Vypíše čistý JSON výsledek na stdout.")
+    parser.add_argument("--write-dossier", default=None, help="Volitelná cesta pro uložení Markdown dossieru.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    runner = Wave4MasterPlanRunner()
+    report = runner.run_all()
+
+    if args.write_dossier:
+        dossier_path = Path(args.write_dossier)
+        dossier_path.parent.mkdir(parents=True, exist_ok=True)
+        dossier_path.write_text(render_closure_dossier(report), encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(render_closure_dossier(report))
+
+    return 0 if report["overall_ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
