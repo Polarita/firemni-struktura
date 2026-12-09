@@ -465,6 +465,28 @@ class TestM10VoiceAgent(unittest.TestCase):
             self.assertEqual(saved["name"], "Jan Novák")
             self.assertEqual(d.lookup("602111222")["company"], "SVJ Křižíkova")
 
+    def test_17_chronological_dialogue_alternation_and_interruption(self) -> None:
+        dlg: list[dict] = []
+        voice_agent.append_dialogue_turn(dlg, role="ai", speaker="Anna Sedláčková (ai · 3602)", text="Dobrý den,", t_s=0.5)
+        voice_agent.append_dialogue_turn(dlg, role="ai", speaker="Anna Sedláčková (ai · 3602)", text="tady Anna.", t_s=1.2)
+        dlg[-1]["closed"] = True
+        voice_agent.append_dialogue_turn(dlg, role="caller", speaker="Václav Šercl (+420792779534)", text="Přepoj mě na CEO.", t_s=6.0)
+        voice_agent.append_dialogue_turn(dlg, role="ai", speaker="Anna Sedláčková (ai · 3602)", text="Hned vás přepojuji", t_s=8.4)
+        dlg[-1]["interrupted"] = True
+        dlg[-1]["closed"] = True
+        voice_agent.append_dialogue_turn(dlg, role="system", speaker="Přepojení", text="Přepojení hovoru: recepce → CEO (3101)", t_s=10.0, force_new=True)
+
+        stored = voice_agent.finalize_dialogue_for_storage(dlg)
+        self.assertEqual(len(stored), 4)
+        self.assertEqual([t["role"] for t in stored], ["ai", "caller", "ai", "system"])
+        self.assertEqual(stored[0]["text"], "Dobrý den, tady Anna.")
+        self.assertTrue(stored[2]["interrupted"])
+        lines = voice_agent.format_dialogue_lines(dlg)
+        self.assertIn("[00:00] Anna Sedláčková (ai · 3602): Dobrý den, tady Anna.", lines)
+        self.assertIn("[00:06] Václav Šercl (+420792779534): Přepoj mě na CEO.", lines)
+        self.assertIn("… (přerušeno)", lines)
+        self.assertIn("--- [00:10] Přepojení hovoru: recepce → CEO (3101) ---", lines)
+
 
 if __name__ == "__main__":
     unittest.main()

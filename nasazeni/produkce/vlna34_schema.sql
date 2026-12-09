@@ -335,8 +335,11 @@ CREATE TABLE IF NOT EXISTS polarita_vlna34.voice_call_tasks (
     duration_s          DOUBLE PRECISION NOT NULL DEFAULT 0.0,
     caller_transcript   TEXT NOT NULL DEFAULT '',
     ai_transcript       TEXT NOT NULL DEFAULT '',
+    dialogue_json       JSONB NOT NULL DEFAULT '[]'::jsonb,
     paperclip_issue_id  TEXT,
     status              TEXT NOT NULL DEFAULT 'open',
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (call_id, transfer_hop)
 );
+ALTER TABLE polarita_vlna34.voice_call_tasks
+    ADD COLUMN IF NOT EXISTS dialogue_json JSONB NOT NULL DEFAULT '[]'::jsonb;

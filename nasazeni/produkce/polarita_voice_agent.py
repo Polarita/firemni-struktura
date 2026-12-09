@@ -526,6 +526,82 @@ def post_voice_hub_sync(path: str, payload: dict[str, Any], *, timeout: float = 
         return json.loads(raw) if raw.strip() else {}
 
 
+def format_mmss(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+def append_dialogue_turn(
+    dialogue: list[dict[str, Any]],
+    *,
+    role: str,
+    speaker: str,
+    text: str,
+    t_s: float,
+    force_new: bool = False,
+) -> None:
+    """Přidá fragment textu do chronologického rozhovoru (střídání replik volající <-> ai)."""
+    chunk = str(text or "")
+    if not chunk.strip():
+        return
+    if (
+        not force_new
+        and dialogue
+        and dialogue[-1].get("role") == role
+        and dialogue[-1].get("speaker") == speaker
+        and not dialogue[-1].get("closed")
+    ):
+        prev = str(dialogue[-1].get("text") or "")
+        sep = "" if (not prev or prev[-1].isspace() or chunk[0].isspace() or chunk[0] in ".,!?;:") else " "
+        dialogue[-1]["text"] = prev + sep + chunk.lstrip() if sep else prev + chunk
+    else:
+        if dialogue:
+            dialogue[-1]["closed"] = True
+        dialogue.append(
+            {
+                "t_s": round(max(0.0, float(t_s)), 1),
+                "ts": format_mmss(t_s),
+                "role": role,
+                "speaker": speaker,
+                "text": chunk.strip(),
+                "interrupted": False,
+                "closed": role == "system",
+            }
+        )
+
+
+def finalize_dialogue_for_storage(dialogue: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Vyčistí pracovní příznaky a vrátí čistý seznam replik pro JSONL/DB/UI."""
+    out: list[dict[str, Any]] = []
+    for item in dialogue:
+        txt = " ".join(str(item.get("text") or "").split())
+        if not txt:
+            continue
+        out.append(
+            {
+                "t_s": round(float(item.get("t_s") or 0.0), 1),
+                "ts": str(item.get("ts") or format_mmss(float(item.get("t_s") or 0.0))),
+                "role": str(item.get("role") or "ai"),
+                "speaker": str(item.get("speaker") or ""),
+                "text": txt,
+                "interrupted": bool(item.get("interrupted")),
+            }
+        )
+    return out
+
+
+def format_dialogue_lines(dialogue: list[dict[str, Any]]) -> str:
+    """Sestaví čitelný řádkový rozhovor s časovými značkami `[MM:SS]`."""
+    lines: list[str] = []
+    for item in finalize_dialogue_for_storage(dialogue):
+        if item["role"] == "system":
+            lines.append(f"--- [{item['ts']}] {item['text']} ---")
+        else:
+            suffix = " … (přerušeno)" if item.get("interrupted") else ""
+            lines.append(f"[{item['ts']}] {item['speaker']}: {item['text']}{suffix}")
+    return "\n".join(lines)
+
+
 def synthesize_transfer_chime_8k() -> bytes:
     """Vygeneruje příjemný dvoutónový 0,55s přepojovací tón v 8 kHz PCM s16le."""
     part1 = synthesize_pcm_tone(sample_rate=8000, duration_ms=160, freq_hz=440.0, amplitude=0.14)
@@ -2614,10 +2690,17 @@ class VoiceAgentServer:
                     greeting_text = current_persona["greeting"]
 
                 t_leg_start = time.monotonic()
+                leg_dialogue: list[dict[str, Any]] = []
                 in_transcripts: list[str] = []
                 out_transcripts: list[str] = []
                 tx_remainder = bytearray()
                 pending_transfer: tuple[str, str] | None = None
+                caller_speaker_label = (
+                    f"{known_caller['name']} ({caller_phone})"
+                    if known_caller and caller_phone
+                    else (known_caller["name"] if known_caller else (f"Volající ({caller_phone})" if caller_phone else "Volající"))
+                )
+                ai_speaker_label = f"{current_persona['name']} (ai · {current_persona['agent_id']})"
 
                 client = GeminiLiveWebSocketClient(
                     api_key=api_key,
@@ -2717,6 +2800,14 @@ class VoiceAgentServer:
                                             }
                                         )
                                     else:
+                                        append_dialogue_turn(
+                                            leg_dialogue,
+                                            role="system",
+                                            speaker="Prověření 1001",
+                                            text=f"Jednatel Václav Šercl (1001) nespojil hovor: {screen_state.get('owner_message', 'zaneprázdněn')}",
+                                            t_s=time.monotonic() - t_call_start,
+                                            force_new=True,
+                                        )
                                         responses.append(
                                             {
                                                 "id": fc_id,
@@ -2775,6 +2866,14 @@ class VoiceAgentServer:
                                         self._pending_owner_screens.pop(screen_id, None)
 
                                     if screen_state.get("accepted"):
+                                        append_dialogue_turn(
+                                            leg_dialogue,
+                                            role="system",
+                                            speaker="Prověření 1001",
+                                            text=f"Jednatel Václav Šercl (1001) schválil spojení — přemostění do ConfBridge ({room}).",
+                                            t_s=time.monotonic() - t_call_start,
+                                            force_new=True,
+                                        )
                                         for chime_frame in chunk_bytes(synthesize_transfer_chime_8k(), frame_bytes):
                                             if len(chime_frame) == frame_bytes and not tx_queue.full():
                                                 await tx_queue.put(chime_frame)
@@ -2794,6 +2893,14 @@ class VoiceAgentServer:
                                         call_stop.set()
                                         break
                                     else:
+                                        append_dialogue_turn(
+                                            leg_dialogue,
+                                            role="system",
+                                            speaker="Prověření 1001",
+                                            text=f"Jednatel Václav Šercl (1001) nespojil hovor: {screen_state.get('owner_message', 'zaneprázdněn')}",
+                                            t_s=time.monotonic() - t_call_start,
+                                            force_new=True,
+                                        )
                                         responses.append(
                                             {
                                                 "id": fc_id,
@@ -2837,6 +2944,14 @@ class VoiceAgentServer:
                                                 }
                                             )
                                     else:
+                                        append_dialogue_turn(
+                                            leg_dialogue,
+                                            role="system",
+                                            speaker="Prověření 1001",
+                                            text=f"Jednatel Václav Šercl (1001) nespojil hovor: {screen_state.get('owner_message', 'zaneprázdněn')}",
+                                            t_s=time.monotonic() - t_call_start,
+                                            force_new=True,
+                                        )
                                         responses.append(
                                             {
                                                 "id": fc_id,
@@ -2864,13 +2979,32 @@ class VoiceAgentServer:
                                     break
                             tx_remainder.clear()
                             echo_guard.mark_tx_idle()
+                            if leg_dialogue and leg_dialogue[-1].get("role") == "ai" and not leg_dialogue[-1].get("closed"):
+                                leg_dialogue[-1]["interrupted"] = True
+                                leg_dialogue[-1]["closed"] = True
 
                         in_tr = (sc.get("inputTranscription") or {}).get("text")
                         if in_tr:
                             in_transcripts.append(str(in_tr))
+                            append_dialogue_turn(
+                                leg_dialogue,
+                                role="caller",
+                                speaker=caller_speaker_label,
+                                text=str(in_tr),
+                                t_s=time.monotonic() - t_call_start,
+                            )
                         out_tr = (sc.get("outputTranscription") or {}).get("text")
                         if out_tr:
                             out_transcripts.append(str(out_tr))
+                            append_dialogue_turn(
+                                leg_dialogue,
+                                role="ai",
+                                speaker=ai_speaker_label,
+                                text=str(out_tr),
+                                t_s=time.monotonic() - t_call_start,
+                            )
+                        if sc.get("turnComplete") and leg_dialogue:
+                            leg_dialogue[-1]["closed"] = True
 
                         for part in (sc.get("modelTurn") or {}).get("parts", []):
                             inl = part.get("inlineData") or {}
@@ -2896,6 +3030,20 @@ class VoiceAgentServer:
                     active_client_box[0] = None
                     await client.close()
                     dur_s = round(time.monotonic() - t_leg_start, 2)
+                    if pending_transfer is not None:
+                        t_id, _t_sum = pending_transfer
+                        t_name = AI_VOICE_PERSONAS[t_id]["name"]
+                        append_dialogue_turn(
+                            leg_dialogue,
+                            role="system",
+                            speaker="Přepojení",
+                            text=f"Přepojení hovoru: {current_persona['name']} ({current_persona['agent_id']}) → {t_name} ({t_id})",
+                            t_s=time.monotonic() - t_call_start,
+                            force_new=True,
+                        )
+                    clean_dialogue = finalize_dialogue_for_storage(leg_dialogue)
+                    caller_lines = [d["text"] for d in clean_dialogue if d["role"] == "caller"]
+                    ai_lines = [d["text"] for d in clean_dialogue if d["role"] == "ai"]
                     record = {
                         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                         "call_id": call_uuid,
@@ -2909,8 +3057,10 @@ class VoiceAgentServer:
                         "transferred_to": pending_transfer[0] if pending_transfer else None,
                         "model": client.model,
                         "duration_s": dur_s,
-                        "caller_transcript": "".join(in_transcripts).strip(),
-                        "ai_transcript": "".join(out_transcripts).strip(),
+                        "dialogue": clean_dialogue,
+                        "dialogue_text": format_dialogue_lines(clean_dialogue),
+                        "caller_transcript": "\n".join(caller_lines) if caller_lines else "".join(in_transcripts).strip(),
+                        "ai_transcript": "\n".join(ai_lines) if ai_lines else "".join(out_transcripts).strip(),
                     }
                     print(json.dumps({"event": "gemini_live_finished", **record}, ensure_ascii=False), flush=True)
                     try:

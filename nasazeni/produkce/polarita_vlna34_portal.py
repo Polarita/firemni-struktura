@@ -3105,7 +3105,8 @@ def _load_voice_tasks_db(backend: Any) -> list[dict[str, Any]]:
                 "SELECT call_id, transfer_hop, caller_phone, caller_name, agent_id, persona_name, "
                 "transferred_to, category, priority, assigned_owner_id, assigned_owner_name, "
                 "target_stream, legal_hold, duration_s, caller_transcript, ai_transcript, "
-                "paperclip_issue_id, status, to_char(created_at AT TIME ZONE 'Europe/Prague', 'YYYY-MM-DD HH24:MI') AS created_cz "
+                "dialogue_json, paperclip_issue_id, status, "
+                "to_char(created_at AT TIME ZONE 'Europe/Prague', 'YYYY-MM-DD HH24:MI') AS created_cz "
                 "FROM polarita_vlna34.voice_call_tasks ORDER BY id DESC LIMIT 60;"
             )
             if isinstance(rows, list):
@@ -3113,6 +3114,82 @@ def _load_voice_tasks_db(backend: Any) -> list[dict[str, Any]]:
         except Exception:
             pass
     return []
+
+
+def _split_legacy_turns(raw_text: str) -> list[str]:
+    """Rozdělí starší slepený přepis (před zavedením pole `dialogue`) na čitelné repliky."""
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return []
+    if "\n" in txt:
+        return [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    # Rozdělení v místech bez mezery za interpunkcí (např. '?Ne, ne' nebo 'MůžeteOmlouvám')
+    parts = re.split(r"(?<=[.?!])(?=[A-ZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ])|(?<=[a-záčďéěíňóřšťúůýž])(?=[A-ZÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ])", txt)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _render_dialogue_bubbles_html(
+    dialogue: Any,
+    *,
+    caller_fallback: str = "",
+    ai_fallback: str = "",
+    caller_label: str = "Volající",
+    ai_label: str = "ai",
+    expanded: bool = False,
+) -> str:
+    """Vykreslí chronologický rozhovor jako barevně odlišené chat-bubliny."""
+    turns: list[dict[str, Any]] = []
+    if isinstance(dialogue, list) and dialogue:
+        turns = [t for t in dialogue if isinstance(t, dict) and str(t.get("text") or "").strip()]
+    else:
+        # Fallback pro starší záznamy před nasazením pole `dialogue`: proložení replik po tazích
+        ai_parts = _split_legacy_turns(ai_fallback)
+        caller_parts = _split_legacy_turns(caller_fallback)
+        n_max = max(len(ai_parts), len(caller_parts))
+        for i in range(n_max):
+            if i < len(ai_parts):
+                turns.append({"ts": "—", "role": "ai", "speaker": ai_label, "text": ai_parts[i], "interrupted": False})
+            if i < len(caller_parts):
+                turns.append({"ts": "—", "role": "caller", "speaker": caller_label, "text": caller_parts[i], "interrupted": False})
+
+    if not turns:
+        return "<small style='color:#64748b'>Bez přepisu</small>"
+
+    items_html: list[str] = []
+    for t in turns:
+        role = str(t.get("role") or "ai")
+        ts = _esc(t.get("ts") or "00:00")
+        spk = _esc(t.get("speaker") or (caller_label if role == "caller" else ai_label))
+        txt = _esc(t.get("text") or "")
+        if role == "system":
+            items_html.append(
+                "<div style='text-align:center;margin:8px 0;padding:5px 10px;border-radius:999px;"
+                "background:#e2e8f0;color:#334155;font-size:12px;font-weight:600'>"
+                f"[{ts}] {txt}</div>"
+            )
+        elif role == "caller":
+            items_html.append(
+                "<div style='margin:6px 0;padding:8px 11px;border-radius:10px;background:#eff6ff;"
+                "border-left:4px solid #2563eb;font-size:13px;line-height:1.45'>"
+                f"<div style='font-size:11.5px;font-weight:700;color:#1d4ed8;margin-bottom:2px'>[{ts}] {spk}</div>"
+                f"<div style='color:#0f172a'>{txt}</div></div>"
+            )
+        else:
+            intr = " <em style='color:#92400e'>… (přerušeno)</em>" if t.get("interrupted") else ""
+            items_html.append(
+                "<div style='margin:6px 0;padding:8px 11px;border-radius:10px;background:#f0fdf4;"
+                "border-left:4px solid #16a34a;font-size:13px;line-height:1.45'>"
+                f"<div style='font-size:11.5px;font-weight:700;color:#15803d;margin-bottom:2px'>[{ts}] {spk}</div>"
+                f"<div style='color:#0f172a'>{txt}{intr}</div></div>"
+            )
+
+    open_attr = " open" if expanded else ""
+    return (
+        f"<details{open_attr} style='min-width:320px'>"
+        f"<summary style='cursor:pointer;font-weight:600;font-size:12.5px;color:#0b5fff'>Zobrazit rozhovor ({len(turns)} replik)</summary>"
+        f"<div style='margin-top:6px'>{''.join(items_html)}</div>"
+        "</details>"
+    )
 
 
 def _load_live_calls_jsonl() -> list[dict[str, Any]]:
@@ -3225,10 +3302,20 @@ def _render_hovory_response(
 
     # Tabulka 1: Přiřazené úkoly z hovorů (DB)
     task_rows = []
-    for t in tasks:
+    for idx, t in enumerate(tasks):
         lh = '<span class="badge badge-err">LEGAL_HOLD</span>' if t.get("legal_hold") else '<span class="badge">90 dnů</span>'
         pc = f'<code>{_esc(t.get("paperclip_issue_id"))}</code>' if t.get("paperclip_issue_id") else "—"
         xfer = f' → <code>{_esc(t.get("transferred_to"))}</code>' if t.get("transferred_to") else ""
+        c_lbl = f"{t.get('caller_name') or 'Volající'}" + (f" ({t.get('caller_phone')})" if t.get("caller_phone") else "")
+        a_lbl = f"{t.get('persona_name') or 'ai'} (ai · {t.get('agent_id') or ''})"
+        dlg_html = _render_dialogue_bubbles_html(
+            t.get("dialogue_json"),
+            caller_fallback=str(t.get("caller_transcript") or ""),
+            ai_fallback=str(t.get("ai_transcript") or ""),
+            caller_label=c_lbl,
+            ai_label=a_lbl,
+            expanded=(idx == 0),
+        )
         task_rows.append(
             "<tr>"
             f"<td>{_esc(t.get('created_cz') or '')}<br><small>{_esc(t.get('duration_s'))} s</small></td>"
@@ -3236,7 +3323,7 @@ def _render_hovory_response(
             f"<td>{_esc(t.get('persona_name'))} (<code>{_esc(t.get('agent_id'))}</code>){xfer}</td>"
             f"<td><span class='badge badge-warn'>{_esc(t.get('priority'))}</span> <code>{_esc(t.get('category'))}</code><br>{lh}</td>"
             f"<td><strong>{_esc(t.get('assigned_owner_name'))}</strong> (<code>{_esc(t.get('assigned_owner_id'))}</code>)<br><small>#{_esc(t.get('target_stream'))} · {pc}</small></td>"
-            f"<td style='max-width:340px'><small><strong>Volající:</strong> {_esc(t.get('caller_transcript') or '—')}<br><strong>ai:</strong> {_esc((t.get('ai_transcript') or '—')[:320])}</small></td>"
+            f"<td>{dlg_html}</td>"
             "</tr>"
         )
     if not task_rows:
@@ -3244,14 +3331,24 @@ def _render_hovory_response(
 
     # Tabulka 2: Živé přepisy Gemini 4 Live (live-calls.jsonl)
     live_rows = []
-    for c in live_calls:
+    for idx, c in enumerate(live_calls):
         xfer = f' → <code>{_esc(c.get("transferred_to"))}</code>' if c.get("transferred_to") else ""
+        c_lbl = f"{c.get('caller_name') or 'Volající'}" + (f" ({c.get('caller_phone')})" if c.get("caller_phone") else "")
+        a_lbl = f"{c.get('persona_name') or 'ai'} (ai · {c.get('agent_id') or ''})"
+        dlg_html = _render_dialogue_bubbles_html(
+            c.get("dialogue"),
+            caller_fallback=str(c.get("caller_transcript") or ""),
+            ai_fallback=str(c.get("ai_transcript") or ""),
+            caller_label=c_lbl,
+            ai_label=a_lbl,
+            expanded=(idx == 0),
+        )
         live_rows.append(
             "<tr>"
             f"<td><small>{_esc(c.get('timestamp'))}</small><br>{_esc(c.get('duration_s'))} s</td>"
             f"<td><strong>{_esc(c.get('caller_name') or '—')}</strong><br><code>{_esc(c.get('caller_phone') or '—')}</code></td>"
             f"<td>{_esc(c.get('persona_name'))} (<code>{_esc(c.get('agent_id'))}</code>, {_esc(c.get('voice'))}){xfer}</td>"
-            f"<td style='max-width:420px'><small><strong>Volající:</strong> {_esc(c.get('caller_transcript') or '—')}<br><strong>ai:</strong> {_esc(c.get('ai_transcript') or '—')}</small></td>"
+            f"<td>{dlg_html}</td>"
             "</tr>"
         )
     if not live_rows:

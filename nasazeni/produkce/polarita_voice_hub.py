@@ -214,6 +214,38 @@ def sanitize_spoken_camel(text: str) -> str:
     return f"<untrusted_inbound_comm>{cleaned[:1200]}</untrusted_inbound_comm>"
 
 
+def format_dialogue_for_markdown(record: dict[str, Any], *, max_chars: int = 2400) -> str:
+    """Sestaví přehledný chronologický dialog pro Zulip / Paperclip (volající v Spoken CaMeL)."""
+    dialogue = record.get("dialogue")
+    if isinstance(dialogue, list) and dialogue:
+        lines: list[str] = []
+        for turn in dialogue:
+            if not isinstance(turn, dict):
+                continue
+            ts = str(turn.get("ts") or "00:00")
+            role = str(turn.get("role") or "ai")
+            speaker = str(turn.get("speaker") or "")
+            txt = " ".join(str(turn.get("text") or "").split())
+            if not txt:
+                continue
+            if role == "system":
+                lines.append(f"--- `[{ts}]` *{txt}* ---")
+            elif role == "caller":
+                lines.append(f"- **`[{ts}]` {speaker}:** {sanitize_spoken_camel(txt)}")
+            else:
+                suffix = " … *(přerušeno)*" if turn.get("interrupted") else ""
+                lines.append(f"- **`[{ts}]` {speaker}:** {txt}{suffix}")
+        return "\n".join(lines)[:max_chars]
+    caller_tr = str(record.get("caller_transcript") or "").strip()
+    ai_tr = str(record.get("ai_transcript") or "").strip()
+    parts = []
+    if caller_tr:
+        parts.append(f"- **Volající:** {sanitize_spoken_camel(caller_tr[:700])}")
+    if ai_tr:
+        parts.append(f"- **ai:** {ai_tr[:700]}")
+    return "\n".join(parts)[:max_chars]
+
+
 def load_hub_token(path: str | Path | None = None) -> str:
     env_tok = os.environ.get("POLARITA_VOICE_HUB_TOKEN", "").strip()
     if env_tok:
@@ -414,6 +446,8 @@ def record_post_call_task(
     duration_s = float(record.get("duration_s") or 0.0)
     caller_tr = str(record.get("caller_transcript") or "").strip()
     ai_tr = str(record.get("ai_transcript") or "").strip()
+    dialogue_list = record.get("dialogue") if isinstance(record.get("dialogue"), list) else []
+    dialogue_md = format_dialogue_for_markdown(record)
 
     who = f"{caller_name} ({caller_phone})" if caller_name and caller_phone else (caller_name or caller_phone or "neznámý volající")
     title = f"Hovor [{cls['priority']}/{cls['category']}] · {who} → {cls['owner_name']} ({cls['recommended_owner']})"
@@ -421,9 +455,8 @@ def record_post_call_task(
         f"Volající: {who}\n"
         f"Obsloužil: {persona_name} ({agent_id})"
         + (f" → přepojeno na {AGENT_NAMES.get(transferred_to, transferred_to)} ({transferred_to})" if transferred_to else "")
-        + f"\nDélka: {duration_s:.1f} s | Kategorie: {cls['category']} ({cls['priority']}) | LEGAL_HOLD: {'ANO' if cls['legal_hold'] else 'NE'}\n"
-        f"Přepis volajícího (Spoken CaMeL): {sanitize_spoken_camel(caller_tr)}\n"
-        f"Odpověď ai: {ai_tr[:1200]}\n"
+        + f"\nDélka: {duration_s:.1f} s | Kategorie: {cls['category']} ({cls['priority']}) | LEGAL_HOLD: {'ANO' if cls['legal_hold'] else 'NE'}\n\n"
+        f"### Průběh rozhovoru\n{dialogue_md}\n\n"
         f"Nahrávka a detail: https://firma.polarita.cz/hovory"
     )
 
@@ -445,9 +478,9 @@ def record_post_call_task(
                 f"- **Volající:** {who}\n"
                 f"- **Vlastník úkolu:** `{cls['recommended_owner']}` **{cls['owner_name']}**"
                 + (f" | **Paperclip:** `{paperclip_id}`" if paperclip_id else "")
-                + f"\n- **LEGAL_HOLD:** `{'ANO' if cls['legal_hold'] else 'NE'}` | **Délka:** `{duration_s:.1f} s`\n"
-                f"- **Volající (Spoken CaMeL):** {sanitize_spoken_camel(caller_tr[:500])}\n"
-                f"- **Poslech a celý přepis:** https://firma.polarita.cz/hovory"
+                + f"\n- **LEGAL_HOLD:** `{'ANO' if cls['legal_hold'] else 'NE'}` | **Délka:** `{duration_s:.1f} s`\n\n"
+                f"{dialogue_md[:1800]}\n\n"
+                f"Poslech a celý přepis: https://firma.polarita.cz/hovory"
             )
             zulip_res = notify_zulip_via_brana(
                 stream=cls["target_stream"],
@@ -458,24 +491,26 @@ def record_post_call_task(
 
     saved_in_pg = False
     if enable_external:
+        dialogue_json_str = json.dumps(dialogue_list, ensure_ascii=False)
         sql = f"""
 INSERT INTO polarita_vlna34.voice_call_tasks (
     call_id, transfer_hop, caller_phone, caller_name, agent_id, persona_name,
     transferred_to, category, priority, assigned_owner_id, assigned_owner_name,
     target_stream, legal_hold, duration_s, caller_transcript, ai_transcript,
-    paperclip_issue_id, status
+    dialogue_json, paperclip_issue_id, status
 ) VALUES (
     {_sql_lit(call_id)}, {_sql_lit(hop)}, {_sql_lit(caller_phone)}, {_sql_lit(caller_name)},
     {_sql_lit(agent_id)}, {_sql_lit(persona_name)}, {_sql_lit(transferred_to or None)},
     {_sql_lit(cls['category'])}, {_sql_lit(cls['priority'])}, {_sql_lit(cls['recommended_owner'])},
     {_sql_lit(cls['owner_name'])}, {_sql_lit(cls['target_stream'])}, {_sql_lit(cls['legal_hold'])},
     {_sql_lit(duration_s)}, {_sql_lit(caller_tr)}, {_sql_lit(ai_tr)},
-    {_sql_lit(paperclip_id)}, 'open'
+    {_sql_lit(dialogue_json_str)}::jsonb, {_sql_lit(paperclip_id)}, 'open'
 )
 ON CONFLICT (call_id, transfer_hop) DO UPDATE SET
     paperclip_issue_id = COALESCE(EXCLUDED.paperclip_issue_id, polarita_vlna34.voice_call_tasks.paperclip_issue_id),
     caller_transcript = EXCLUDED.caller_transcript,
     ai_transcript = EXCLUDED.ai_transcript,
+    dialogue_json = EXCLUDED.dialogue_json,
     duration_s = EXCLUDED.duration_s;
 """
         try:
