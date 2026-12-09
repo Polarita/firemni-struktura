@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Aktivní klientský SVJ / B2B portál s oprávněními po jednotlivých objektech (krok M-15).
 
-Čistý Python 3.10+ (pouze standardní knihovna) pro Polarita s.r.o. (`Polarita-4.0`, Vlna 3).
+Čistý Python 3.10+ (pouze standardní knihovna) pro Polarita s.r.o. (`Polarita-4.1`, Vlna 3).
 
 Klíčové bezpečnostní a provozní vlastnosti:
 1. Oddělený klientský kontext Keycloak (`realm: polarita-klienti`, `client_id: svj-portal`) —
@@ -1217,7 +1217,7 @@ class SvjPortalService:
         )
         doc = dict(self._docs_by_id[did])
         pdf_stub = (
-            f"%PDF-1.4\n% Polarita-4.0 Paperless-ngx {did} ({owner_bid})\n"
+            f"%PDF-1.4\n% Polarita-4.1 Paperless-ngx {did} ({owner_bid})\n"
             f"1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
         ).encode("utf-8")
         doc["content_type"] = "application/pdf"

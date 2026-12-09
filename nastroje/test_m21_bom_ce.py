@@ -544,7 +544,7 @@ class TestVersionedBomAndCePassport(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         data = json.loads(proc.stdout)
         self.assertEqual(data["status"], "ok")
-        self.assertEqual(data["release"], "Polarita-4.0")
+        self.assertEqual(data["release"], "Polarita-4.1")
         self.assertEqual(data["switchboard_serial"], "RH-2026-021")
         self.assertEqual(data["warehouse_code"], "MAIN-101")
         self.assertTrue(data["v1"]["v1_unchanged"])

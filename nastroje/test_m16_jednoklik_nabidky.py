@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """Jednotkové testy (unittest, stdlib) pro krok M-16:
-1-klik potvrzení termínu revize bez loginu a vícepásmové webové nabídky (`Polarita-4.0`).
+1-klik potvrzení termínu revize bez loginu a vícepásmové webové nabídky (`Polarita-4.1`).
 
 Testované moduly:
   - nasazeni/produkce/polarita_jednoklik_nabidky.py
@@ -580,7 +580,7 @@ class TestM16VicepasmoveNabidky(unittest.TestCase):
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["step"], "M-16")
-        self.assertEqual(payload["release"], "Polarita-4.0")
+        self.assertEqual(payload["release"], "Polarita-4.1")
         self.assertTrue(payload["dod_passed"])
         self.assertTrue(all(payload["dod_checks"].values()))
         self.assertEqual(payload["confirm_result"]["http_status"], 200)
