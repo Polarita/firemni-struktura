@@ -42,7 +42,7 @@ import polarita_terenni_pwa as m13
 import polarita_van_wms as m14a
 import polarita_verejny_asistent as m17
 
-RELEASE_TAG = "Polarita-4.3"
+RELEASE_TAG = "Polarita-4.4"
 DEFAULT_PG_VM = "postgres-test"
 DEFAULT_PG_DB = "db_erp_lhutnik"
 

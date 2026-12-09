@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Generator of clean PDF copies of contracts and protocols (package S1, Version 4.3).
-Generátor PDF čistopisů smluv a protokolů (balíček S1, Verze 4.3).
+Generator of clean PDF copies of contracts and protocols (package S1, Version 4.4).
+Generátor PDF čistopisů smluv a protokolů (balíček S1, Verze 4.4).
 
 EN: Fills Markdown templates from sablony/ with variables from data/<same-name>.json,
     renders them to print HTML (A4) and prints PDF through a headless Chromium browser
