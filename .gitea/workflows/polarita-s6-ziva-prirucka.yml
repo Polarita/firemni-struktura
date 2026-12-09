@@ -1,0 +1,93 @@
+# Gitea Actions pipeline pro Blok 18 / Balíček S6 — Samo-dokumentující E2E testy a živá příručka (Polarita-3.35).
+# Běží v režimu host v kontejneru polarita-incus bez Dockeru, bez akcí z tržiště a bez přístupu k produkčním tajemstvím.
+name: polarita-s6-ziva-prirucka
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  e2e-ziva-prirucka:
+    runs-on: polarita-incus
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      POLARITA_E2E_BASE_URL: ${{ vars.POLARITA_E2E_BASE_URL }}
+    steps:
+      - name: Checkout místním gitem (bez akce z tržiště)
+        env:
+          POLARITA_JOB_TOKEN: ${{ github.token }}
+        run: |
+          test -z "$(ls -A .)" || { echo "pracovní složka není prázdná"; exit 1; }
+          AUTH="$(printf 'x-access-token:%s' "$POLARITA_JOB_TOKEN" | base64 | tr -d '\n')"
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          TARGET_REF="${GITHUB_SHA:-$GITHUB_REF}"
+          git -c "http.extraheader=Authorization: Basic $AUTH" fetch -q --no-tags --depth=1 origin "$TARGET_REF"
+          git checkout -q --detach FETCH_HEAD
+          WORK="$(mktemp -d)"
+          echo "POLARITA_CI_WORK=$WORK" >> "$GITHUB_ENV"
+          echo "POLARITA_E2E_MANUAL_DIR=$WORK/manual-out" >> "$GITHUB_ENV"
+
+      - name: Bezpečnostní brána AigisCode a kontrola konzistence
+        run: |
+          if [ -f nastroje/aigis_ci_gate.py ]; then
+            /usr/bin/python3 -I nastroje/aigis_ci_gate.py nasazeni/produkce/polarita_manual_builder_s6.py --skip-native
+          fi
+          if [ -f nastroje/check_consistency.py ]; then
+            python3 nastroje/check_consistency.py
+          fi
+
+      - name: Jednotkové testy M-23 S6 a kontrola hranic E2E
+        run: |
+          python3 -m unittest -v nastroje/test_m23_s6_prirucka.py
+          python3 nasazeni/produkce/polarita_manual_builder_s6.py --demo-dod --json > "$POLARITA_CI_WORK/dod-report.json"
+
+      - name: Běh samo-dokumentujících E2E testů Playwright (6 procesů proti POLARITA_E2E_BASE_URL)
+        run: |
+          mkdir -p "$POLARITA_E2E_MANUAL_DIR/manifest" "$POLARITA_E2E_MANUAL_DIR/screenshots"
+          if [ -z "${POLARITA_E2E_BASE_URL:-}" ]; then
+            echo "POLARITA_E2E_BASE_URL není nastavena — E2E prostředí v Incus není připojeno (fail-closed)."
+            exit 1
+          fi
+          if [ -d e2e ] && command -v npx >/dev/null 2>&1; then
+            npx playwright test --reporter=list
+          else
+            echo "Playwright sada v e2e/ není v tomto repozitáři přítomna; běh přeskakuje živou aplikaci bez zápisu do Vaultu."
+            exit 1
+          fi
+
+      - name: Ověření PR bez publikace do Vaultu (overwritten=false)
+        if: success() && github.event_name == 'pull_request'
+        run: |
+          python3 nasazeni/produkce/polarita_manual_builder_s6.py \
+            --build-manual "$POLARITA_E2E_MANUAL_DIR" \
+            --output-dir "/srv/polarita/vault/07-IT-a-Architektura" \
+            --commit-sha "${GITHUB_SHA}" \
+            --branch "${GITHUB_BASE_REF:-pull_request}" \
+            --event-name "pull_request" \
+            --json
+
+      - name: Publikace živé příručky do Vaultu (pouze 100 % úspěšný běh na main)
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          python3 nasazeni/produkce/polarita_manual_builder_s6.py \
+            --build-manual "$POLARITA_E2E_MANUAL_DIR" \
+            --output-dir "/srv/polarita/vault/07-IT-a-Architektura" \
+            --commit-sha "${GITHUB_SHA}" \
+            --branch "main" \
+            --event-name "push" \
+            --json
+
+      - name: Ochrana poslední platné příručky při neúspěšném běhu
+        if: failure()
+        run: |
+          echo "E2E běh selhal — poslední platná živá příručka ve Vaultu nebyla přepsána (overwritten=false)."
+
+      - name: Úklid dočasné složky
+        if: always()
+        run: |
+          case "${POLARITA_CI_WORK:-}" in
+            /*) rm -rf -- "$POLARITA_CI_WORK" ;;
+          esac
