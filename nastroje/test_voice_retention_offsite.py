@@ -16,16 +16,22 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PROD_DIR = ROOT / "nasazeni" / "produkce"
+ZALOHY_DIR = ROOT / "nasazeni" / "test" / "zalohy"
 RETENTION_PY = PROD_DIR / "polarita-voice-retention.py"
 OFFSITE_PY = PROD_DIR / "offsite-restic-sync.py"
+SBER_PY = ZALOHY_DIR / "sber.py"
+OBNOV_PY = ZALOHY_DIR / "obnov.py"
 
 
 def _load_module(name: str, path: Path):
@@ -188,6 +194,12 @@ class TestOffsiteResticSyncN26(unittest.TestCase):
         self.stale_time = (self.now - timedelta(hours=40)).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.local_snap_id = "a" * 64
         self.remote_copy_id = "b" * 64
+        self.valid_ls_stdout = "\n".join([
+            json.dumps({"struct_type": "snapshot", "id": self.remote_copy_id}),
+            json.dumps({"struct_type": "node", "type": "dir", "path": "/muj-profil", "size": 0}),
+            json.dumps({"struct_type": "node", "type": "file", "path": "/muj-profil/state.db", "size": 28672}),
+            json.dumps({"struct_type": "node", "type": "file", "path": "/muj-profil/audit.jsonl", "size": 4303}),
+        ])
 
     def _run_mocked_sync(
         self,
@@ -195,6 +207,7 @@ class TestOffsiteResticSyncN26(unittest.TestCase):
         local_snaps: list[dict],
         remote_snaps: list[dict],
         ls_stdout: str = "",
+        ls_returncode: int = 0,
         max_age_hours: float = 36.0,
         required_paths: tuple[str, ...] = offsite.DEFAULT_REQUIRED_SCOPE_PATHS,
     ) -> tuple[int, dict, Path]:
@@ -207,7 +220,7 @@ class TestOffsiteResticSyncN26(unittest.TestCase):
                 payload = local_snaps if repo == "local-repo" else remote_snaps
                 return subprocess.CompletedProcess(args, 0, stdout=json.dumps(payload), stderr="")
             if cmd == "ls":
-                return subprocess.CompletedProcess(args, 0, stdout=ls_stdout, stderr="")
+                return subprocess.CompletedProcess(args, ls_returncode, stdout=ls_stdout, stderr="" if ls_returncode == 0 else "ls error")
             raise AssertionError(f"Nečekaný restic příkaz: {args}")
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="polarita_n26_"))
@@ -228,7 +241,7 @@ class TestOffsiteResticSyncN26(unittest.TestCase):
         return rc, report, receipt_path
 
     def test_01_fails_when_remote_snapshot_list_is_empty(self) -> None:
-        local = [{"id": self.local_snap_id, "time": self.fresh_time, "paths": ["/var/lib/polarita-muj-profil"]}]
+        local = [{"id": self.local_snap_id, "time": self.fresh_time, "paths": ["/srv/polarita/backups/stage-tmp"]}]
         rc, report, receipt_path = self._run_mocked_sync(local_snaps=local, remote_snaps=[])
         self.assertEqual(rc, 1)
         self.assertFalse(report["ok"])
@@ -239,14 +252,19 @@ class TestOffsiteResticSyncN26(unittest.TestCase):
         self.assertFalse(receipt_path.exists())
 
     def test_02_fails_when_latest_remote_snapshot_is_stale_over_36h(self) -> None:
-        local = [{"id": self.local_snap_id, "time": self.stale_time, "paths": ["/var/lib/polarita-muj-profil"]}]
+        local = [{"id": self.local_snap_id, "time": self.stale_time, "paths": ["/srv/polarita/backups/stage-tmp"]}]
         remote = [{
             "id": self.remote_copy_id,
             "original": self.local_snap_id,
             "time": self.stale_time,
-            "paths": ["/var/lib/polarita-muj-profil"],
+            "paths": ["/srv/polarita/backups/stage-tmp"],
         }]
-        rc, report, receipt_path = self._run_mocked_sync(local_snaps=local, remote_snaps=remote, max_age_hours=36.0)
+        rc, report, receipt_path = self._run_mocked_sync(
+            local_snaps=local,
+            remote_snaps=remote,
+            ls_stdout=self.valid_ls_stdout,
+            max_age_hours=36.0,
+        )
         self.assertEqual(rc, 1)
         self.assertFalse(report["ok"])
         self.assertEqual(report["status"], "FAILED")
@@ -257,18 +275,22 @@ class TestOffsiteResticSyncN26(unittest.TestCase):
     def test_03_fails_when_latest_local_snapshot_id_missing_from_remote(self) -> None:
         older_id = "c" * 64
         local = [
-            {"id": older_id, "time": (self.now - timedelta(hours=10)).strftime("%Y-%m-%dT%H:%M:%SZ"), "paths": ["/var/lib/polarita-muj-profil"]},
-            {"id": self.local_snap_id, "time": self.fresh_time, "paths": ["/var/lib/polarita-muj-profil"]},
+            {"id": older_id, "time": (self.now - timedelta(hours=10)).strftime("%Y-%m-%dT%H:%M:%SZ"), "paths": ["/srv/polarita/backups/stage-tmp"]},
+            {"id": self.local_snap_id, "time": self.fresh_time, "paths": ["/srv/polarita/backups/stage-tmp"]},
         ]
         remote = [
             {
                 "id": self.remote_copy_id,
                 "original": older_id,
                 "time": (self.now - timedelta(hours=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "paths": ["/var/lib/polarita-muj-profil"],
+                "paths": ["/srv/polarita/backups/stage-tmp"],
             }
         ]
-        rc, report, receipt_path = self._run_mocked_sync(local_snaps=local, remote_snaps=remote)
+        rc, report, receipt_path = self._run_mocked_sync(
+            local_snaps=local,
+            remote_snaps=remote,
+            ls_stdout=self.valid_ls_stdout,
+        )
         self.assertEqual(rc, 1)
         self.assertFalse(report["ok"])
         self.assertFalse(report["lokalni_snimek_replikovan"])
@@ -285,8 +307,8 @@ class TestOffsiteResticSyncN26(unittest.TestCase):
         }]
         ls_only_pg = "\n".join([
             json.dumps({"struct_type": "snapshot", "id": self.remote_copy_id}),
-            json.dumps({"struct_type": "node", "path": "/cluster.sql.gz"}),
-            json.dumps({"struct_type": "node", "path": "/legal-archive/call-1.wav"}),
+            json.dumps({"struct_type": "node", "type": "file", "path": "/cluster.sql.gz", "size": 1024}),
+            json.dumps({"struct_type": "node", "type": "file", "path": "/legal-archive/call-1.wav", "size": 2048}),
         ])
         rc, report, receipt_path = self._run_mocked_sync(local_snaps=local, remote_snaps=remote, ls_stdout=ls_only_pg)
         self.assertEqual(rc, 1)
@@ -297,8 +319,8 @@ class TestOffsiteResticSyncN26(unittest.TestCase):
         self.assertIn("/var/lib/polarita-muj-profil/audit.jsonl", report["missing_paths"])
         self.assertFalse(receipt_path.exists())
 
-    def test_05_succeeds_for_fresh_replicated_snapshot_with_consent_and_audit_paths(self) -> None:
-        # Scénář A: Přímé cesty v snapshot["paths"] (rodičovský adresář /var/lib/polarita-muj-profil)
+    def test_05_fails_when_snapshot_only_lists_parent_directory_or_zero_size_files(self) -> None:
+        """N26: Pouhý rodičovský adresář (/var/lib/polarita-muj-profil, type=='dir') ani 0B soubor NESMÍ projít."""
         local = [{"id": self.local_snap_id, "time": self.fresh_time, "paths": ["/srv/polarita/backups", "/var/lib/polarita-muj-profil"]}]
         remote = [{
             "id": self.remote_copy_id,
@@ -306,7 +328,61 @@ class TestOffsiteResticSyncN26(unittest.TestCase):
             "time": self.fresh_time,
             "paths": ["/srv/polarita/backups", "/var/lib/polarita-muj-profil"],
         }]
-        rc, report, receipt_path = self._run_mocked_sync(local_snaps=local, remote_snaps=remote)
+
+        # A) restic ls vypíše jen nadřazený adresář (type == "dir")
+        ls_only_dir = "\n".join([
+            json.dumps({"struct_type": "snapshot", "id": self.remote_copy_id}),
+            json.dumps({"struct_type": "node", "type": "dir", "path": "/var/lib/polarita-muj-profil", "size": 0}),
+            json.dumps({"struct_type": "node", "type": "dir", "path": "/muj-profil", "size": 4096}),
+        ])
+        rc_dir, rep_dir, receipt_dir = self._run_mocked_sync(local_snaps=local, remote_snaps=remote, ls_stdout=ls_only_dir)
+        self.assertEqual(rc_dir, 1)
+        self.assertFalse(rep_dir["ok"])
+        self.assertFalse(rep_dir["scope_verified"])
+        self.assertEqual([e["code"] for e in rep_dir["errors"]], ["MISSING_REQUIRED_BACKUP_PATHS"])
+        self.assertIn("/var/lib/polarita-muj-profil/state.db", rep_dir["missing_paths"])
+        self.assertIn("/var/lib/polarita-muj-profil/audit.jsonl", rep_dir["missing_paths"])
+        self.assertFalse(receipt_dir.exists())
+
+        # B) soubory mají size == 0 -> MUSÍ selhat
+        ls_zero_size = "\n".join([
+            json.dumps({"struct_type": "node", "type": "file", "path": "/muj-profil/state.db", "size": 0}),
+            json.dumps({"struct_type": "node", "type": "file", "path": "/muj-profil/audit.jsonl", "size": 0}),
+        ])
+        rc_zero, rep_zero, _ = self._run_mocked_sync(local_snaps=local, remote_snaps=remote, ls_stdout=ls_zero_size)
+        self.assertEqual(rc_zero, 1)
+        self.assertFalse(rep_zero["ok"])
+        self.assertEqual([e["code"] for e in rep_zero["errors"]], ["MISSING_REQUIRED_BACKUP_PATHS"])
+
+        # C) pouze jeden ze dvou souborů (chybí audit.jsonl) -> MUSÍ selhat
+        ls_partial = "\n".join([
+            json.dumps({"struct_type": "node", "type": "file", "path": "/muj-profil/state.db", "size": 28672}),
+        ])
+        rc_part, rep_part, _ = self._run_mocked_sync(local_snaps=local, remote_snaps=remote, ls_stdout=ls_partial)
+        self.assertEqual(rc_part, 1)
+        self.assertEqual(rep_part["missing_paths"], ["/var/lib/polarita-muj-profil/audit.jsonl"])
+
+        # D) selhání samotného `restic ls` -> MUSÍ selhat
+        rc_ls_err, rep_ls_err, _ = self._run_mocked_sync(local_snaps=local, remote_snaps=remote, ls_returncode=1)
+        self.assertEqual(rc_ls_err, 1)
+        codes_err = {e["code"] for e in rep_ls_err["errors"]}
+        self.assertIn("REMOTE_SNAPSHOT_LS_FAILED", codes_err)
+        self.assertIn("MISSING_REQUIRED_BACKUP_PATHS", codes_err)
+
+    def test_06_succeeds_for_fresh_replicated_snapshot_with_verified_non_empty_files(self) -> None:
+        # Scénář A: Staged sběr ze sber.py (/muj-profil/state.db + /muj-profil/audit.jsonl)
+        local = [{"id": self.local_snap_id, "time": self.fresh_time, "paths": ["/srv/polarita/backups/stage-tmp"]}]
+        remote = [{
+            "id": self.remote_copy_id,
+            "original": self.local_snap_id,
+            "time": self.fresh_time,
+            "paths": ["/srv/polarita/backups/stage-tmp"],
+        }]
+        rc, report, receipt_path = self._run_mocked_sync(
+            local_snaps=local,
+            remote_snaps=remote,
+            ls_stdout=self.valid_ls_stdout,
+        )
         self.assertEqual(rc, 0, msg=report)
         self.assertTrue(report["ok"])
         self.assertEqual(report["status"], "OK")
@@ -314,29 +390,100 @@ class TestOffsiteResticSyncN26(unittest.TestCase):
         self.assertTrue(report["scope_verified"])
         self.assertEqual(report["missing_paths"], [])
         self.assertEqual(report["errors"], [])
+        self.assertEqual(report["verified_required_files"]["/var/lib/polarita-muj-profil/state.db"]["size"], 28672)
+        self.assertEqual(report["verified_required_files"]["/var/lib/polarita-muj-profil/audit.jsonl"]["size"], 4303)
         self.assertTrue(receipt_path.is_file())
         saved_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         self.assertEqual(saved_receipt["posledni_snimek_id"], self.remote_copy_id)
+        self.assertEqual(saved_receipt["posledni_snimek_original"], self.local_snap_id)
         self.assertEqual(saved_receipt["posledni_lokalni_snimek_id"], self.local_snap_id)
+        self.assertEqual(len(saved_receipt["replikovane_snimky"]), 1)
+        self.assertEqual(saved_receipt["replikovane_snimky"][0]["original"], self.local_snap_id)
 
-        # Scénář B: Staged backup snapshot, kde jsou souhlasy a audit ověřeny přes `restic ls --json`
-        remote_staged = [{
-            "id": self.local_snap_id,
-            "time": self.fresh_time,
-            "paths": ["/srv/polarita/backups/stage-tmp"],
-        }]
-        ls_with_audit = "\n".join([
-            json.dumps({"struct_type": "node", "path": "/polarita-muj-profil/state.db"}),
-            json.dumps({"struct_type": "node", "path": "/polarita-muj-profil/audit.jsonl"}),
+        # Scénář B: Přímé cesty /var/lib/polarita-muj-profil/{state.db,audit.jsonl} jako type=="file", size > 0
+        ls_direct = "\n".join([
+            json.dumps({"struct_type": "node", "type": "file", "path": "/var/lib/polarita-muj-profil/state.db", "size": 16384}),
+            json.dumps({"struct_type": "node", "type": "file", "path": "/var/lib/polarita-muj-profil/audit.jsonl", "size": 512}),
         ])
         rc2, report2, _ = self._run_mocked_sync(
             local_snaps=local,
-            remote_snaps=remote_staged,
-            ls_stdout=ls_with_audit,
+            remote_snaps=remote,
+            ls_stdout=ls_direct,
         )
         self.assertEqual(rc2, 0, msg=report2)
         self.assertTrue(report2["ok"])
         self.assertTrue(report2["scope_verified"])
+
+    def test_07_sber_collect_muj_profil_online_backup_and_obnov_verify(self) -> None:
+        """N26: sber.py provede SQLite online backup state.db + kopii audit.jsonl a obnov.py ověří integritu a věcný záznam."""
+        stub_pristup = types.ModuleType("pristup")
+        stub_pristup.CA = "/tmp/ca"
+        stub_pristup.REPO = "rest:https://127.0.0.1:8443/test/"
+        stub_pristup.credential = lambda _n: "dummy"
+        stub_znalosti = types.ModuleType("znalosti")
+        stub_znalosti.DOCS = ()
+        stubs = {
+            "pristup": stub_pristup,
+            "infrastruktura": types.ModuleType("infrastruktura"),
+            "inzenyring": types.ModuleType("inzenyring"),
+            "provoz": types.ModuleType("provoz"),
+            "obnova": types.ModuleType("obnova"),
+            "znalosti": stub_znalosti,
+        }
+        with patch.dict(sys.modules, stubs):
+            sber_mod = _load_module("polarita_sber_n26_test", SBER_PY)
+            with patch.dict(sys.modules, {"sber": sber_mod}):
+                obnov_mod = _load_module("polarita_obnov_n26_test", OBNOV_PY)
+
+        with tempfile.TemporaryDirectory(prefix="polarita_sber_mp_") as tmp:
+            root = Path(tmp)
+            src_dir = root / "src-muj-profil"
+            stage_root = root / "stage"
+            src_dir.mkdir()
+            stage_root.mkdir()
+
+            # Naplnění SQLite state.db s tabulkou souhlasů + audit.jsonl
+            con = sqlite3.connect(str(src_dir / "state.db"))
+            try:
+                con.executescript(
+                    """
+                    CREATE TABLE sip_qr_tokens (token TEXT PRIMARY KEY, employee_id TEXT NOT NULL);
+                    CREATE TABLE onboarding_invites (token TEXT PRIMARY KEY, employee_id TEXT NOT NULL);
+                    CREATE TABLE call_recording_consents (
+                        employee_id TEXT PRIMARY KEY,
+                        email TEXT NOT NULL,
+                        consented_at TEXT NOT NULL
+                    );
+                    INSERT INTO call_recording_consents (employee_id, email, consented_at)
+                    VALUES ('1001', 'jednatel@polarita.test', '2026-12-03T18:23:00+00:00');
+                    """
+                )
+                con.commit()
+            finally:
+                con.close()
+
+            (src_dir / "audit.jsonl").write_text(
+                json.dumps({"ts": "2026-12-03T18:23:00+00:00", "event": "consent_recorded", "employee_id": "1001"}) + "\n",
+                encoding="utf-8",
+            )
+
+            collected = sber_mod.collect_muj_profil(stage_root, source_dir=src_dir)
+            self.assertGreater(collected["state_bytes"], 0)
+            self.assertGreater(collected["audit_bytes"], 0)
+            self.assertEqual(collected["audit_records"], 1)
+            self.assertTrue((stage_root / "muj-profil" / "state.db").is_file())
+            self.assertTrue((stage_root / "muj-profil" / "audit.jsonl").is_file())
+
+            verified = obnov_mod.verify_restored_muj_profil(stage_root / "muj-profil")
+            self.assertTrue(verified["muj_profil_overeno"])
+            self.assertEqual(verified["muj_profil_souhlasy_pocet"], 1)
+            self.assertEqual(verified["muj_profil_audit_zaznamu"], 1)
+            self.assertEqual(verified["posledni_audit_utc"], "2026-12-03T18:23:00+00:00")
+
+            # Chybějící audit.jsonl -> sber.collect_muj_profil selže fail-closed
+            (src_dir / "audit.jsonl").unlink()
+            with self.assertRaises(RuntimeError):
+                sber_mod.collect_muj_profil(root / "stage-fail", source_dir=src_dir)
 
 
 if __name__ == "__main__":

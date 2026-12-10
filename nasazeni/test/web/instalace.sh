@@ -51,11 +51,12 @@ stage_and_verify_release() {
         return 1
     fi
 
-    # Ověř celý připravený staging adresář pomocí over.py ještě před přepnutím vydání.
-    if ! "$PYTHON_BIN" "$over_py" "$stage_dir/dist" "$stage_dir/src/cenik-verejny.json"; then
-        status=$?
+    # Ověř celý připravený staging adresář pomocí over.py ještě před přepnutím vydání (X12: zachovej skutečný návratový kód).
+    local rc=0
+    "$PYTHON_BIN" "$over_py" "$stage_dir/dist" "$stage_dir/src/cenik-verejny.json" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
         rm -rf -- "$stage_dir"
-        return "$status"
+        return "$rc"
     fi
 
     local release="$apps_dir/releases/$rev"

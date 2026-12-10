@@ -457,8 +457,8 @@ def build_zulip_sync_shell_script(
         [
             "import json",
             "from zerver.models import Realm, Stream, Subscription, UserProfile",
-            "from zerver.actions.create_user import do_create_user",
-            "from zerver.actions.users import do_change_user_role, do_reactivate_user",
+            "from zerver.actions.create_user import do_create_user, do_reactivate_user",
+            "from zerver.actions.users import do_change_user_role",
             "from zerver.actions.streams import bulk_add_subscriptions, bulk_remove_subscriptions",
             "r2 = Realm.objects.get(id=2)",
             f"u = UserProfile.objects.filter(delivery_email__iexact={email!r}, realm=r2).first()",
@@ -478,7 +478,7 @@ def build_zulip_sync_shell_script(
             "        u.refresh_from_db()",
             "        reactivated = True",
             "    if u.role != target_role:",
-            "        do_change_user_role(u, target_role, acting_user=None)",
+            "        do_change_user_role(u, target_role, acting_user=None, notify=False)",
             "        u.refresh_from_db()",
             "        role_changed = True",
             f"    remove_candidates = list(Stream.objects.filter(realm=r2, name__in={remove_channels!r}))",
@@ -757,32 +757,82 @@ def do_presun(tok: str, args: argparse.Namespace, *, zulip_client: ZulipRestClie
         raise SystemExit(f"Účet {args.email} nenalezen v Keycloaku")
     u = users[0]
     uid = u["id"]
-    new_path = f"/kancelare/{args.kancelar}"
-    new_gid = find_group_id(tok, new_path)
+    attrs = dict(u.get("attributes") or {})
     cur_groups = kc_req(tok, "GET", f"{ADMIN_REALM}/users/{uid}/groups") or []
+
+    # X07: Nejprve vyhodnoť externí / interní vztah a stávající skupiny PŘED jakoukoli mutací v Keycloaku.
+    current_emp_type = ((attrs.get("employment_type") or [""])[0] or "").strip().upper()
+    has_partner_group = any(g.get("path", "").startswith("/partneri/") for g in cur_groups)
+    is_current_external = (current_emp_type == "SUB") or has_partner_group
+
+    requested_typ = (getattr(args, "typ", "") or "").strip().upper()
+    if requested_typ and requested_typ not in {"STAT", "EMP", "BRI", "SUB"}:
+        raise ValueError(f"Neplatný typ pracovního vztahu '{requested_typ}'. Povoleno: STAT, EMP, BRI, SUB.")
+
+    if is_current_external and not requested_typ:
+        raise ValueError(
+            f"Účet {args.email} je veden jako externista (employment_type={current_emp_type or 'SUB'}, "
+            f"partneri={has_partner_group}). Přesun do interní kanceláře /kancelare/{args.kancelar} "
+            "vyžaduje výslovně schválenou změnu vztahu (--typ EMP|BRI|STAT) nebo ponechání v /partneri/sub-externi (--typ SUB)."
+        )
+
+    target_emp_type = requested_typ or current_emp_type or "EMP"
+    if target_emp_type == "SUB":
+        new_path = "/partneri/sub-externi"
+    else:
+        if not getattr(args, "kancelar", ""):
+            raise ValueError("Pro přesun interního zaměstnance uveďte cílovou kancelář (--kancelar).")
+        new_path = f"/kancelare/{args.kancelar}"
+
+    new_gid = find_group_id(tok, new_path)
+
+    # X07: Odeber VŠECHNY konfliktní interní i externí skupiny PŘED přiřazením cílové skupiny (žádné souběžné členství ani při částečném selhání).
+    removed_groups: list[str] = []
+    already_in_target = False
     for g in cur_groups:
-        if g.get("path", "").startswith("/kancelare/") and g["id"] != new_gid:
+        gp = g.get("path", "")
+        if g["id"] == new_gid:
+            already_in_target = True
+            continue
+        if gp.startswith("/kancelare/") or gp.startswith("/partneri/"):
             kc_req(tok, "DELETE", f"{ADMIN_REALM}/users/{uid}/groups/{g['id']}")
-            print(f"Odebrána stará kancelář: {g.get('path')}")
-    kc_req(tok, "PUT", f"{ADMIN_REALM}/users/{uid}/groups/{new_gid}")
+            removed_groups.append(gp)
+            print(f"Odebrána stará skupina: {gp}")
+
+    if current_emp_type != target_emp_type:
+        attrs["employment_type"] = [target_emp_type]
+        u["attributes"] = attrs
+        kc_req(tok, "PUT", f"{ADMIN_REALM}/users/{uid}", u)
+        print(f"Keycloak: typ vztahu aktualizován {current_emp_type or 'unset'} -> {target_emp_type}.")
+
+    if not already_in_target:
+        kc_req(tok, "PUT", f"{ADMIN_REALM}/users/{uid}/groups/{new_gid}")
     kc_req(tok, "POST", f"{ADMIN_REALM}/users/{uid}/logout")
 
-    attrs = u.get("attributes") or {}
-    emp_type = (attrs.get("employment_type") or ["EMP"])[0].strip()
     full_name = f"{u.get('firstName') or ''} {u.get('lastName') or ''}".strip() or args.email
     zulip_result: dict[str, Any] | None = None
-    if emp_type != "SUB":
+    if target_emp_type != "SUB":
         zulip_result = sync_zulip_user(
             email=args.email,
             kancelar=args.kancelar,
             full_name=full_name,
-            create_if_missing=False,
-            reactivate=False,
+            create_if_missing=is_current_external,
+            reactivate=is_current_external,
             zulip_client=zulip_client,
         )
         print(f"Zulip: role a kanály přenastaveny pro {args.email} -> {zulip_result}")
+    else:
+        deactivated = deactivate_zulip_user(args.email, zulip_client=zulip_client)
+        zulip_result = {"status": "deactivated" if deactivated else "inactive", "is_active": False}
+        print(f"Zulip: externí partner SUB nemá interní účet ({args.email} -> {zulip_result}).")
     print(f"PRESUN_OK: {args.email} -> {new_path} (Keycloak, Zulip i aktivní relace synchronizovány)")
-    return {"email": args.email, "group_path": new_path, "zulip": zulip_result}
+    return {
+        "email": args.email,
+        "group_path": new_path,
+        "employment_type": target_emp_type,
+        "removed_groups": removed_groups,
+        "zulip": zulip_result,
+    }
 
 
 def do_navrat(tok: str, args: argparse.Namespace, *, zulip_client: ZulipRestClient | None = None) -> dict[str, Any]:
@@ -903,7 +953,13 @@ def main() -> int:
 
     p_mv = sub.add_parser("presun", help="Přesunout zaměstnance do jiné kanceláře (Mover)")
     p_mv.add_argument("--email", required=True)
-    p_mv.add_argument("--kancelar", required=True, choices=sorted(OFFICE_ZULIP_CHANNELS.keys()))
+    p_mv.add_argument("--kancelar", default="", choices=[""] + sorted(OFFICE_ZULIP_CHANNELS.keys()))
+    p_mv.add_argument(
+        "--typ",
+        default="",
+        choices=["", "STAT", "EMP", "BRI", "SUB"],
+        help="Výslovně schválená změna pracovního vztahu (vyžadováno při převodu externisty SUB).",
+    )
 
     p_out = sub.add_parser("odchod", help="Bezpečně deaktivovat odcházejícího zaměstnance (Leaver)")
     p_out.add_argument("--email", required=True)
@@ -922,16 +978,19 @@ def main() -> int:
         raise SystemExit("Skript patří spustit jako root na polarita-hq")
 
     tok = kc_token()
-    if args.cmd == "nastup":
-        do_nastup(tok, args)
-    elif args.cmd == "presun":
-        do_presun(tok, args)
-    elif args.cmd == "odchod":
-        do_odchod(tok, args)
-    elif args.cmd == "navrat":
-        do_navrat(tok, args)
-    elif args.cmd == "pozvanka":
-        do_pozvanka(tok, args)
+    try:
+        if args.cmd == "nastup":
+            do_nastup(tok, args)
+        elif args.cmd == "presun":
+            do_presun(tok, args)
+        elif args.cmd == "odchod":
+            do_odchod(tok, args)
+        elif args.cmd == "navrat":
+            do_navrat(tok, args)
+        elif args.cmd == "pozvanka":
+            do_pozvanka(tok, args)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     return 0
 
 

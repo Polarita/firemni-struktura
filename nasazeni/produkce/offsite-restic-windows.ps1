@@ -30,6 +30,8 @@ param(
 
     [string]$ExpectedRestServerSha256 = "",
 
+    [string]$ExpectedRestServerExeSha256 = "",
+
     [string]$HtpasswdLine = ""
 )
 
@@ -55,10 +57,14 @@ function Find-Tool([string]$Name, [string[]]$ExtraPaths) {
     return $null
 }
 
-# 2. Stažení a ověření SHA-256 oficiální ukotvené binárky rest-server pro Windows (N30)
+# 2. Stažení a ověření SHA-256 oficiální ukotvené binárky rest-server pro Windows (N30 + X11)
 $ApprovedRestServerChecksums = @{
     "0.14.0:amd64" = "98e31e33816861722e0f04c7f56811a3ff2f37e006def217ad6eda8e438c9d82"
     "0.14.0:arm64" = "b870395b8b51feca23d187cca5993aaf9e4998442e6ab78cce78ee72fc619969"
+}
+$ApprovedRestServerExeChecksums = @{
+    "0.14.0:amd64" = "66e185d33b4777bcc3b939085e48fc487de597f7c8607727f82b6be5a01d15f4"
+    "0.14.0:arm64" = "9b8b0a570162bdb059fd55f9f0b6fc95621b65150cb6f69ffb8869b95e3c3e07"
 }
 $releaseKey = "${RestServerVersion}:${RestServerArch}"
 if ($ExpectedRestServerSha256) {
@@ -66,15 +72,37 @@ if ($ExpectedRestServerSha256) {
 } elseif ($ApprovedRestServerChecksums.ContainsKey($releaseKey)) {
     $expectedHash = $ApprovedRestServerChecksums[$releaseKey]
 } else {
-    throw "Pro rest-server ${releaseKey} není evidován schválený SHA-256 otisk. Předej explicitně parametr -ExpectedRestServerSha256."
+    throw "Pro rest-server ${releaseKey} není evidován schválený SHA-256 otisk archivu. Předej explicitně parametr -ExpectedRestServerSha256."
 }
 if ($expectedHash -notmatch '^[0-9a-f]{64}$') {
-    throw "Neplatný formát očekávaného SHA-256 otisku pro rest-server: '${expectedHash}'."
+    throw "Neplatný formát očekávaného SHA-256 otisku archivu pro rest-server: '${expectedHash}'."
+}
+
+if ($ExpectedRestServerExeSha256) {
+    $expectedExeHash = $ExpectedRestServerExeSha256.Trim().ToLowerInvariant()
+} elseif ($ApprovedRestServerExeChecksums.ContainsKey($releaseKey)) {
+    $expectedExeHash = $ApprovedRestServerExeChecksums[$releaseKey]
+} else {
+    throw "Pro rest-server ${releaseKey} není evidován schválený SHA-256 otisk extrahovaného rest-server.exe. Předej explicitně parametr -ExpectedRestServerExeSha256."
+}
+if ($expectedExeHash -notmatch '^[0-9a-f]{64}$') {
+    throw "Neplatný formát očekávaného SHA-256 otisku rest-server.exe: '${expectedExeHash}'."
+}
+
+function Assert-VerifiedRestServerExe([string]$ExePath, [string]$ExpectedExeSha256) {
+    if (-not (Test-Path -LiteralPath $ExePath)) {
+        throw "Chybí spustitelný soubor rest-server.exe na cestě '${ExePath}'. Spuštění přerušeno (X11)."
+    }
+    $actualExeHash = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualExeHash -ne $ExpectedExeSha256) {
+        throw "Kontrola SHA-256 extrahovaného rest-server.exe selhala! Očekáváno: ${ExpectedExeSha256}, na disku: ${actualExeHash} (${ExePath}). Spuštění bylo přerušeno (X11)."
+    }
+    return $actualExeHash
 }
 
 $restExe = Join-Path $InstallDir "rest-server.exe"
 $versionMarker = Join-Path $InstallDir "rest-server.sha256"
-$expectedMarker = "${releaseKey}:${expectedHash}"
+$expectedMarker = "${releaseKey}:zip=${expectedHash}:exe=${expectedExeHash}"
 $currentMarker = if (Test-Path $versionMarker) { (Get-Content -Path $versionMarker -Raw).Trim() } else { "" }
 
 if (-not (Test-Path $restExe) -or $currentMarker -ne $expectedMarker) {
@@ -89,7 +117,7 @@ if (-not (Test-Path $restExe) -or $currentMarker -ne $expectedMarker) {
         Remove-Item -Force -ErrorAction SilentlyContinue $zipPath
         throw "Kontrola SHA-256 pro ${zipName} selhala! Očekáváno: ${expectedHash}, získáno: ${actualHash}. Soubor byl smazán a instalace přerušena."
     }
-    Write-Host "SHA-256 ověřen (${actualHash}). Rozbaluji rest-server.exe..."
+    Write-Host "SHA-256 archivu ověřen (${actualHash}). Rozbaluji rest-server.exe..."
     if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
     $found = Get-ChildItem -Path $extractDir -Filter "rest-server.exe" -Recurse | Select-Object -First 1
@@ -98,15 +126,27 @@ if (-not (Test-Path $restExe) -or $currentMarker -ne $expectedMarker) {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir
         throw "V archivu nebyl nalezen rest-server.exe"
     }
+    try {
+        $verifiedExtractedExeHash = Assert-VerifiedRestServerExe -ExePath $found.FullName -ExpectedExeSha256 $expectedExeHash
+    } catch {
+        Remove-Item -Force -ErrorAction SilentlyContinue $zipPath
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $extractDir
+        throw
+    }
     $restExeTmp = Join-Path $InstallDir "rest-server.exe.new"
     Copy-Item -Path $found.FullName -Destination $restExeTmp -Force
     Move-Item -Path $restExeTmp -Destination $restExe -Force
     [IO.File]::WriteAllText($versionMarker, ($expectedMarker + "`n"), (New-Object Text.UTF8Encoding($false)))
     Remove-Item -Force $zipPath
     Remove-Item -Recurse -Force $extractDir
+    Write-Host "Extrahovaný rest-server.exe nainstalován a ověřen (EXE SHA-256=${verifiedExtractedExeHash})."
 } else {
-    Write-Host "Schválený rest-server ${releaseKey} je již nainstalován a ověřen (SHA-256=${expectedHash})."
+    $verifiedExistingExeHash = Assert-VerifiedRestServerExe -ExePath $restExe -ExpectedExeSha256 $expectedExeHash
+    Write-Host "Schválený rest-server ${releaseKey} je již nainstalován a znovu ověřen na disku (EXE SHA-256=${verifiedExistingExeHash})."
 }
+
+# Povinná kontrola integrity skutečného rest-server.exe na disku při KAŽDÉM spuštění skriptu (X11)
+$verifiedLaunchExeHash = Assert-VerifiedRestServerExe -ExePath $restExe -ExpectedExeSha256 $expectedExeHash
 
 # 3. Generování TLS certifikátu (vlastní certifikát s SAN IP pro VPN rozhraní)
 $certPath = Join-Path $InstallDir "server.crt"
@@ -244,10 +284,33 @@ New-NetFirewallRule `
     -RemoteAddress $AllowedClientIp `
     -Profile Any | Out-Null
 
-# 7. Plánovaná úloha (SYSTEM, start při bootu) v tvrdém režimu --append-only --private-repos --tls
+# 7. Plánovaná úloha (SYSTEM, start při bootu) s povinným ověřením SHA-256 rest-server.exe před KAŽDÝM spuštěním (X11)
 $taskName = "Polarita-Offsite-Restic-Server"
-$argsLine = "--listen ${ListenIp}:${Port} --path `"${DataDir}`" --htpasswd-file `"${htpasswdFile}`" --tls --tls-cert `"${certPath}`" --tls-key `"${keyPath}`" --append-only --private-repos"
-$action = New-ScheduledTaskAction -Execute $restExe -Argument $argsLine -WorkingDirectory $InstallDir
+$launcherScript = Join-Path $InstallDir "start-verified-rest-server.ps1"
+$launcherContent = @"
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = "Stop"
+`$exePath = '$($restExe -replace "'", "''")'
+`$expectedExeSha256 = '$expectedExeHash'
+if (-not (Test-Path -LiteralPath `$exePath)) {
+    throw "Chybí rest-server.exe (`$exePath). Spuštění přerušeno (X11)."
+}
+`$actualExeSha256 = (Get-FileHash -Path `$exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+if (`$actualExeSha256 -ne `$expectedExeSha256) {
+    throw "Kontrola SHA-256 rest-server.exe před spuštěním selhala! Očekáváno: `$expectedExeSha256, na disku: `$actualExeSha256. Spuštění přerušeno (X11)."
+}
+& `$exePath --listen '${ListenIp}:${Port}' --path '$($DataDir -replace "'", "''")' --htpasswd-file '$($htpasswdFile -replace "'", "''")' --tls --tls-cert '$($certPath -replace "'", "''")' --tls-key '$($keyPath -replace "'", "''")' --append-only --private-repos
+exit `$LASTEXITCODE
+"@
+[IO.File]::WriteAllText($launcherScript, ($launcherContent + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+icacls $launcherScript /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" | Out-Null
+
+# Závěrečné ověření EXE těsně před registrací a spuštěním úlohy
+$verifiedLaunchExeHash = Assert-VerifiedRestServerExe -ExePath $restExe -ExpectedExeSha256 $expectedExeHash
+
+$pwshExe = if (Get-Command "powershell.exe" -ErrorAction SilentlyContinue) { (Get-Command "powershell.exe").Source } else { "powershell.exe" }
+$launcherArgs = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"${launcherScript}`""
+$action = New-ScheduledTaskAction -Execute $pwshExe -Argument $launcherArgs -WorkingDirectory $InstallDir
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 0)

@@ -15,10 +15,7 @@ Prověří všech 6 oblastí Vlny 1 a vypíše čistý JSON souhrn:
 from __future__ import annotations
 
 import argparse
-import base64
 from datetime import datetime, timezone
-import hashlib
-import hmac
 import http.client
 import importlib.util
 import json
@@ -26,14 +23,21 @@ import os
 from pathlib import Path
 import re
 import socket
-import ssl
-import struct
 import subprocess
 import sys
 from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+_RUNTIME_LIB = Path("/usr/local/lib/polarita-portal")
+if _RUNTIME_LIB.is_dir() and str(_RUNTIME_LIB) not in sys.path:
+    sys.path.insert(0, str(_RUNTIME_LIB))
+
+import polarita_pg_client  # noqa: E402
 
 DEFAULT_METADATA_SOCK = os.environ.get("POLARITA_METADATA_SOCK", "/srv/polarita/infra/metadata-test/api.sock")
 DEFAULT_BRANA_SOCK = os.environ.get("POLARITA_BRANA_SOCK", "/run/pol-agent-brana/brana.sock")
@@ -195,104 +199,22 @@ def pg_query_scalar(
     password: str,
     sql: str,
     timeout: float = 8.0,
+    *,
+    ca_file: str | Path | None = None,
+    server_hostname: str | None = None,
 ) -> str | None:
-    """Čistý Python TLS + SCRAM-SHA-256 read-only dotaz do PostgreSQL."""
-    raw_sock = socket.create_connection((host, port), timeout=timeout)
-    try:
-        raw_sock.sendall(struct.pack("!II", 8, 80877103))
-        if raw_sock.recv(1) != b"S":
-            raise RuntimeError("PostgreSQL odmítl TLS spojení.")
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-    except Exception:
-        raw_sock.close()
-        raise
-
-    def recv_exact(n: int) -> bytes:
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = sock.recv(n - len(buf))
-            if not chunk:
-                raise EOFError("PostgreSQL ukončil spojení.")
-            buf.extend(chunk)
-        return bytes(buf)
-
-    def read_msg() -> tuple[bytes, bytes]:
-        mtype = recv_exact(1)
-        (mlen,) = struct.unpack("!I", recv_exact(4))
-        return mtype, recv_exact(mlen - 4)
-
-    def send_msg(mtype: bytes, payload: bytes) -> None:
-        sock.sendall(mtype + struct.pack("!I", len(payload) + 4) + payload)
-
-    try:
-        startup = struct.pack("!I", 196608) + f"user\x00{user}\x00database\x00{db}\x00\x00".encode("utf-8")
-        sock.sendall(struct.pack("!I", len(startup) + 4) + startup)
-
-        client_nonce = base64.b64encode(os.urandom(18)).decode("ascii")
-        client_first_bare = f"n={user},r={client_nonce}"
-        server_first = ""
-        salted_pw = b""
-
-        while True:
-            mtype, payload = read_msg()
-            if mtype == b"R":
-                (auth_type,) = struct.unpack("!I", payload[:4])
-                if auth_type == 0:
-                    continue
-                if auth_type == 10:
-                    initial = ("n,," + client_first_bare).encode("utf-8")
-                    mech = b"SCRAM-SHA-256\x00" + struct.pack("!I", len(initial)) + initial
-                    send_msg(b"p", mech)
-                elif auth_type == 11:
-                    server_first = payload[4:].decode("utf-8")
-                    kv = dict(part.split("=", 1) for part in server_first.split(",") if "=" in part)
-                    salt = base64.b64decode(kv["s"])
-                    iterations = int(kv["i"])
-                    salted_pw = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
-                    client_key = hmac.new(salted_pw, b"Client Key", hashlib.sha256).digest()
-                    stored_key = hashlib.sha256(client_key).digest()
-                    client_final_no_proof = f"c=biws,r={kv['r']}"
-                    auth_msg = f"{client_first_bare},{server_first},{client_final_no_proof}".encode("utf-8")
-                    client_sig = hmac.new(stored_key, auth_msg, hashlib.sha256).digest()
-                    proof = bytes(a ^ b for a, b in zip(client_key, client_sig))
-                    final_msg = f"{client_final_no_proof},p={base64.b64encode(proof).decode('ascii')}".encode("utf-8")
-                    send_msg(b"p", final_msg)
-                elif auth_type == 12:
-                    kv = dict(part.split("=", 1) for part in payload[4:].decode("utf-8").split(",") if "=" in part)
-                    server_key = hmac.new(salted_pw, b"Server Key", hashlib.sha256).digest()
-                    client_final_no_proof = f"c=biws,r={dict(p.split('=', 1) for p in server_first.split(','))['r']}"
-                    auth_msg = f"{client_first_bare},{server_first},{client_final_no_proof}".encode("utf-8")
-                    expected_sig = base64.b64encode(hmac.new(server_key, auth_msg, hashlib.sha256).digest()).decode("ascii")
-                    if kv.get("v") != expected_sig:
-                        raise RuntimeError("SCRAM-SHA-256 podpis serveru nesouhlasí.")
-                else:
-                    raise RuntimeError(f"Nepodporovaný PostgreSQL auth typ {auth_type}.")
-            elif mtype == b"Z":
-                break
-            elif mtype == b"E":
-                raise RuntimeError(f"PostgreSQL chyba: {payload.decode('utf-8', errors='replace')}")
-
-        send_msg(b"Q", sql.encode("utf-8") + b"\x00")
-        scalar: str | None = None
-        while True:
-            mtype, payload = read_msg()
-            if mtype == b"D" and scalar is None:
-                (ncols,) = struct.unpack("!H", payload[:2])
-                if ncols >= 1:
-                    (col_len,) = struct.unpack("!i", payload[2:6])
-                    if col_len >= 0:
-                        scalar = payload[6 : 6 + col_len].decode("utf-8", errors="replace")
-            elif mtype == b"E":
-                raise RuntimeError(f"PostgreSQL chyba dotazu: {payload.decode('utf-8', errors='replace')}")
-            elif mtype == b"Z":
-                break
-        send_msg(b"X", b"")
-        return scalar
-    finally:
-        sock.close()
+    """Deleguje TLS (verify-full) + SCRAM-SHA-256 dotaz do sdíleného klienta `polarita_pg_client` (X09)."""
+    return polarita_pg_client.pg_query_scalar(
+        host=host,
+        port=port,
+        db=db,
+        user=user,
+        password=password,
+        sql=sql,
+        timeout=timeout,
+        ca_file=ca_file,
+        server_hostname=server_hostname,
+    )
 
 
 def pg_query_json(creds: dict[str, Any], sql: str) -> Any:
@@ -303,6 +225,8 @@ def pg_query_json(creds: dict[str, Any], sql: str) -> Any:
         user=str(creds.get("pg_ro_user") or "brana_ro"),
         password=str(creds.get("pg_ro_password") or ""),
         sql=sql,
+        ca_file=creds.get("pg_ro_ca_file"),
+        server_hostname=creds.get("pg_ro_server_hostname"),
     )
     return json.loads(raw) if raw else None
 

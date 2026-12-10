@@ -784,6 +784,7 @@ def render_mobile_html() -> str:
   const TYPE_LABELS = {labels_json};
 
   let airplaneMode = false;
+  let activeTechnicianId = "";
   let capturedPhotos = [];
   let signatureStrokes = [];
   let currentStroke = [];
@@ -971,7 +972,8 @@ def render_mobile_html() -> str:
       signer_name: document.getElementById("signer-name").value.trim(),
       signed_at: new Date().toISOString(),
       signature_svg: svg,
-      signature_png_b64: signatureStrokes.length ? pngB64 : ""
+      signature_png_b64: signatureStrokes.length ? pngB64 : "",
+      strokes: signatureStrokes
     }};
   }}
 
@@ -983,7 +985,7 @@ def render_mobile_html() -> str:
       idempotency_key: clientSyncId,
       spis_id: spisId,
       dispatch_type: document.getElementById("dispatch-type").value,
-      technician_id: "3403",
+      technician_id: activeTechnicianId || "",
       meter: {{
         evidencni_cislo: document.getElementById("meter-id").value.trim(),
         kalibrace_platna_do: document.getElementById("meter-valid-until").value.trim(),
@@ -1071,14 +1073,30 @@ def render_mobile_html() -> str:
     const status = document.getElementById("sync-status");
     if (isOffline()) {{
       const cached = await idbAll("dispatches");
-      status.textContent = `Offline režim: načteno ${{cached.length}} výjezdů z IndexedDB (${{IDB_STORE_NAME}}).`;
+      status.textContent = JSON.stringify({{
+        offline: true,
+        cached_count: cached.length,
+        dispatches: cached
+      }}, null, 2);
       return;
     }}
-    const res = await fetch("/api/teren/vyjezdy?technician_id=3403");
+    const res = await fetch("/api/teren/vyjezdy", {{ credentials: "same-origin" }});
     const data = await res.json();
-    for (const d of (data.dispatches || [])) {{
-      await idbPut("dispatches", d);
+    if (data && data.technician_id) {{
+      activeTechnicianId = String(data.technician_id);
     }}
+    const dispatches = Array.isArray(data && data.dispatches) ? data.dispatches : [];
+    const storeRoot = await openFieldStorage();
+    await new Promise((resolve, reject) => {{
+      const tx = storeRoot.transaction("dispatches", "readwrite");
+      const store = tx.objectStore("dispatches");
+      store.clear();
+      for (const d of dispatches) {{
+        store.put(d);
+      }}
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error);
+    }});
     status.textContent = JSON.stringify(data, null, 2);
   }});
 
@@ -1663,13 +1681,13 @@ class FieldPwaEngine:
             "paperless_url": str(merged.get("paperless_url") or ""),
         }
 
-    def validate_photos(
+    def _validate_photos_with_bytes(
         self,
         photos: Sequence[Mapping[str, Any]] | None,
         *,
         min_required: int | None = None,
-    ) -> list[dict[str, Any]]:
-        """Ověří počet fotek, GPS souřadnice, časovou stopu a spočítá SHA-256 každé fotky."""
+    ) -> tuple[list[dict[str, Any]], list[bytes]]:
+        """Ověří fotky a vrátí dvojici `(metadata, surove_bajty)` pro trvalé uložení originálů."""
         needed = self.min_photos if min_required is None else max(self.min_photos, int(min_required))
         photo_list = list(photos or [])
         if len(photo_list) < needed:
@@ -1681,6 +1699,7 @@ class FieldPwaEngine:
             )
 
         validated: list[dict[str, Any]] = []
+        raw_blobs: list[bytes] = []
         for idx, raw_photo in enumerate(photo_list, 1):
             if not isinstance(raw_photo, Mapping):
                 raise FieldPwaError(
@@ -1769,10 +1788,23 @@ class FieldPwaEngine:
                     "size_bytes": size_bytes,
                 }
             )
+            raw_blobs.append(payload_bytes)
+        return validated, raw_blobs
+
+    def validate_photos(
+        self,
+        photos: Sequence[Mapping[str, Any]] | None,
+        *,
+        min_required: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Ověří počet fotek, GPS souřadnice, časovou stopu a spočítá SHA-256 každé fotky."""
+        validated, _blobs = self._validate_photos_with_bytes(photos, min_required=min_required)
         return validated
 
-    def validate_signature(self, signature: Mapping[str, Any] | None) -> dict[str, Any]:
-        """Ověří ruční podpis prstem (`signature_svg` nebo `signature_png_b64`) a spočítá SHA-256."""
+    def _validate_signature_with_payload(
+        self, signature: Mapping[str, Any] | None
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Ověří ruční podpis prstem a vrátí `(metadata, surova_data)` pro trvalé uložení originálu."""
         if not isinstance(signature, Mapping):
             raise FieldPwaError(
                 422,
@@ -1789,6 +1821,8 @@ class FieldPwaEngine:
         signed_at = _parse_iso_timestamp(signature.get("signed_at") or _now_prague_iso(), "signature.signed_at")
         svg = str(signature.get("signature_svg") or "").strip()
         png_b64 = str(signature.get("signature_png_b64") or "").strip()
+        raw_strokes = signature.get("strokes")
+        strokes = raw_strokes if isinstance(raw_strokes, list) else []
 
         if svg and UNSAFE_SVG_RE.search(svg):
             raise FieldPwaError(
@@ -1820,7 +1854,7 @@ class FieldPwaEngine:
         else:
             fmt = "png"
 
-        return {
+        meta = {
             "signer_name": signer_name,
             "signed_at": signed_at,
             "format": fmt,
@@ -1828,6 +1862,17 @@ class FieldPwaEngine:
             "has_png": has_png,
             "signature_sha256": hashlib.sha256(hash_source).hexdigest(),
         }
+        raw_payload = {
+            "signature_svg": svg if has_svg else "",
+            "signature_png_bytes": png_bytes if has_png else b"",
+            "strokes": strokes,
+        }
+        return meta, raw_payload
+
+    def validate_signature(self, signature: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Ověří ruční podpis prstem (`signature_svg` nebo `signature_png_b64`) a spočítá SHA-256."""
+        meta, _raw = self._validate_signature_with_payload(signature)
+        return meta
 
     def validate_voice_dictations(
         self,
@@ -1969,13 +2014,17 @@ class FieldPwaEngine:
                         "FOTODOKUMENTACE_NEKOMPLETNI",
                         "Neplatná hodnota parametru min_photos.",
                     ) from None
-            photos_res = self.validate_photos(payload.get("photos"), min_required=effective_min_photos)
-            signature_res = self.validate_signature(payload.get("signature"))
+            photos_res, photo_blobs = self._validate_photos_with_bytes(
+                payload.get("photos"), min_required=effective_min_photos
+            )
+            signature_res, signature_raw = self._validate_signature_with_payload(payload.get("signature"))
             dictations_res = self.validate_voice_dictations(
                 payload.get("voice_dictations"),
                 spis_id=spis_id,
                 protocol_id=protocol_id,
             )
+
+            is_practice = bool(payload.get("is_practice"))
 
             # 3. Generování deterministického neměnného PDF v1.4 protokolu.
             protocol_doc = {
@@ -1985,7 +2034,8 @@ class FieldPwaEngine:
                 "technician_id": technician_id,
                 "client_sync_id": client_sync_id,
                 "idempotency_key": idempotency_key,
-                "protocol_status": "LOCKED",
+                "protocol_status": "PRACTICE" if is_practice else "LOCKED",
+                "is_practice": is_practice,
                 "locked_at": locked_at,
                 "meter": meter_res,
                 "checklist": checklist_res,
@@ -1998,17 +2048,32 @@ class FieldPwaEngine:
             }
             pdf_bytes, protocol_sha256 = generate_immutable_protocol_pdf(protocol_doc)
 
-            # 4. Zápis do `/spisy`, `Paperless-ngx` fronty a fronty `Parakeet` v `sandbox_airgap`.
-            paperless_doc_ref = f"PLX-{spis_id}-{protocol_sha256[:12]}"
-            spis_folder = _ensure_within_base(self.spisy_dir, self.spisy_dir / spis_id)
-            spis_pdf_path = _ensure_within_base(self.spisy_dir, spis_folder / f"protokol-{protocol_id}.pdf")
-            spis_meta_path = _ensure_within_base(self.spisy_dir, spis_folder / f"protokol-{protocol_id}.json")
-            spis_stream_path = _ensure_within_base(self.spisy_dir, spis_folder / "stream.jsonl")
+            # 4. Zápis PDF, originálních fotografií a podpisu do `/spisy` (příp. oddělené cvičné složky).
+            paperless_doc_ref = f"PLX-{spis_id}-{protocol_sha256[:12]}" if not is_practice else ""
+            if is_practice:
+                practice_root = self.storage_dir / "cvicne"
+                practice_root.mkdir(parents=True, exist_ok=True)
+                spis_folder = _ensure_within_base(practice_root, practice_root / spis_id)
+                spis_pdf_path = _ensure_within_base(practice_root, spis_folder / f"protokol-{protocol_id}.pdf")
+                spis_meta_path = _ensure_within_base(practice_root, spis_folder / f"protokol-{protocol_id}.json")
+                spis_stream_path = _ensure_within_base(practice_root, spis_folder / "stream.jsonl")
+                attachments_dir = _ensure_within_base(practice_root, spis_folder / f"prilohy-{protocol_id}")
+                base_for_att = practice_root
+            else:
+                spis_folder = _ensure_within_base(self.spisy_dir, self.spisy_dir / spis_id)
+                spis_pdf_path = _ensure_within_base(self.spisy_dir, spis_folder / f"protokol-{protocol_id}.pdf")
+                spis_meta_path = _ensure_within_base(self.spisy_dir, spis_folder / f"protokol-{protocol_id}.json")
+                spis_stream_path = _ensure_within_base(self.spisy_dir, spis_folder / "stream.jsonl")
+                attachments_dir = _ensure_within_base(self.spisy_dir, spis_folder / f"prilohy-{protocol_id}")
+                base_for_att = self.spisy_dir
 
-            paperless_pdf_path = _ensure_within_base(self.paperless_dir, self.paperless_dir / f"{paperless_doc_ref}.pdf")
-            paperless_meta_path = _ensure_within_base(
-                self.paperless_dir, self.paperless_dir / f"{paperless_doc_ref}.meta.json"
-            )
+            paperless_pdf_path: Path | None = None
+            paperless_meta_path: Path | None = None
+            if not is_practice:
+                paperless_pdf_path = _ensure_within_base(self.paperless_dir, self.paperless_dir / f"{paperless_doc_ref}.pdf")
+                paperless_meta_path = _ensure_within_base(
+                    self.paperless_dir, self.paperless_dir / f"{paperless_doc_ref}.meta.json"
+                )
 
             parakeet_targets: list[tuple[dict[str, Any], Path, Path | None]] = []
             for d in dictations_res:
@@ -2022,7 +2087,8 @@ class FieldPwaEngine:
                 parakeet_targets.append((d, job_meta_path, job_audio_path))
 
             _atomic_write_bytes(spis_pdf_path, pdf_bytes)
-            _atomic_write_bytes(paperless_pdf_path, pdf_bytes)
+            if paperless_pdf_path is not None:
+                _atomic_write_bytes(paperless_pdf_path, pdf_bytes)
 
             # Ověření integrity trvale uložených PDF souborů po fsync ještě před potvrzením klientovi.
             if hashlib.sha256(spis_pdf_path.read_bytes()).hexdigest() != protocol_sha256:
@@ -2031,44 +2097,93 @@ class FieldPwaEngine:
                     "CHYBA_ULOZENI_PDF",
                     f"Ověření SHA-256 trvale uloženého PDF '{spis_pdf_path.name}' selhalo.",
                 )
-            if hashlib.sha256(paperless_pdf_path.read_bytes()).hexdigest() != protocol_sha256:
+            if paperless_pdf_path is not None and hashlib.sha256(paperless_pdf_path.read_bytes()).hexdigest() != protocol_sha256:
                 raise FieldPwaError(
                     500,
                     "CHYBA_ULOZENI_PDF",
                     f"Ověření SHA-256 archivního PDF '{paperless_pdf_path.name}' selhalo.",
                 )
 
+            # Trvalé uložení originálních fotografií (binární obsah + kontrola SHA-256 na disku).
+            persisted_photos: list[dict[str, Any]] = []
+            for p_meta, p_bytes in zip(photos_res, photo_blobs):
+                idx_num = int(p_meta["index"])
+                raw_ext = Path(str(p_meta["filename"])).suffix.lower()
+                safe_ext = raw_ext if raw_ext in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bin"} else ".bin"
+                photo_file = _ensure_within_base(base_for_att, attachments_dir / f"foto-{idx_num:02d}{safe_ext}")
+                _atomic_write_bytes(photo_file, p_bytes)
+                if hashlib.sha256(photo_file.read_bytes()).hexdigest() != p_meta["sha256"]:
+                    raise FieldPwaError(
+                        500,
+                        "CHYBA_ULOZENI_PRILOHY",
+                        f"Ověření SHA-256 uložené fotografie #{idx_num} selhalo.",
+                    )
+                p_entry = {
+                    **p_meta,
+                    "attachment_id": f"foto-{idx_num:02d}",
+                    "path": str(photo_file),
+                }
+                persisted_photos.append(p_entry)
+
+            # Trvalé uložení originálního podpisu (SVG / PNG / tahy JSON + kontrola integrity).
+            sig_svg_path_str = ""
+            sig_png_path_str = ""
+            if signature_raw.get("signature_svg"):
+                sig_svg_file = _ensure_within_base(base_for_att, attachments_dir / "podpis.svg")
+                _atomic_write_bytes(sig_svg_file, str(signature_raw["signature_svg"]).encode("utf-8"))
+                sig_svg_path_str = str(sig_svg_file)
+            if signature_raw.get("signature_png_bytes"):
+                sig_png_file = _ensure_within_base(base_for_att, attachments_dir / "podpis.png")
+                _atomic_write_bytes(sig_png_file, bytes(signature_raw["signature_png_bytes"]))
+                sig_png_path_str = str(sig_png_file)
+            sig_meta_file = _ensure_within_base(base_for_att, attachments_dir / "podpis.json")
+            persisted_signature = {
+                **signature_res,
+                "svg_path": sig_svg_path_str,
+                "png_path": sig_png_path_str,
+                "meta_path": str(sig_meta_file),
+                "strokes": signature_raw.get("strokes") or [],
+            }
+            _atomic_write_json(sig_meta_file, persisted_signature)
+
             full_record = {
                 **protocol_doc,
+                "photos": persisted_photos,
+                "signature": persisted_signature,
                 "protocol_sha256": protocol_sha256,
                 "pdf_size_bytes": len(pdf_bytes),
                 "paperless_doc_ref": paperless_doc_ref,
                 "spis_pdf_path": str(spis_pdf_path),
-                "paperless_pdf_path": str(paperless_pdf_path),
+                "paperless_pdf_path": str(paperless_pdf_path) if paperless_pdf_path is not None else "",
+                "attachments_dir": str(attachments_dir),
+                "persisted_photos": persisted_photos,
+                "persisted_signature": persisted_signature,
             }
             _atomic_write_json(spis_meta_path, full_record)
-            _atomic_write_json(
-                paperless_meta_path,
-                {
-                    "paperless_doc_ref": paperless_doc_ref,
-                    "spis_id": spis_id,
-                    "protocol_id": protocol_id,
-                    "protocol_sha256": protocol_sha256,
-                    "document_type": "terenni_protokol",
-                    "status": "LOCKED",
-                    "tags": ["polarita", "teren", dispatch_type, "immutable"],
-                },
-            )
+            if paperless_meta_path is not None:
+                _atomic_write_json(
+                    paperless_meta_path,
+                    {
+                        "paperless_doc_ref": paperless_doc_ref,
+                        "spis_id": spis_id,
+                        "protocol_id": protocol_id,
+                        "protocol_sha256": protocol_sha256,
+                        "document_type": "terenni_protokol",
+                        "status": "LOCKED",
+                        "tags": ["polarita", "teren", dispatch_type, "immutable"],
+                    },
+                )
 
             spis_folder.mkdir(parents=True, exist_ok=True)
             stream_entry = json.dumps(
                 {
-                    "event": "FIELD_PROTOCOL_LOCKED",
+                    "event": "FIELD_PROTOCOL_PRACTICE" if is_practice else "FIELD_PROTOCOL_LOCKED",
                     "spis_id": spis_id,
                     "protocol_id": protocol_id,
                     "protocol_sha256": protocol_sha256,
                     "paperless_doc_ref": paperless_doc_ref,
                     "technician_id": technician_id,
+                    "is_practice": is_practice,
                     "locked_at": locked_at,
                     "kanal_r": KANAL_R_MODE,
                 },
@@ -2092,7 +2207,8 @@ class FieldPwaEngine:
             sync_result = {
                 "status": "ok",
                 "persisted": True,
-                "protocol_status": "LOCKED",
+                "protocol_status": "PRACTICE" if is_practice else "LOCKED",
+                "is_practice": is_practice,
                 "deduplicated": False,
                 "client_sync_id": client_sync_id,
                 "idempotency_key": idempotency_key,
@@ -2105,10 +2221,13 @@ class FieldPwaEngine:
                 "pdf_size_bytes": len(pdf_bytes),
                 "paperless_doc_ref": paperless_doc_ref,
                 "spis_pdf_path": str(spis_pdf_path),
-                "paperless_pdf_path": str(paperless_pdf_path),
-                "photos_count": len(photos_res),
-                "photo_sha256s": [p["sha256"] for p in photos_res],
+                "paperless_pdf_path": str(paperless_pdf_path) if paperless_pdf_path is not None else "",
+                "attachments_dir": str(attachments_dir),
+                "photos_count": len(persisted_photos),
+                "photo_sha256s": [p["sha256"] for p in persisted_photos],
+                "persisted_photos": persisted_photos,
                 "signature_sha256": signature_res["signature_sha256"],
+                "persisted_signature": persisted_signature,
                 "parakeet_queue_refs": parakeet_queue_refs,
                 "parakeet_zone": AIRGAP_ZONE,
                 "kanal_r": KANAL_R_MODE,
@@ -2117,14 +2236,16 @@ class FieldPwaEngine:
             }
 
             self._state["sync_records"][idempotency_key] = sync_result
-            self._state["locked_protocols"][protocol_id] = {
-                "protocol_sha256": protocol_sha256,
-                "paperless_doc_ref": paperless_doc_ref,
-                "idempotency_key": idempotency_key,
-                "spis_id": spis_id,
-            }
-            self._state["spis_documents"][protocol_id] = str(spis_pdf_path)
-            self._state["paperless_documents"][paperless_doc_ref] = str(paperless_pdf_path)
+            if not is_practice:
+                self._state["locked_protocols"][protocol_id] = {
+                    "protocol_sha256": protocol_sha256,
+                    "paperless_doc_ref": paperless_doc_ref,
+                    "idempotency_key": idempotency_key,
+                    "spis_id": spis_id,
+                }
+                self._state["spis_documents"][protocol_id] = str(spis_pdf_path)
+                if paperless_pdf_path is not None:
+                    self._state["paperless_documents"][paperless_doc_ref] = str(paperless_pdf_path)
             self._save_state()
 
             return dict(sync_result)
@@ -2247,7 +2368,11 @@ def create_pwa_http_server(
                 return
             if path == "/api/teren/vyjezdy":
                 qs = parse_qs(parsed.query)
-                tech = (qs.get("technician_id") or ["3403"])[0]
+                tech = (
+                    self.headers.get("X-Polarita-Employee-Id")
+                    or (qs.get("technician_id") or [""])[0]
+                    or "3403"
+                ).strip()
                 target_day = (qs.get("date") or [None])[0]
                 try:
                     result = engine.download_daily_dispatches(tech, target_date=target_day)

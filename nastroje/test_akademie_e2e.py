@@ -14,7 +14,9 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -615,6 +617,118 @@ class TestAkademieProtocolDraftN32(unittest.TestCase):
         ok_report = akademie_bridge.handle_propose_certificate(ok_args)
         self.assertEqual(ok_report["status"], "ok")
         self.assertIn("zapis_pouceni", ok_report["planned_pdfs"])
+
+    def test_n32_contradictory_payload_rejected_by_both_bridge_and_doklady_cli(self) -> None:
+        """N32: Stejná rozporná sada podkladů musí být odmítnuta jak bridge, tak přímým CLI akademie_doklady.py."""
+        base_verified = {
+            "druh": "elektrotechnik",
+            "kurz": "Elektrotechnik E2A",
+            "spis": "POL-2026-00299",
+            "cislo_protokolu": "PROT-AKAD-2026-00299",
+            "cislo_osvedceni": "AKAD-2026-00299",
+            "jmeno": "Jan",
+            "prijmeni": "Rozporný",
+            "ucastnik_kod": "UC-2026-299",
+            "provedeno": "2026-06-15",
+            "skore_pct": 90,
+            "predseda": "Václav Šercl (1001)",
+            "clen_1": "Martin Pokorný (3404)",
+            "clen_2": "Lukáš Král (3403)",
+            "predpoklad_vzdelani": True,
+            "predpoklad_praxe": True,
+            "predpoklad_zdravotni": True,
+            "ustni_okruhy": ["Ochrana před úrazem elektrickým proudem"],
+            "ustni_vysledek": "Prospěl",
+            "ustni_hodnoceni": "Prospěl — prokázal bezpečné postupy.",
+            "celkovy_vyrok": "PROSPĚL",
+            "overil_komisar": "Martin Pokorný (3404)",
+        }
+
+        contradictory_cases = [
+            ("failed_education", {"predpoklad_vzdelani": False}),
+            ("failed_experience", {"predpoklad_praxe": False}),
+            ("failed_health", {"predpoklad_zdravotni": False}),
+            ("failed_written_score", {"skore_pct": 74}),
+            ("failed_oral_verdict", {"ustni_vysledek": "Neprospěl", "ustni_hodnoceni": "Neprospěl z ochrany NN."}),
+            ("missing_examiner_proof", {"overil_komisar": None}),
+            ("unauthorized_examiner", {"overil_komisar": "Cizí Hodnotitel (9999)"}),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for label, override in contradictory_cases:
+                with self.subTest(case=label):
+                    payload = {**base_verified, **override}
+                    # 1. Cesta přes polarita-akademie-bridge.py musí vyvolat ValueError.
+                    bridge_kwargs = {
+                        "course": "AKAD-E2A-ELEKTRO",
+                        "spis": payload["spis"],
+                        "cislo_osvedceni": payload["cislo_osvedceni"],
+                        "jmeno": payload["jmeno"],
+                        "prijmeni": payload["prijmeni"],
+                        "ucastnik_kod": payload["ucastnik_kod"],
+                        "provedeno": payload["provedeno"],
+                        "skore_pct": payload["skore_pct"],
+                        "predseda": payload["predseda"],
+                        "clen_1": payload["clen_1"],
+                        "clen_2": payload["clen_2"],
+                        "predpoklad_vzdelani": payload["predpoklad_vzdelani"],
+                        "predpoklad_praxe": payload["predpoklad_praxe"],
+                        "predpoklad_zdravotni": payload["predpoklad_zdravotni"],
+                        "ustni_okruhy": payload["ustni_okruhy"],
+                        "ustni_vysledek": payload["ustni_vysledek"],
+                        "ustni_hodnoceni": payload["ustni_hodnoceni"],
+                        "celkovy_vyrok": payload["celkovy_vyrok"],
+                        "overil_komisar": payload["overil_komisar"],
+                    }
+                    with self.assertRaises(ValueError):
+                        akademie_bridge.build_commission_protocol_draft(**bridge_kwargs)
+
+                    # 2. Přímá cesta přes akademie_doklady.py CLI musí tutéž rozpornou sadu rovněž odmítnout (ValueError + nenulový exit).
+                    json_file = tmp_dir / f"{label}.json"
+                    cli_payload = {k: v for k, v in payload.items() if v is not None}
+                    json_file.write_text(json.dumps(cli_payload, ensure_ascii=False), encoding="utf-8")
+
+                    with self.assertRaises(ValueError):
+                        akademie_doklady.main(
+                            ["--template", "protokol", "--input-json", str(json_file), "--check-only"]
+                        )
+
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(DOKLADY_PATH),
+                            "--template",
+                            "protokol",
+                            "--input-json",
+                            str(json_file),
+                            "--check-only",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, f"CLI musí odmítnout rozpornou sadu '{label}'.")
+
+            # 3. Úplná bezrozporná sada musí projít jak v bridge, tak v akademie_doklady.py CLI (exit 0).
+            valid_json = tmp_dir / "valid_protocol.json"
+            valid_json.write_text(json.dumps(base_verified, ensure_ascii=False), encoding="utf-8")
+            proc_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(DOKLADY_PATH),
+                    "--template",
+                    "protokol",
+                    "--input-json",
+                    str(valid_json),
+                    "--check-only",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+            self.assertIn('"status": "ok"', proc_ok.stdout)
 
 
 class TestCertificateExpiryBoundaryN33(unittest.TestCase):

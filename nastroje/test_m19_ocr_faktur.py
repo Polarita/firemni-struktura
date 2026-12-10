@@ -165,6 +165,7 @@ class TestM19OcrFaktur(unittest.TestCase):
             ico=self.extracted0["fields"]["dodavatel_ico"],
             nespolehlivy_platce=True,
             zverejnene_ucty=[self.extracted0["fields"]["dodavatel_ucet"]],
+            checked_at_utc=datetime.now(timezone.utc).isoformat(),
         )
         res = m19.validate_invoice_hard_guards(self.extracted0, adis_client=bad_adis)
         self.assertFalse(res["ok"])
@@ -178,6 +179,7 @@ class TestM19OcrFaktur(unittest.TestCase):
             ico=self.extracted0["fields"]["dodavatel_ico"],
             nespolehlivy_platce=False,
             zverejnene_ucty=["77777777/0800"],
+            checked_at_utc=datetime.now(timezone.utc).isoformat(),
         )
         over_limit = copy.deepcopy(self.extracted0["fields"])
         over_limit["celkem_bez_dph"] = Decimal("500000.00")
@@ -548,7 +550,13 @@ class TestM19OcrFaktur(unittest.TestCase):
         ext_prof = m19.extract_invoice_fields(proforma_txt)
         self.assertTrue(ext_prof["fields"]["is_proforma"])
         prof_adis = m19.LocalAdisRegistryClient()
-        prof_adis.register_record(dic=proforma_dic, ico=proforma_ico, nespolehlivy_platce=False, zverejnene_ucty=["2200405765/2010"])
+        prof_adis.register_record(
+            dic=proforma_dic,
+            ico=proforma_ico,
+            nespolehlivy_platce=False,
+            zverejnene_ucty=["2200405765/2010"],
+            checked_at_utc=datetime.now(timezone.utc).isoformat(),
+        )
 
         val_strict = m19.validate_invoice_hard_guards(ext_prof, adis_client=prof_adis, allow_proforma=False)
         self.assertFalse(val_strict["ok"])
@@ -739,6 +747,7 @@ class TestM19OcrFaktur(unittest.TestCase):
             nespolehlivy_platce=False,
             zverejnene_ucty=["77777777/0800"],
             source="manual_verified",
+            checked_at_utc=datetime.now(timezone.utc).isoformat(),
         )
 
         # 25 000 EUR * 25.00 CZK/EUR = 625 000 CZK > 540 000 CZK -> MUSÍ zablokovat ADIS_NEZVEREJNENY_UCET!
@@ -828,6 +837,179 @@ class TestM19OcrFaktur(unittest.TestCase):
         self.assertFalse(res_missing_fx["ok"])
         self.assertEqual(res_missing_fx["error_code"], "ADIS_CHYBI_KURZ_MENY")
         self.assertTrue(res_missing_fx["requires_manual_verification"])
+
+    def test_25_n18_missing_checked_at_utc_never_backfills_now_and_preserves_provenance(self) -> None:
+        """N18: Chybějící checked_at_utc se NIKDY nedoplní now() — záznam je expirovaný a vyžádá živý ADIS / ruční kontrolu."""
+        t_now = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)
+        fields = copy.deepcopy(self.extracted0["fields"])
+        sup_dic = fields["dodavatel_dic"]
+        sup_ico = fields["dodavatel_ico"]
+        sup_acct = fields["dodavatel_ucet"]
+
+        # 1) Přímé volání register_record bez checked_at_utc NESMÍ doplnit now()!
+        local_reg = m19.LocalAdisRegistryClient(ttl_seconds=86400, now_fn=lambda: t_now)
+        local_reg.register_record(
+            dic=sup_dic,
+            ico=sup_ico,
+            nespolehlivy_platce=False,
+            zverejnene_ucty=[sup_acct],
+            source="legacy_db_ok",
+        )
+        looked = local_reg.lookup(dic=sup_dic, ico=sup_ico, account=sup_acct, now_utc=t_now)
+        self.assertIsNotNone(looked)
+        self.assertEqual(looked["checked_at_utc"], "")
+        self.assertTrue(looked["expired"])
+        self.assertEqual(looked["stav"], "EXPIRED")
+
+        res_expired = m19.check_adis_reliability(fields, adis_client=local_reg, now_utc=t_now, ttl_seconds=86400)
+        self.assertFalse(res_expired["ok"])
+        self.assertEqual(res_expired["error_code"], "ADIS_EXPIROVANO")
+        self.assertEqual(res_expired["checked_at_utc"], "")
+        self.assertTrue(res_expired["requires_manual_verification"])
+
+        # 2) Konstruktor s dictem bez checked_at_utc také NESMÍ doplnit now()!
+        local_from_dict = m19.LocalAdisRegistryClient(
+            records={sup_dic: {"ico": sup_ico, "nespolehlivy_platce": False, "zverejnene_ucty": [sup_acct]}},
+            ttl_seconds=86400,
+            now_fn=lambda: t_now,
+        )
+        res_dict = m19.check_adis_reliability(fields, adis_client=local_from_dict, now_utc=t_now, ttl_seconds=86400)
+        self.assertFalse(res_dict["ok"])
+        self.assertEqual(res_dict["error_code"], "ADIS_EXPIROVANO")
+
+        # 3) Custom callable ADIS vracející OK bez checked_at_utc -> fail-closed ADIS_EXPIROVANO!
+        res_raw_no_ts = m19.check_adis_reliability(
+            fields,
+            adis_client=lambda **kw: {
+                "stav": "OK",
+                "nespolehlivy_platce": False,
+                "zverejnene_ucty": [sup_acct],
+                "source": "custom_cache",
+            },
+            now_utc=t_now,
+            ttl_seconds=86400,
+        )
+        self.assertFalse(res_raw_no_ts["ok"])
+        self.assertEqual(res_raw_no_ts["error_code"], "ADIS_EXPIROVANO")
+
+        # 4) Hybridní klient při chybějícím checked_at_utc spustí živý ADIS recheck a uchová původ, účet, částku i čas!
+        soap_live_ok = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/">'
+            "<soapenv:Body>"
+            '<StatusNespolehlivyPlatceRozsirenyResponse xmlns="http://adis.mfcr.cz/rozhraniCRPDPH/">'
+            '<status statusCode="0" statusText="OK"/>'
+            f'<statusPlatceDPH dic="{sup_ico}" nespolehlivyPlatce="NE">'
+            "<zverejneneUcty>"
+            f'<ucet><nestandardniUcet cislo="{sup_acct}"/></ucet>'
+            "</zverejneneUcty>"
+            "</statusPlatceDPH>"
+            "</StatusNespolehlivyPlatceRozsirenyResponse>"
+            "</soapenv:Body></soapenv:Envelope>"
+        ).encode("utf-8")
+        live_calls = {"n": 0}
+
+        def _opener(_req, _timeout):
+            live_calls["n"] += 1
+            return soap_live_ok
+
+        live_client = m19.LiveAdisSoapClient(http_opener=_opener, now_fn=lambda: t_now)
+        hybrid = m19.HybridAdisRegistryClient(local_client=local_reg, live_client=live_client, ttl_seconds=86400, now_fn=lambda: t_now)
+        val_ok = m19.validate_invoice_hard_guards(fields, adis_client=hybrid, now_utc=t_now, ttl_seconds=86400)
+        self.assertTrue(val_ok["ok"], msg=val_ok)
+        self.assertEqual(live_calls["n"], 1)
+        payload = m19.build_invoice_payload_json(fields, validation_result=val_ok)
+        adis_dec = payload["adis_decision"]
+        self.assertEqual(adis_dec["source"], "live_adis_soap")
+        self.assertEqual(adis_dec["checked_at_utc"], t_now.isoformat())
+        self.assertEqual(adis_dec["verified_bank_account"], m19.normalize_bank_account(sup_acct))
+        self.assertEqual(adis_dec["original_amount"], str(fields["celkem_s_dph"]))
+        self.assertEqual(adis_dec["amount_czk"], str(fields["celkem_s_dph"]))
+
+    def test_26_x05_n03_dual_currency_pdf_consistent_header_lines_recap_and_export(self) -> None:
+        """X05/N03: Dvouměnová PDF faktura (EUR hlavička + zákonná CZK rekapitulace DPH / 25 000 Kč řádek) drží jednu měnu."""
+        sup_ico = self.extracted0["fields"]["dodavatel_ico"]
+        sup_dic = self.extracted0["fields"]["dodavatel_dic"]
+        sup_acct = self.extracted0["fields"]["dodavatel_ucet"]
+
+        # Scénář A: PDF s EUR položkami + zákonnou CZK rekapitulací DPH + součtem "1 000,00 EUR (25 000,00 Kč)"
+        pdf_eur_with_czk_recap = "\n".join([
+            "FAKTURA - DAŇOVÝ DOKLAD č.: FV-DUAL-EUR-01",
+            "Variabilní symbol: 20265501",
+            "Dodavatel: Kabelovna Vltava a.s.",
+            f"IČO: {sup_ico}",
+            f"DIČ: {sup_dic}",
+            f"Bankovní účet: {sup_acct}",
+            "Odběratel: Polarita s.r.o.",
+            "Na Folimance 2155/15, 120 00 Praha 2",
+            "IČO: 14180324",
+            "DIČ: CZ14180324",
+            "Datum vystavení: 05.12.2026",
+            "DUZP: 05.12.2026",
+            "Datum splatnosti: 19.12.2026",
+            "Měna: EUR",
+            "Kurz ČNB: 25,00 CZK/EUR",
+            "Položka | Množství | Cena/j (EUR) | DPH | Bez DPH | DPH | S DPH",
+            "Průmyslový rozváděč | 1 ks | 826,45 | 21 % | 826,45 | 173,55 | 1 000,00 EUR",
+            "Rekapitulace DPH v CZK:",
+            "Sazba DPH | Základ daně | DPH | Celkem",
+            "21 % | 20 661,16 Kč | 4 338,84 Kč | 25 000,00 Kč",
+            "Celkem bez DPH: 826,45 EUR (20 661,16 Kč)",
+            "DPH celkem: 173,55 EUR (4 338,84 Kč)",
+            "Celkem k úhradě: 1 000,00 EUR (25 000,00 Kč)",
+        ])
+        ext_a = m19.extract_invoice_fields(pdf_eur_with_czk_recap)
+        self.assertTrue(ext_a["ok"], msg=ext_a)
+        fa = ext_a["fields"]
+        self.assertEqual(fa["mena"], "EUR")
+        self.assertEqual(fa["fx_rate_czk"], Decimal("25.00"))
+        self.assertEqual(fa["celkem_bez_dph"], Decimal("826.45"))
+        self.assertEqual(fa["dph_celkem"], Decimal("173.55"))
+        self.assertEqual(fa["celkem_s_dph"], Decimal("1000.00"))
+        self.assertEqual(fa["celkem_s_dph_czk"], Decimal("25000.00"))
+        self.assertEqual(fa["polozky"][0]["mena"], "EUR")
+        self.assertEqual(fa["polozky"][0]["celkem_s_dph"], Decimal("1000.00"))
+
+        val_a = m19.validate_invoice_hard_guards(ext_a, adis_client=self.adis, allow_live_fx=False)
+        self.assertTrue(val_a["ok"], msg=val_a)
+        pj_a = m19.build_invoice_payload_json(fa, validation_result=val_a)
+        self.assertEqual(pj_a["currency"], "EUR")
+        self.assertEqual(pj_a["fx_rate_czk"], "25.00")
+        self.assertEqual(pj_a["total_with_vat"], "1000.00")
+        self.assertEqual(pj_a["total_with_vat_czk"], "25000.00")
+        self.assertEqual(pj_a["lines"][0]["currency"], "EUR")
+
+        # Scénář B: PDF s EUR hlavičkou 1 000 EUR, kurzem 25 a řádkem vypsaným v CZK (25 000 Kč)
+        pdf_eur_header_czk_line = "\n".join([
+            "FAKTURA - DAŇOVÝ DOKLAD č.: FV-DUAL-EUR-02",
+            "Variabilní symbol: 20265502",
+            "Dodavatel: Kabelovna Vltava a.s.",
+            f"IČO: {sup_ico}",
+            f"DIČ: {sup_dic}",
+            f"Bankovní účet: {sup_acct}",
+            "Odběratel: Polarita s.r.o.",
+            "Na Folimance 2155/15, 120 00 Praha 2",
+            "IČO: 14180324",
+            "DIČ: CZ14180324",
+            "Datum vystavení: 05.12.2026",
+            "DUZP: 05.12.2026",
+            "Datum splatnosti: 19.12.2026",
+            "Měna: EUR",
+            "Kurz: 25,00 CZK/EUR",
+            "Položka | Množství | Cena/j | DPH | Bez DPH | DPH | S DPH",
+            "Elektroinstalace | 1 ks | 20 661,16 | 21 % | 20 661,16 | 4 338,84 | 25 000,00 Kč",
+            "Celkem bez DPH: 826,45 EUR",
+            "DPH celkem: 173,55 EUR",
+            "Celkem s DPH: 1 000,00 EUR",
+        ])
+        ext_b = m19.extract_invoice_fields(pdf_eur_header_czk_line)
+        self.assertTrue(ext_b["ok"], msg=ext_b)
+        val_b = m19.validate_invoice_hard_guards(ext_b, adis_client=self.adis, allow_live_fx=False)
+        self.assertTrue(val_b["ok"], msg=val_b)
+        self.assertEqual(ext_b["fields"]["mena"], "EUR")
+        self.assertEqual(ext_b["fields"]["polozky"][0]["mena"], "EUR")
+        self.assertEqual(ext_b["fields"]["polozky"][0]["celkem_s_dph"], Decimal("1000.00"))
+        self.assertEqual(ext_b["fields"]["celkem_s_dph_czk"], Decimal("25000.00"))
 
 
 if __name__ == "__main__":

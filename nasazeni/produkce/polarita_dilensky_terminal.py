@@ -278,6 +278,7 @@ class WorkshopTerminalService:
         self.declarations: dict[str, dict[str, Any]] = {}
         self.decisions_queue: list[dict[str, Any]] = []
         self.protocols: list[dict[str, Any]] = []
+        self._ver_seq: int = 0
 
     def set_person_competence(self, person_no: int, competent: bool) -> None:
         self.persons_competent[_validate_person_no(person_no)] = bool(competent)
@@ -439,6 +440,7 @@ class WorkshopTerminalService:
         unit_id: str,
         verifier_person_no: int,
         station_code: str = "KIOSK-101-01",
+        verification_id: str | None = None,
     ) -> dict[str, Any]:
         """Otevře kusové ověření rozváděče po kontrole předpokladů (Hard-Stop)."""
         unit = self.units.get(unit_id)
@@ -472,7 +474,22 @@ class WorkshopTerminalService:
                     error_code="OTEVRENE_OVERENI",
                 )
 
-        ver_id = f"VER-{len(self.verifications) + 1:05d}"
+        if verification_id is not None:
+            ver_id = str(verification_id).strip()
+            if not ver_id:
+                raise TerminalProblem(400, "Neplatné ID kusového ověření.", error_code="NEPLATNE_ID_OVERENI")
+            if ver_id in self.verifications:
+                raise TerminalProblem(
+                    409,
+                    f"Kusové ověření '{ver_id}' již existuje.",
+                    error_code="DUPLICITNI_ID_OVERENI",
+                )
+        else:
+            self._ver_seq += 1
+            ver_id = f"VER-{self._ver_seq:05d}"
+            while ver_id in self.verifications:
+                self._ver_seq += 1
+                ver_id = f"VER-{self._ver_seq:05d}"
         ver_record = {
             "verification_id": ver_id,
             "unit_id": unit_id,
@@ -732,12 +749,19 @@ class WorkshopTerminalService:
             "label_jobs": unit.label_jobs,
         }
 
-    def sign_declaration_and_unlock_labels(self, *, declaration_id: str, signer_person_no: int) -> dict[str, Any]:
-        """Podepíše EU prohlášení o shodě osobou `1001` a odemkne tisk štítků CE / PHE."""
-        if signer_person_no != 1001:
+    def sign_declaration_and_unlock_labels(
+        self,
+        *,
+        declaration_id: str,
+        signer_person_no: int,
+        authorized_signer: bool = False,
+    ) -> dict[str, Any]:
+        """Podepíše EU prohlášení o shodě oprávněným jednatelem (nikdy ai) a odemkne tisk štítků CE / PHE."""
+        signer = _validate_person_no(signer_person_no)
+        if not authorized_signer and signer != 1001:
             raise TerminalProblem(
                 403,
-                "EU prohlášení o shodě smí podepsat výhradně jednatel 1001 (nikdy ai).",
+                "EU prohlášení o shodě smí podepsat výhradně oprávněný jednatel (nikdy ai).",
                 error_code="PODPIS_POUZE_1001",
             )
         decl = self.declarations.get(declaration_id)
@@ -755,7 +779,7 @@ class WorkshopTerminalService:
 
         unit = self.units[decl["unit_id"]]
         decl["status"] = "SIGNED"
-        decl["signed_by_person_no"] = 1001
+        decl["signed_by_person_no"] = signer
         decl["signed_at"] = _now_iso()
         unit.status = "PASSPORT_ISSUED"
 

@@ -384,11 +384,24 @@ def _select_course_variant(existing: dict[str, Any], sku: str) -> dict[str, Any]
     return variants[0]
 
 
+def _is_unconditional_price(price: dict[str, Any]) -> bool:
+    """Vrátí True pouze pro nepodmíněnou základní cenu (bez rules/price_rules a bez min/max_quantity)."""
+    rules = price.get("rules")
+    if rules:
+        return False
+    price_rules = price.get("price_rules")
+    if price_rules:
+        return False
+    if price.get("min_quantity") is not None or price.get("max_quantity") is not None:
+        return False
+    return True
+
+
 def _extract_base_currency_price(
     prices: list[dict[str, Any]],
     currency_code: str = "czk",
 ) -> tuple[dict[str, Any] | None, int | float | None]:
-    """Najde základní cenu varianty pro danou měnu (bez dodatečných cenových pravidel)."""
+    """Najde výhradně nepodmíněnou základní cenu varianty pro danou měnu (nikdy nevrací podmíněnou cenu)."""
     target_currency = currency_code.strip().lower()
     matching = [
         p
@@ -397,8 +410,10 @@ def _extract_base_currency_price(
     ]
     if not matching:
         return None, None
-    base_candidates = [p for p in matching if not p.get("rules")]
-    chosen = base_candidates[0] if base_candidates else matching[0]
+    base_candidates = [p for p in matching if _is_unconditional_price(p)]
+    if not base_candidates:
+        return None, None
+    chosen = base_candidates[0]
     return chosen, _normalize_price_amount(chosen.get("amount"))
 
 
@@ -407,7 +422,7 @@ def _build_updated_variant_prices(
     desired_amount: int,
     currency_code: str = "czk",
 ) -> list[dict[str, Any]]:
-    """Sestaví seznam cen varianty pro MedusaJS v2 se zachováním ostatních měn a pravidel."""
+    """Sestaví seznam cen varianty pro MedusaJS v2 se zachováním ostatních měn i podmíněných cen."""
     target_currency = currency_code.strip().lower()
     base_match, _ = _extract_base_currency_price(existing_prices, target_currency)
     updated: list[dict[str, Any]] = []
@@ -416,15 +431,13 @@ def _build_updated_variant_prices(
     for price in existing_prices:
         if not isinstance(price, dict):
             continue
-        if price is base_match:
+        if base_match is not None and price is base_match:
             entry: dict[str, Any] = {
                 "currency_code": target_currency,
                 "amount": int(desired_amount),
             }
             if price.get("id"):
                 entry["id"] = price["id"]
-            if price.get("rules"):
-                entry["rules"] = price["rules"]
             updated.append(entry)
             replaced = True
         else:
@@ -440,6 +453,12 @@ def _build_updated_variant_prices(
                 preserved["id"] = price["id"]
             if price.get("rules"):
                 preserved["rules"] = price["rules"]
+            if price.get("price_rules"):
+                preserved["price_rules"] = price["price_rules"]
+            if price.get("min_quantity") is not None:
+                preserved["min_quantity"] = price["min_quantity"]
+            if price.get("max_quantity") is not None:
+                preserved["max_quantity"] = price["max_quantity"]
             updated.append(preserved)
 
     if not replaced:

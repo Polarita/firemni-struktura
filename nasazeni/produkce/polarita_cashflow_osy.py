@@ -115,6 +115,35 @@ ALLOWED_ISSUED_INVOICE_STATUSES: frozenset[str] = frozenset({
     "storno",
 })
 
+PAID_PAYMENT_STATUSES: frozenset[str] = frozenset({
+    "paid",
+    "uhrazeno",
+    "zaplaceno",
+    "prepaid",
+    "uhrazeno_predem",
+    "vyrovnano",
+})
+
+
+def _to_fx_rate(value: Decimal | int | float | str) -> Decimal:
+    """Převede směnný kurz měny na kladný konečný `Decimal` bez předčasného ořezu."""
+    if isinstance(value, bool):
+        raise ValueError("Logická hodnota není platný směnný kurz.")
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value).strip().replace(",", "."))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(f"Neplatný směnný kurz: {value!r}") from exc
+    if not dec.is_finite() or dec <= Decimal("0"):
+        raise ValueError(f"Směnný kurz musí být kladné konečné číslo: {value!r}")
+    return dec
+
+
+def _normalize_currency(currency: str | None) -> str:
+    cur = str(currency or "CZK").strip().upper()
+    if cur in {"KČ", "KC"}:
+        return "CZK"
+    return cur or "CZK"
+
 
 def _to_decimal(value: Decimal | int | float | str, *, allow_negative: bool = False) -> Decimal:
     """Převede vstupní hodnotu na `Decimal` zaokrouhlený na haléře (`ROUND_HALF_UP`)."""
@@ -209,18 +238,52 @@ class IssuedInvoice:
     amount_czk: Decimal
     paid_czk: Decimal = ZERO
     status: str = "vystavena"
+    currency: str = "CZK"
+    fx_rate_czk: Decimal | None = None
+    original_amount: Decimal | None = None
+    paid_at: date | None = None
+    is_paid: bool = False
+    payment_status: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "due_date", _parse_date(self.due_date))
-        object.__setattr__(self, "amount_czk", _to_decimal(self.amount_czk))
+        cur = _normalize_currency(self.currency)
+        object.__setattr__(self, "currency", cur)
+        rate = _to_fx_rate(self.fx_rate_czk) if self.fx_rate_czk is not None else None
+        object.__setattr__(self, "fx_rate_czk", rate)
+        if self.original_amount is not None:
+            orig = _to_decimal(self.original_amount)
+            object.__setattr__(self, "original_amount", orig)
+            if cur == "CZK":
+                eff_amount = orig
+            else:
+                if rate is None:
+                    raise ValueError(f"Chybí směnný kurz (fx_rate_czk) pro vydanou fakturu {self.invoice_id} v měně {cur}.")
+                eff_amount = (orig * rate).quantize(CENT, rounding=ROUND_HALF_UP)
+        else:
+            raw_amt = _to_decimal(self.amount_czk)
+            if cur != "CZK":
+                if rate is None:
+                    raise ValueError(f"Chybí směnný kurz (fx_rate_czk) pro vydanou fakturu {self.invoice_id} v měně {cur}.")
+                object.__setattr__(self, "original_amount", raw_amt)
+                eff_amount = (raw_amt * rate).quantize(CENT, rounding=ROUND_HALF_UP)
+            else:
+                eff_amount = raw_amt
+        object.__setattr__(self, "amount_czk", eff_amount)
         object.__setattr__(self, "paid_czk", _to_decimal(self.paid_czk))
         if self.status not in ALLOWED_ISSUED_INVOICE_STATUSES:
             raise ValueError(f"Neplatný stav vydané faktury {self.invoice_id}: {self.status!r}")
+        parsed_paid_at = _parse_date(self.paid_at) if self.paid_at not in (None, "") else None
+        object.__setattr__(self, "paid_at", parsed_paid_at)
+        norm_pay_st = str(self.payment_status or "").strip().lower()
+        object.__setattr__(self, "payment_status", norm_pay_st)
+        eff_paid = bool(self.is_paid) or parsed_paid_at is not None or norm_pay_st in PAID_PAYMENT_STATUSES or self.status == "uhrazeno"
+        object.__setattr__(self, "is_paid", eff_paid)
 
     @property
     def remaining_czk(self) -> Decimal:
         """Neuhrazená částka k inkasu."""
-        if self.status in {"uhrazeno", "storno"}:
+        if self.is_paid or self.paid_at is not None or self.status in {"uhrazeno", "storno"}:
             return ZERO
         return max(ZERO, (self.amount_czk - self.paid_czk).quantize(CENT, rounding=ROUND_HALF_UP))
 
@@ -236,10 +299,38 @@ class ReceivedInvoice:
     paid_czk: Decimal = ZERO
     approval_status: str = "schvalit_k_uhrade"
     defer_until: date | None = None
+    currency: str = "CZK"
+    fx_rate_czk: Decimal | None = None
+    original_amount: Decimal | None = None
+    paid_at: date | None = None
+    is_paid: bool = False
+    payment_status: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "due_date", _parse_date(self.due_date))
-        object.__setattr__(self, "amount_czk", _to_decimal(self.amount_czk))
+        cur = _normalize_currency(self.currency)
+        object.__setattr__(self, "currency", cur)
+        rate = _to_fx_rate(self.fx_rate_czk) if self.fx_rate_czk is not None else None
+        object.__setattr__(self, "fx_rate_czk", rate)
+        if self.original_amount is not None:
+            orig = _to_decimal(self.original_amount)
+            object.__setattr__(self, "original_amount", orig)
+            if cur == "CZK":
+                eff_amount = orig
+            else:
+                if rate is None:
+                    raise ValueError(f"Chybí směnný kurz (fx_rate_czk) pro přijatou fakturu {self.invoice_id} v měně {cur}.")
+                eff_amount = (orig * rate).quantize(CENT, rounding=ROUND_HALF_UP)
+        else:
+            raw_amt = _to_decimal(self.amount_czk)
+            if cur != "CZK":
+                if rate is None:
+                    raise ValueError(f"Chybí směnný kurz (fx_rate_czk) pro přijatou fakturu {self.invoice_id} v měně {cur}.")
+                object.__setattr__(self, "original_amount", raw_amt)
+                eff_amount = (raw_amt * rate).quantize(CENT, rounding=ROUND_HALF_UP)
+            else:
+                eff_amount = raw_amt
+        object.__setattr__(self, "amount_czk", eff_amount)
         object.__setattr__(self, "paid_czk", _to_decimal(self.paid_czk))
         if self.approval_status not in ALLOWED_RECEIVED_INVOICE_STATUSES:
             raise ValueError(
@@ -247,11 +338,22 @@ class ReceivedInvoice:
             )
         if self.defer_until is not None:
             object.__setattr__(self, "defer_until", _parse_date(self.defer_until))
+        parsed_paid_at = _parse_date(self.paid_at) if self.paid_at not in (None, "") else None
+        object.__setattr__(self, "paid_at", parsed_paid_at)
+        norm_pay_st = str(self.payment_status or "").strip().lower()
+        object.__setattr__(self, "payment_status", norm_pay_st)
+        eff_paid = (
+            bool(self.is_paid)
+            or parsed_paid_at is not None
+            or norm_pay_st in PAID_PAYMENT_STATUSES
+            or self.approval_status == "uhrazeno"
+        )
+        object.__setattr__(self, "is_paid", eff_paid)
 
     @property
     def remaining_czk(self) -> Decimal:
-        """Zbývající částka k úhradě."""
-        if self.approval_status in {"uhrazeno", "zamitnuto"}:
+        """Zbývající částka k úhradě (již uhrazené doklady vrací vždy 0.00 CZK)."""
+        if self.is_paid or self.paid_at is not None or self.approval_status in {"uhrazeno", "zamitnuto"}:
             return ZERO
         return max(ZERO, (self.amount_czk - self.paid_czk).quantize(CENT, rounding=ROUND_HALF_UP))
 
@@ -729,8 +831,10 @@ class CashFlow13WeekPredictor:
             amount = (dep.amount_czk * eff_prob).quantize(CENT, rounding=ROUND_HALF_UP)
             add_flow(eff_date, "inflow_deposits", amount)
 
-        # 4. Přijaté faktury (respektuje stav `odlozit_kvuli_cashflow` z M-19)
+        # 4. Přijaté faktury (respektuje stav `odlozit_kvuli_cashflow` z M-19, kurz i stav úhrady)
         for r_inv in self.dataset.received_invoices:
+            if r_inv.is_paid or r_inv.paid_at is not None:
+                continue
             rem = r_inv.remaining_czk
             if rem <= ZERO:
                 continue

@@ -25,8 +25,6 @@ Obsahuje dvě deterministické složky dle `balicky/S6-ziva-prirucka-e2e/`:
    - Čistý průchod založí položku do `Decisions` (`mutation_confirm=True`, `status="pending"`).
 """
 
-from __future__ import annotations
-
 import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -480,6 +478,36 @@ def validate_e2e_boundaries(
                         "detail": f"Kapitola ISDS musí prokazatelně používat testovací {ALLOWED_ISDS_ENDPOINT}.",
                     })
 
+    return findings
+
+
+_E2E_ACTION_RE = re.compile(
+    r"\.(?:click|fill|selectOption|check|uncheck|press|setInputFiles)\s*\("
+)
+_E2E_EXPECT_RE = re.compile(r"\bexpect\s*\(([^;\n]+)\)")
+_E2E_HEADING_ONLY_RE = re.compile(r"getByRole\s*\(\s*['\"]heading['\"]")
+
+
+def validate_e2e_spec_actions(e2e_specs: Mapping[str, str]) -> list[dict[str, str]]:
+    """Ověří, že každá E2E specifikace provádí skutečnou pracovní akci a ověřuje výsledek, nejen nadpis."""
+    findings: list[dict[str, str]] = []
+    for spec_name, content in sorted(e2e_specs.items()):
+        if not _E2E_ACTION_RE.search(content):
+            findings.append({
+                "code": "E2E_MISSING_USER_ACTION",
+                "severity": "HIGH",
+                "source": spec_name,
+                "detail": "E2E specifikace neprovádí žádnou interaktivní akci (click/fill/selectOption/check).",
+            })
+        expect_exprs = [m.group(1) for m in _E2E_EXPECT_RE.finditer(content)]
+        non_heading_expects = [expr for expr in expect_exprs if not _E2E_HEADING_ONLY_RE.search(expr)]
+        if not non_heading_expects:
+            findings.append({
+                "code": "E2E_HEADING_ONLY_ASSERTIONS",
+                "severity": "HIGH",
+                "source": spec_name,
+                "detail": "E2E specifikace ověřuje pouze nadpis stránky bez kontroly výsledného stavu po akci.",
+            })
     return findings
 
 

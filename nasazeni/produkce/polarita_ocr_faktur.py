@@ -140,8 +140,16 @@ _PROFORMA_RE = re.compile(
     r"výzva\s+k\s+(?:úhradě|platbě)|nejedná\s+se\s+o\s+daňový\s+doklad)\b"
 )
 _PREPAID_RE = re.compile(
-    r"(?i)(?:faktura\s+je\s+zaplacena|prosím,\s*neplaťte|please\s+do\s+not\s+pay|"
-    r"invoice\s+is\s+paid|uhrazeno\s+předem)"
+    r"(?i)(?:faktura\s+je\s+(?:již\s+)?(?:zaplacen[áa]|uhrazen[áa])|prosím,\s*neplaťte|please\s+do\s+not\s+pay|"
+    r"invoice\s+is\s+(?:already\s+)?paid|uhrazeno\s+předem|zaplaceno\s+předem|již\s+uhrazeno|"
+    r"stav\s+úhrady\s*:\s*(?:uhrazeno|zaplaceno|paid)|paid\s+in\s+advance)"
+)
+_FX_RATE_RE = re.compile(
+    r"(?i)\b(?:směnný\s+kurz|kurz\s+čnb|kurz|fx\s*rate|exchange\s*rate)\b"
+    r"(?:\s*(EUR|USD|GBP|PLN))?\s*:?\s*"
+    r"(?:1\s*(EUR|USD|GBP|PLN)\s*=\s*)?"
+    r"(\d{1,4}(?:[.,]\d{1,4})?)"
+    r"(?:\s*(CZK|Kč)(?:\s*/\s*(EUR|USD|GBP|PLN))?)?"
 )
 
 
@@ -1167,19 +1175,104 @@ def _parse_invoice_line_item(line: OcrLine) -> dict[str, Any] | None:
     return None
 
 
+def _extract_amount_currency_pairs(
+    line: OcrLine,
+    after_index: int = 0,
+    *,
+    default_currency: str | None = None,
+) -> list[tuple[Decimal, str | None, dict[str, Any]]]:
+    """Vyčte všechny `(částka, měna, bbox)` páry na řádku za daným offsetem (ignoruje procenta DPH)."""
+    segment = line.text[after_index:]
+    raw_matches = list(_AMOUNT_TOKEN_RE.finditer(segment))
+    if not raw_matches:
+        return []
+    # Ignorujeme procentní sazby (např. "21 %")
+    matches = [
+        m for m in raw_matches
+        if not re.match(r"^\s*%", segment[m.end() :])
+    ]
+    if not matches:
+        return []
+
+    pairs: list[tuple[Decimal, str | None, dict[str, Any]]] = []
+    for idx_m, m in enumerate(matches):
+        next_start = matches[idx_m + 1].start() if idx_m + 1 < len(matches) else len(segment)
+        tail = segment[m.end() : next_start]
+        curr_m = _CURRENCY_RE.search(tail)
+        curr = _normalize_currency(curr_m.group(1)) if curr_m else None
+        if curr is None and len(matches) == 1:
+            any_curr = _CURRENCY_RE.search(segment)
+            if any_curr:
+                curr = _normalize_currency(any_curr.group(1))
+        if curr is None:
+            curr = default_currency
+        try:
+            val = parse_czech_decimal(m.group(1))
+        except ValueError:
+            continue
+        bbox = _sub_bbox(line, after_index + m.start(1), after_index + m.end(1))
+        pairs.append((val, curr, bbox))
+
+    if not pairs:
+        return []
+    # Pokud řádek obsahuje různé měny (např. "1 000,00 EUR (25 000,00 Kč)"), vrátíme všechny měnové páry;
+    # jinak ponecháme poslední/koncovou částku stejně jako dříve.
+    explicit_currs = {c for _, c, _ in pairs if c is not None}
+    if len(explicit_currs) >= 2:
+        return pairs
+    return [pairs[-1]]
+
+
+def _extract_fx_rate_from_line(txt: str) -> tuple[Decimal, str | None] | None:
+    """Vyčte směnný kurz CZK/cizí měna (např. `Kurz ČNB: 25,00 CZK/EUR` nebo `1 EUR = 25,00 Kč`)."""
+    m = _FX_RATE_RE.search(txt)
+    if not m:
+        return None
+    raw_rate = m.group(3)
+    ccy_raw = m.group(1) or m.group(2) or m.group(5)
+    try:
+        rate = Decimal(raw_rate.replace(",", "."))
+    except InvalidOperation:
+        return None
+    if rate <= 0:
+        return None
+    norm_ccy = _normalize_currency(ccy_raw) if ccy_raw else None
+    return rate, norm_ccy
+
+
 def _extract_first_amount_on_line(line: OcrLine, after_index: int = 0) -> tuple[Decimal, str | None, dict[str, Any]] | None:
     """Vyčte poslední/relevantní částku a případnou měnu na řádku za daným offsetem."""
-    segment = line.text[after_index:]
-    matches = list(_AMOUNT_TOKEN_RE.finditer(segment))
-    if not matches:
+    pairs = _extract_amount_currency_pairs(line, after_index)
+    if not pairs:
         return None
-    # U součtových řádků bývá koncová částka nejdůležitější (příp. jediná po dvojtečce).
-    chosen = matches[-1]
-    val = parse_czech_decimal(chosen.group(1))
-    curr_match = _CURRENCY_RE.search(segment[chosen.end():]) or _CURRENCY_RE.search(segment)
-    currency = _normalize_currency(curr_match.group(1)) if curr_match else None
-    bbox = _sub_bbox(line, after_index + chosen.start(1), after_index + chosen.end(1))
-    return val, currency, bbox
+    return pairs[-1]
+
+
+def _pick_currency_candidate(
+    candidates: Sequence[tuple[Decimal, str | None, dict[str, Any], str]],
+    target_curr: str | None,
+    *,
+    expected_val: Decimal | None = None,
+) -> tuple[Decimal, str | None, dict[str, Any], str] | None:
+    """Vybere součtovou částku konzistentní s `target_curr` (nikdy nesmíchá odlišnou explicitní měnu)."""
+    if not candidates:
+        return None
+    prio = {"label": 0, "sum_items": 1, "vat_recap": 2}
+    if target_curr:
+        matching = [c for c in candidates if c[1] == target_curr]
+        untagged = [c for c in candidates if c[1] is None]
+        pool = matching if matching else untagged
+    else:
+        pool = list(candidates)
+    if not pool:
+        return None
+    if expected_val is not None:
+        exact = [c for c in pool if c[0] == expected_val]
+        if exact:
+            exact.sort(key=lambda c: prio.get(c[3], 9))
+            return exact[0]
+    pool.sort(key=lambda c: prio.get(c[3], 9))
+    return pool[0]
 
 
 def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]:
@@ -1192,7 +1285,15 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
     polozky: list[dict[str, Any]] = []
     in_items_table = False
     in_vat_recap = False
+    table_header_currency: str | None = None
+    vat_recap_currency: str | None = None
+    explicit_header_currency: str | None = None
+    explicit_header_currency_bbox: dict[str, Any] | None = None
+    fx_rate_czk: Decimal | None = None
     detected_currencies: list[str] = []
+    net_candidates: list[tuple[Decimal, str | None, dict[str, Any], str]] = []
+    vat_candidates: list[tuple[Decimal, str | None, dict[str, Any], str]] = []
+    gross_candidates: list[tuple[Decimal, str | None, dict[str, Any], str]] = []
     full_joined = "\n".join(ln.text for ln in lines)
     is_proforma = bool(_PROFORMA_RE.search(full_joined))
     uhrazeno_predem = bool(_PREPAID_RE.search(full_joined))
@@ -1212,6 +1313,12 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
         party = tags[idx]
         next_line = lines[idx + 1] if idx + 1 < len(lines) else None
 
+        # Směnný kurz (např. "Kurz: 25,00 CZK/EUR" nebo "Kurz ČNB: 25,00")
+        if fx_rate_czk is None:
+            parsed_fx = _extract_fx_rate_from_line(txt)
+            if parsed_fx is not None:
+                fx_rate_czk = parsed_fx[0]
+
         # Detekce začátku a konce tabulky položek.
         if (
             re.search(r"\b(?:položk[a-záčďéěíňóřšťúůýž]*|název\s+položky|název\s+výrobku|popis\s+plnění|označení\s+dodávky|název)\b", low)
@@ -1219,11 +1326,21 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
         ):
             in_items_table = True
             in_vat_recap = False
+            th_curr = _CURRENCY_RE.search(txt)
+            table_header_currency = _normalize_currency(th_curr.group(1)) if th_curr else None
             continue
+
+        if re.search(r"\brekapitulace\s+dph\b", low):
+            recap_hdr_curr = _CURRENCY_RE.search(txt)
+            if recap_hdr_curr:
+                vat_recap_currency = _normalize_currency(recap_hdr_curr.group(1))
 
         if re.search(r"\bsazba\s+dph\b", low) and re.search(r"\bzáklad\s+daně\b", low):
             in_vat_recap = True
             in_items_table = False
+            rc_curr = _CURRENCY_RE.search(txt)
+            if rc_curr:
+                vat_recap_currency = _normalize_currency(rc_curr.group(1))
             if not re.search(r"celkem\s+k\s+úhradě", low):
                 continue
 
@@ -1234,11 +1351,13 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
                 parsed_item = _parse_invoice_line_item(line)
                 if parsed_item is not None:
                     item_idx = len(polozky)
+                    curr_m = _CURRENCY_RE.search(txt)
+                    item_curr = _normalize_currency(curr_m.group(1)) if curr_m else table_header_currency
+                    if item_curr:
+                        parsed_item["mena"] = item_curr
+                        detected_currencies.append(item_curr)
                     polozky.append(parsed_item)
                     source_bbox[f"polozky[{item_idx}]"] = parsed_item["source_bbox"]
-                    curr_m = _CURRENCY_RE.search(txt)
-                    if curr_m:
-                        detected_currencies.append(_normalize_currency(curr_m.group(1)))
                     continue
 
         if in_vat_recap and "|" in txt:
@@ -1247,12 +1366,20 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
                 try:
                     recap_net = parse_czech_decimal(rparts[1])
                     recap_vat = parse_czech_decimal(rparts[2])
+                    row_bbox = _make_bbox(line.page, line.x, line.y, line.w, line.h)
+                    curr_m = _CURRENCY_RE.search(txt)
+                    row_curr = _normalize_currency(curr_m.group(1)) if curr_m else vat_recap_currency
                     if recap_net > Decimal("0.00") or recap_vat > Decimal("0.00"):
-                        set_field("celkem_bez_dph", recap_net, _make_bbox(line.page, line.x, line.y, line.w, line.h))
-                        set_field("dph_celkem", recap_vat, _make_bbox(line.page, line.x, line.y, line.w, line.h))
-                        curr_m = _CURRENCY_RE.search(txt)
-                        if curr_m:
-                            detected_currencies.append(_normalize_currency(curr_m.group(1)))
+                        net_candidates.append((recap_net, row_curr, row_bbox, "vat_recap"))
+                        vat_candidates.append((recap_vat, row_curr, row_bbox, "vat_recap"))
+                        if len(rparts) >= 4:
+                            try:
+                                recap_gross = parse_czech_decimal(rparts[3])
+                                gross_candidates.append((recap_gross, row_curr, row_bbox, "vat_recap"))
+                            except ValueError:
+                                pass
+                        if row_curr:
+                            detected_currencies.append(row_curr)
                     in_vat_recap = False
                 except ValueError:
                     pass
@@ -1264,8 +1391,13 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
                 try:
                     s_net = parse_czech_decimal(sparts[1])
                     s_vat = parse_czech_decimal(sparts[2])
-                    set_field("celkem_bez_dph", s_net, _make_bbox(line.page, line.x, line.y, line.w, line.h))
-                    set_field("dph_celkem", s_vat, _make_bbox(line.page, line.x, line.y, line.w, line.h))
+                    s_bbox = _make_bbox(line.page, line.x, line.y, line.w, line.h)
+                    curr_m = _CURRENCY_RE.search(txt)
+                    s_curr = _normalize_currency(curr_m.group(1)) if curr_m else table_header_currency
+                    net_candidates.append((s_net, s_curr, s_bbox, "sum_items"))
+                    vat_candidates.append((s_vat, s_curr, s_bbox, "sum_items"))
+                    if s_curr:
+                        detected_currencies.append(s_curr)
                 except ValueError:
                     pass
 
@@ -1418,7 +1550,11 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
         m_curr_lbl = re.search(r"\bměna\s*:?\s*(CZK|EUR|USD|Kč)\b", txt, re.IGNORECASE)
         if m_curr_lbl:
             curr = _normalize_currency(m_curr_lbl.group(1))
-            set_field("mena", curr, _sub_bbox(line, m_curr_lbl.start(1), m_curr_lbl.end(1)))
+            curr_bbox = _sub_bbox(line, m_curr_lbl.start(1), m_curr_lbl.end(1))
+            if explicit_header_currency is None:
+                explicit_header_currency = curr
+                explicit_header_currency_bbox = curr_bbox
+            set_field("mena", curr, curr_bbox)
             detected_currencies.append(curr)
 
         # Cena celkem (např. IKEA před odečtením předplatby)
@@ -1430,49 +1566,53 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
                 if parsed_cc[1]:
                     detected_currencies.append(parsed_cc[1])
 
-        # Součty (bez DPH, DPH celkem, s DPH)
-        m_net_lbl = re.search(r"(?:celkem\s+bez\s+dph|základ\s+daně\s+celkem|základ\s+dph|základ\s+daně)\s*:?", txt, re.IGNORECASE)
+        # Součty (bez DPH, DPH celkem, s DPH) — zachycujeme všechny měnové varianty (X05/N03)
+        m_net_lbl = re.search(
+            r"(?:celkem\s+bez\s+dph|základ\s+daně\s+celkem|základ\s+dph|základ\s+daně)(?:\s*(?:v\s+|\()(CZK|EUR|USD|Kč)\)?)?\s*:?",
+            txt,
+            re.IGNORECASE,
+        )
         if m_net_lbl:
-            parsed = _extract_first_amount_on_line(line, m_net_lbl.end())
-            if parsed is not None:
-                val, curr, bbox = parsed
+            lbl_curr = _normalize_currency(m_net_lbl.group(1)) if m_net_lbl.group(1) else None
+            pairs = _extract_amount_currency_pairs(line, m_net_lbl.end(), default_currency=lbl_curr)
+            for val, curr, bbox in pairs:
                 if not (uhrazeno_predem and val == Decimal("0.00") and polozky):
-                    set_field("celkem_bez_dph", val, bbox)
+                    net_candidates.append((val, curr, bbox, "label"))
                 if curr:
                     detected_currencies.append(curr)
 
-        m_vat_lbl = re.search(r"(?:dph\s+celkem|celkem\s+dph|daň\s+celkem)\s*:?", txt, re.IGNORECASE)
+        m_vat_lbl = re.search(
+            r"(?:dph\s+celkem|celkem\s+dph|daň\s+celkem)(?:\s*(?:v\s+|\()(CZK|EUR|USD|Kč)\)?)?\s*:?",
+            txt,
+            re.IGNORECASE,
+        )
         if m_vat_lbl:
-            parsed = _extract_first_amount_on_line(line, m_vat_lbl.end())
-            if parsed is not None:
-                val, curr, bbox = parsed
+            lbl_curr = _normalize_currency(m_vat_lbl.group(1)) if m_vat_lbl.group(1) else None
+            pairs = _extract_amount_currency_pairs(line, m_vat_lbl.end(), default_currency=lbl_curr)
+            for val, curr, bbox in pairs:
                 if not (uhrazeno_predem and val == Decimal("0.00") and polozky):
-                    set_field("dph_celkem", val, bbox)
+                    vat_candidates.append((val, curr, bbox, "label"))
                 if curr:
                     detected_currencies.append(curr)
 
         m_gross_lbl = re.search(
-            r"(?:celkem\s+s\s+dph|celkem\s+k\s+úhradě|částka\s+k\s+úhradě|celkem\s+zaplatíte)\s*:?",
+            r"(?:celkem\s+s\s+dph|celkem\s+k\s+úhradě|částka\s+k\s+úhradě|celkem\s+zaplatíte)(?:\s*(?:v\s+|\()(CZK|EUR|USD|Kč)\)?)?\s*:?",
             txt,
             re.IGNORECASE,
         )
         if m_gross_lbl:
-            parsed = _extract_first_amount_on_line(line, m_gross_lbl.end())
-            if parsed is None and next_line is not None:
-                parsed = _extract_first_amount_on_line(next_line, 0)
-            if parsed is not None:
-                val, curr, bbox = parsed
+            lbl_curr = _normalize_currency(m_gross_lbl.group(1)) if m_gross_lbl.group(1) else None
+            pairs = _extract_amount_currency_pairs(line, m_gross_lbl.end(), default_currency=lbl_curr)
+            if not pairs and next_line is not None:
+                pairs = _extract_amount_currency_pairs(next_line, 0, default_currency=lbl_curr)
+            for val, curr, bbox in pairs:
                 if uhrazeno_predem and val == Decimal("0.00") and cena_celkem_prepaid is not None:
                     fields["k_uhrade"] = Decimal("0.00")
-                    set_field("celkem_s_dph", cena_celkem_prepaid[0], cena_celkem_prepaid[2])
-                    if cena_celkem_prepaid[1] and "mena" not in fields:
-                        set_field("mena", cena_celkem_prepaid[1], cena_celkem_prepaid[2])
+                    gross_candidates.append((cena_celkem_prepaid[0], cena_celkem_prepaid[1], cena_celkem_prepaid[2], "label"))
                 else:
-                    set_field("celkem_s_dph", val, bbox)
+                    gross_candidates.append((val, curr, bbox, "label"))
                     if curr:
                         detected_currencies.append(curr)
-                        if "mena" not in fields:
-                            set_field("mena", curr, bbox)
 
     if "dodavatel_ucet" not in fields and split_acct_num is not None and split_bank_code:
         set_field(
@@ -1481,9 +1621,77 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
             split_acct_num[1],
         )
 
+    # Jednotné určení autoritativní měny dokladu pro hlavičku, řádky i rekapitulaci DPH (X05/N03).
+    doc_currency: str | None = explicit_header_currency
+    if doc_currency is None:
+        for _val, cand_curr, _bbox, src_kind in gross_candidates:
+            if src_kind == "label" and cand_curr:
+                doc_currency = cand_curr
+                break
+    if doc_currency is None:
+        item_currs = [it["mena"] for it in polozky if it.get("mena")]
+        if item_currs and len(set(item_currs)) == 1:
+            doc_currency = item_currs[0]
+    if doc_currency is None and detected_currencies:
+        doc_currency = detected_currencies[0]
+    if doc_currency is None and (gross_candidates or net_candidates) and "kč" in full_joined.lower():
+        doc_currency = "CZK"
+
+    # Pokud hlavička je v cizí měně (např. EUR) a položky byly vyčteny v zákonné CZK rekapitulaci
+    # (např. řádek 25 000 Kč vs hlavička 1 000 EUR při kurzu 25), převedeme řádky do měny dokladu.
+    if polozky and doc_currency and doc_currency != "CZK":
+        item_curr_set = {it.get("mena") for it in polozky if it.get("mena")}
+        header_gross_doc = _pick_currency_candidate(gross_candidates, doc_currency)
+        if item_curr_set == {"CZK"} and header_gross_doc is not None and header_gross_doc[0] > Decimal("0.00"):
+            items_gross_czk = sum((parse_czech_decimal(it["celkem_s_dph"]) for it in polozky), Decimal("0.00"))
+            eff_fx = fx_rate_czk
+            if eff_fx is None and items_gross_czk > Decimal("0.00"):
+                gross_czk_cand = _pick_currency_candidate(gross_candidates, "CZK")
+                if gross_czk_cand is not None and abs(gross_czk_cand[0] - items_gross_czk) <= Decimal("0.05"):
+                    eff_fx = (items_gross_czk / header_gross_doc[0]).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            if eff_fx is not None and eff_fx > 0:
+                converted_gross_sum = (items_gross_czk / eff_fx).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+                if abs(converted_gross_sum - header_gross_doc[0]) <= Decimal("0.05"):
+                    fx_rate_czk = eff_fx
+                    fields["celkem_s_dph_czk"] = items_gross_czk
+                    fields["celkem_bez_dph_czk"] = sum((parse_czech_decimal(it["celkem_bez_dph"]) for it in polozky), Decimal("0.00"))
+                    fields["dph_celkem_czk"] = sum((parse_czech_decimal(it["dph"]) for it in polozky), Decimal("0.00"))
+                    for it in polozky:
+                        qty_it = parse_czech_quantity(it["mnozstvi"])
+                        net_conv = (parse_czech_decimal(it["celkem_bez_dph"]) / eff_fx).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+                        gross_conv = (parse_czech_decimal(it["celkem_s_dph"]) / eff_fx).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+                        vat_conv = (gross_conv - net_conv).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+                        up_conv = (net_conv / qty_it).quantize(CENT_QUANT, rounding=ROUND_HALF_UP) if qty_it else Decimal("0.00")
+                        it["celkem_bez_dph"] = net_conv
+                        it["dph"] = vat_conv
+                        it["celkem_s_dph"] = gross_conv
+                        it["cena_za_jednotku"] = up_conv
+                        it["mena"] = doc_currency
+
+    if doc_currency:
+        for it in polozky:
+            it["mena"] = doc_currency
+
+    items_net_hint = sum((parse_czech_decimal(it["celkem_bez_dph"]) for it in polozky), Decimal("0.00")) if polozky else None
+    items_vat_hint = sum((parse_czech_decimal(it["dph"]) for it in polozky), Decimal("0.00")) if polozky else None
+    items_gross_hint = sum((parse_czech_decimal(it["celkem_s_dph"]) for it in polozky), Decimal("0.00")) if polozky else None
+
+    picked_net = _pick_currency_candidate(net_candidates, doc_currency, expected_val=items_net_hint)
+    picked_vat = _pick_currency_candidate(vat_candidates, doc_currency, expected_val=items_vat_hint)
+    picked_gross = _pick_currency_candidate(gross_candidates, doc_currency, expected_val=items_gross_hint)
+    if picked_net is not None:
+        set_field("celkem_bez_dph", picked_net[0], picked_net[2])
+    if picked_vat is not None:
+        set_field("dph_celkem", picked_vat[0], picked_vat[2])
+    if picked_gross is not None:
+        set_field("celkem_s_dph", picked_gross[0], picked_gross[2])
+
     # Předem uhrazený řádný daňový doklad (např. IKEA vyúčtovací faktura k předplatbě):
     if uhrazeno_predem:
         fields["uhrazeno_predem"] = True
+        fields["uhrazeno"] = True
+        fields["paid"] = True
+        fields["payment_status"] = "paid"
         if "celkem_s_dph" not in fields and cena_celkem_prepaid is not None:
             set_field("celkem_s_dph", cena_celkem_prepaid[0], cena_celkem_prepaid[2])
         if "datum_splatnosti" not in fields and "datum_vystaveni" in fields:
@@ -1509,12 +1717,31 @@ def extract_invoice_fields(ocr_input: str | Mapping[str, Any]) -> dict[str, Any]
             set_field("celkem_bez_dph", items_net, items_bbox)
             set_field("dph_celkem", items_vat, items_bbox)
 
-    if "mena" not in fields and detected_currencies:
-        fallback_bbox = source_bbox.get("celkem_s_dph") or _make_bbox(1, 40.0, 48.0, 60.0, 14.0)
-        set_field("mena", detected_currencies[0], fallback_bbox)
-    elif "mena" not in fields and ("celkem_s_dph" in fields or "celkem_bez_dph" in fields) and "kč" in full_joined.lower():
-        fallback_bbox = source_bbox.get("celkem_s_dph") or _make_bbox(1, 40.0, 48.0, 60.0, 14.0)
-        set_field("mena", "CZK", fallback_bbox)
+    if doc_currency and "mena" not in fields:
+        fallback_bbox = explicit_header_currency_bbox or source_bbox.get("celkem_s_dph") or _make_bbox(1, 40.0, 48.0, 60.0, 14.0)
+        set_field("mena", doc_currency, fallback_bbox)
+
+    if doc_currency and doc_currency != "CZK":
+        czk_net = _pick_currency_candidate([c for c in net_candidates if c[1] == "CZK"], "CZK")
+        czk_vat = _pick_currency_candidate([c for c in vat_candidates if c[1] == "CZK"], "CZK")
+        czk_gross = _pick_currency_candidate([c for c in gross_candidates if c[1] == "CZK"], "CZK")
+        if czk_net is not None and "celkem_bez_dph_czk" not in fields:
+            fields["celkem_bez_dph_czk"] = czk_net[0]
+        if czk_vat is not None and "dph_celkem_czk" not in fields:
+            fields["dph_celkem_czk"] = czk_vat[0]
+        if czk_gross is not None and "celkem_s_dph_czk" not in fields:
+            fields["celkem_s_dph_czk"] = czk_gross[0]
+        if fx_rate_czk is None and "celkem_s_dph" in fields and "celkem_s_dph_czk" in fields:
+            doc_g = parse_czech_decimal(fields["celkem_s_dph"])
+            czk_g = parse_czech_decimal(fields["celkem_s_dph_czk"])
+            if doc_g > Decimal("0.00") and czk_g > Decimal("0.00"):
+                fx_rate_czk = (czk_g / doc_g).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        if fx_rate_czk is not None:
+            fields["fx_rate_czk"] = fx_rate_czk
+            if "celkem_s_dph_czk" not in fields and "celkem_s_dph" in fields:
+                fields["celkem_s_dph_czk"] = (
+                    parse_czech_decimal(fields["celkem_s_dph"]) * fx_rate_czk
+                ).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
 
     if polozky:
         # Agregovaný bounding box přes všechny řádky položek.
@@ -1859,6 +2086,7 @@ def build_invoice_payload_json(
                 "total_without_vat": str(line_net),
                 "vat_amount": str(line_vat),
                 "total_with_vat": str(line_gross),
+                "currency": currency,
                 "nazev": desc,
                 "mnozstvi": str(qty),
                 "jednotka": unit,
@@ -1867,6 +2095,7 @@ def build_invoice_payload_json(
                 "celkem_bez_dph": str(line_net),
                 "dph": str(line_vat),
                 "celkem_s_dph": str(line_gross),
+                "mena": currency,
             }
         )
         b = vat_buckets.setdefault(
@@ -1883,6 +2112,7 @@ def build_invoice_payload_json(
             "taxable_amount": str(vat_buckets[rate]["net"]),
             "vat_amount": str(vat_buckets[rate]["vat"]),
             "gross_amount": str(vat_buckets[rate]["gross"]),
+            "currency": currency,
         }
         for rate in sorted(vat_buckets)
     ]
@@ -1897,6 +2127,7 @@ def build_invoice_payload_json(
         adis_meta = {
             "source": adis_check.get("source") or "",
             "checked_at_utc": adis_check.get("checked_at_utc") or "",
+            "verified_bank_account": adis_check.get("account") or sup_acct,
             "currency": adis_check.get("currency") or currency,
             "original_amount": str(adis_check.get("original_amount")) if adis_check.get("original_amount") is not None else str(gross_total),
             "amount_czk": str(adis_check.get("amount_czk")) if adis_check.get("amount_czk") is not None else None,
@@ -1905,6 +2136,58 @@ def build_invoice_payload_json(
             "nespolehlivy_platce": adis_check.get("nespolehlivy_platce"),
             "ucet_zverejnen": adis_check.get("ucet_zverejnen"),
         }
+
+    # Konzistentní kurz a CZK přepočet do payload_json (X05/N03)
+    fx_rate_czk_dec: Decimal | None = None
+    total_with_vat_czk_dec: Decimal | None = None
+    total_without_vat_czk_dec: Decimal | None = None
+    total_vat_czk_dec: Decimal | None = None
+    if currency == "CZK":
+        total_with_vat_czk_dec = gross_total
+        total_without_vat_czk_dec = net_total
+        total_vat_czk_dec = vat_total
+    else:
+        raw_fx = fields.get("fx_rate_czk") or fields.get("kurz_czk")
+        if raw_fx not in (None, ""):
+            try:
+                cand_fx = Decimal(str(raw_fx).replace(",", "."))
+                if cand_fx > 0:
+                    fx_rate_czk_dec = cand_fx
+            except InvalidOperation:
+                pass
+        if fx_rate_czk_dec is None and isinstance(adis_check, Mapping) and adis_check.get("fx_rate") not in (None, ""):
+            try:
+                cand_fx = Decimal(str(adis_check["fx_rate"]).replace(",", "."))
+                if cand_fx > 0:
+                    fx_rate_czk_dec = cand_fx
+            except InvalidOperation:
+                pass
+        if fields.get("celkem_s_dph_czk") not in (None, ""):
+            total_with_vat_czk_dec = parse_czech_decimal(fields["celkem_s_dph_czk"])
+        elif isinstance(adis_check, Mapping) and adis_check.get("amount_czk") not in (None, ""):
+            total_with_vat_czk_dec = parse_czech_decimal(adis_check["amount_czk"])
+        elif fx_rate_czk_dec is not None:
+            total_with_vat_czk_dec = (gross_total * fx_rate_czk_dec).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+
+        if fx_rate_czk_dec is None and total_with_vat_czk_dec is not None and gross_total > Decimal("0.00"):
+            fx_rate_czk_dec = (total_with_vat_czk_dec / gross_total).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+        if fields.get("celkem_bez_dph_czk") not in (None, ""):
+            total_without_vat_czk_dec = parse_czech_decimal(fields["celkem_bez_dph_czk"])
+        elif fx_rate_czk_dec is not None:
+            total_without_vat_czk_dec = (net_total * fx_rate_czk_dec).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+
+        if fields.get("dph_celkem_czk") not in (None, ""):
+            total_vat_czk_dec = parse_czech_decimal(fields["dph_celkem_czk"])
+        elif fx_rate_czk_dec is not None:
+            total_vat_czk_dec = (vat_total * fx_rate_czk_dec).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+
+    is_paid = bool(
+        fields.get("uhrazeno_predem")
+        or fields.get("uhrazeno")
+        or fields.get("paid")
+        or str(fields.get("payment_status") or "").strip().lower() in {"paid", "uhrazeno", "prepaid"}
+    )
 
     payload: dict[str, Any] = {
         "schema": "polarita.ocr-invoice-payload.v1",
@@ -1927,10 +2210,24 @@ def build_invoice_payload_json(
         "customer_dic": normalize_dic(fields.get("odberatel_dic") or COMPANY_DIC),
         "customer_psc": normalize_psc(fields.get("odberatel_psc") or COMPANY_PSC),
         "is_proforma": bool(fields.get("is_proforma")),
-        "uhrazeno_predem": bool(fields.get("uhrazeno_predem")),
+        "uhrazeno_predem": bool(fields.get("uhrazeno_predem") or is_paid),
+        "uhrazeno": is_paid,
+        "paid": is_paid,
+        "payment_status": "paid" if is_paid else "unpaid",
         "lines": lines_out,
         "vat_breakdown": vat_breakdown,
     }
+    if currency != "CZK" and fx_rate_czk_dec is not None:
+        payload["fx_rate_czk"] = str(fx_rate_czk_dec)
+    if total_with_vat_czk_dec is not None:
+        payload["total_with_vat_czk"] = str(total_with_vat_czk_dec)
+    if total_without_vat_czk_dec is not None:
+        payload["total_without_vat_czk"] = str(total_without_vat_czk_dec)
+    if total_vat_czk_dec is not None:
+        payload["total_vat_czk"] = str(total_vat_czk_dec)
+    payment_date = str(fields.get("payment_date") or fields.get("datum_uhrady") or "").strip()
+    if payment_date:
+        payload["payment_date"] = payment_date
     if raw_isdoc_xml:
         payload["raw_isdoc_xml"] = raw_isdoc_xml
     if adis_meta is not None:
@@ -1956,7 +2253,7 @@ class LocalAdisRegistryClient:
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         if records:
             for key, rec in records.items():
-                checked_val = rec.get("checked_at_utc", _UNSET) if "checked_at_utc" in rec else _UNSET
+                checked_val = rec.get("checked_at_utc") if "checked_at_utc" in rec else rec.get("verified_at_utc")
                 self.register_record(
                     dic=str(rec.get("dic") or key),
                     ico=str(rec.get("ico") or ""),
@@ -1989,17 +2286,17 @@ class LocalAdisRegistryClient:
         platce_dph: bool = True,
         stav: str = "OK",
         source: str = "manual_verified",
-        checked_at_utc: Any = _UNSET,
+        checked_at_utc: Any = None,
     ) -> None:
-        """Zaregistruje záznam dodavatele do lokálního registru `ADIS` včetně původu a času ověření."""
+        """Zaregistruje záznam dodavatele do lokálního registru `ADIS` včetně původu a času ověření.
+
+        Chybějící nebo prázdný `checked_at_utc` NIKDY nedoplňuje aktuálním časem (N18 fail-closed).
+        """
         clean_dic = normalize_dic(dic)
         clean_ico = normalize_ico(ico) or (clean_dic[2:] if clean_dic.startswith("CZ") else "")
         norm_accounts = [normalize_bank_account(acc) for acc in zverejnene_ucty if normalize_bank_account(acc)]
-        if checked_at_utc is _UNSET:
-            checked_iso = self._now_utc().isoformat()
-        else:
-            parsed_dt = _parse_utc_iso(checked_at_utc)
-            checked_iso = parsed_dt.isoformat() if parsed_dt is not None else ""
+        parsed_dt = None if checked_at_utc is _UNSET else _parse_utc_iso(checked_at_utc)
+        checked_iso = parsed_dt.isoformat() if parsed_dt is not None else ""
         clean_source = str(source or "manual_verified").strip() or "manual_verified"
         payload = {
             "stav": stav,
@@ -2326,6 +2623,7 @@ def build_demo_adis_client(
 ) -> LocalAdisRegistryClient:
     """Explicitní testovací/demo ADIS registr pro 20 vzorových faktur (NIKDY nepoužívat v produkci!)."""
     client = LocalAdisRegistryClient(ttl_seconds=ttl_seconds, now_fn=now_fn)
+    checked_now = client._now_utc().isoformat()
     for inv in SAMPLE_20_INVOICES:
         gt = inv["ground_truth"]
         client.register_record(
@@ -2336,6 +2634,7 @@ def build_demo_adis_client(
             platce_dph=True,
             stav="OK",
             source="test_fixture",
+            checked_at_utc=checked_now,
         )
     return client
 
@@ -2441,10 +2740,14 @@ def check_adis_reliability(
     adis_source = str(adis_resp.get("source") or adis_resp.get("zdroj") or "unknown").strip()
     adis_checked_at = str(adis_resp.get("checked_at_utc") or "").strip()
     is_expired = bool(adis_resp.get("expired")) or adis_resp.get("stav") == "EXPIRED"
-    if not is_expired and adis_checked_at:
-        exp_flag, _, norm_checked = _evaluate_adis_ttl(adis_checked_at, now_utc=eff_now, ttl_seconds=eff_ttl)
-        adis_checked_at = norm_checked
-        is_expired = exp_flag
+    if not is_expired:
+        if adis_checked_at:
+            exp_flag, _, norm_checked = _evaluate_adis_ttl(adis_checked_at, now_utc=eff_now, ttl_seconds=eff_ttl)
+            adis_checked_at = norm_checked
+            is_expired = exp_flag
+        elif adis_resp.get("stav") == "OK":
+            # Záznam bez časového razítka `checked_at_utc` je vždy fail-closed expirovaný (N18).
+            is_expired = True
 
     if is_expired:
         return {
@@ -2512,10 +2815,21 @@ def check_adis_reliability(
         published_set = {normalize_bank_account(u) for u in adis_resp.get("zverejnene_ucty", [])}
         account_published = bool(account) and account in published_set
 
+    eff_fx_rates = dict(fx_rates) if fx_rates else {}
+    if currency != "CZK" and not any(_normalize_currency(str(k)) == currency for k in eff_fx_rates):
+        doc_fx = fields.get("fx_rate_czk") or fields.get("kurz_czk")
+        if doc_fx not in (None, ""):
+            try:
+                cand_doc_fx = Decimal(str(doc_fx).replace(",", "."))
+                if cand_doc_fx > 0:
+                    eff_fx_rates[currency] = cand_doc_fx
+            except InvalidOperation:
+                pass
+
     fx_info = convert_amount_to_czk(
         gross_amount,
         currency,
-        fx_rates=fx_rates,
+        fx_rates=eff_fx_rates or None,
         fx_date=fx_date,
         cnb_fetcher=cnb_fetcher,
         allow_live_fx=allow_live_fx if (currency != "CZK" and is_vat_payer and not account_published) else False,
@@ -2900,7 +3214,23 @@ def export_uol_xml(
         else f"Predavka pripravena roli {prepared_by} pro {TARGET_ACCOUNTING_ORG}; prikaz k platbe pouze pres Decisions {APPROVER_JEDNATEL_PID}."
     )
     _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}Note", note_txt)
-    _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}LocalCurrencyCode", _normalize_currency(str(fields["mena"])))
+    doc_curr = _normalize_currency(str(fields["mena"]))
+    doc_fx_rate: Decimal | None = None
+    if doc_curr != "CZK" and fields.get("fx_rate_czk") not in (None, ""):
+        try:
+            cand_fx = Decimal(str(fields["fx_rate_czk"]).replace(",", "."))
+            if cand_fx > 0:
+                doc_fx_rate = cand_fx
+        except InvalidOperation:
+            doc_fx_rate = None
+
+    if doc_curr != "CZK" and doc_fx_rate is not None:
+        _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}LocalCurrencyCode", "CZK")
+        _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}ForeignCurrencyCode", doc_curr)
+        _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}CurrRate", str(doc_fx_rate))
+        _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}RefCurrRate", "1")
+    else:
+        _add_xml_text(root, f"{{{ISDOC_NAMESPACE}}}LocalCurrencyCode", doc_curr)
 
     # Dodavatel
     sup_party = ET.SubElement(root, f"{{{ISDOC_NAMESPACE}}}AccountingSupplierParty")
@@ -2947,11 +3277,26 @@ def export_uol_xml(
         vat_line = parse_czech_decimal(item["dph"])
         gross_line = parse_czech_decimal(item["celkem_s_dph"])
         vat_rate = parse_czech_quantity(item["sazba_dph"])
+        unit_price_line = parse_czech_decimal(item["cena_za_jednotku"])
 
-        _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}LineExtensionAmount", str(net_line))
-        _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}LineExtensionAmountTaxInclusive", str(gross_line))
-        _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}LineExtensionTaxAmount", str(vat_line))
-        _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}UnitPrice", str(parse_czech_decimal(item["cena_za_jednotku"])))
+        if doc_curr != "CZK" and doc_fx_rate is not None:
+            net_czk_line = (net_line * doc_fx_rate).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+            gross_czk_line = (gross_line * doc_fx_rate).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+            vat_czk_line = (gross_czk_line - net_czk_line).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+            up_czk_line = (unit_price_line * doc_fx_rate).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+            _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}LineExtensionAmount", str(net_czk_line))
+            _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}LineExtensionAmountCurr", str(net_line))
+            _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}LineExtensionAmountTaxInclusive", str(gross_czk_line))
+            _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}LineExtensionAmountTaxInclusiveCurr", str(gross_line))
+            _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}LineExtensionTaxAmount", str(vat_czk_line))
+            _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}LineExtensionTaxAmountCurr", str(vat_line))
+            _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}UnitPrice", str(up_czk_line))
+            _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}UnitPriceCurr", str(unit_price_line))
+        else:
+            _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}LineExtensionAmount", str(net_line))
+            _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}LineExtensionAmountTaxInclusive", str(gross_line))
+            _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}LineExtensionTaxAmount", str(vat_line))
+            _add_xml_text(line_el, f"{{{ISDOC_NAMESPACE}}}UnitPrice", str(unit_price_line))
         cls_tax = ET.SubElement(line_el, f"{{{ISDOC_NAMESPACE}}}ClassifiedTaxCategory")
         _add_xml_text(cls_tax, f"{{{ISDOC_NAMESPACE}}}Percent", str(vat_rate))
         _add_xml_text(cls_tax, f"{{{ISDOC_NAMESPACE}}}VATCalculationMethod", "0")
@@ -2963,20 +3308,62 @@ def export_uol_xml(
         bucket["vat"] += vat_line
         bucket["gross"] += gross_line
 
+    header_net_dec = parse_czech_decimal(fields["celkem_bez_dph"])
+    header_vat_dec = parse_czech_decimal(fields["dph_celkem"])
+    header_gross_dec = parse_czech_decimal(fields["celkem_s_dph"])
+
     tax_total = ET.SubElement(root, f"{{{ISDOC_NAMESPACE}}}TaxTotal")
     for rate in sorted(vat_buckets):
         sub = ET.SubElement(tax_total, f"{{{ISDOC_NAMESPACE}}}TaxSubTotal")
-        _add_xml_text(sub, f"{{{ISDOC_NAMESPACE}}}TaxableAmount", str(vat_buckets[rate]["net"]))
-        _add_xml_text(sub, f"{{{ISDOC_NAMESPACE}}}TaxAmount", str(vat_buckets[rate]["vat"]))
-        _add_xml_text(sub, f"{{{ISDOC_NAMESPACE}}}TaxInclusiveAmount", str(vat_buckets[rate]["gross"]))
+        if doc_curr != "CZK" and doc_fx_rate is not None:
+            sub_net_czk = (vat_buckets[rate]["net"] * doc_fx_rate).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+            sub_gross_czk = (vat_buckets[rate]["gross"] * doc_fx_rate).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+            sub_vat_czk = (sub_gross_czk - sub_net_czk).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+            _add_xml_text(sub, f"{{{ISDOC_NAMESPACE}}}TaxableAmount", str(sub_net_czk))
+            _add_xml_text(sub, f"{{{ISDOC_NAMESPACE}}}TaxableAmountCurr", str(vat_buckets[rate]["net"]))
+            _add_xml_text(sub, f"{{{ISDOC_NAMESPACE}}}TaxAmount", str(sub_vat_czk))
+            _add_xml_text(sub, f"{{{ISDOC_NAMESPACE}}}TaxAmountCurr", str(vat_buckets[rate]["vat"]))
+            _add_xml_text(sub, f"{{{ISDOC_NAMESPACE}}}TaxInclusiveAmount", str(sub_gross_czk))
+            _add_xml_text(sub, f"{{{ISDOC_NAMESPACE}}}TaxInclusiveAmountCurr", str(vat_buckets[rate]["gross"]))
+        else:
+            _add_xml_text(sub, f"{{{ISDOC_NAMESPACE}}}TaxableAmount", str(vat_buckets[rate]["net"]))
+            _add_xml_text(sub, f"{{{ISDOC_NAMESPACE}}}TaxAmount", str(vat_buckets[rate]["vat"]))
+            _add_xml_text(sub, f"{{{ISDOC_NAMESPACE}}}TaxInclusiveAmount", str(vat_buckets[rate]["gross"]))
         cat = ET.SubElement(sub, f"{{{ISDOC_NAMESPACE}}}TaxCategory")
         _add_xml_text(cat, f"{{{ISDOC_NAMESPACE}}}Percent", str(rate))
-    _add_xml_text(tax_total, f"{{{ISDOC_NAMESPACE}}}TaxAmount", str(parse_czech_decimal(fields["dph_celkem"])))
+    if doc_curr != "CZK" and doc_fx_rate is not None:
+        hdr_net_czk = (
+            parse_czech_decimal(fields["celkem_bez_dph_czk"])
+            if fields.get("celkem_bez_dph_czk") not in (None, "")
+            else (header_net_dec * doc_fx_rate).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+        )
+        hdr_gross_czk = (
+            parse_czech_decimal(fields["celkem_s_dph_czk"])
+            if fields.get("celkem_s_dph_czk") not in (None, "")
+            else (header_gross_dec * doc_fx_rate).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+        )
+        hdr_vat_czk = (
+            parse_czech_decimal(fields["dph_celkem_czk"])
+            if fields.get("dph_celkem_czk") not in (None, "")
+            else (hdr_gross_czk - hdr_net_czk).quantize(CENT_QUANT, rounding=ROUND_HALF_UP)
+        )
+        _add_xml_text(tax_total, f"{{{ISDOC_NAMESPACE}}}TaxAmount", str(hdr_vat_czk))
+        _add_xml_text(tax_total, f"{{{ISDOC_NAMESPACE}}}TaxAmountCurr", str(header_vat_dec))
+    else:
+        _add_xml_text(tax_total, f"{{{ISDOC_NAMESPACE}}}TaxAmount", str(header_vat_dec))
 
     monetary = ET.SubElement(root, f"{{{ISDOC_NAMESPACE}}}LegalMonetaryTotal")
-    _add_xml_text(monetary, f"{{{ISDOC_NAMESPACE}}}TaxExclusiveAmount", str(parse_czech_decimal(fields["celkem_bez_dph"])))
-    _add_xml_text(monetary, f"{{{ISDOC_NAMESPACE}}}TaxInclusiveAmount", str(parse_czech_decimal(fields["celkem_s_dph"])))
-    _add_xml_text(monetary, f"{{{ISDOC_NAMESPACE}}}PayableAmount", str(parse_czech_decimal(fields["celkem_s_dph"])))
+    if doc_curr != "CZK" and doc_fx_rate is not None:
+        _add_xml_text(monetary, f"{{{ISDOC_NAMESPACE}}}TaxExclusiveAmount", str(hdr_net_czk))
+        _add_xml_text(monetary, f"{{{ISDOC_NAMESPACE}}}TaxExclusiveAmountCurr", str(header_net_dec))
+        _add_xml_text(monetary, f"{{{ISDOC_NAMESPACE}}}TaxInclusiveAmount", str(hdr_gross_czk))
+        _add_xml_text(monetary, f"{{{ISDOC_NAMESPACE}}}TaxInclusiveAmountCurr", str(header_gross_dec))
+        _add_xml_text(monetary, f"{{{ISDOC_NAMESPACE}}}PayableAmount", str(hdr_gross_czk))
+        _add_xml_text(monetary, f"{{{ISDOC_NAMESPACE}}}PayableAmountCurr", str(header_gross_dec))
+    else:
+        _add_xml_text(monetary, f"{{{ISDOC_NAMESPACE}}}TaxExclusiveAmount", str(header_net_dec))
+        _add_xml_text(monetary, f"{{{ISDOC_NAMESPACE}}}TaxInclusiveAmount", str(header_gross_dec))
+        _add_xml_text(monetary, f"{{{ISDOC_NAMESPACE}}}PayableAmount", str(header_gross_dec))
 
     pay_means = ET.SubElement(root, f"{{{ISDOC_NAMESPACE}}}PaymentMeans")
     payment = ET.SubElement(pay_means, f"{{{ISDOC_NAMESPACE}}}Payment")
@@ -3808,6 +4195,7 @@ def run_demo_20_invoices() -> dict[str, Any]:
         ico=extracted_samples[0]["fields"]["dodavatel_ico"],
         nespolehlivy_platce=True,
         zverejnene_ucty=[extracted_samples[0]["fields"]["dodavatel_ucet"]],
+        checked_at_utc=unreliable_adis._now_utc().isoformat(),
     )
     res_unreliable = validate_invoice_hard_guards(extracted_samples[0], adis_client=unreliable_adis)
 
@@ -3833,6 +4221,7 @@ def run_demo_20_invoices() -> dict[str, Any]:
         ico=unpub_invoice["dodavatel_ico"],
         nespolehlivy_platce=False,
         zverejnene_ucty=["99999999/0100"],
+        checked_at_utc=unpub_adis._now_utc().isoformat(),
     )
     res_unpub = validate_invoice_hard_guards(unpub_invoice, adis_client=unpub_adis)
 

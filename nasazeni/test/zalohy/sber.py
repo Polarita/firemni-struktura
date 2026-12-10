@@ -10,6 +10,7 @@ from pathlib import Path
 import secrets
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -77,6 +78,51 @@ def hashfile(path):
         return hashlib.file_digest(stream,"sha256").hexdigest()
 
 
+def collect_muj_profil(root, source_dir=None):
+    """Zazálohuje state.db (SQLite online backup API) a audit.jsonl osobního profilu (N26)."""
+    src_dir = Path(source_dir) if source_dir is not None else Path(
+        os.environ.get("POLARITA_PROFIL_STATE", "/var/lib/polarita-muj-profil")
+    )
+    state_src = src_dir / "state.db"
+    audit_src = src_dir / "audit.jsonl"
+    if not state_src.is_file() or state_src.stat().st_size <= 0:
+        raise RuntimeError(f"Chybí nebo je prázdná databáze osobního profilu: {state_src}")
+    if not audit_src.is_file() or audit_src.stat().st_size <= 0:
+        raise RuntimeError(f"Chybí nebo je prázdný auditní log osobního profilu: {audit_src}")
+
+    target = root / "muj-profil"
+    target.mkdir(parents=True, exist_ok=True)
+    state_dst = target / "state.db"
+    audit_dst = target / "audit.jsonl"
+
+    with closing(sqlite3.connect(f"file:{state_src}?mode=ro", uri=True)) as src_con:
+        with closing(sqlite3.connect(str(state_dst))) as dst_con:
+            src_con.backup(dst_con)
+
+    if not state_dst.is_file() or state_dst.stat().st_size <= 0:
+        raise RuntimeError("Online záloha state.db osobního profilu vytvořila prázdný soubor")
+    with closing(sqlite3.connect(f"file:{state_dst}?mode=ro", uri=True)) as verify_con:
+        chk = verify_con.execute("PRAGMA integrity_check").fetchone()
+        if chk != ("ok",):
+            raise RuntimeError(f"Neplatná integrita zálohy state.db osobního profilu: {chk!r}")
+
+    shutil.copyfile(audit_src, audit_dst)
+    if not audit_dst.is_file() or audit_dst.stat().st_size <= 0:
+        raise RuntimeError("Kopie audit.jsonl osobního profilu je prázdná")
+    audit_lines = [ln for ln in audit_dst.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not audit_lines:
+        raise RuntimeError("Auditní log audit.jsonl osobního profilu neobsahuje žádný záznam")
+    for line in audit_lines:
+        row = json.loads(line)
+        if not isinstance(row, dict):
+            raise RuntimeError("Neplatný JSON záznam v audit.jsonl osobního profilu")
+    return {
+        "state_bytes": state_dst.stat().st_size,
+        "audit_bytes": audit_dst.stat().st_size,
+        "audit_records": len(audit_lines),
+    }
+
+
 def collect(root):
     with snapshot("polarita_zfs/data/incus/pool/containers/postgres-test") as src:
         inzenyring.sber(src/"rootfs",root/"inzenyring")
@@ -118,6 +164,7 @@ def collect(root):
         target.mkdir()
         for area in provoz.hovory.uloz.AREAS:
             copytree(src/area,target/area)
+    collect_muj_profil(root)
     with provoz.manager() as admin:
         token = provoz.p.login(provoz.p.credentials("reditelstvi-test", admin))
         try:

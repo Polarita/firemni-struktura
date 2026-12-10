@@ -472,60 +472,205 @@ def parse_isdoc_xml_bytes(xml_bytes: bytes) -> dict[str, Any]:
     if duzp_raw:
         put("duzp", m19.parse_czech_date(duzp_raw), 12)
 
-    foreign_curr = _find_text(root, "ForeignCurrencyCode")
-    local_curr = _find_text(root, "LocalCurrencyCode")
-    curr_raw = foreign_curr or local_curr or "CZK"
-    use_foreign_amounts = bool(foreign_curr and m19._normalize_currency(foreign_curr) != "CZK")
+    foreign_curr_raw = _find_text(root, "ForeignCurrencyCode")
+    local_curr_raw = _find_text(root, "LocalCurrencyCode")
+    foreign_curr_norm = m19._normalize_currency(foreign_curr_raw) if foreign_curr_raw else ""
+    local_curr_norm = m19._normalize_currency(local_curr_raw) if local_curr_raw else ""
 
-    net_raw = (
-        (_find_text(monetary, "TaxExclusiveAmountCurr") if use_foreign_amounts else "")
-        or _find_text(monetary, "TaxExclusiveAmount")
-    )
-    vat_raw = (
-        (_find_text(tax_total, "TaxAmountCurr") if use_foreign_amounts else "")
-        or _find_text(tax_total, "TaxAmount")
-    )
-    gross_raw = (
-        (
-            _find_text(monetary, "TaxInclusiveAmountCurr") or _find_text(monetary, "PayableAmountCurr")
-            if use_foreign_amounts
-            else ""
-        )
-        or _find_text(monetary, "TaxInclusiveAmount")
-        or _find_text(monetary, "PayableAmount")
-    )
-    if net_raw:
-        put("celkem_bez_dph", m19.parse_czech_decimal(net_raw), 13)
-    if vat_raw:
-        put("dph_celkem", m19.parse_czech_decimal(vat_raw), 14)
-    if gross_raw:
-        put("celkem_s_dph", m19.parse_czech_decimal(gross_raw), 15)
+    curr_rate_raw = _find_text(root, "CurrRate")
+    ref_curr_rate_raw = _find_text(root, "RefCurrRate") or "1"
+    fx_rate_czk: Decimal | None = None
+    if curr_rate_raw:
+        try:
+            cr_val = Decimal(curr_rate_raw.replace(" ", "").replace(",", "."))
+            rcr_val = Decimal(ref_curr_rate_raw.replace(" ", "").replace(",", "."))
+            if cr_val > 0 and rcr_val > 0:
+                fx_rate_czk = (cr_val / rcr_val).normalize()
+                if fx_rate_czk == fx_rate_czk.to_integral():
+                    fx_rate_czk = fx_rate_czk.quantize(Decimal("0.01"))
+        except Exception:
+            fx_rate_czk = None
 
-    put("mena", m19._normalize_currency(curr_raw), 16)
+    local_net_raw = _find_text(monetary, "TaxExclusiveAmount")
+    local_vat_raw = _find_text(tax_total, "TaxAmount")
+    local_gross_raw = _find_text(monetary, "TaxInclusiveAmount") or _find_text(monetary, "PayableAmount")
+
+    foreign_net_raw = _find_text(monetary, "TaxExclusiveAmountCurr")
+    foreign_vat_raw = _find_text(tax_total, "TaxAmountCurr")
+    foreign_gross_raw = _find_text(monetary, "TaxInclusiveAmountCurr") or _find_text(monetary, "PayableAmountCurr")
+
+    has_foreign_code = bool(foreign_curr_norm and foreign_curr_norm != (local_curr_norm or "CZK"))
+    header_has_foreign_amounts = bool(foreign_net_raw or foreign_vat_raw or foreign_gross_raw)
+    header_has_local_amounts = bool(local_net_raw or local_vat_raw or local_gross_raw)
+    use_foreign_amounts = has_foreign_code and (header_has_foreign_amounts or not header_has_local_amounts)
+
+    doc_curr = (
+        foreign_curr_norm
+        if use_foreign_amounts
+        else (local_curr_norm or foreign_curr_norm or "CZK")
+    )
+
+    if use_foreign_amounts:
+        if fx_rate_czk is None and foreign_gross_raw and local_gross_raw:
+            try:
+                fg_val = m19.parse_czech_decimal(foreign_gross_raw)
+                lg_val = m19.parse_czech_decimal(local_gross_raw)
+                if fg_val > 0 and lg_val > 0:
+                    fx_rate_czk = (lg_val / fg_val).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            except Exception:
+                pass
+        net_val: Decimal | None = m19.parse_czech_decimal(foreign_net_raw) if foreign_net_raw else None
+        vat_val: Decimal | None = m19.parse_czech_decimal(foreign_vat_raw) if foreign_vat_raw else None
+        gross_val: Decimal | None = m19.parse_czech_decimal(foreign_gross_raw) if foreign_gross_raw else None
+        if net_val is None and local_net_raw and fx_rate_czk:
+            net_val = (m19.parse_czech_decimal(local_net_raw) / fx_rate_czk).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if gross_val is None and local_gross_raw and fx_rate_czk:
+            gross_val = (m19.parse_czech_decimal(local_gross_raw) / fx_rate_czk).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if vat_val is None:
+            if net_val is not None and gross_val is not None:
+                vat_val = (gross_val - net_val).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            elif local_vat_raw and fx_rate_czk:
+                vat_val = (m19.parse_czech_decimal(local_vat_raw) / fx_rate_czk).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if net_val is not None:
+            put("celkem_bez_dph", net_val, 13)
+        if vat_val is not None:
+            put("dph_celkem", vat_val, 14)
+        if gross_val is not None:
+            put("celkem_s_dph", gross_val, 15)
+    else:
+        if local_net_raw:
+            put("celkem_bez_dph", m19.parse_czech_decimal(local_net_raw), 13)
+        if local_vat_raw:
+            put("dph_celkem", m19.parse_czech_decimal(local_vat_raw), 14)
+        if local_gross_raw:
+            put("celkem_s_dph", m19.parse_czech_decimal(local_gross_raw), 15)
+
+    put("mena", doc_curr, 16)
+
+    if doc_curr != "CZK":
+        if fx_rate_czk is not None:
+            fields["fx_rate_czk"] = fx_rate_czk
+        if (local_curr_norm or "CZK") == "CZK":
+            if local_net_raw:
+                fields["celkem_bez_dph_czk"] = m19.parse_czech_decimal(local_net_raw)
+            if local_vat_raw:
+                fields["dph_celkem_czk"] = m19.parse_czech_decimal(local_vat_raw)
+            if local_gross_raw:
+                fields["celkem_s_dph_czk"] = m19.parse_czech_decimal(local_gross_raw)
+        if "celkem_s_dph_czk" not in fields and fx_rate_czk is not None and "celkem_s_dph" in fields:
+            fields["celkem_s_dph_czk"] = (fields["celkem_s_dph"] * fx_rate_czk).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    doc_type = _find_text(root, "DocumentType")
+    note_text = _find_text(root, "Note")
+    is_proforma = (doc_type == "4") or bool(note_text and m19._PROFORMA_RE.search(note_text))
+    if is_proforma:
+        fields["is_proforma"] = True
+
+    payable_raw = _find_text(monetary, "PayableAmountCurr") if use_foreign_amounts else _find_text(monetary, "PayableAmount")
+    paid_deposits_raw = (
+        _find_text(monetary, "PaidDepositsAmountCurr")
+        if use_foreign_amounts
+        else _find_text(monetary, "PaidDepositsAmount")
+    )
+    uhrazeno_predem = bool(note_text and m19._PREPAID_RE.search(note_text))
+    if not uhrazeno_predem and "celkem_s_dph" in fields and fields["celkem_s_dph"] > Decimal("0.00"):
+        if payable_raw:
+            try:
+                if m19.parse_czech_decimal(payable_raw) == Decimal("0.00"):
+                    uhrazeno_predem = True
+            except Exception:
+                pass
+        if not uhrazeno_predem and paid_deposits_raw:
+            try:
+                if m19.parse_czech_decimal(paid_deposits_raw) >= fields["celkem_s_dph"]:
+                    uhrazeno_predem = True
+            except Exception:
+                pass
+    if uhrazeno_predem:
+        fields["uhrazeno_predem"] = True
+        fields["uhrazeno"] = True
+        fields["paid"] = True
+        fields["payment_status"] = "paid"
+        fields["k_uhrade"] = Decimal("0.00")
 
     polozky: list[dict[str, Any]] = []
     lines_el = _find_child(root, "InvoiceLines")
     if lines_el is not None:
-        for idx, line_el in enumerate(lines_el):
-            if _local_name(line_el.tag) != "InvoiceLine":
-                continue
+        raw_line_nodes = [el for el in lines_el if _local_name(el.tag) == "InvoiceLine"]
+        local_gross_dec = m19.parse_czech_decimal(local_gross_raw) if local_gross_raw else None
+        doc_gross_dec = fields.get("celkem_s_dph")
+
+        # Pokud je dokument v cizí měně, ale řádky nemají *Curr elementy a jejich součet odpovídá
+        # zákonné CZK rekapitulaci (např. řádek 25 000 Kč vs hlavička 1 000 EUR při kurzu 25),
+        # převedeme řádky konzistentně do měny dokladu, aby hlavička i řádky byly ve stejné měně (X05/N03).
+        convert_local_lines_to_doc_curr = False
+        if use_foreign_amounts and fx_rate_czk is not None and raw_line_nodes:
+            any_line_has_curr = any(
+                _find_text(le, "LineExtensionAmountCurr") or _find_text(le, "LineExtensionAmountTaxInclusiveCurr")
+                for le in raw_line_nodes
+            )
+            if not any_line_has_curr:
+                raw_local_sum = sum(
+                    (m19.parse_czech_decimal(_find_text(le, "LineExtensionAmountTaxInclusive") or "0") for le in raw_line_nodes),
+                    Decimal("0.00"),
+                )
+                if (
+                    local_gross_dec is not None
+                    and abs(raw_local_sum - local_gross_dec) <= Decimal("0.05")
+                    and (doc_gross_dec is None or abs(raw_local_sum - doc_gross_dec) > Decimal("0.05"))
+                ):
+                    convert_local_lines_to_doc_curr = True
+
+        for idx, line_el in enumerate(raw_line_nodes):
             qty_node = _find_child(line_el, "InvoicedQuantity")
             qty_val = m19.parse_czech_quantity((qty_node.text if qty_node is not None and qty_node.text else "1").strip())
             unit_code = (qty_node.attrib.get("unitCode") if qty_node is not None else None) or "ks"
-            net_line = m19.parse_czech_decimal(_find_text(line_el, "LineExtensionAmount") or "0")
-            gross_line = m19.parse_czech_decimal(_find_text(line_el, "LineExtensionAmountTaxInclusive") or "0")
-            vat_line_txt = _find_text(line_el, "LineExtensionTaxAmount")
-            vat_line = (
-                m19.parse_czech_decimal(vat_line_txt)
-                if vat_line_txt
-                else (gross_line - net_line).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            )
-            unit_price_txt = _find_text(line_el, "UnitPrice")
-            unit_price = (
-                m19.parse_czech_decimal(unit_price_txt)
-                if unit_price_txt
-                else (net_line / qty_val).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if qty_val else Decimal("0.00")
-            )
+
+            net_curr_txt = _find_text(line_el, "LineExtensionAmountCurr") if use_foreign_amounts else ""
+            gross_curr_txt = _find_text(line_el, "LineExtensionAmountTaxInclusiveCurr") if use_foreign_amounts else ""
+            vat_curr_txt = _find_text(line_el, "LineExtensionTaxAmountCurr") if use_foreign_amounts else ""
+            unit_price_curr_txt = _find_text(line_el, "UnitPriceCurr") if use_foreign_amounts else ""
+
+            if use_foreign_amounts and (net_curr_txt or gross_curr_txt):
+                net_line = m19.parse_czech_decimal(net_curr_txt or "0")
+                gross_line = m19.parse_czech_decimal(gross_curr_txt or "0")
+                vat_line = (
+                    m19.parse_czech_decimal(vat_curr_txt)
+                    if vat_curr_txt
+                    else (gross_line - net_line).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                )
+                if unit_price_curr_txt:
+                    unit_price = m19.parse_czech_decimal(unit_price_curr_txt)
+                else:
+                    raw_up_txt = _find_text(line_el, "UnitPrice")
+                    cand_up = m19.parse_czech_decimal(raw_up_txt) if raw_up_txt else None
+                    if cand_up is not None and qty_val and abs((qty_val * cand_up).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) - net_line) <= Decimal("0.01"):
+                        unit_price = cand_up
+                    else:
+                        unit_price = (net_line / qty_val).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if qty_val else Decimal("0.00")
+            elif convert_local_lines_to_doc_curr and fx_rate_czk is not None:
+                raw_net = m19.parse_czech_decimal(_find_text(line_el, "LineExtensionAmount") or "0")
+                raw_gross = m19.parse_czech_decimal(_find_text(line_el, "LineExtensionAmountTaxInclusive") or "0")
+                net_line = (raw_net / fx_rate_czk).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                gross_line = (raw_gross / fx_rate_czk).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                vat_line = (gross_line - net_line).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                unit_price = (net_line / qty_val).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if qty_val else Decimal("0.00")
+            else:
+                net_line = m19.parse_czech_decimal(_find_text(line_el, "LineExtensionAmount") or "0")
+                gross_line = m19.parse_czech_decimal(_find_text(line_el, "LineExtensionAmountTaxInclusive") or "0")
+                vat_line_txt = _find_text(line_el, "LineExtensionTaxAmount")
+                vat_line = (
+                    m19.parse_czech_decimal(vat_line_txt)
+                    if vat_line_txt
+                    else (gross_line - net_line).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                )
+                unit_price_txt = _find_text(line_el, "UnitPrice")
+                unit_price = (
+                    m19.parse_czech_decimal(unit_price_txt)
+                    if unit_price_txt
+                    else (net_line / qty_val).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if qty_val else Decimal("0.00")
+                )
+
             vat_pct_txt = _find_text(line_el, "ClassifiedTaxCategory", "Percent") or "21"
             desc = _find_text(line_el, "Item", "Description") or f"Položka {idx + 1}"
             bbox = {"page": 1, "x": 40.0, "y": round(340.0 + idx * 18.0, 2), "w": 500.0, "h": 14.0}
@@ -539,6 +684,7 @@ def parse_isdoc_xml_bytes(xml_bytes: bytes) -> dict[str, Any]:
                     "celkem_bez_dph": net_line,
                     "dph": vat_line,
                     "celkem_s_dph": gross_line,
+                    "mena": doc_curr,
                     "source_bbox": bbox,
                 }
             )
@@ -1203,6 +1349,8 @@ class MailOcrIngestPipeline:
         strict_unpublished_account: bool = False,
         allow_pdftotext: bool = True,
         state_file: Path | None = None,
+        fx_rates: Mapping[str, Any] | None = None,
+        allow_live_fx: bool = True,
     ) -> None:
         self.store = store
         self.adis_client = adis_client if adis_client is not None else m19.build_adis_client(enable_live_adis=True)
@@ -1212,6 +1360,8 @@ class MailOcrIngestPipeline:
         self.strict_unpublished_account = bool(strict_unpublished_account)
         self.allow_pdftotext = bool(allow_pdftotext)
         self.state_file = state_file
+        self.fx_rates = dict(fx_rates) if fx_rates else None
+        self.allow_live_fx = bool(allow_live_fx)
         self._state = _load_state(state_file)
 
     def _extract_document(self, att: ExtractedAttachment) -> dict[str, Any]:
@@ -1263,6 +1413,8 @@ class MailOcrIngestPipeline:
             adis_client=self.adis_client,
             allowed_psc=self.allowed_psc,
             strict_unpublished_account=self.strict_unpublished_account,
+            fx_rates=self.fx_rates,
+            allow_live_fx=self.allow_live_fx,
         )
         if not validation.get("ok"):
             return {
@@ -1279,6 +1431,8 @@ class MailOcrIngestPipeline:
             }
 
         fields = extracted["fields"]
+        is_proforma = bool(validation.get("is_proforma") or fields.get("is_proforma"))
+        uhrazeno_predem = bool(fields.get("uhrazeno_predem") or fields.get("uhrazeno") or fields.get("paid"))
         # Zpětná kontrola validního ISDOC 6.0.1 XML pro ORG-UOL ještě před uložením.
         uol_preview = m19.export_uol_xml(fields, validation_result=validation, prepared_by=m19.OWNER_UCETNI_PID)
 
@@ -1291,6 +1445,15 @@ class MailOcrIngestPipeline:
         cust_psc = m19.normalize_psc(fields["odberatel_psc"])
         net_val = m19.parse_czech_decimal(fields["celkem_bez_dph"])
         gross_val = m19.parse_czech_decimal(fields["celkem_s_dph"])
+        if is_proforma:
+            adis_status = "PROFORMA_OK"
+            decisions_ref = "PROFORMA_NENI_DANOVY_DOKLAD"
+        elif uhrazeno_predem:
+            adis_status = "OK"
+            decisions_ref = "UHRAZENO_PREDEM_NEPLATIT"
+        else:
+            adis_status = "OK"
+            decisions_ref = ""
 
         raw_isdoc_xml = (
             att.payload.decode("utf-8", errors="replace")
@@ -1322,11 +1485,11 @@ class MailOcrIngestPipeline:
             "odberatel_psc": cust_psc,
             "celkem_bez_dph": str(net_val),
             "celkem_s_dph": str(gross_val),
-            "adis_status": "OK",
+            "adis_status": adis_status,
             "substantive_status": "ceka_na_schvaleni",
             "liquidity_status": "ceka_na_schvaleni",
             "uol_xml_sha256": "",
-            "decisions_ref": "",
+            "decisions_ref": decisions_ref,
             "payload_json": payload_json,
         }
         inserted, persisted_id = self.store.insert_invoice_idempotent(row)

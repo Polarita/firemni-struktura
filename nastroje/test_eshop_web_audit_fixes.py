@@ -360,6 +360,57 @@ class TestN08WebInstallerAndLlms(unittest.TestCase):
         self.assertNotEqual(proc_switch.returncode, 0)
         self.assertEqual((apps_dir / "current").readlink(), Path(f"releases/{rev_good}"))
 
+    def test_x12_stage_and_verify_release_directly_returns_nonzero_on_incomplete_bundle(self) -> None:
+        """X12: Pomocná funkce stage_and_verify_release sama musí vrátit nenulový kód (bez ztráty $? po negaci !) a ponechat current nedotčený."""
+        good_out = self.tmp / "good_out"
+        bad_out = self.tmp / "bad_out"
+        prep_dir = self.tmp / "prep"
+        apps_dir = self.tmp / "apps"
+        (prep_dir / "src").mkdir(parents=True)
+        (prep_dir / "src" / "cenik-verejny.json").write_text(
+            json.dumps(self.ceny, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        _build_valid_astro_dist(good_out, self.ceny)
+        _build_valid_astro_dist(bad_out, self.ceny)
+        # Úmyslně neúplný balík: odeber akademie/index.html a sluzby/index.html.
+        (bad_out / "akademie" / "index.html").unlink()
+        (bad_out / "sluzby" / "index.html").unlink()
+
+        rev_good = "5" * 64
+        rev_bad = "6" * 64
+        proc_good = self._run_bash(
+            f"""
+            export PYTHON_BIN="{sys.executable}"
+            source "{INSTALACE_SH}"
+            stage_and_verify_release "{good_out}" "{prep_dir}" "{apps_dir}" "{rev_good}" "{OVER_PY}"
+            switch_current_symlink "{apps_dir}" "{rev_good}" "{OVER_PY}"
+            """
+        )
+        self.assertEqual(proc_good.returncode, 0, proc_good.stderr)
+        self.assertEqual((apps_dir / "current").readlink(), Path(f"releases/{rev_good}"))
+
+        # Spusť samotnou pomocnou funkci stage_and_verify_release (BEZ switch_current_symlink) a zachyť její přesný návratový kód!
+        proc_stage_only = self._run_bash(
+            f"""
+            export PYTHON_BIN="{sys.executable}"
+            source "{INSTALACE_SH}"
+            rc=0
+            stage_and_verify_release "{bad_out}" "{prep_dir}" "{apps_dir}" "{rev_bad}" "{OVER_PY}" || rc=$?
+            echo "STAGE_RC=$rc"
+            exit "$rc"
+            """
+        )
+        self.assertNotEqual(
+            proc_stage_only.returncode,
+            0,
+            f"stage_and_verify_release nesmí vrátit 0 pro neúplný balík! stdout={proc_stage_only.stdout!r} stderr={proc_stage_only.stderr!r}",
+        )
+        self.assertNotIn("STAGE_RC=0", proc_stage_only.stdout)
+        self.assertFalse((apps_dir / "releases" / rev_bad).exists())
+        self.assertEqual(list((apps_dir / "releases").glob("release-*")), [])
+        self.assertEqual((apps_dir / "current").readlink(), Path(f"releases/{rev_good}"))
+
 
 class TestN09N10EshopNakupJs(unittest.TestCase):
     """N09 (prázdný e-mail kupujícího) a N10 (zachování cart ID při přechodné chybě)."""

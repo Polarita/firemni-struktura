@@ -695,14 +695,20 @@ def _unix_http_json(
         conn.close()
 
 
+def make_zulip_dedup_key(call_id: str) -> str:
+    """Deterministický deduplikační štítek pro Zulip oznámení hovoru (N19)."""
+    return f"[fect3d-key:{str(call_id).strip()}]"
+
+
 def _format_fect3d_text(dossier: dict[str, Any]) -> str:
     f_sec = dossier["F"]
     e_sec = dossier["E"]
     c_sec = dossier["C"]
     t_sec = dossier["T"]
+    dedup_tag = make_zulip_dedup_key(str(f_sec["call_id"]))
 
     lines = [
-        f"**FECT 3D · Hovor `{f_sec['call_id']}`**",
+        f"**FECT 3D · Hovor `{f_sec['call_id']}`** {dedup_tag}",
         f"- **F (Fakta):** {f_sec['summary']}",
         "- **E (Úkoly):** "
         + "; ".join(f"[{t['owner']}] {t['title']}" for t in e_sec.get("tasks", [])),
@@ -758,29 +764,14 @@ def post_to_spis_stream(
     return resp
 
 
-def notify_zulip(
-    dossier: dict[str, Any],
-    brana_sock: Path | str = DEFAULT_BRANA_SOCK,
+def _brana_rpc(
+    brana_sock: Path | str,
+    payload: dict[str, Any],
     *,
     timeout: float = 20.0,
 ) -> Any:
-    """Odešle FECT 3D výpis přes `brana.sock` (`zulip.send_message`) za agenta `3101`."""
-    f_sec = dossier["F"]
-    call_id = str(f_sec["call_id"])
-    stream = str(f_sec["target_stream"])
-    topic = f"hovor-{call_id}"[:60]
-    content = _format_fect3d_text(dossier)[:4000]
-
-    payload = {
-        "app": "zulip",
-        "action": "send_message",
-        "agent_id": "3101",
-        "args": {
-            "stream": stream,
-            "topic": topic,
-            "content": content,
-        },
-    }
+    """Provede JSON-line volání přes `brana.sock` a vrátí pole `data`."""
+    action = f"{payload.get('app')}.{payload.get('action')}"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         sock.connect(str(brana_sock))
@@ -795,12 +786,96 @@ def notify_zulip(
                 break
     raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
     if not raw:
-        raise RuntimeError("Prázdná odpověď z brana.sock pro zulip.send_message.")
+        raise RuntimeError(f"Prázdná odpověď z brana.sock pro {action}.")
     resp = json.loads(raw)
     if not isinstance(resp, dict) or not resp.get("ok"):
         err = resp.get("error") if isinstance(resp, dict) else raw
-        raise RuntimeError(f"Volání brana.sock zulip.send_message selhalo: {err}")
+        raise RuntimeError(f"Volání brana.sock {action} selhalo: {err}")
     return resp.get("data")
+
+
+def find_existing_zulip_message(
+    stream: str,
+    topic: str,
+    call_id: str,
+    brana_sock: Path | str = DEFAULT_BRANA_SOCK,
+    *,
+    timeout: float = 20.0,
+    limit: int = 50,
+) -> dict[str, Any] | None:
+    """Vyhledá v cílovém Zulip streamu/topicu již doručenou zprávu podle `[fect3d-key:<call_id>]` (N19)."""
+    dedup_tag = make_zulip_dedup_key(call_id)
+    payload = {
+        "app": "zulip",
+        "action": "get_messages",
+        "agent_id": "3101",
+        "args": {
+            "stream": stream,
+            "topic": topic,
+            "limit": int(limit),
+        },
+    }
+    data = _brana_rpc(brana_sock, payload, timeout=timeout)
+    if isinstance(data, dict) and isinstance(data.get("messages"), list):
+        msgs = data["messages"]
+    elif isinstance(data, list):
+        msgs = data
+    else:
+        msgs = []
+    for msg in msgs:
+        if not isinstance(msg, dict):
+            continue
+        msg_topic = str(msg.get("topic") or msg.get("subject") or "")
+        msg_content = str(msg.get("content") or "")
+        if dedup_tag in msg_content and (not msg_topic or msg_topic == topic):
+            return {
+                "deduplicated": True,
+                "dedup_key": dedup_tag,
+                "id": msg.get("id"),
+                "stream": stream,
+                "topic": msg_topic or topic,
+            }
+    return None
+
+
+def notify_zulip(
+    dossier: dict[str, Any],
+    brana_sock: Path | str = DEFAULT_BRANA_SOCK,
+    *,
+    timeout: float = 20.0,
+    zulip_lookup_fn: Callable[[str, str, str], dict[str, Any] | None] | None = None,
+) -> Any:
+    """Odešle FECT 3D výpis přes `brana.sock` (`zulip.send_message`) za agenta `3101` s N19 deduplikací."""
+    f_sec = dossier["F"]
+    call_id = str(f_sec["call_id"])
+    stream = str(f_sec["target_stream"])
+    topic = f"hovor-{call_id}"[:60]
+    dedup_tag = make_zulip_dedup_key(call_id)
+
+    existing = (
+        zulip_lookup_fn(stream, topic, call_id)
+        if zulip_lookup_fn is not None
+        else find_existing_zulip_message(stream, topic, call_id, brana_sock=brana_sock, timeout=timeout)
+    )
+    if existing is not None:
+        return existing
+
+    content = _format_fect3d_text(dossier)
+    if dedup_tag not in content:
+        content = f"{dedup_tag}\n{content}"
+    content = content[:4000]
+
+    payload = {
+        "app": "zulip",
+        "action": "send_message",
+        "agent_id": "3101",
+        "args": {
+            "stream": stream,
+            "topic": topic,
+            "content": content,
+        },
+    }
+    return _brana_rpc(brana_sock, payload, timeout=timeout)
 
 
 def transcribe_pair_airgap(
@@ -1020,6 +1095,7 @@ def process_pair(
     post_stream: bool = False,
     do_notify_zulip: bool = False,
     dry_run: bool = False,
+    zulip_lookup_fn: Callable[[str, str, str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Zpracuje dvojici WAV souborů (nebo hotový JSON přepis) s idempotentním doručením po příjemcích."""
     dossier: dict[str, Any] | None = None
@@ -1151,15 +1227,35 @@ def process_pair(
         if zulip_rec["delivered"]:
             skipped_already_delivered.append("zulip_notified")
         else:
+            zulip_stream = str(dossier["F"]["target_stream"])
+            zulip_topic = f"hovor-{call_id}"[:60]
             zulip_rec["attempts"] += 1
-            zulip_rec["target"] = f"{dossier['F']['target_stream']}/hovor-{call_id}"
+            zulip_rec["target"] = f"{zulip_stream}/{zulip_topic}"
             try:
-                zulip_result = notify_zulip(dossier, brana_sock=brana_sock)
-                zulip_rec["delivered"] = True
-                zulip_rec["delivered_at"] = _utc_now_iso()
-                zulip_rec["result"] = zulip_result
-                zulip_rec["error"] = None
-                delivered_this_run.append("zulip_notified")
+                existing_zulip = (
+                    zulip_lookup_fn(zulip_stream, zulip_topic, call_id)
+                    if zulip_lookup_fn is not None
+                    else None
+                )
+                if existing_zulip is not None:
+                    zulip_result = existing_zulip
+                    zulip_rec["delivered"] = True
+                    zulip_rec["delivered_at"] = _utc_now_iso()
+                    zulip_rec["result"] = zulip_result
+                    zulip_rec["error"] = None
+                    zulip_rec["deduplicated"] = True
+                    skipped_already_delivered.append("zulip_notified")
+                else:
+                    zulip_result = notify_zulip(dossier, brana_sock=brana_sock)
+                    zulip_rec["delivered"] = True
+                    zulip_rec["delivered_at"] = _utc_now_iso()
+                    zulip_rec["result"] = zulip_result
+                    zulip_rec["error"] = None
+                    if isinstance(zulip_result, dict) and zulip_result.get("deduplicated"):
+                        zulip_rec["deduplicated"] = True
+                        skipped_already_delivered.append("zulip_notified")
+                    else:
+                        delivered_this_run.append("zulip_notified")
             except Exception as exc:
                 zulip_rec["error"] = str(exc)
                 failed_recipients["zulip_notified"] = str(exc)
@@ -1302,6 +1398,7 @@ def watch_spool(
     post_stream: bool = True,
     do_notify_zulip: bool = True,
     dry_run: bool = False,
+    zulip_lookup_fn: Callable[[str, str, str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Hlídá adresář `spool_dir` a zpracovává dokončené páry `*-in.wav`/`*-out.wav`."""
     stop_flag = False
@@ -1344,16 +1441,17 @@ def watch_spool(
                 print(json.dumps({"quarantined": q_item}, ensure_ascii=False), file=sys.stderr, flush=True)
                 continue
             try:
-                res = process_pair(
-                    in_wav,
-                    out_wav,
-                    out_dir=out_dir,
-                    metadata_sock=metadata_sock,
-                    brana_sock=brana_sock,
-                    post_stream=post_stream,
-                    do_notify_zulip=do_notify_zulip,
-                    dry_run=dry_run,
-                )
+                pair_kwargs: dict[str, Any] = {
+                    "out_dir": out_dir,
+                    "metadata_sock": metadata_sock,
+                    "brana_sock": brana_sock,
+                    "post_stream": post_stream,
+                    "do_notify_zulip": do_notify_zulip,
+                    "dry_run": dry_run,
+                }
+                if zulip_lookup_fn is not None:
+                    pair_kwargs["zulip_lookup_fn"] = zulip_lookup_fn
+                res = process_pair(in_wav, out_wav, **pair_kwargs)
                 failed_attempts.pop(call_id, None)
                 processed.append(
                     {

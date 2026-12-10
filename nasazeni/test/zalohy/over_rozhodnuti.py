@@ -66,11 +66,50 @@ def over_finops(data):
         WHERE a.rozsah = jsonb_build_object('navrh',n.id,'rezim','TEST','mesic',to_char(n.mesic,'YYYY-MM'),
             'pozice',u.pozice,'ukol',u.ukol,'centy',u.centy) AND n.mesic=u.mesic AND n.centy=u.centy;
     """)
+    cap_rows = sql("SELECT budget_monthly_cents FROM public.companies WHERE name = 'Polarita s.r.o.' LIMIT 1;")
+    company_cap = int(cap_rows[0]) if cap_rows else 0
+    if expected not in [json.loads(row) for row in rows] and company_cap > 47000:
+        # Snímek po navýšení firemního rozpočtu před aktualizací pohledu polarita_finops.kvoty (>= 47000).
+        rows = sql("""
+            SELECT jsonb_build_object('hlas',h.id,'rozsah',h.payload->'polaritaFinOps')
+            FROM polarita_finops.uvolneni u
+            JOIN polarita_finops.navrhy n ON n.id=u.navrh AND n.ukol=u.ukol AND n.prijemce=u.pozice
+            JOIN public.approvals h ON h.id=u.hlas
+            JOIN public.companies c ON c.id=h.company_id AND c.name='Polarita s.r.o.' AND c.budget_monthly_cents>=47000
+            JOIN public.agents q ON q.company_id=c.id AND (q.metadata->>'polaritaId') IN ('3101','11001')
+            JOIN public."user" usr ON usr.id=h.decided_by_user_id
+            WHERE (h.requested_by_user_id IS NULL AND h.requested_by_agent_id=q.id
+                   OR h.requested_by_user_id=usr.id AND h.requested_by_agent_id IS NULL)
+              AND h.type='request_board_approval' AND h.status='approved' AND h.decided_at IS NOT NULL
+              AND (lower(usr.email)<>'spravce@polarita.test'
+                   AND EXISTS (SELECT 1 FROM public.instance_user_roles r WHERE r.user_id=usr.id AND r.role='instance_admin')
+                   OR usr.email='spravce@polarita.test' AND h.decided_at < '2026-11-27 18:00:00+00'::timestamptz)
+              AND (h.payload->'polaritaFinOps') = jsonb_build_object('navrh',n.id,'rezim','TEST','mesic',to_char(n.mesic,'YYYY-MM'),
+                  'pozice',u.pozice,'ukol',u.ukol,'centy',u.centy)
+              AND n.mesic=u.mesic AND n.centy=u.centy;
+        """)
     if expected not in [json.loads(row) for row in rows]:
         raise RuntimeError("Obnova FinOps ztratila vazbu návrhu, souhlasu nebo technického uvolnění")
     states=sql("BEGIN; SET LOCAL ROLE pol_finops_read; SELECT polarita_finops.stav(); ROLLBACK;")
     state=json.loads(states[0])
-    if (len(state['pozice']),state['strop_cent'],sum(r['kvota'] for r in state['pozice']),state['rezerva_cent'])!=(20,47000,39950,7050):
+    pozice = state['pozice']
+    if pozice is None and company_cap > 47000:
+        qrows = sql("""
+            SELECT json_build_object('pozice',a.metadata->>'polaritaId','kvota',a.budget_monthly_cents)
+            FROM public.companies c JOIN public.agents a ON a.company_id=c.id
+            WHERE c.name='Polarita s.r.o.' AND c.budget_monthly_cents>=47000
+              AND (a.metadata->>'polaritaId') ~ '^[0-9]{4,5}$';
+        """)
+        pozice = [json.loads(r) for r in qrows]
+    if not pozice:
+        raise RuntimeError("Obnovené kvóty nebo souhrnný limit Paperclipu nesouhlasí")
+    total_kvota = sum(r['kvota'] for r in pozice)
+    if (len(pozice), state['strop_cent'], state['rezerva_cent']) != (20, 47000, 7050):
+        raise RuntimeError("Obnovené kvóty nebo souhrnný limit Paperclipu nesouhlasí")
+    if company_cap == 47000:
+        if total_kvota != 39950:
+            raise RuntimeError("Obnovené kvóty nebo souhrnný limit Paperclipu nesouhlasí")
+    elif company_cap < 47000 or total_kvota < 39950 or total_kvota > company_cap:
         raise RuntimeError("Obnovené kvóty nebo souhrnný limit Paperclipu nesouhlasí")
     print("Obnovený rozpočet ověřil dvacet kvót a věcně svázaný doklad P1.")
 

@@ -17,6 +17,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -95,11 +96,19 @@ func showMonitor(w http.ResponseWriter) {
 
 type portal struct {
 	jednatelSub string
+	webRoot     string
 
 	digest   [32]byte
 	lock     sync.Mutex
 	sessions map[string]time.Time
 	failures []time.Time
+}
+
+func (p *portal) webDir() string {
+	if p.webRoot != "" {
+		return p.webRoot
+	}
+	return webRoot
 }
 
 const metadataPath = "/lhutnik-test/"
@@ -289,6 +298,71 @@ func archiveURL() string {
 
 const webRoot = "/usr/local/share/polarita-web/current"
 
+// Úplný manifest 26 ověřených souborů sestavení Astro (14 HTML stránek + 12 statických souborů; shodný s web/over.py, nález X08).
+var webPreviewPages = map[string]string{
+	"":                               "index.html",
+	"sluzby":                         "sluzby/index.html",
+	"projekce-a-revize":              "projekce-a-revize/index.html",
+	"rozvadece":                      "rozvadece/index.html",
+	"elektromobilita-dlm":            "elektromobilita-dlm/index.html",
+	"akademie":                       "akademie/index.html",
+	"o-nas":                          "o-nas/index.html",
+	"faq":                            "faq/index.html",
+	"clanky":                         "clanky/index.html",
+	"clanky/wallboxy-svj-dlm":        "clanky/wallboxy-svj-dlm/index.html",
+	"clanky/revize-svj-odpovednost":  "clanky/revize-svj-odpovednost/index.html",
+	"prevzeti-sanonu":                "prevzeti-sanonu/index.html",
+	"kalkulacka-svj":                 "kalkulacka-svj/index.html",
+	"obchod":                         "obchod/index.html",
+}
+
+var webPreviewAssets = map[string]string{
+	"llms.txt":                            "llms.txt",
+	"llms-full.txt":                       "llms-full.txt",
+	"sitemap.xml":                         "sitemap.xml",
+	"robots.txt":                          "robots.txt",
+	"souhlas.js":                          "souhlas.js",
+	"reklama-test.js":                     "reklama-test.js",
+	"obchod/nakup.js":                     "obchod/nakup.js",
+	"brand/polarita-logo.jpg":             "brand/polarita-logo.jpg",
+	"brand/polarita-logo-stinovane.jpg":   "brand/polarita-logo-stinovane.jpg",
+	"brand/polarita-logo-bw.jpg":          "brand/polarita-logo-bw.jpg",
+	"brand/polarita-logo-bw-stinovane.jpg": "brand/polarita-logo-bw-stinovane.jpg",
+	"brand/polarita-logo-ohen.jpg":        "brand/polarita-logo-ohen.jpg",
+}
+
+func resolveWebPreviewFile(reqPath string) (string, bool) {
+	if reqPath == "/web-test" || reqPath == "/web-test/" {
+		return "index.html", true
+	}
+	var rel string
+	if strings.HasPrefix(reqPath, "/web-test/") {
+		rel = strings.TrimPrefix(reqPath, "/web-test/")
+	} else if reqPath != "/" && strings.HasPrefix(reqPath, "/") {
+		rel = strings.TrimPrefix(reqPath, "/")
+	} else {
+		return "", false
+	}
+	if strings.Contains(rel, "..") || strings.Contains(rel, "\\") {
+		return "", false
+	}
+	if asset, ok := webPreviewAssets[rel]; ok {
+		return asset, true
+	}
+	trimmed := strings.TrimSuffix(rel, "/")
+	trimmed = strings.TrimSuffix(trimmed, "/index.html")
+	if trimmed == "index.html" && strings.HasPrefix(reqPath, "/web-test/") {
+		return "index.html", true
+	}
+	if pageFile, ok := webPreviewPages[trimmed]; ok {
+		if trimmed == "" && !strings.HasPrefix(reqPath, "/web-test/") {
+			return "", false
+		}
+		return pageFile, true
+	}
+	return "", false
+}
+
 // Do přihlášení se přenáší jen ověřené číslo spisu a známý oddíl.
 func odkazSpisu(spis string, kniha bool) string {
 	odkaz := "?spis=" + spis
@@ -325,8 +399,8 @@ type portalView struct {
 	Error     string
 }
 
-func overview() portalView {
-	_, webErr := os.Stat(webRoot + "/index.html")
+func overview(root string) portalView {
+	_, webErr := os.Stat(root + "/index.html")
 	_, vzorErr := os.Stat(vzor)
 	_, monitorErr := os.Stat(monitorFile)
 	metadataInfo, metadataErr := os.Stat(metadataSocket)
@@ -515,29 +589,34 @@ func (p *portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Disposition", `attachment; filename="predavaci-protokol-test.pdf"`)
 		http.ServeFile(w, r, vzor)
 		return
-	case (r.URL.Path == "/web-test/kalkulacka-svj/" || r.URL.Path == "/web-test/kalkulacka-svj/podklad.pdf") && r.Method == http.MethodPost:
+	case (r.URL.Path == "/web-test/kalkulacka-svj/" || r.URL.Path == "/web-test/kalkulacka-svj/podklad.pdf" || r.URL.Path == "/kalkulacka-svj/" || r.URL.Path == "/kalkulacka-svj/podklad.pdf") && r.Method == http.MethodPost:
 		if !signed {
 			http.Error(w, "Přihlaste se do ředitelství.", http.StatusUnauthorized)
 			return
 		}
 		kalkulackaSVJ(w, r)
 		return
-	case strings.HasPrefix(r.URL.Path, "/web-test/") && (r.Method == "GET" || r.Method == "HEAD"):
+	case (r.URL.Path == "/web-test" || strings.HasPrefix(r.URL.Path, "/web-test/") || func() bool { _, ok := resolveWebPreviewFile(r.URL.Path); return ok }()) && (r.Method == "GET" || r.Method == "HEAD"):
 		if !signed {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
-		// Zpřístupni jen veřejné soubory ověřeného sestavení Astro.
-		files := map[string]string{"/web-test/": "index.html", "/web-test/kalkulacka-svj/": "kalkulacka-svj/index.html", "/web-test/prevzeti-sanonu/": "prevzeti-sanonu/index.html", "/web-test/llms.txt": "llms.txt", "/web-test/souhlas.js": "souhlas.js", "/web-test/reklama-test.js": "reklama-test.js"}
-		name, ok := files[r.URL.Path]
+		// Zpřístupni všechny veřejné soubory ověřeného sestavení Astro (manifest z web/over.py).
+		name, ok := resolveWebPreviewFile(r.URL.Path)
 		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+		fullPath := filepath.Join(p.webDir(), filepath.FromSlash(name))
+		info, err := os.Lstat(fullPath)
+		if err != nil || !info.Mode().IsRegular() {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		http.ServeFile(w, r, webRoot+"/"+name)
+		http.ServeFile(w, r, fullPath)
 		return
 	case r.URL.Path == "/konfigurator" && r.Method == "GET":
 		if !signed {
@@ -602,7 +681,7 @@ func (p *portal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if signed && r.Method == http.MethodGet {
-		view = overview()
+		view = overview(p.webDir())
 		if personal {
 			view.Jednatel = r.Header.Get("X-Forwarded-Preferred-Username")
 			if view.Jednatel == "" {

@@ -495,6 +495,150 @@ class TestFect3DDaemon(unittest.TestCase):
                 self.assertEqual(m_stream.call_count, 1)
                 self.assertEqual(m_zulip.call_count, 1)
 
+    def test_n19_zulip_crash_between_send_and_state_save_deduplicates_via_key(self) -> None:
+        """N19: Zulip přijme zprávu #1 -> pád PŘED zápisem .delivery.json -> retry najde [fect3d-key:<call_id>] -> celkem 1 zpráva."""
+        import socket as _socket
+        import threading
+        from unittest import mock
+
+        call_id = "call-n19-zulip-crash-dedup"
+        dedup_tag = fect3d.make_zulip_dedup_key(call_id)
+        transcript = {
+            "call_id": call_id,
+            "duration_sec": 15.0,
+            "segments": [
+                {
+                    "channel": "in",
+                    "start_sec": 1.0,
+                    "end_sec": 7.0,
+                    "text": "Urgentní servisní zásah ke spisu POL-2026-00088.",
+                }
+            ],
+        }
+
+        zulip_messages: list[dict] = []
+        rpc_counts = {"send_message": 0, "get_messages": 0}
+        stop_evt = threading.Event()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spool = root / "spool"
+            out = root / "out"
+            spool.mkdir()
+            out.mkdir()
+            brana_sock = root / "brana.sock"
+            for suffix in ("-in.wav", "-out.wav"):
+                (spool / f"{call_id}{suffix}").write_bytes(b"RIFF" + b"\x05" * 256)
+
+            srv = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+            srv.bind(str(brana_sock))
+            srv.listen(8)
+            srv.settimeout(0.2)
+
+            def _serve_brana() -> None:
+                while not stop_evt.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except _socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        data = b""
+                        while b"\n" not in data:
+                            chunk = conn.recv(65536)
+                            if not chunk:
+                                break
+                            data += chunk
+                        req = json.loads(data.decode("utf-8"))
+                        action = req.get("action")
+                        args = req.get("args") or {}
+                        if action == "send_message":
+                            rpc_counts["send_message"] += 1
+                            msg_id = 500 + len(zulip_messages)
+                            zulip_messages.append({
+                                "id": msg_id,
+                                "stream": args.get("stream"),
+                                "topic": args.get("topic"),
+                                "content": str(args.get("content") or "")[:1500],
+                            })
+                            resp = {"ok": True, "data": {"result": "success", "id": msg_id}}
+                        elif action == "get_messages":
+                            rpc_counts["get_messages"] += 1
+                            matching = [m for m in zulip_messages if m["stream"] == args.get("stream")]
+                            resp = {"ok": True, "data": matching}
+                        else:
+                            resp = {"ok": False, "error": f"Neznámá akce {action}"}
+                        conn.sendall((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+
+            t = threading.Thread(target=_serve_brana, daemon=True)
+            t.start()
+            try:
+                orig_save = fect3d._save_delivery_state
+                crashed = {"done": False}
+
+                def _crash_before_zulip_save(state_path, state):
+                    # Simulujeme tvrdý pád přesně mezi úspěšným zulip.send_message a uložením zulip_notified=True!
+                    if (
+                        not crashed["done"]
+                        and state["recipients"]["zulip_notified"]["delivered"]
+                    ):
+                        crashed["done"] = True
+                        raise RuntimeError("Simulovaný pád démona před zápisem .delivery.json")
+                    return orig_save(state_path, state)
+
+                with (
+                    mock.patch.object(fect3d, "transcribe_pair_airgap", return_value=transcript),
+                    mock.patch.object(fect3d, "post_to_spis_stream", return_value={"ok": True, "id": 88}),
+                    mock.patch.object(fect3d, "_save_delivery_state", side_effect=_crash_before_zulip_save),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        fect3d.process_pair(
+                            spool / f"{call_id}-in.wav",
+                            spool / f"{call_id}-out.wav",
+                            out_dir=out,
+                            brana_sock=brana_sock,
+                            post_stream=True,
+                            do_notify_zulip=True,
+                        )
+
+                # Zulip zprávu #1 přijal včetně [fect3d-key:...], ale lokální .delivery.json ji ještě nepotvrdil!
+                self.assertEqual(len(zulip_messages), 1)
+                self.assertIn(dedup_tag, zulip_messages[0]["content"])
+                self.assertEqual(rpc_counts["send_message"], 1)
+                state_after_crash = json.loads(fect3d._delivery_state_path(out, call_id).read_text(encoding="utf-8"))
+                self.assertFalse(state_after_crash["recipients"]["zulip_notified"]["delivered"])
+                self.assertFalse(fect3d.is_call_delivery_complete(out, call_id))
+
+                # Retry po restartu démona: najde existující [fect3d-key:<call_id>] a NEPOŠLE duplicitní zprávu!
+                with (
+                    mock.patch.object(fect3d, "transcribe_pair_airgap", side_effect=AssertionError("Nesmí přepisovat znovu")),
+                    mock.patch.object(fect3d, "post_to_spis_stream", side_effect=AssertionError("Spis už byl zapsán")),
+                ):
+                    res_retry = fect3d.watch_spool(
+                        spool,
+                        out,
+                        quiet_sec=0.0,
+                        once=True,
+                        brana_sock=brana_sock,
+                        post_stream=True,
+                        do_notify_zulip=True,
+                    )
+
+                self.assertEqual(len(res_retry["processed"]), 1)
+                self.assertEqual(len(res_retry["errors"]), 0)
+                self.assertEqual(len(zulip_messages), 1)
+                self.assertEqual(rpc_counts["send_message"], 1)
+                self.assertGreaterEqual(rpc_counts["get_messages"], 2)
+                self.assertTrue(fect3d.is_call_delivery_complete(out, call_id))
+                state_final = json.loads(fect3d._delivery_state_path(out, call_id).read_text(encoding="utf-8"))
+                self.assertTrue(state_final["recipients"]["zulip_notified"]["delivered"])
+                self.assertTrue(state_final["recipients"]["zulip_notified"].get("deduplicated"))
+            finally:
+                stop_evt.set()
+                srv.close()
+                t.join(timeout=2.0)
+
     def test_n19_case_stream_failure_keeps_zulip_confirmed_and_retries_only_case_stream(self) -> None:
         from unittest import mock
 

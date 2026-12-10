@@ -604,6 +604,26 @@ class TestM13TerenniPwa(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_20_n02_x06_persists_original_photos_signature_and_no_hardcoded_tech_id_in_client(self) -> None:
+        bundle = pwa_mod.build_pwa_bundle()
+        html = bundle["teren.html"]
+        self.assertNotIn("?technician_id=3403", html)
+        self.assertIn('fetch("/api/teren/vyjezdy"', html)
+
+        payload = self._valid_batch()
+        res = self.engine.sync_offline_batch(payload)
+        self.assertEqual(len(res["persisted_photos"]), 5)
+        for idx, ph in enumerate(res["persisted_photos"]):
+            p_path = Path(ph["path"])
+            self.assertTrue(p_path.is_file())
+            self.assertEqual(p_path.read_bytes(), base64.b64decode(payload["photos"][idx]["content_b64"]))
+
+        psig = res["persisted_signature"]
+        self.assertTrue(Path(psig["svg_path"]).is_file())
+        self.assertEqual(Path(psig["svg_path"]).read_text(encoding="utf-8"), payload["signature"]["signature_svg"])
+        self.assertTrue(Path(psig["png_path"]).is_file())
+        self.assertEqual(Path(psig["png_path"]).read_bytes(), base64.b64decode(payload["signature"]["signature_png_b64"]))
+
 
 if __name__ == "__main__":
     unittest.main()

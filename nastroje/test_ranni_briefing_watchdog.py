@@ -723,6 +723,135 @@ class TestWatchdogInfraB3(unittest.TestCase):
                 self.assertEqual(len(zulip_sent), 2)  # Zulip už dostal RESOLVED -> nespamuje!
                 self.assertEqual(tg_sent, [("CRITICAL", "PROBLEM"), ("OK", "RECOVERY")])
 
+    def test_x10_truncated_batch_marks_only_actually_delivered_ids_and_delivers_overflow_next_pass(self) -> None:
+        """X10: Dávka překračující 380 znaků (Telegram) i 4 000 znaků (Zulip) potvrdí jen skutečně doručená ID."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            creds_file = tmp_path / "brana-creds.json"
+            creds_file.write_text(
+                json.dumps(
+                    {
+                        "pg_ro_host": "127.0.0.1",
+                        "pg_ro_password": "test",
+                        "zulip_bots": {"3701": {"email": "b@polarita.test", "api_key": "k"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_file = tmp_path / "state.json"
+            log_file = tmp_path / "watchdog.jsonl"
+            parser = self.wd.build_parser()
+            args = parser.parse_args(
+                [
+                    "--once",
+                    "--creds-file",
+                    str(creds_file),
+                    "--spool-dir",
+                    str(tmp_path / "no-spool"),
+                    "--state-file",
+                    str(state_file),
+                    "--log-file",
+                    str(log_file),
+                    "--cooldown-minutes",
+                    "30",
+                    "--skip-infra",
+                ]
+            )
+
+            # 45 kritických alertů (každý ~120 znaků -> celkem > 5 400 znaků > 4 000 Zulip i > 380 Telegram!)
+            t0 = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+            many_alerts = [
+                {
+                    "fingerprint": f"overflow-crit-{i:02d}",
+                    "check": "stuck_agents",
+                    "severity": "critical",
+                    "summary": f"Kritický stav úlohy {i:02d} — překročen limit běhu démona v produkční zóně polarita-hq ({'X' * 50})",
+                    "details": {"idx": i},
+                }
+                for i in range(1, 46)
+            ]
+            all_fps = [a["fingerprint"] for a in many_alerts]
+
+            zulip_payloads: list[str] = []
+            tg_payloads: list[str] = []
+
+            def fake_zulip(_creds, content, **_kw):
+                self.assertLessEqual(len(content), self.wd.ZULIP_MESSAGE_MAX_LEN)
+                zulip_payloads.append(content)
+                return {"ok": True}
+
+            def fake_tg(_service, _status, _kind, detail, **_kw):
+                self.assertLessEqual(len(detail), self.wd.TELEGRAM_DETAIL_MAX_LEN)
+                tg_payloads.append(detail)
+                return {"ok": True}
+
+            stuck_res = {"check": "stuck_agents", "status": "alert", "alerts": many_alerts}
+            finops_res = {"check": "finops_quota", "status": "ok", "alerts": []}
+
+            with (
+                patch.object(self.wd, "fetch_db_snapshots", return_value=([], [], [])),
+                patch.object(self.wd, "check_stuck_agents", return_value=stuck_res),
+                patch.object(self.wd, "check_finops_quota", return_value=finops_res),
+                patch.object(self.wd, "send_zulip_message", side_effect=fake_zulip),
+                patch.object(self.wd, "send_telegram_alert", side_effect=fake_tg),
+            ):
+                # Běh 1 (t0): Oba kanály musí ořezat dávku a označit jako doručená POUZE ID reálně přítomná v payloadu!
+                with patch.object(self.wd, "utc_now", return_value=t0):
+                    rep1 = self.wd.run_once(args)
+
+                z_sent_1 = rep1["channel_delivery"]["zulip"]["alerts_sent"]
+                z_def_1 = rep1["channel_delivery"]["zulip"]["alerts_deferred"]
+                t_sent_1 = rep1["channel_delivery"]["telegram"]["alerts_sent"]
+                t_def_1 = rep1["channel_delivery"]["telegram"]["alerts_deferred"]
+
+                self.assertGreater(len(z_sent_1), 0)
+                self.assertGreater(len(z_def_1), 0)
+                self.assertGreater(len(t_sent_1), 0)
+                self.assertGreater(len(t_def_1), 0)
+
+                # Porovnání skutečně doručených ID v textu s potvrzenými ID (X10 přejímka)
+                actually_in_zulip_1 = [fp for fp in all_fps if fp in zulip_payloads[0]]
+                actually_in_tg_1 = [fp for fp in all_fps if fp in tg_payloads[0]]
+                self.assertEqual(actually_in_zulip_1, z_sent_1)
+                self.assertEqual(actually_in_tg_1, t_sent_1)
+
+                # Ve stavovém souboru mají last_sent_ts POUZE doručená ID; přeteklá ID mají last_sent_ts == None!
+                saved1 = json.loads(state_file.read_text(encoding="utf-8"))
+                for fp in all_fps:
+                    ch = saved1["active_alerts"][fp]["channels"]
+                    if fp in z_sent_1:
+                        self.assertIsNotNone(ch["zulip"]["last_sent_ts"])
+                    else:
+                        self.assertIsNone(ch["zulip"]["last_sent_ts"])
+                    if fp in t_sent_1:
+                        self.assertIsNotNone(ch["telegram"]["last_sent_ts"])
+                    else:
+                        self.assertIsNone(ch["telegram"]["last_sent_ts"])
+
+                # Další průchody (uvnitř 30min cooldownu): všechny přeteklé alerty se postupně doručí bez duplicit!
+                seen_zulip: list[str] = list(z_sent_1)
+                seen_tg: list[str] = list(t_sent_1)
+                for step in range(1, 30):
+                    t_next = t0 + timedelta(seconds=step * 30)
+                    with patch.object(self.wd, "utc_now", return_value=t_next):
+                        rep_n = self.wd.run_once(args)
+                    z_chunk = rep_n["channel_delivery"]["zulip"]["alerts_sent"]
+                    t_chunk = rep_n["channel_delivery"]["telegram"]["alerts_sent"]
+                    if z_chunk:
+                        self.assertEqual([fp for fp in all_fps if fp in zulip_payloads[-1]], z_chunk)
+                        seen_zulip.extend(z_chunk)
+                    if t_chunk:
+                        self.assertEqual([fp for fp in all_fps if fp in tg_payloads[-1]], t_chunk)
+                        seen_tg.extend(t_chunk)
+                    if not z_chunk and not t_chunk:
+                        break
+
+                # Každý ze 45 alertů byl doručen právě JEDNOU na Zulip i právě JEDNOU na Telegram!
+                self.assertEqual(sorted(seen_zulip), sorted(all_fps))
+                self.assertEqual(len(seen_zulip), len(all_fps))
+                self.assertEqual(sorted(seen_tg), sorted(all_fps))
+                self.assertEqual(len(seen_tg), len(all_fps))
+
 
 if __name__ == "__main__":
     unittest.main()

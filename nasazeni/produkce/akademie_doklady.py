@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any
+import unicodedata
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "akademie-sablony"
 
@@ -65,6 +66,11 @@ DEFAULT_VERIFY_BASE_URL = "https://akademie.polarita.cz/overeni"
 # Abeceda bez písmen I, L, O, U pro jednoznačné ruční čtení ověřovacích kódů.
 CROCKFORD_B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 VERDICT_VALUES = {"PROSPĚL", "NEPROSPĚL"}
+PASSING_SCORE_PCT = 80.0
+_ORAL_NEGATIVE_RE = re.compile(
+    r"\b(?:neprospel\w*|nevyhovel\w*|nesplnil\w*|nezpusobil\w*|nedostatecn\w*|nedokonc\w*|fail\w*|ne)\b"
+)
+_ORAL_POSITIVE_RE = re.compile(r"\b(?:prospel\w*|vyhovel\w*|splnil\w*|pass\w*)\b")
 
 # Parametry QR kódu pro úroveň opravy chyb M (verze 1 až 10):
 # (velikost_strany, [(počet_bloků, datových_bajtů_v_bloku), ...], ec_bajtů_na_blok, zbytkové_bity, souřadnice_zarovnání)
@@ -153,6 +159,48 @@ def _normalize_person_identity(label: str) -> str:
     collapsed = re.sub(r"\s+", " ", label.strip().casefold())
     without_badge = re.sub(r"\s*\([^)]*\)\s*$", "", collapsed).strip()
     return without_badge or collapsed
+
+
+def _strip_diacritics_lower(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
+
+
+def _normalize_verdict(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        raise DocumentValidationError("Chybí povinný celkový výrok ('celkovy_vyrok').")
+    folded = _strip_diacritics_lower(raw)
+    if folded == "prospel":
+        return "PROSPĚL"
+    if folded == "neprospel":
+        return "NEPROSPĚL"
+    raise DocumentValidationError(f"Neplatný celkový výrok '{raw}'. Povoleno: PROSPĚL, NEPROSPĚL.")
+
+
+def _classify_oral_result(ustni_vysledek: str | None, ustni_hodnoceni: str | None) -> str:
+    vysledek = ustni_vysledek.strip() if isinstance(ustni_vysledek, str) and ustni_vysledek.strip() else None
+    hodnoceni = ustni_hodnoceni.strip() if isinstance(ustni_hodnoceni, str) and ustni_hodnoceni.strip() else None
+    if vysledek is None and hodnoceni is None:
+        return "incomplete"
+    for text in (vysledek, hodnoceni):
+        if text is not None and _ORAL_NEGATIVE_RE.search(_strip_diacritics_lower(text)):
+            return "failed"
+    primary = vysledek if vysledek is not None else hodnoceni
+    assert primary is not None
+    if _ORAL_POSITIVE_RE.search(_strip_diacritics_lower(primary)):
+        return "passed"
+    return "incomplete"
+
+
+def _is_authorized_examiner(examiner: str, authorized_people: Sequence[str]) -> bool:
+    examiner_norm = _normalize_person_identity(examiner)
+    allowed = {
+        _normalize_person_identity(person)
+        for person in authorized_people
+        if person and person.strip()
+    }
+    return bool(examiner_norm) and examiner_norm in allowed
 
 
 def _extract_commission(payload: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -554,6 +602,7 @@ def build_document_context(
     template_kind: str | None = None,
     qr_svg_path: str | Path | None = None,
     include_qr_svg: bool = True,
+    require_examiner_proof: bool = False,
 ) -> dict[str, Any]:
     """Ověří všechna povinná pole a vrátí normalizovaný JSON kontext pro šablony Typst."""
     if not isinstance(payload, Mapping):
@@ -625,15 +674,59 @@ def build_document_context(
             ctx[count_key] = int(payload[count_key])
 
     primary_doc_no: str
+    overil_komisar = _optional_str(payload, "overil_komisar")
     if kind == "osvedceni":
         cislo_osvedceni = _require_non_empty_str(payload, "cislo_osvedceni")
         ctx["cislo_osvedceni"] = cislo_osvedceni
         primary_doc_no = cislo_osvedceni
-        ctx["ustni_vysledek"] = _optional_str(payload, "ustni_vysledek") or "Prospěl"
         predseda, clen_1, clen_2 = _extract_commission(payload)
         ctx["predseda"] = predseda
         ctx["clen_1"] = clen_1
         ctx["clen_2"] = clen_2
+        if overil_komisar is not None:
+            if not _is_authorized_examiner(overil_komisar, (predseda, clen_1, clen_2)):
+                raise DocumentValidationError(
+                    f"Hodnotitel '{overil_komisar}' není pověřeným členem zkušební komise."
+                )
+            ctx["overil_komisar"] = overil_komisar
+
+        raw_oral_vysledek = _optional_str(payload, "ustni_vysledek")
+        raw_oral_hodnoceni = _optional_str(payload, "ustni_hodnoceni")
+        if require_examiner_proof and raw_oral_vysledek is None and raw_oral_hodnoceni is None:
+            raise DocumentValidationError(
+                "Pro osvědčení o odborné způsobilosti musí být doloženo ústní hodnocení ('ustni_vysledek' nebo 'ustni_hodnoceni')."
+            )
+        effective_oral = raw_oral_vysledek or raw_oral_hodnoceni or "Prospěl"
+        ctx["ustni_vysledek"] = effective_oral
+
+        nesplnene_osv: list[str] = []
+        chybejici_osv: list[str] = []
+        if float(skore_pct) < PASSING_SCORE_PCT:
+            nesplnene_osv.append("pisemny_test")
+        for pre_key in ("predpoklad_vzdelani", "predpoklad_praxe", "predpoklad_zdravotni"):
+            if pre_key in payload and payload.get(pre_key) is not None:
+                if not _parse_bool_flag(payload.get(pre_key), pre_key):
+                    nesplnene_osv.append(pre_key)
+        oral_status = _classify_oral_result(raw_oral_vysledek or effective_oral, raw_oral_hodnoceni)
+        if oral_status == "failed":
+            nesplnene_osv.append("ustni_cast")
+        elif oral_status == "incomplete":
+            chybejici_osv.append("ustni_hodnoceni")
+        if "celkovy_vyrok" in payload and _optional_str(payload, "celkovy_vyrok") is not None:
+            if _normalize_verdict(payload.get("celkovy_vyrok")) != "PROSPĚL":
+                nesplnene_osv.append("celkovy_vyrok")
+        if overil_komisar is None and (require_examiner_proof or "overil_komisar" in payload):
+            chybejici_osv.append("overil_komisar")
+        if nesplnene_osv or chybejici_osv:
+            reasons: list[str] = []
+            if nesplnene_osv:
+                reasons.append("nesplněné podmínky: " + ", ".join(nesplnene_osv))
+            if chybejici_osv:
+                reasons.append("chybějící podklady komise: " + ", ".join(chybejici_osv))
+            raise DocumentValidationError(
+                f"Nelze vystavit osvědčení o odborné způsobilosti ({'; '.join(reasons)})."
+            )
+
         platnost_raw = payload.get("platnost_do")
         if platnost_raw is None:
             ctx["platnost_do"] = expected_expiry.isoformat()
@@ -656,6 +749,12 @@ def build_document_context(
         ctx["predseda"] = predseda
         ctx["clen_1"] = clen_1
         ctx["clen_2"] = clen_2
+        if overil_komisar is not None:
+            if not _is_authorized_examiner(overil_komisar, (predseda, clen_1, clen_2)):
+                raise DocumentValidationError(
+                    f"Hodnotitel '{overil_komisar}' není pověřeným členem zkušební komise."
+                )
+            ctx["overil_komisar"] = overil_komisar
 
         ctx["predpoklad_vzdelani"] = _parse_bool_flag(payload.get("predpoklad_vzdelani"), "predpoklad_vzdelani")
         ctx["predpoklad_praxe"] = _parse_bool_flag(payload.get("predpoklad_praxe"), "predpoklad_praxe")
@@ -666,13 +765,42 @@ def build_document_context(
         if not isinstance(okruhy, list) or not okruhy:
             raise DocumentValidationError("Pro protokol komise musí být vyplněn seznam 'ustni_okruhy'.")
         ctx["ustni_okruhy"] = okruhy
-        ctx["ustni_hodnoceni"] = _optional_str(payload, "ustni_hodnoceni") or _require_non_empty_str(
-            payload, "ustni_vysledek"
-        )
-        vyrok = _require_non_empty_str(payload, "celkovy_vyrok").upper()
-        if vyrok not in VERDICT_VALUES:
-            raise DocumentValidationError(f"Neplatný celkový výrok '{vyrok}'. Povoleno: PROSPĚL, NEPROSPĚL.")
+        oral_vysledek = _optional_str(payload, "ustni_vysledek")
+        oral_hodnoceni = _optional_str(payload, "ustni_hodnoceni")
+        ctx["ustni_hodnoceni"] = oral_hodnoceni or _require_non_empty_str(payload, "ustni_vysledek")
+        if oral_vysledek is not None:
+            ctx["ustni_vysledek"] = oral_vysledek
+        vyrok = _normalize_verdict(_require_non_empty_str(payload, "celkovy_vyrok"))
         ctx["celkovy_vyrok"] = vyrok
+
+        oral_status = _classify_oral_result(oral_vysledek, oral_hodnoceni)
+        nesplnene_podminky: list[str] = []
+        chybejici_podklady: list[str] = []
+        if float(skore_pct) < PASSING_SCORE_PCT:
+            nesplnene_podminky.append("pisemny_test")
+        if not ctx["predpoklad_vzdelani"]:
+            nesplnene_podminky.append("predpoklad_vzdelani")
+        if not ctx["predpoklad_praxe"]:
+            nesplnene_podminky.append("predpoklad_praxe")
+        if not ctx["predpoklad_zdravotni"]:
+            nesplnene_podminky.append("predpoklad_zdravotni")
+        if oral_status == "failed":
+            nesplnene_podminky.append("ustni_cast")
+        elif oral_status == "incomplete":
+            chybejici_podklady.append("ustni_hodnoceni")
+        if overil_komisar is None and (require_examiner_proof or "overil_komisar" in payload):
+            chybejici_podklady.append("overil_komisar")
+
+        if vyrok == "PROSPĚL" and (nesplnene_podminky or chybejici_podklady):
+            reasons = []
+            if nesplnene_podminky:
+                reasons.append("nesplněné podmínky: " + ", ".join(nesplnene_podminky))
+            if chybejici_podklady:
+                reasons.append("chybějící podklady komise: " + ", ".join(chybejici_podklady))
+            raise DocumentValidationError(
+                "Nelze vystavit kladný protokol komise (PROSPĚL) pro neúspěšnou nebo nedokončenou zkoušku "
+                f"({'; '.join(reasons)})."
+            )
 
         platnost_raw = payload.get("platnost_do")
         if vyrok == "PROSPĚL":
@@ -693,16 +821,35 @@ def build_document_context(
             raise DocumentValidationError("Chybí povinné pole 'cislo_zapisu' (nebo 'cislo_osvedceni').")
         ctx["cislo_zapisu"] = cislo_zapisu
         primary_doc_no = cislo_zapisu
-        ctx["skolitel"] = _require_non_empty_str(payload, "skolitel")
+        skolitel = _require_non_empty_str(payload, "skolitel")
+        ctx["skolitel"] = skolitel
+        if overil_komisar is not None:
+            if not _is_authorized_examiner(overil_komisar, (skolitel,)):
+                raise DocumentValidationError(
+                    f"Hodnotitel '{overil_komisar}' neodpovídá pověřenému školiteli '{skolitel}'."
+                )
+            ctx["overil_komisar"] = overil_komisar
         if isinstance(payload.get("rozsah_pouceni"), list) and payload["rozsah_pouceni"]:
             ctx["rozsah_pouceni"] = payload["rozsah_pouceni"]
-        vyrok = (_optional_str(payload, "celkovy_vyrok") or _optional_str(payload, "vysledek") or "PROSPĚL").upper()
-        if vyrok not in VERDICT_VALUES:
-            raise DocumentValidationError(f"Neplatné hodnocení '{vyrok}'. Povoleno: PROSPĚL, NEPROSPĚL.")
+        raw_vyrok = _optional_str(payload, "celkovy_vyrok") or _optional_str(payload, "vysledek")
+        if raw_vyrok is None:
+            if require_examiner_proof:
+                raise DocumentValidationError("Pro zápis o poučení musí být výslovně zadán 'celkovy_vyrok' (PROSPĚL/NEPROSPĚL).")
+            vyrok = "PROSPĚL"
+        else:
+            vyrok = _normalize_verdict(raw_vyrok)
         ctx["celkovy_vyrok"] = vyrok
 
+        if vyrok == "PROSPĚL" and float(skore_pct) < PASSING_SCORE_PCT:
+            raise DocumentValidationError(
+                f"Nelze vystavit kladný zápis poučení (PROSPĚL) při skóre {skore_pct} % pod hranicí {PASSING_SCORE_PCT:.0f} %."
+            )
+
         platnost_raw = payload.get("platnost_do")
-        if platnost_raw is None:
+        if vyrok == "NEPROSPĚL":
+            if platnost_raw is not None and str(platnost_raw).strip():
+                raise DocumentValidationError("Při výroku NEPROSPĚL nesmí být vyplněno 'platnost_do'.")
+        elif platnost_raw is None:
             ctx["platnost_do"] = expected_expiry.isoformat()
         else:
             parsed_expiry = parse_iso_date(platnost_raw, "platnost_do")
@@ -858,6 +1005,7 @@ def main(argv: list[str] | None = None) -> int:
         payload,
         template_kind=kind,
         qr_svg_path=args.emit_qr_svg,
+        require_examiner_proof=True,
     )
     if args.emit_context_json:
         ctx_out = Path(args.emit_context_json)

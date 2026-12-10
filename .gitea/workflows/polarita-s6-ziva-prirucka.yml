@@ -59,12 +59,16 @@ jobs:
           import importlib.util, os, sys
           from pathlib import Path
           spec = importlib.util.spec_from_file_location("s6", "nasazeni/produkce/polarita_manual_builder_s6.py")
+          if spec is None or spec.loader is None:
+              raise SystemExit("Nelze načíst nasazeni/produkce/polarita_manual_builder_s6.py")
           mod = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = mod
           spec.loader.exec_module(mod)
           specs = {p.name: p.read_text(encoding="utf-8") for p in sorted(Path("e2e").glob("*.spec.ts"))}
           if len(specs) < 6:
               raise SystemExit(f"Očekáváno minimálně 6 E2E specifikací v e2e/, nalezeno {len(specs)}")
           findings = mod.validate_e2e_boundaries(base_url=os.environ.get("POLARITA_E2E_BASE_URL"), e2e_specs=specs)
+          findings.extend(mod.validate_e2e_spec_actions(specs))
           if findings:
               raise SystemExit(f"Bezpečnostní kontrola e2e/*.spec.ts selhala: {findings}")
           PY

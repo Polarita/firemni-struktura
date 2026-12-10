@@ -231,6 +231,8 @@ ExecStart=/usr/local/lib/polarita-portal/oauth2-proxy \\
   --pass-basic-auth=false --pass-user-headers=true --set-xauthrequest=true \\
   "--skip-auth-route=GET=^/muj-profil/pozvanka/[A-Za-z0-9_-]+$" \\
   "--skip-auth-route=GET=^/muj-profil/telefon/provision/[A-Za-z0-9_-]+[.]xml$" \\
+  "--skip-auth-route=GET=^/muj-profil/jednoklik/potvrdit$" \\
+  "--skip-auth-route=POST=^/muj-profil/jednoklik/potvrdit$" \\
   "--skip-auth-route=GET=^/muj-profil/health$" \\
   --proxy-websockets=false --request-logging=false --auth-logging=false
 NoNewPrivileges=yes
@@ -269,6 +271,8 @@ ExecStart=/usr/local/lib/polarita-portal/oauth2-proxy \\
   --pass-basic-auth=false --pass-user-headers=true --set-xauthrequest=true \\
   "--skip-auth-route=GET=^/pozvanka/[A-Za-z0-9_-]+$" \\
   "--skip-auth-route=GET=^/telefon/provision/[A-Za-z0-9_-]+[.]xml$" \\
+  "--skip-auth-route=GET=^/jednoklik/potvrdit$" \\
+  "--skip-auth-route=POST=^/jednoklik/potvrdit$" \\
   "--skip-auth-route=GET=^/health$" \\
   --proxy-websockets=false --request-logging=false --auth-logging=false
 NoNewPrivileges=yes

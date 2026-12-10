@@ -80,6 +80,7 @@ Type=oneshot
 EnvironmentFile=${ETC}/sprava/repozitar.env
 ExecStart=/usr/bin/restic -r ${DATA_ROOT}/data/polarita-hq forget --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune
 ExecStartPost=/usr/bin/restic -r ${DATA_ROOT}/data/polarita-hq check --read-data-subset=5%
+ExecStopPost=/bin/chown -R ${USER_NAME}:${USER_NAME} ${DATA_ROOT}/data
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=${DATA_ROOT}/data

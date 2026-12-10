@@ -35,6 +35,7 @@ NASTROJE_DIR = ROOT / "nastroje"
 E2E_V4_SCRIPT = PROD_DIR / "overeni-vlna4-master-plan-e2e.py"
 REF_NOW_UTC = datetime(2026, 12, 9, 18, 0, 0, tzinfo=timezone.utc)
 VALID_SNAPSHOT_ID = "a" * 64
+VALID_REMOTE_SNAPSHOT_ID = "d" * 64
 
 
 def _write_dr_fixtures(
@@ -48,18 +49,33 @@ def _write_dr_fixtures(
     if restore_payload is None:
         restore_payload = {
             "restic_snapshot": VALID_SNAPSHOT_ID,
-            "vek_zalohy_s": 240,
+            "snimek_cas_utc": "2026-12-09T02:00:00+00:00",
+            "posledni_transakce_utc": "2026-12-09T01:56:00+00:00",
+            "posledni_transakce_zdroj": "pg_last_xact_replay_timestamp",
+            "rpo_transakce_s": 240,
+            "vzdaleny_snimek_id": VALID_REMOTE_SNAPSHOT_ID,
+            "muj_profil_overeno": True,
+            "muj_profil_souhlasy_pocet": 1,
+            "muj_profil_audit_zaznamu": 29,
+            "vek_zalohy_s": 36000,
             "obnova_s": 1440,
-            "dokonceno_utc": "2026-12-08T12:00:00+00:00",
+            "dokonceno_utc": "2026-12-09T12:00:00+00:00",
         }
     if offsite_payload is None:
         offsite_payload = {
             "ok": True,
             "status": "OK",
+            "scope_verified": True,
             "cas_utc": "2026-12-09T16:30:00Z",
             "pocet_snimku": 13,
-            "posledni_snimek_id": VALID_SNAPSHOT_ID,
+            "posledni_snimek_id": VALID_REMOTE_SNAPSHOT_ID,
+            "posledni_snimek_original": VALID_SNAPSHOT_ID,
+            "posledni_lokalni_snimek_id": VALID_SNAPSHOT_ID,
+            "lokalni_snimek_replikovan": True,
             "posledni_snimek_cas": "2026-12-09T02:00:00Z",
+            "replikovane_snimky": [
+                {"id": VALID_REMOTE_SNAPSHOT_ID, "original": VALID_SNAPSHOT_ID, "time": "2026-12-09T02:00:00Z"}
+            ],
         }
     restore_file.write_text(json.dumps(restore_payload, ensure_ascii=False, indent=2), encoding="utf-8")
     offsite_file.write_text(json.dumps(offsite_payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -218,6 +234,10 @@ class TestM24MasterPlanFinalAuditAndDr(unittest.TestCase):
         self.assertEqual(dr["total_databases_restored"], 15)
         self.assertEqual(dr["restic_snapshot_id"], VALID_SNAPSHOT_ID)
         self.assertTrue(dr["restic_snapshot_verified"])
+        self.assertEqual(dr["last_recovered_tx_utc"], "2026-12-09T01:56:00+00:00")
+        self.assertEqual(dr["linked_remote_snapshot_id"], VALID_REMOTE_SNAPSHOT_ID)
+        self.assertTrue(dr["remote_snapshot_linked"])
+        self.assertTrue(dr["muj_profil_overeno"])
         self.assertAlmostEqual(dr["rpo_measured_minutes"], 4.0, places=4)
         self.assertAlmostEqual(dr["rto_measured_minutes"], 24.0, places=4)
         self.assertEqual(dr["rto_measured_seconds"], 1440.0)
@@ -243,6 +263,11 @@ class TestM24MasterPlanFinalAuditAndDr(unittest.TestCase):
                 tmp_root,
                 restore_payload={
                     "restic_snapshot": VALID_SNAPSHOT_ID,
+                    "snimek_cas_utc": "2026-12-01T14:55:00+00:00",
+                    "posledni_transakce_utc": "2026-12-01T14:52:00+00:00",
+                    "rpo_transakce_s": 180,
+                    "vzdaleny_snimek_id": VALID_REMOTE_SNAPSHOT_ID,
+                    "muj_profil_overeno": True,
                     "vek_zalohy_s": 180,
                     "obnova_s": 1200,
                     "dokonceno_utc": "2026-12-01T15:00:00+00:00",
@@ -250,9 +275,11 @@ class TestM24MasterPlanFinalAuditAndDr(unittest.TestCase):
                 offsite_payload={
                     "ok": True,
                     "status": "OK",
+                    "scope_verified": True,
                     "cas_utc": "2026-12-07T01:00:00Z",
                     "pocet_snimku": 13,
-                    "posledni_snimek_id": VALID_SNAPSHOT_ID,
+                    "posledni_snimek_id": VALID_REMOTE_SNAPSHOT_ID,
+                    "posledni_snimek_original": VALID_SNAPSHOT_ID,
                     "posledni_snimek_cas": "2026-12-07T00:30:00Z",
                 },
             )
@@ -271,6 +298,11 @@ class TestM24MasterPlanFinalAuditAndDr(unittest.TestCase):
                 tmp_root,
                 restore_payload={
                     "restic_snapshot": VALID_SNAPSHOT_ID,
+                    "snimek_cas_utc": "2026-12-09T11:55:00+00:00",
+                    "posledni_transakce_utc": "2026-12-09T11:30:00+00:00",
+                    "rpo_transakce_s": 1500,
+                    "vzdaleny_snimek_id": VALID_REMOTE_SNAPSHOT_ID,
+                    "muj_profil_overeno": True,
                     "vek_zalohy_s": 1500,
                     "obnova_s": 4200,
                     "dokonceno_utc": "2026-12-09T12:00:00+00:00",
@@ -280,6 +312,8 @@ class TestM24MasterPlanFinalAuditAndDr(unittest.TestCase):
                     "status": "FAILED",
                     "cas_utc": "2026-12-09T16:00:00Z",
                     "pocet_snimku": 13,
+                    "posledni_snimek_id": VALID_REMOTE_SNAPSHOT_ID,
+                    "posledni_snimek_original": VALID_SNAPSHOT_ID,
                 },
             )
             slo_dr = self.e2e_mod.run_dr_restore_drill(

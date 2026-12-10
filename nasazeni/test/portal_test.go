@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -121,6 +123,169 @@ func TestPersonalPortalUsesAssignedSubject(t *testing.T) {
 		}
 		if tc.status == 200 && (!strings.Contains(rec.Body.String(), "jednatel@example.test") || !strings.Contains(rec.Body.String(), "STAT-1001") || strings.Contains(rec.Body.String(), "spravce@polarita.test")) {
 			t.Fatal("Přehled neodpovídá osobnímu účtu")
+		}
+	}
+}
+
+func TestWebPreviewManifestAndLogout(t *testing.T) {
+	// X08: Všech 14 stránek Astro + statické soubory musí vrátit HTTP 200 jak pod /web-test/, tak pod čistými odkazy /sluzby/, /akademie/ apod., a odhlášení musí relaci ukončit.
+	tmpDir := t.TempDir()
+	allManifestFiles := []string{
+		"index.html",
+		"sluzby/index.html",
+		"projekce-a-revize/index.html",
+		"rozvadece/index.html",
+		"elektromobilita-dlm/index.html",
+		"akademie/index.html",
+		"o-nas/index.html",
+		"faq/index.html",
+		"clanky/index.html",
+		"clanky/wallboxy-svj-dlm/index.html",
+		"clanky/revize-svj-odpovednost/index.html",
+		"prevzeti-sanonu/index.html",
+		"kalkulacka-svj/index.html",
+		"obchod/index.html",
+		"llms.txt",
+		"llms-full.txt",
+		"sitemap.xml",
+		"robots.txt",
+		"souhlas.js",
+		"reklama-test.js",
+		"obchod/nakup.js",
+		"brand/polarita-logo.jpg",
+		"brand/polarita-logo-stinovane.jpg",
+		"brand/polarita-logo-bw.jpg",
+		"brand/polarita-logo-bw-stinovane.jpg",
+		"brand/polarita-logo-ohen.jpg",
+	}
+	for _, rel := range allManifestFiles {
+		full := filepath.Join(tmpDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte("MARKER:"+rel), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	p := &portal{
+		webRoot:  tmpDir,
+		digest:   sha256.Sum256([]byte("synthetic")),
+		sessions: make(map[string]time.Time),
+	}
+
+	reqWithCookie := func(method, path, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:4010"
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Nepřihlášený požadavek na náhled musí přesměrovat na přihlášení (303 -> /).
+	for _, unauthPath := range []string{"/web-test/", "/web-test/sluzby/", "/sluzby/", "/akademie/"} {
+		rec := reqWithCookie(http.MethodGet, unauthPath, "", nil)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" {
+			t.Fatalf("Unauthenticated %s expected 303 -> /, got %d (%q)", unauthPath, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+
+	// 2. Přihlášení testovacího správce.
+	loginRec := reqWithCookie(http.MethodPost, "/prihlasit", "username=spravce&password=synthetic", nil)
+	if loginRec.Code != http.StatusSeeOther {
+		t.Fatalf("Login expected 303, got %d", loginRec.Code)
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == cookieName {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil || sessionCookie.Value == "" {
+		t.Fatal("Missing session cookie after login")
+	}
+
+	// 3. Všech 14 stránek Astro (úvod + 13 podstránek, s lomítkem i bez lomítka, pod /web-test/ i z kořene).
+	pageCases := []struct {
+		path   string
+		marker string
+	}{
+		{"/web-test/", "MARKER:index.html"},
+		{"/web-test", "MARKER:index.html"},
+	}
+	subpages := []string{
+		"sluzby",
+		"projekce-a-revize",
+		"rozvadece",
+		"elektromobilita-dlm",
+		"akademie",
+		"o-nas",
+		"faq",
+		"clanky",
+		"clanky/wallboxy-svj-dlm",
+		"clanky/revize-svj-odpovednost",
+		"prevzeti-sanonu",
+		"kalkulacka-svj",
+		"obchod",
+	}
+	for _, slug := range subpages {
+		marker := "MARKER:" + slug + "/index.html"
+		pageCases = append(pageCases,
+			struct{ path, marker string }{"/web-test/" + slug + "/", marker},
+			struct{ path, marker string }{"/web-test/" + slug, marker},
+			struct{ path, marker string }{"/" + slug + "/", marker},
+			struct{ path, marker string }{"/" + slug, marker},
+		)
+	}
+	for _, tc := range pageCases {
+		rec := reqWithCookie(http.MethodGet, tc.path, "", sessionCookie)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s expected 200, got %d", tc.path, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), tc.marker) {
+			t.Fatalf("GET %s body %q does not contain %q", tc.path, rec.Body.String(), tc.marker)
+		}
+	}
+
+	// 4. Statické soubory manifestu (GEO, JS, loga) musí rovněž vracet HTTP 200.
+	for _, asset := range []string{
+		"llms.txt", "llms-full.txt", "sitemap.xml", "robots.txt",
+		"souhlas.js", "reklama-test.js", "obchod/nakup.js",
+		"brand/polarita-logo.jpg", "brand/polarita-logo-stinovane.jpg",
+		"brand/polarita-logo-bw.jpg", "brand/polarita-logo-bw-stinovane.jpg",
+		"brand/polarita-logo-ohen.jpg",
+	} {
+		for _, prefix := range []string{"/web-test/", "/"} {
+			rec := reqWithCookie(http.MethodGet, prefix+asset, "", sessionCookie)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "MARKER:"+asset) {
+				t.Fatalf("GET %s%s expected 200 with marker, got %d", prefix, asset, rec.Code)
+			}
+		}
+	}
+
+	// 5. Neznámá cesta a traversal musí vracet 404.
+	for _, badPath := range []string{"/web-test/neexistuje/", "/web-test/..%2Fetc/passwd"} {
+		rec := reqWithCookie(http.MethodGet, badPath, "", sessionCookie)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s expected 404, got %d", badPath, rec.Code)
+		}
+	}
+
+	// 6. Odhlášení musí ukončit relaci a znepřístupnit /prehled i všechny náhledové odkazy.
+	logoutRec := reqWithCookie(http.MethodPost, "/odhlasit", "", sessionCookie)
+	if logoutRec.Code != http.StatusSeeOther || logoutRec.Header().Get("Location") != "/" {
+		t.Fatalf("Logout expected 303 -> /, got %d", logoutRec.Code)
+	}
+	for _, afterPath := range []string{"/prehled", "/web-test/", "/web-test/sluzby/", "/sluzby/", "/akademie/"} {
+		rec := reqWithCookie(http.MethodGet, afterPath, "", sessionCookie)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" {
+			t.Fatalf("Post-logout %s expected 303 -> /, got %d", afterPath, rec.Code)
 		}
 	}
 }

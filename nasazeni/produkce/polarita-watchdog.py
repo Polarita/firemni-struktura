@@ -58,6 +58,7 @@ STATUS_UNKNOWN_LABEL = "nelze vyhodnotit"
 TELEGRAM_SERVICE_NAME = "Watchdog - polarita-hq"
 TELEGRAM_SERVICE_RE = re.compile(r"^[\w .:/()\-áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]{1,160}$")
 TELEGRAM_DETAIL_MAX_LEN = 380
+ZULIP_MESSAGE_MAX_LEN = 4000
 TELEGRAM_ALLOWED_PAIRS: frozenset[tuple[str, str]] = frozenset(
     {
         ("CRITICAL", "PROBLEM"),
@@ -1043,7 +1044,7 @@ def send_zulip_message(
         "X-Forwarded-Proto": "https",
     }
     form_bytes = urllib.parse.urlencode(
-        {"type": "stream", "to": stream, "topic": topic, "content": content[:4000]}
+        {"type": "stream", "to": stream, "topic": topic, "content": content[:ZULIP_MESSAGE_MAX_LEN]}
     ).encode("utf-8")
     req = urllib.request.Request(f"{ZULIP_BASE_URL}/messages", data=form_bytes, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -1052,19 +1053,102 @@ def send_zulip_message(
     return {"bot_pid": bot_pid, "stream": stream, "topic": topic, "response": parsed}
 
 
-def format_alert_message(alerts: list[dict[str, Any]], now_iso: str) -> str:
-    lines = [f"**[WATCHDOG ALERT]** `{now_iso}` ({len(alerts)} hlášení):"]
-    for a in alerts:
-        sev = str(a.get("severity", "warning")).upper()
-        lines.append(f"- **[{sev}]** `{a['fingerprint']}` — {a['summary']}")
-    return "\n".join(lines)
+def _format_zulip_batch(
+    items: list[dict[str, Any]],
+    *,
+    now_iso: str,
+    resolved: bool,
+    max_len: int = ZULIP_MESSAGE_MAX_LEN,
+) -> tuple[str, list[str]]:
+    """Sestaví Zulip zprávu po jednotlivých položkách do `max_len` a vrátí `(text, included_fingerprints)` (X10)."""
+    if not items:
+        return "", []
+    total = len(items)
+
+    def _make_header(count: int) -> str:
+        count_lbl = f"{count}" if count == total else f"{count}/{total}"
+        if resolved:
+            return f"**[RESOLVED]** `{now_iso}` ({count_lbl} vyřešeno):"
+        return f"**[WATCHDOG ALERT]** `{now_iso}` ({count_lbl} hlášení):"
+
+    # Rezervujeme délku pro nejdelší možnou hlavičku (např. "10/10"), aby finální zpráva nikdy nepřetekla `max_len`.
+    worst_header = _make_header(total) if total == 1 else (
+        f"**[RESOLVED]** `{now_iso}` ({total}/{total} vyřešeno):"
+        if resolved
+        else f"**[WATCHDOG ALERT]** `{now_iso}` ({total}/{total} hlášení):"
+    )
+    included_lines: list[str] = []
+    included_fps: list[str] = []
+    current_body_len = len(worst_header)
+
+    for item in items:
+        fp = str(item["fingerprint"])
+        summary = str(item.get("summary", ""))
+        if resolved:
+            line = f"- `{fp}` — {summary}"
+        else:
+            sev = str(item.get("severity", "warning")).upper()
+            line = f"- **[{sev}]** `{fp}` — {summary}"
+        added_len = 1 + len(line)
+        if current_body_len + added_len <= max_len:
+            included_lines.append(line)
+            included_fps.append(fp)
+            current_body_len += added_len
+        elif not included_lines:
+            # Jediná položka je delší než celý limit — zkrátíme pouze její text, aby nezablokovala frontu.
+            avail = max_len - len(worst_header) - 1
+            if avail >= 4:
+                trimmed = line[: avail - 3].rstrip() + "..."
+            else:
+                trimmed = line[: max(0, avail)]
+            included_lines.append(trimmed)
+            included_fps.append(fp)
+            break
+        else:
+            break
+
+    header = _make_header(len(included_fps))
+    return "\n".join([header, *included_lines]), included_fps
 
 
-def format_resolved_message(resolved: list[dict[str, Any]], now_iso: str) -> str:
-    lines = [f"**[RESOLVED]** `{now_iso}` ({len(resolved)} vyřešeno):"]
-    for r in resolved:
-        lines.append(f"- `{r['fingerprint']}` — {r['summary']}")
-    return "\n".join(lines)
+def format_alert_batch(
+    alerts: list[dict[str, Any]],
+    now_iso: str,
+    *,
+    max_len: int = ZULIP_MESSAGE_MAX_LEN,
+) -> tuple[str, list[str]]:
+    """Sestaví dávku alertů pro Zulip `<= max_len` a vrátí `(text, included_fingerprints)`."""
+    return _format_zulip_batch(alerts, now_iso=now_iso, resolved=False, max_len=max_len)
+
+
+def format_resolved_batch(
+    resolved: list[dict[str, Any]],
+    now_iso: str,
+    *,
+    max_len: int = ZULIP_MESSAGE_MAX_LEN,
+) -> tuple[str, list[str]]:
+    """Sestaví dávku RESOLVED zpráv pro Zulip `<= max_len` a vrátí `(text, included_fingerprints)`."""
+    return _format_zulip_batch(resolved, now_iso=now_iso, resolved=True, max_len=max_len)
+
+
+def format_alert_message(
+    alerts: list[dict[str, Any]],
+    now_iso: str,
+    *,
+    max_len: int = ZULIP_MESSAGE_MAX_LEN,
+) -> str:
+    text, _ = format_alert_batch(alerts, now_iso, max_len=max_len)
+    return text
+
+
+def format_resolved_message(
+    resolved: list[dict[str, Any]],
+    now_iso: str,
+    *,
+    max_len: int = ZULIP_MESSAGE_MAX_LEN,
+) -> str:
+    text, _ = format_resolved_batch(resolved, now_iso, max_len=max_len)
+    return text
 
 
 def sanitize_telegram_service(service: str) -> str:
@@ -1077,6 +1161,37 @@ def sanitize_telegram_service(service: str) -> str:
     return cleaned
 
 
+def format_telegram_detail_batch(
+    items: list[dict[str, Any]],
+    *,
+    resolved: bool = False,
+    max_len: int = TELEGRAM_DETAIL_MAX_LEN,
+) -> tuple[str, list[str]]:
+    """Sestaví kompaktní Telegram detail po položkách přísně `<= max_len` a vrátí `(text, included_fingerprints)` (X10)."""
+    if not items:
+        return "", []
+    prefix = "OBNOVENO: " if resolved else "ALERT: "
+    included_parts: list[str] = []
+    included_fps: list[str] = []
+
+    for item in items:
+        fp = str(item.get("fingerprint", "?"))
+        part = re.sub(r"\s+", " ", f"{fp}: {item.get('summary', '')}").strip()
+        candidate = (prefix + "; ".join([*included_parts, part])).strip()
+        if len(candidate) <= max_len:
+            included_parts.append(part)
+            included_fps.append(fp)
+        elif not included_parts:
+            trimmed = candidate[: max(0, max_len - 3)].rstrip() + "..." if max_len >= 4 else candidate[: max(0, max_len)]
+            included_parts.append(trimmed[len(prefix) :] if trimmed.startswith(prefix) else trimmed)
+            included_fps.append(fp)
+            return trimmed, included_fps
+        else:
+            break
+
+    return (prefix + "; ".join(included_parts)).strip(), included_fps
+
+
 def format_telegram_detail(
     items: list[dict[str, Any]],
     *,
@@ -1084,12 +1199,8 @@ def format_telegram_detail(
     max_len: int = TELEGRAM_DETAIL_MAX_LEN,
 ) -> str:
     """Sestaví kompaktní Telegram detail přísně `<= 380` znaků."""
-    prefix = "OBNOVENO: " if resolved else "ALERT: "
-    parts = [f"{item.get('fingerprint', '?')}: {item.get('summary', '')}" for item in items]
-    text = re.sub(r"\s+", " ", prefix + "; ".join(parts)).strip()
-    if len(text) <= max_len:
-        return text
-    return text[: max_len - 3].rstrip() + "..."
+    text, _ = format_telegram_detail_batch(items, resolved=resolved, max_len=max_len)
+    return text
 
 
 def send_telegram_alert(
@@ -1362,12 +1473,18 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
     zulip_resolved_sent_fps: list[str] = []
     telegram_alerts_sent_fps: list[str] = []
     telegram_resolved_sent_fps: list[str] = []
+    zulip_alerts_deferred_fps: list[str] = []
+    zulip_resolved_deferred_fps: list[str] = []
+    telegram_alerts_deferred_fps: list[str] = []
+    telegram_resolved_deferred_fps: list[str] = []
 
     if not args.dry_run:
         if zulip_alerts:
-            z_fps = [a["fingerprint"] for a in zulip_alerts]
+            z_msg, z_fps = format_alert_batch(zulip_alerts, now_iso)
+            z_fps_set = set(z_fps)
+            zulip_alerts_deferred_fps = [a["fingerprint"] for a in zulip_alerts if a["fingerprint"] not in z_fps_set]
             try:
-                zulip_results.append(send_zulip_message(creds, format_alert_message(zulip_alerts, now_iso)))
+                zulip_results.append(send_zulip_message(creds, z_msg))
                 record_channel_delivery_result(new_state, "zulip", sent_alert_fps=z_fps, now_ts=now_ts)
                 zulip_alerts_sent_fps = z_fps
             except Exception as exc:  # noqa: BLE001
@@ -1375,9 +1492,11 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
                 zulip_errors.append(err_msg)
                 record_channel_delivery_result(new_state, "zulip", sent_alert_fps=z_fps, now_ts=now_ts, error=err_msg)
         if zulip_resolved:
-            zr_fps = [r["fingerprint"] for r in zulip_resolved]
+            zr_msg, zr_fps = format_resolved_batch(zulip_resolved, now_iso)
+            zr_fps_set = set(zr_fps)
+            zulip_resolved_deferred_fps = [r["fingerprint"] for r in zulip_resolved if r["fingerprint"] not in zr_fps_set]
             try:
-                zulip_results.append(send_zulip_message(creds, format_resolved_message(zulip_resolved, now_iso)))
+                zulip_results.append(send_zulip_message(creds, zr_msg))
                 record_channel_delivery_result(new_state, "zulip", sent_resolved_fps=zr_fps, now_ts=now_ts)
                 zulip_resolved_sent_fps = zr_fps
             except Exception as exc:  # noqa: BLE001
@@ -1385,14 +1504,16 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
                 zulip_errors.append(err_msg)
                 record_channel_delivery_result(new_state, "zulip", sent_resolved_fps=zr_fps, now_ts=now_ts, error=err_msg)
         if telegram_alerts:
-            t_fps = [a["fingerprint"] for a in telegram_alerts]
+            t_detail, t_fps = format_telegram_detail_batch(telegram_alerts, resolved=False)
+            t_fps_set = set(t_fps)
+            telegram_alerts_deferred_fps = [a["fingerprint"] for a in telegram_alerts if a["fingerprint"] not in t_fps_set]
             try:
                 telegram_results.append(
                     send_telegram_alert(
                         TELEGRAM_SERVICE_NAME,
                         "CRITICAL",
                         "PROBLEM",
-                        format_telegram_detail(telegram_alerts, resolved=False),
+                        t_detail,
                         telegram_bin=tg_bin,
                     )
                 )
@@ -1403,14 +1524,16 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
                 telegram_errors.append(err_msg)
                 record_channel_delivery_result(new_state, "telegram", sent_alert_fps=t_fps, now_ts=now_ts, error=err_msg)
         if telegram_resolved:
-            tr_fps = [r["fingerprint"] for r in telegram_resolved]
+            tr_detail, tr_fps = format_telegram_detail_batch(telegram_resolved, resolved=True)
+            tr_fps_set = set(tr_fps)
+            telegram_resolved_deferred_fps = [r["fingerprint"] for r in telegram_resolved if r["fingerprint"] not in tr_fps_set]
             try:
                 telegram_results.append(
                     send_telegram_alert(
                         TELEGRAM_SERVICE_NAME,
                         "OK",
                         "RECOVERY",
-                        format_telegram_detail(telegram_resolved, resolved=True),
+                        tr_detail,
                         telegram_bin=tg_bin,
                     )
                 )
@@ -1452,12 +1575,16 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
         "channel_delivery": {
             "zulip": {
                 "alerts_sent": zulip_alerts_sent_fps,
+                "alerts_deferred": zulip_alerts_deferred_fps,
                 "resolved_sent": zulip_resolved_sent_fps,
+                "resolved_deferred": zulip_resolved_deferred_fps,
                 "errors": zulip_errors,
             },
             "telegram": {
                 "alerts_sent": telegram_alerts_sent_fps,
+                "alerts_deferred": telegram_alerts_deferred_fps,
                 "resolved_sent": telegram_resolved_sent_fps,
+                "resolved_deferred": telegram_resolved_deferred_fps,
                 "errors": telegram_errors,
             },
         },

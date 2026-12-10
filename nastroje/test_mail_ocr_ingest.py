@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
+from decimal import Decimal
 from email.message import EmailMessage
 import importlib.util
 import io
@@ -277,6 +278,7 @@ class TestMailOcrIngest(unittest.TestCase):
             ico="29103452",
             nespolehlivy_platce=True,
             zverejnene_ucty=["107-99887702/0100"],
+            checked_at_utc=datetime.now(timezone.utc).isoformat(),
         )
         pipe_bad_adis = ingest.MailOcrIngestPipeline(
             store=self.store,
@@ -660,6 +662,198 @@ class TestMailOcrIngest(unittest.TestCase):
         self.assertIn("ADD COLUMN IF NOT EXISTS payload_json JSONB", sql)
         self.assertIn("payload_json", sql)
         self.assertIn("::jsonb", sql)
+
+    def test_11_x05_n03_dual_currency_independent_supplier_consistent_import_export_and_paid_flag(self) -> None:
+        """X05/N03: Dvouměnová ISDOC faktura (1 000 EUR + CZK rekapitulace 25 000 Kč při kurzu 25) a příznak úhrady."""
+        sup_ico = "29103452"
+        sup_dic = f"CZ{sup_ico}"
+
+        # (a) Nezávislý dodavatel: ISDOC 6.0.1 s ForeignCurrencyCode=EUR, CurrRate=25.00,
+        # hlavičkou 1 000 EUR a řádkem zapsaným pouze v CZK (25 000 Kč bez *Curr na řádku — přesný případ X05/N03!)
+        dual_isdoc_czk_line = f"""<?xml version="1.0" encoding="utf-8"?>
+<Invoice version="6.0.1" xmlns="http://isdoc.cz/namespace/2013">
+  <DocumentType>1</DocumentType>
+  <ID>EXT-EUR-2026-001</ID>
+  <UUID>00000000-0000-4000-8000-000000000001</UUID>
+  <IssueDate>2026-12-05</IssueDate>
+  <TaxPointDate>2026-12-05</TaxPointDate>
+  <VATApplicable>true</VATApplicable>
+  <LocalCurrencyCode>CZK</LocalCurrencyCode>
+  <ForeignCurrencyCode>EUR</ForeignCurrencyCode>
+  <CurrRate>25.00</CurrRate>
+  <RefCurrRate>1</RefCurrRate>
+  <AccountingSupplierParty>
+    <Party>
+      <PartyIdentification><ID>{sup_ico}</ID></PartyIdentification>
+      <PartyName><Name>Kabelovna Vltava a.s.</Name></PartyName>
+      <PartyTaxScheme><CompanyID>{sup_dic}</CompanyID><TaxScheme>VAT</TaxScheme></PartyTaxScheme>
+    </Party>
+  </AccountingSupplierParty>
+  <AccountingCustomerParty>
+    <Party>
+      <PartyIdentification><ID>14180324</ID></PartyIdentification>
+      <PartyName><Name>Polarita s.r.o.</Name></PartyName>
+      <PostalAddress><PostalZone>12000</PostalZone></PostalAddress>
+      <PartyTaxScheme><CompanyID>CZ14180324</CompanyID><TaxScheme>VAT</TaxScheme></PartyTaxScheme>
+    </Party>
+  </AccountingCustomerParty>
+  <InvoiceLines>
+    <InvoiceLine>
+      <ID>1</ID>
+      <InvoicedQuantity unitCode="ks">1</InvoicedQuantity>
+      <LineExtensionAmount>20661.16</LineExtensionAmount>
+      <LineExtensionAmountTaxInclusive>25000.00</LineExtensionAmountTaxInclusive>
+      <LineExtensionTaxAmount>4338.84</LineExtensionTaxAmount>
+      <UnitPrice>20661.16</UnitPrice>
+      <ClassifiedTaxCategory><Percent>21</Percent><VATCalculationMethod>0</VATCalculationMethod></ClassifiedTaxCategory>
+      <Item><Description>Rozváděčový modul EUR</Description></Item>
+    </InvoiceLine>
+  </InvoiceLines>
+  <TaxTotal>
+    <TaxSubTotal>
+      <TaxableAmount>20661.16</TaxableAmount>
+      <TaxableAmountCurr>826.45</TaxableAmountCurr>
+      <TaxAmount>4338.84</TaxAmount>
+      <TaxAmountCurr>173.55</TaxAmountCurr>
+      <TaxInclusiveAmount>25000.00</TaxInclusiveAmount>
+      <TaxInclusiveAmountCurr>1000.00</TaxInclusiveAmountCurr>
+      <TaxCategory><Percent>21</Percent></TaxCategory>
+    </TaxSubTotal>
+    <TaxAmount>4338.84</TaxAmount>
+    <TaxAmountCurr>173.55</TaxAmountCurr>
+  </TaxTotal>
+  <LegalMonetaryTotal>
+    <TaxExclusiveAmount>20661.16</TaxExclusiveAmount>
+    <TaxExclusiveAmountCurr>826.45</TaxExclusiveAmountCurr>
+    <TaxInclusiveAmount>25000.00</TaxInclusiveAmount>
+    <TaxInclusiveAmountCurr>1000.00</TaxInclusiveAmountCurr>
+    <PayableAmount>25000.00</PayableAmount>
+    <PayableAmountCurr>1000.00</PayableAmountCurr>
+  </LegalMonetaryTotal>
+  <PaymentMeans>
+    <Payment>
+      <PaidAmount>1000.00</PaidAmount>
+      <PaymentMeansCode>42</PaymentMeansCode>
+      <Details>
+        <PaymentDueDate>2026-12-20</PaymentDueDate>
+        <ID>107-99887702/0100</ID>
+        <VariableSymbol>20261001</VariableSymbol>
+      </Details>
+    </Payment>
+  </PaymentMeans>
+</Invoice>
+""".encode("utf-8")
+
+        eml1 = _build_eml(attachments=[("EXT-EUR-2026-001.isdoc", "application/xml", dual_isdoc_czk_line)])
+        res1 = self.pipeline.process_eml_bytes(eml1, source_ref="x05-dual-isdoc")
+        self.assertTrue(res1["ok"], msg=res1)
+        stored = self.store.list_invoices()[0]
+        pj = stored["payload_json"]
+        self.assertEqual(pj["currency"], "EUR")
+        self.assertEqual(pj["fx_rate_czk"], "25.00")
+        self.assertEqual(pj["total_without_vat"], "826.45")
+        self.assertEqual(pj["total_vat"], "173.55")
+        self.assertEqual(pj["total_with_vat"], "1000.00")
+        self.assertEqual(pj["total_with_vat_czk"], "25000.00")
+        self.assertEqual(pj["supplier_bank_account"], "107-99887702/0100")
+        self.assertEqual(pj["due_date"], "2026-12-20")
+        self.assertFalse(pj["paid"])
+        self.assertFalse(pj["uhrazeno"])
+        self.assertEqual(pj["payment_status"], "unpaid")
+        self.assertEqual(len(pj["lines"]), 1)
+        self.assertEqual(pj["lines"][0]["currency"], "EUR")
+        self.assertEqual(pj["lines"][0]["total_without_vat"], "826.45")
+        self.assertEqual(pj["lines"][0]["vat_amount"], "173.55")
+        self.assertEqual(pj["lines"][0]["total_with_vat"], "1000.00")
+
+        # Opětovný export ISDOC a zpětné naparsování zachová konzistenci měny, základu, DPH, účtu i splatnosti (N03)
+        parsed_before = ingest.parse_isdoc_xml_bytes(dual_isdoc_czk_line)
+        exported = m19.export_uol_xml(parsed_before["fields"], adis_client=self.adis)
+        parsed_after = ingest.parse_isdoc_xml_bytes(exported["xml"].encode("utf-8"))
+        self.assertTrue(parsed_after["ok"], msg=parsed_after)
+        fa = parsed_after["fields"]
+        self.assertEqual(fa["mena"], "EUR")
+        self.assertEqual(fa["fx_rate_czk"], Decimal("25.00"))
+        self.assertEqual(fa["celkem_bez_dph"], Decimal("826.45"))
+        self.assertEqual(fa["dph_celkem"], Decimal("173.55"))
+        self.assertEqual(fa["celkem_s_dph"], Decimal("1000.00"))
+        self.assertEqual(fa["celkem_s_dph_czk"], Decimal("25000.00"))
+        self.assertEqual(fa["dodavatel_ucet"], "107-99887702/0100")
+        self.assertEqual(fa["datum_splatnosti"], "2026-12-20")
+        self.assertEqual(fa["polozky"][0]["mena"], "EUR")
+        self.assertEqual(fa["polozky"][0]["celkem_s_dph"], Decimal("1000.00"))
+
+        # (b) Předem uhrazená faktura v CZK (1 000 Kč, PayableAmount=0 + poznámka Uhrazeno předem) -> paid=True!
+        prepaid_isdoc = f"""<?xml version="1.0" encoding="utf-8"?>
+<Invoice version="6.0.1" xmlns="http://isdoc.cz/namespace/2013">
+  <DocumentType>1</DocumentType>
+  <ID>EXT-PAID-2026-002</ID>
+  <UUID>00000000-0000-4000-8000-000000000002</UUID>
+  <IssueDate>2026-12-06</IssueDate>
+  <TaxPointDate>2026-12-06</TaxPointDate>
+  <VATApplicable>true</VATApplicable>
+  <Note>Faktura je zaplacena — uhrazeno předem, prosím neplaťte.</Note>
+  <LocalCurrencyCode>CZK</LocalCurrencyCode>
+  <AccountingSupplierParty>
+    <Party>
+      <PartyIdentification><ID>{sup_ico}</ID></PartyIdentification>
+      <PartyName><Name>Kabelovna Vltava a.s.</Name></PartyName>
+      <PartyTaxScheme><CompanyID>{sup_dic}</CompanyID><TaxScheme>VAT</TaxScheme></PartyTaxScheme>
+    </Party>
+  </AccountingSupplierParty>
+  <AccountingCustomerParty>
+    <Party>
+      <PartyIdentification><ID>14180324</ID></PartyIdentification>
+      <PartyName><Name>Polarita s.r.o.</Name></PartyName>
+      <PostalAddress><PostalZone>12000</PostalZone></PostalAddress>
+      <PartyTaxScheme><CompanyID>CZ14180324</CompanyID><TaxScheme>VAT</TaxScheme></PartyTaxScheme>
+    </Party>
+  </AccountingCustomerParty>
+  <InvoiceLines>
+    <InvoiceLine>
+      <ID>1</ID>
+      <InvoicedQuantity unitCode="ks">1</InvoicedQuantity>
+      <LineExtensionAmount>826.45</LineExtensionAmount>
+      <LineExtensionAmountTaxInclusive>1000.00</LineExtensionAmountTaxInclusive>
+      <LineExtensionTaxAmount>173.55</LineExtensionTaxAmount>
+      <UnitPrice>826.45</UnitPrice>
+      <ClassifiedTaxCategory><Percent>21</Percent><VATCalculationMethod>0</VATCalculationMethod></ClassifiedTaxCategory>
+      <Item><Description>Předem zaplacený materiál</Description></Item>
+    </InvoiceLine>
+  </InvoiceLines>
+  <TaxTotal>
+    <TaxAmount>173.55</TaxAmount>
+  </TaxTotal>
+  <LegalMonetaryTotal>
+    <TaxExclusiveAmount>826.45</TaxExclusiveAmount>
+    <TaxInclusiveAmount>1000.00</TaxInclusiveAmount>
+    <PayableAmount>0.00</PayableAmount>
+  </LegalMonetaryTotal>
+  <PaymentMeans>
+    <Payment>
+      <PaidAmount>0.00</PaidAmount>
+      <PaymentMeansCode>42</PaymentMeansCode>
+      <Details>
+        <PaymentDueDate>2026-12-06</PaymentDueDate>
+        <ID>107-99887702/0100</ID>
+        <VariableSymbol>20261002</VariableSymbol>
+      </Details>
+    </Payment>
+  </PaymentMeans>
+</Invoice>
+""".encode("utf-8")
+
+        eml2 = _build_eml(attachments=[("EXT-PAID-2026-002.isdoc", "application/xml", prepaid_isdoc)])
+        res2 = self.pipeline.process_eml_bytes(eml2, source_ref="x05-prepaid-isdoc")
+        self.assertTrue(res2["ok"], msg=res2)
+        stored_paid = next(r for r in self.store.list_invoices() if r["cislo_faktury"] == "EXT-PAID-2026-002")
+        self.assertEqual(stored_paid["decisions_ref"], "UHRAZENO_PREDEM_NEPLATIT")
+        pj_paid = stored_paid["payload_json"]
+        self.assertTrue(pj_paid["paid"])
+        self.assertTrue(pj_paid["uhrazeno"])
+        self.assertTrue(pj_paid["uhrazeno_predem"])
+        self.assertEqual(pj_paid["payment_status"], "paid")
+        self.assertEqual(pj_paid["total_with_vat_czk"], "1000.00")
 
 
 if __name__ == "__main__":

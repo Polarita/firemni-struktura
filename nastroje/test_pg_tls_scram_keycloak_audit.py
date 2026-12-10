@@ -42,6 +42,7 @@ BRANA_PATH = PROD_DIR / "polarita-agent-brana.py"
 WATCHDOG_PATH = PROD_DIR / "polarita-watchdog.py"
 AKADEMIE_PATH = PROD_DIR / "polarita-akademie-bridge.py"
 KOKPIT_HLAS_PATH = PROD_DIR / "kokpit_hlas.py"
+OVERENI_VLNA1_PATH = PROD_DIR / "overeni-vlna1-e2e.py"
 NOVY_ZAM_PATH = PROD_DIR / "novy-zamestnanec.py"
 MUJ_PROFIL_PATH = PROD_DIR / "polarita-muj-profil.py"
 NASAD_PROFIL_PATH = PROD_DIR / "nasad-muj-profil.py"
@@ -399,6 +400,7 @@ class TestN20SharedPgTlsAndScram(unittest.TestCase):
             ("watchdog", WATCHDOG_PATH, "pg_query_scalar"),
             ("akademie", AKADEMIE_PATH, "pg_query_scalar"),
             ("kokpit_hlas", KOKPIT_HLAS_PATH, "_pg_query_scalar"),
+            ("overeni_vlna1", OVERENI_VLNA1_PATH, "pg_query_scalar"),
         ]
         for label, path, fn_name in callers:
             text = path.read_text(encoding="utf-8")
@@ -422,6 +424,72 @@ class TestN20SharedPgTlsAndScram(unittest.TestCase):
                         ca_file=self.valid_crt,
                     )
                     self.assertEqual(val, "shared-ok")
+
+    def test_x09_overeni_vlna1_e2e_rejects_untrusted_tls_and_tampered_scram(self) -> None:
+        """X09: overeni-vlna1-e2e.py musí odmítnout nedůvěryhodný certifikát, cizí hostname i padělaný SCRAM podpis."""
+        mod = _load_module("audit_overeni_vlna1_x09", OVERENI_VLNA1_PATH)
+        with _MockScramPgServer(self.valid_crt, self.valid_key, scalar_result='{"ok": true}') as srv:
+            out = mod.pg_query_json(
+                {
+                    "pg_ro_host": "127.0.0.1",
+                    "pg_ro_port": srv.port,
+                    "pg_ro_db": "db_paperclip",
+                    "pg_ro_user": "brana_ro",
+                    "pg_ro_password": "secret-pg-pass",
+                    "pg_ro_ca_file": str(self.valid_crt),
+                    "pg_ro_server_hostname": "postgres.polarita.test",
+                },
+                "SELECT '{\"ok\": true}';",
+            )
+            self.assertEqual(out, {"ok": True})
+
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                mod.pg_query_scalar(
+                    "127.0.0.1",
+                    srv.port,
+                    "db_paperclip",
+                    "brana_ro",
+                    "secret-pg-pass",
+                    "SELECT 1;",
+                    ca_file=self.other_ca_crt,
+                )
+
+        with _MockScramPgServer(self.wrong_host_crt, self.wrong_host_key) as srv:
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                mod.pg_query_scalar(
+                    "127.0.0.1",
+                    srv.port,
+                    "db_paperclip",
+                    "brana_ro",
+                    "secret-pg-pass",
+                    "SELECT 1;",
+                    ca_file=self.wrong_host_crt,
+                    server_hostname="postgres.polarita.test",
+                )
+
+        with _MockScramPgServer(self.valid_crt, self.valid_key, tamper_server_sig=True) as srv:
+            with self.assertRaises(mod.polarita_pg_client.AuthenticationError):
+                mod.pg_query_scalar(
+                    "127.0.0.1",
+                    srv.port,
+                    "db_paperclip",
+                    "brana_ro",
+                    "secret-pg-pass",
+                    "SELECT 1;",
+                    ca_file=self.valid_crt,
+                )
+
+        with _MockScramPgServer(self.valid_crt, self.valid_key, skip_sasl_final=True) as srv:
+            with self.assertRaises(mod.polarita_pg_client.AuthenticationError):
+                mod.pg_query_scalar(
+                    "127.0.0.1",
+                    srv.port,
+                    "db_paperclip",
+                    "brana_ro",
+                    "secret-pg-pass",
+                    "SELECT 1;",
+                    ca_file=self.valid_crt,
+                )
 
 
 class TestN21KeycloakVerifiedHttps(unittest.TestCase):
@@ -660,8 +728,11 @@ class TestN22ZulipLifecycleSync(unittest.TestCase):
             reactivate=True,
         )
         compile(script, "<zulip-sync>", "exec")
-        self.assertIn("do_reactivate_user", script)
-        self.assertIn("do_change_user_role", script)
+        # N22 (Zulip 13.3): do_reactivate_user je v zerver.actions.create_user, do_change_user_role vyžaduje notify=.
+        self.assertIn("from zerver.actions.create_user import do_create_user, do_reactivate_user", script)
+        self.assertIn("from zerver.actions.users import do_change_user_role", script)
+        self.assertNotIn("from zerver.actions.users import do_change_user_role, do_reactivate_user", script)
+        self.assertIn("do_change_user_role(u, target_role, acting_user=None, notify=False)", script)
         self.assertIn("bulk_remove_subscriptions", script)
         self.assertIn("bulk_add_subscriptions", script)
 
@@ -787,6 +858,91 @@ class TestN22ZulipLifecycleSync(unittest.TestCase):
                     r for r in zulip_srv.requests if r[0] == "POST" and r[1] == "/api/v1/users/100/reactivate"
                 ]
                 self.assertEqual(len(reactivate_calls_after), 1)
+
+    def test_x07_contractor_presun_group_exclusivity_and_downgrade_to_sub(self) -> None:
+        """X07: Přesun externisty bez schválení nesmí přidat interní kancelář; přechod EMP -> SUB odebere kancelář i Zulip."""
+        email = "sub.audit@polarita.cz"
+        kc_user = {
+            "id": "kc-x07",
+            "username": email,
+            "email": email,
+            "firstName": "Sub",
+            "lastName": "Audit",
+            "enabled": True,
+            "attributes": {
+                "employee_id": ["8202"],
+                "branch_id": ["CZ-101"],
+                "employment_type": ["SUB"],
+            },
+        }
+        kc_groups = {
+            "g-sub": {"id": "g-sub", "name": "sub-externi", "path": "/partneri/sub-externi"},
+            "g-14": {"id": "g-14", "name": "14-elektro-revize", "path": "/kancelare/14-elektro-revize"},
+        }
+        user_group_ids: set[str] = {"g-sub"}
+
+        def fake_kc_req(_tok: str, method: str, path: str, data=None, ok_codes=(200, 201, 204)):
+            if method == "GET" and path.startswith("/admin/realms/polarita/users?"):
+                return [json.loads(json.dumps(kc_user))]
+            if method == "PUT" and path == "/admin/realms/polarita/users/kc-x07":
+                kc_user.update(data)
+                return None
+            if method == "GET" and path == "/admin/realms/polarita/groups?briefRepresentation=false":
+                return [{"id": "g-root-k", "name": "kancelare"}, {"id": "g-root-p", "name": "partneri"}]
+            if method == "GET" and path == "/admin/realms/polarita/groups/g-root-k/children":
+                return [kc_groups["g-14"]]
+            if method == "GET" and path == "/admin/realms/polarita/groups/g-root-p/children":
+                return [kc_groups["g-sub"]]
+            if method == "GET" and path == "/admin/realms/polarita/users/kc-x07/groups":
+                return [kc_groups[gid] for gid in sorted(user_group_ids)]
+            if method == "PUT" and path.startswith("/admin/realms/polarita/users/kc-x07/groups/"):
+                user_group_ids.add(path.rsplit("/", 1)[-1])
+                return None
+            if method == "DELETE" and path.startswith("/admin/realms/polarita/users/kc-x07/groups/"):
+                user_group_ids.discard(path.rsplit("/", 1)[-1])
+                return None
+            if method == "POST" and path == "/admin/realms/polarita/users/kc-x07/logout":
+                return None
+            raise AssertionError(f"Neočekávané KC volání: {method} {path}")
+
+        with _FakeZulipStateServer() as zulip_srv:
+            zclient = self.novy_zam.ZulipRestClient(
+                f"http://127.0.0.1:{zulip_srv.port}",
+                "admin@polarita.cz",
+                "fake-zulip-key",
+            )
+            with patch.object(self.novy_zam, "kc_req", side_effect=fake_kc_req):
+                # 1. Externista bez --typ -> odmítnuto, skupina beze změny.
+                with self.assertRaises(ValueError):
+                    self.novy_zam.do_presun(
+                        "tok",
+                        argparse.Namespace(email=email, kancelar="14-elektro-revize"),
+                        zulip_client=zclient,
+                    )
+                self.assertEqual(user_group_ids, {"g-sub"})
+
+                # 2. Výslovně schválený převod SUB -> EMP: odebere /partneri/sub-externi, přidá /kancelare/14-elektro-revize a založí Zulip.
+                res_emp = self.novy_zam.do_presun(
+                    "tok",
+                    argparse.Namespace(email=email, kancelar="14-elektro-revize", typ="EMP"),
+                    zulip_client=zclient,
+                )
+                self.assertEqual(user_group_ids, {"g-14"})
+                self.assertEqual(kc_user["attributes"]["employment_type"], ["EMP"])
+                self.assertEqual(res_emp["removed_groups"], ["/partneri/sub-externi"])
+                self.assertTrue(zulip_srv.users[100]["is_active"])
+
+                # 3. Přechod zpět EMP -> SUB: odebere /kancelare/14-elektro-revize, přiřadí /partneri/sub-externi a deaktivuje Zulip.
+                res_sub = self.novy_zam.do_presun(
+                    "tok",
+                    argparse.Namespace(email=email, kancelar="", typ="SUB"),
+                    zulip_client=zclient,
+                )
+                self.assertEqual(user_group_ids, {"g-sub"})
+                self.assertEqual(kc_user["attributes"]["employment_type"], ["SUB"])
+                self.assertEqual(res_sub["group_path"], "/partneri/sub-externi")
+                self.assertEqual(res_sub["removed_groups"], ["/kancelare/14-elektro-revize"])
+                self.assertFalse(zulip_srv.users[100]["is_active"])
 
 
 if __name__ == "__main__":

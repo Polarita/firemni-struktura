@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from email.message import EmailMessage
 import importlib.util
 import json
@@ -731,6 +732,7 @@ class TestReadOnlyImapAndClassification(unittest.TestCase):
         cfg = info_posta.ForpsiMailConfig(user="info@polarita.cz", password="mock-password")
 
         # Průchod 1 (sync): ADIS zná pouze dodavatele #1 -> příloha #1 uspěje, příloha #2 selže (ADIS_NEDOSTUPNY)
+        fresh_ts = datetime.now(timezone.utc).isoformat()
         adis_partial = m19.LocalAdisRegistryClient()
         adis_partial.register_record(
             dic=f"CZ{sup1_ico}",
@@ -738,6 +740,7 @@ class TestReadOnlyImapAndClassification(unittest.TestCase):
             nespolehlivy_platce=False,
             zverejnene_ucty=["107-99887702/0100"],
             source="manual_verified",
+            checked_at_utc=fresh_ts,
         )
         rep_sync = info_posta.sync_info_mailbox(
             config=cfg,
@@ -767,6 +770,7 @@ class TestReadOnlyImapAndClassification(unittest.TestCase):
             nespolehlivy_platce=False,
             zverejnene_ucty=["107-99887702/0100"],
             source="manual_verified",
+            checked_at_utc=fresh_ts,
         )
         adis_full.register_record(
             dic=f"CZ{sup2_ico}",
@@ -774,6 +778,7 @@ class TestReadOnlyImapAndClassification(unittest.TestCase):
             nespolehlivy_platce=False,
             zverejnene_ucty=["19-12345601/0100"],
             source="manual_verified",
+            checked_at_utc=fresh_ts,
         )
         rep_retry = info_posta.reprocess_unlinked_invoices(
             config=cfg,
@@ -805,6 +810,146 @@ class TestReadOnlyImapAndClassification(unittest.TestCase):
             state_file=None,
         )
         self.assertEqual(rep_done["candidates_checked"], 0)
+
+    def test_n17_legacy_pre_upgrade_row_with_two_attachments_imports_second_without_duplicating_first(self) -> None:
+        """N17 (c): Starý řádek vzniklý před zavedením per-attachment mapy (ocr_invoice_id <> '' a prázdný ocr_attachments_state) se 2 přílohami."""
+        ocr_mod = _load_mail_ocr_mod()
+        sup1_ico = "29103452"
+        sup2_ico = "25678914"
+
+        def _make_pdf(inv_no: str, vs: str, ico: str, name: str, acct: str) -> bytes:
+            return ocr_mod.build_minimal_text_pdf_bytes([
+                f"FAKTURA - DAŇOVÝ DOKLAD č.: {inv_no}",
+                f"Variabilní symbol: {vs}",
+                f"Dodavatel: {name}",
+                f"IČO: {ico}",
+                f"DIČ: CZ{ico}",
+                f"Bankovní účet: {acct}",
+                "Odběratel: Polarita s.r.o.",
+                "Na Folimance 2155/15, 120 00 Praha 2",
+                "IČO: 14180324",
+                "DIČ: CZ14180324",
+                "Datum vystavení: 08.12.2026",
+                "DUZP: 08.12.2026",
+                "Datum splatnosti: 22.12.2026",
+                "Měna: CZK",
+                "Položka | Množství | Cena/j | DPH | Bez DPH | DPH | S DPH",
+                "Rozváděčový díl | 1 ks | 2 000,00 | 21 % | 2 000,00 | 420,00 | 2 420,00",
+                "Celkem bez DPH: 2 000,00 Kč",
+                "DPH celkem: 420,00 Kč",
+                "Celkem k úhradě: 2 420,00 Kč",
+            ])
+
+        pdf1 = _make_pdf("FA-LEGACY-001", "20267701", sup1_ico, "Kabelovna Vltava a.s.", "107-99887702/0100")
+        pdf2 = _make_pdf("FA-LEGACY-002", "20267702", sup2_ico, "ElektroMateriál Praha a.s.", "19-12345601/0100")
+        legacy_inv1_id = ocr_mod.make_deterministic_invoice_id(sup1_ico, "FA-LEGACY-001")
+
+        raw_eml = _make_raw_email(
+            sender="uctarna@dodavatel.example",
+            subject="Faktury FA-LEGACY-001 a FA-LEGACY-002",
+            body="Dvě faktury z období před aktualizací.",
+            message_id="<legacy-2att@example.cz>",
+            attachments=[
+                ("FA-LEGACY-001.pdf", "application/pdf", pdf1),
+                ("FA-LEGACY-002.pdf", "application/pdf", pdf2),
+            ],
+        )
+
+        # Příloha #1 již existuje v DB z předchozí verze před aktualizací
+        base_ocr_store = ocr_mod.InMemoryOcrIngestStore()
+        base_ocr_store.insert_invoice_idempotent({
+            "invoice_id": legacy_inv1_id,
+            "dodavatel_ico": sup1_ico,
+            "dodavatel_nazev": "Kabelovna Vltava a.s.",
+            "cislo_faktury": "FA-LEGACY-001",
+            "odberatel_ico": "14180324",
+            "odberatel_dic": "CZ14180324",
+            "odberatel_psc": "12000",
+            "celkem_bez_dph": "2000.00",
+            "celkem_s_dph": "2420.00",
+            "adis_status": "OK",
+        })
+
+        insert_calls: list[str] = []
+
+        class _TrackingOcrStore:
+            def insert_invoice_idempotent(self, row):
+                insert_calls.append(str(row["cislo_faktury"]))
+                return base_ocr_store.insert_invoice_idempotent(row)
+
+        # Řádek v info_posta vzniklý PŘED aktualizací: ocr_invoice_id nastavené na přílohu #1, ocr_zpracovano=False, ocr_attachments_state={}
+        store = info_posta.InMemoryInfoPostaBackend()
+        store.save_emails_batch([{
+            "mailbox": "info@polarita.cz",
+            "imap_uid": 950,
+            "message_id": "<legacy-2att@example.cz>",
+            "received_at": "2026-12-08T09:00:00+00:00",
+            "from_addr": "uctarna@dodavatel.example",
+            "from_name": "Dodavatel",
+            "to_addr": "info@polarita.cz",
+            "subject": "Faktury FA-LEGACY-001 a FA-LEGACY-002",
+            "body_preview": "Dvě faktury.",
+            "body_text": "Dvě faktury.",
+            "has_attachments": True,
+            "attachment_names": ["FA-LEGACY-001.pdf", "FA-LEGACY-002.pdf"],
+            "category": "faktura_ocr",
+            "priority": "P2",
+            "target_agent_id": "3601",
+            "camel_flagged": False,
+            "ocr_invoice_id": legacy_inv1_id,
+            "ocr_zpracovano": False,
+            "ocr_attachments_state": {},
+            "status": "nova",
+        }])
+
+        # Ověření SQL dotazu v PgInfoPostaBackend: NESMÍ obsahovat vyloučení starých řádků s ocr_invoice_id <> ''!
+        captured_sql: list[str] = []
+        pg_backend = info_posta.PgInfoPostaBackend(
+            psql_runner=lambda sql: (captured_sql.append(sql) or ("[]" if "json_agg" in sql else ""))
+        )
+        pg_backend.list_unprocessed_invoice_emails(mailbox="info@polarita.cz", limit=300)
+        select_sql = next(s for s in captured_sql if "SELECT" in s and "info_posta" in s)
+        self.assertNotIn("NOT (ocr_invoice_id <> ''", select_sql)
+
+        # Reprocess MUSÍ vybrat legacy řádek, přeskočit přílohu #1 bez duplikace a doimportovat přílohu #2!
+        cfg = info_posta.ForpsiMailConfig(user="info@polarita.cz", password="mock-password")
+        rep = info_posta.reprocess_unlinked_invoices(
+            config=cfg,
+            backend=store,
+            imap_factory=lambda *a, **kw: _FakeReadOnlyImap({950: raw_eml}),
+            ocr_store=_TrackingOcrStore(),
+            adis_client=m19.build_demo_adis_client(),
+            enable_live_adis=False,
+            state_file=None,
+        )
+        self.assertTrue(rep["ok"], msg=rep)
+        self.assertEqual(rep["candidates_checked"], 1)
+        self.assertEqual(rep["ingested"], 1)
+        self.assertEqual(rep["duplicates"], 1)
+        self.assertEqual(rep["rejected"], 0)
+        self.assertEqual(rep["fully_processed_emails"], 1)
+        # Příloha #1 nebyla podruhé vložena — insert byl zavolán POUZE pro přílohu #2!
+        self.assertEqual(insert_calls, ["FA-LEGACY-002"])
+        self.assertEqual(len(base_ocr_store.rows), 2)
+        updated_row = store.get_email(1)
+        self.assertTrue(updated_row["ocr_zpracovano"])
+        self.assertEqual(len(updated_row["ocr_attachments_state"]), 2)
+        self.assertEqual(
+            {it["status"] for it in rep["items"][0]["details"]},
+            {"SKIPPED_LEGACY_INGESTED", "INGESTED"},
+        )
+
+        # Další běh už má 0 kandidátů
+        rep_next = info_posta.reprocess_unlinked_invoices(
+            config=cfg,
+            backend=store,
+            imap_factory=lambda *a, **kw: _FakeReadOnlyImap({950: raw_eml}),
+            ocr_store=_TrackingOcrStore(),
+            adis_client=m19.build_demo_adis_client(),
+            enable_live_adis=False,
+            state_file=None,
+        )
+        self.assertEqual(rep_next["candidates_checked"], 0)
 
 
 class TestDraftApprovalModeAAndSmtp(unittest.TestCase):

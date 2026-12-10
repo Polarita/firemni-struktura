@@ -2386,8 +2386,20 @@ class ProfilHandler(BaseHTTPRequestHandler):
         try:
             profile = self.current_profile()
         except PermissionError as exc:
-            self.send_html(f"<h1>Přístup odepřen</h1><p>{html.escape(str(exc))}</p>", status=403)
-            return
+            if path == "/jednoklik/potvrdit":
+                profile = {
+                    "uid": "public",
+                    "email": "",
+                    "full_name": "Veřejný přístup",
+                    "employee_id": "",
+                    "offices": [],
+                    "groups": [],
+                    "is_executive": False,
+                    "is_partner": False,
+                }
+            else:
+                self.send_html(f"<h1>Přístup odepřen</h1><p>{html.escape(str(exc))}</p>", status=403)
+                return
         except Exception as exc:
             self.send_html(f"<h1>Chyba identity</h1><p>{html.escape(str(exc))}</p>", status=500)
             return

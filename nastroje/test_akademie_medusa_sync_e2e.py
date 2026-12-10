@@ -422,6 +422,74 @@ class TestN11AkademieMedusaPriceSync(unittest.TestCase):
             self.assertEqual([p["action"] for p in summary2["products"]], ["unchanged"] * 4)
             self.assertEqual(server.post_requests(), [])
 
+    def test_n11_only_conditional_czk_price_is_preserved_and_base_price_added(self) -> None:
+        """N11: Varianta s jedinou podmíněnou CZK cenou (rules / min_quantity) nesmí být přepsána — musí přibýt základní CZK cena."""
+        courses = medusa_sync.load_courses(COURSES_DATA_PATH)
+        with _FakeMedusaAdminServer() as server:
+            server.seed_from_courses(courses)
+            # 1) AKAD-POUCENA má POUZE jednu B2B podmíněnou cenu (1190 Kč, customer_group_id) — žádná běžná základní CZK cena!
+            server.products["prod_akad_01"]["variants"][0]["prices"] = [
+                {
+                    "id": "price_b2b_only",
+                    "currency_code": "czk",
+                    "amount": 1190,
+                    "rules": {"customer_group_id": "cusgroup_b2b"},
+                }
+            ]
+            # 2) AKAD-TRENAZER-RT má POUZE jednu množstevní cenu (min_quantity=5) se stejnou částkou 2490 Kč jako základ!
+            server.products["prod_akad_04"]["variants"][0]["prices"] = [
+                {
+                    "id": "price_bulk_only",
+                    "currency_code": "czk",
+                    "amount": 2490,
+                    "min_quantity": 5,
+                }
+            ]
+
+            summary1 = self._run_sync(server, dry_run=False)
+            self.assertTrue(summary1["ok"])
+            by_sku = {p["shortname"]: p for p in summary1["products"]}
+
+            # Oba kurzy MUSÍ být aktualizovány (old_price_czk je None, protože základní nepodmíněná cena chyběla).
+            self.assertEqual(by_sku["AKAD-POUCENA"]["action"], "updated")
+            self.assertIsNone(by_sku["AKAD-POUCENA"]["old_price_czk"])
+            self.assertEqual(by_sku["AKAD-POUCENA"]["price_czk"], 1490)
+
+            self.assertEqual(by_sku["AKAD-TRENAZER-RT"]["action"], "updated")
+            self.assertIsNone(by_sku["AKAD-TRENAZER-RT"]["old_price_czk"])
+            self.assertEqual(by_sku["AKAD-TRENAZER-RT"]["price_czk"], 2490)
+
+            # Kontrola uložených cen u AKAD-POUCENA: podmíněná cena zůstala nedotčená A přibyla běžná základní CZK cena pro Store API.
+            poucena_prices = server.products["prod_akad_01"]["variants"][0]["prices"]
+            self.assertEqual(len(poucena_prices), 2)
+            conditional_b2b = [p for p in poucena_prices if p.get("rules")]
+            unconditional_base = [p for p in poucena_prices if medusa_sync._is_unconditional_price(p)]
+            self.assertEqual(len(conditional_b2b), 1)
+            self.assertEqual(conditional_b2b[0]["id"], "price_b2b_only")
+            self.assertEqual(conditional_b2b[0]["amount"], 1190)
+            self.assertEqual(conditional_b2b[0]["rules"], {"customer_group_id": "cusgroup_b2b"})
+            self.assertEqual(len(unconditional_base), 1)
+            self.assertEqual(unconditional_base[0]["currency_code"], "czk")
+            self.assertEqual(unconditional_base[0]["amount"], 1490)
+            self.assertNotIn("rules", unconditional_base[0])
+
+            # Kontrola uložených cen u AKAD-TRENAZER-RT: množstevní cena zůstala nedotčená A přibyla běžná základní CZK cena.
+            rt_prices = server.products["prod_akad_04"]["variants"][0]["prices"]
+            self.assertEqual(len(rt_prices), 2)
+            bulk_prices = [p for p in rt_prices if p.get("min_quantity") is not None]
+            base_rt_prices = [p for p in rt_prices if medusa_sync._is_unconditional_price(p)]
+            self.assertEqual(len(bulk_prices), 1)
+            self.assertEqual(bulk_prices[0]["id"], "price_bulk_only")
+            self.assertEqual(bulk_prices[0]["min_quantity"], 5)
+            self.assertEqual(len(base_rt_prices), 1)
+            self.assertEqual(base_rt_prices[0]["amount"], 2490)
+
+            # Druhý průchod nad stejnými daty musí být čistě "unchanged" bez zápisů.
+            server.clear_requests()
+            summary2 = self._run_sync(server, dry_run=False)
+            self.assertEqual([p["action"] for p in summary2["products"]], ["unchanged"] * 4)
+            self.assertEqual(server.post_requests(), [])
+
 
 class TestN34ProhlizecObchoduAlignment(unittest.TestCase):
     """Testy pro N34: sladění `prohlizec_obchodu.py` se 4 kurzy Akademie a ochranou N09."""
@@ -588,6 +656,170 @@ class TestN34ProhlizecObchoduAlignment(unittest.TestCase):
         self.assertEqual(direct_args.shop_url, "http://127.0.0.1:8450/obchod/")
         self.assertEqual(direct_args.course, "AKAD-E2A-ELEKTRO")
         self.assertEqual(direct_args.state_file, "/tmp/cart.state")
+
+        chain_args = parser.parse_args(
+            [
+                "--shop-url",
+                "http://127.0.0.1:8450/obchod/",
+                "--verify-email-file",
+                "/tmp/mail.json",
+                "--verify-moodle-export",
+                "/tmp/moodle.json",
+                "--verify-payment-file",
+                "/tmp/payment.json",
+                "--require-full-chain",
+                "/tmp/cart.state",
+            ]
+        )
+        self.assertEqual(chain_args.verify_email_file, "/tmp/mail.json")
+        self.assertEqual(chain_args.verify_moodle_export, "/tmp/moodle.json")
+        self.assertEqual(chain_args.verify_payment_file, "/tmp/payment.json")
+        self.assertTrue(chain_args.require_full_chain)
+
+    def test_n34_full_order_chain_verification_and_failure_modes(self) -> None:
+        """N34: Striktní korelace objednávka -> úhrada -> zachycený e-mail -> právě 1 zápis v Moodle."""
+        buyer = "ucastnik.staging@priklad.cz"
+        sku = "AKAD-E2A-ELEKTRO"
+        price = 3900
+        display_id = "9042"
+        order_id = "order_01JTEST9042"
+
+        payments_ok = [
+            {
+                "id": order_id,
+                "display_id": 9042,
+                "email": buyer,
+                "total": price,
+                "payment_status": "captured",
+                "items": [{"variant_sku": sku, "quantity": 1}],
+            }
+        ]
+        emails_ok = [
+            {
+                "message_id": "<msg-9042@polarita.cz>",
+                "to": [buyer],
+                "subject": f"Potvrzení objednávky #{display_id} — kurz {sku}",
+                "text": f"Děkujeme za úhradu objednávky #{display_id} ({order_id}). Přístup do kurzu {sku} je aktivní.",
+            }
+        ]
+        moodle_ok = [
+            {
+                "email": buyer,
+                "course_shortname": sku,
+                "price_czk": price,
+                "order_display_id": display_id,
+                "order_id": order_id,
+                "payment_status": "captured",
+            }
+        ]
+
+        # 1. Platný kompletní řetězec projde a potvrdí právě 1 zápis v Moodle.
+        report = prohlizec.verify_full_order_chain(
+            order_display_id=display_id,
+            buyer_email=buyer,
+            course_sku=sku,
+            expected_price_czk=price,
+            moodle_enrolments=moodle_ok,
+            captured_emails=emails_ok,
+            payment_records=payments_ok,
+            order_id=order_id,
+        )
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["payment_confirmed"])
+        self.assertTrue(report["email_verified"])
+        self.assertEqual(report["moodle_enrolment_count"], 1)
+        self.assertEqual(report["order_id"], order_id)
+
+        # 2. Funguje i načtení surového .eml souboru a JSON exportů z disku.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            eml_file = tmp_path / "captured.eml"
+            eml_file.write_text(
+                f"From: akademie@polarita.cz\n"
+                f"To: Jan Test <{buyer}>\n"
+                f"Subject: Pristup do kurzu {sku} (objednavka #{display_id})\n"
+                f"Message-ID: <eml-9042@polarita.cz>\n\n"
+                f"Objednavka #{display_id} ({order_id}) pro kurz {sku} byla uhrazena.\n",
+                encoding="utf-8",
+            )
+            moodle_file = tmp_path / "moodle.json"
+            moodle_file.write_text(json.dumps({"enrolments": moodle_ok}), encoding="utf-8")
+            pay_file = tmp_path / "payment.json"
+            pay_file.write_text(json.dumps({"orders": payments_ok}), encoding="utf-8")
+
+            report_disk = prohlizec.verify_full_order_chain(
+                order_display_id=display_id,
+                buyer_email=buyer,
+                course_sku=sku,
+                expected_price_czk=price,
+                moodle_enrolments=prohlizec.load_moodle_enrolments(moodle_file),
+                captured_emails=prohlizec.load_captured_emails(eml_file),
+                payment_records=prohlizec.load_payment_records(pay_file),
+            )
+            self.assertTrue(report_disk["ok"])
+            self.assertEqual(report_disk["email_message_id"], "<eml-9042@polarita.cz>")
+
+        # 3. Neuhrazená platba (awaiting / not_paid) musí selhat.
+        with self.assertRaisesRegex(ValueError, "úhradu"):
+            prohlizec.verify_full_order_chain(
+                order_display_id=display_id,
+                buyer_email=buyer,
+                course_sku=sku,
+                expected_price_czk=price,
+                moodle_enrolments=moodle_ok,
+                captured_emails=emails_ok,
+                payment_records=[{**payments_ok[0], "payment_status": "awaiting"}],
+            )
+
+        # 4. Chybějící nebo nesouhlasící zachycený e-mail musí selhat.
+        with self.assertRaisesRegex(ValueError, "e-mail"):
+            prohlizec.verify_full_order_chain(
+                order_display_id=display_id,
+                buyer_email=buyer,
+                course_sku=sku,
+                expected_price_czk=price,
+                moodle_enrolments=moodle_ok,
+                captured_emails=[{**emails_ok[0], "to": ["jiny.kupujici@priklad.cz"]}],
+                payment_records=payments_ok,
+            )
+
+        # 5. Nula zápisů v Moodle musí selhat.
+        with self.assertRaisesRegex(ValueError, "nebyl nalezen"):
+            prohlizec.verify_full_order_chain(
+                order_display_id=display_id,
+                buyer_email=buyer,
+                course_sku=sku,
+                expected_price_czk=price,
+                moodle_enrolments=[],
+                captured_emails=emails_ok,
+                payment_records=payments_ok,
+            )
+
+        # 6. Duplicitní (>1) zápis v Moodle pro téhož kupujícího a kurz musí selhat (i kdyby druhý neměl order_display_id).
+        with self.assertRaisesRegex(ValueError, "Duplicitní"):
+            prohlizec.verify_full_order_chain(
+                order_display_id=display_id,
+                buyer_email=buyer,
+                course_sku=sku,
+                expected_price_czk=price,
+                moodle_enrolments=[
+                    moodle_ok[0],
+                    {"email": buyer, "course_shortname": sku, "price_czk": price},
+                ],
+                captured_emails=emails_ok,
+                payment_records=payments_ok,
+            )
+
+        # 7. --require-full-chain bez povinných exportů musí okamžitě selhat ještě před prohlížečem.
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "--require-full-chain"):
+                prohlizec.run_browser_e2e(
+                    host=None,
+                    state_file=Path(tmp) / "cart.state",
+                    shop_url="http://127.0.0.1:8450/obchod/",
+                    data_file=COURSES_DATA_PATH,
+                    require_full_chain=True,
+                )
 
 
 if __name__ == "__main__":

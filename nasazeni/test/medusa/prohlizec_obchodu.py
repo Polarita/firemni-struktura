@@ -15,6 +15,8 @@ Kontroluje živý 4kurzový katalog Akademie Polarita dle `akademie-kurzy-data.j
 from __future__ import annotations
 
 import argparse
+import email as email_stdlib
+from email.utils import getaddresses
 import json
 import os
 from pathlib import Path
@@ -48,6 +50,12 @@ FORBIDDEN_DEFAULT_EMAILS: tuple[str, ...] = (
 )
 
 BUYER_EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
+PAID_PAYMENT_STATUSES: frozenset[str] = frozenset(
+    {"captured", "paid", "settled", "completed", "succeeded"}
+)
+UNPAID_PAYMENT_STATUSES: frozenset[str] = frozenset(
+    {"not_paid", "awaiting", "pending", "canceled", "cancelled", "failed", "requires_action", "refunded"}
+)
 
 DEFAULT_TARGET_COURSE_SKU = "AKAD-POUCENA"
 DEFAULT_TEST_BUYER_EMAIL = "ucastnik.e2e@priklad.cz"
@@ -162,6 +170,282 @@ def parse_receipt_order_id(receipt_text: str, expected_price_czk: int) -> str:
     return match.group("display_id")
 
 
+def _normalize_id(raw: Any) -> str:
+    return str(raw or "").strip().lstrip("#")
+
+
+def _extract_payment_status(rec: Mapping[str, Any]) -> str:
+    """Vyhodnotí potvrzený stav úhrady z objednávky, platební kolekce nebo záznamu zápisu."""
+    for key in ("payment_status", "payment_state"):
+        val = str(rec.get(key) or "").strip().lower()
+        if val:
+            return val
+    # Medusa v2 order / payment_collection struktura
+    pcols = rec.get("payment_collections")
+    if isinstance(pcols, list):
+        for col in pcols:
+            if not isinstance(col, Mapping):
+                continue
+            col_status = str(col.get("status") or "").strip().lower()
+            if col_status in PAID_PAYMENT_STATUSES:
+                return col_status
+            payments = col.get("payments")
+            if isinstance(payments, list):
+                for pay in payments:
+                    if isinstance(pay, Mapping) and pay.get("captured_at"):
+                        return "captured"
+    payments = rec.get("payments")
+    if isinstance(payments, list):
+        for pay in payments:
+            if isinstance(pay, Mapping):
+                if pay.get("captured_at"):
+                    return "captured"
+                pst = str(pay.get("status") or "").strip().lower()
+                if pst:
+                    return pst
+    if rec.get("captured_at") or rec.get("paid_at"):
+        return "paid"
+    # Fallback na pole status u samostatných platebních záznamů
+    status_val = str(rec.get("status") or "").strip().lower()
+    return status_val
+
+
+def load_captured_emails(email_file: Path | str) -> list[dict[str, Any]]:
+    """Načte zachycené e-maily z JSON exportu (Mailpit/Stalwart/seznam) nebo surového .eml souboru."""
+    path = Path(email_file)
+    if not path.is_file():
+        raise FileNotFoundError(f"Chybí soubor zachycených e-mailů: {path}")
+    raw_text = path.read_text(encoding="utf-8")
+    stripped = raw_text.lstrip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        parsed = json.loads(raw_text)
+        if isinstance(parsed, list):
+            return [dict(item) for item in parsed if isinstance(item, Mapping)]
+        if isinstance(parsed, Mapping):
+            for key in ("messages", "emails", "items"):
+                if isinstance(parsed.get(key), list):
+                    return [dict(item) for item in parsed[key] if isinstance(item, Mapping)]
+            return [dict(parsed)]
+        raise ValueError(f"Neplatný JSON formát souboru e-mailů: {path}")
+
+    msg = email_stdlib.message_from_string(raw_text)
+    recipients = [addr.strip().lower() for _, addr in getaddresses(msg.get_all("to", [])) if addr.strip()]
+    body_parts: list[str] = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.get_content_maintype() == "text":
+                payload = part.get_payload(decode=True)
+                if isinstance(payload, bytes):
+                    body_parts.append(payload.decode(part.get_content_charset() or "utf-8", errors="replace"))
+    else:
+        payload = msg.get_payload(decode=True)
+        if isinstance(payload, bytes):
+            body_parts.append(payload.decode(msg.get_content_charset() or "utf-8", errors="replace"))
+        elif isinstance(msg.get_payload(), str):
+            body_parts.append(msg.get_payload())
+    return [
+        {
+            "message_id": str(msg.get("Message-ID") or "").strip() or None,
+            "to": recipients,
+            "subject": str(msg.get("Subject") or "").strip(),
+            "text": "\n".join(body_parts),
+        }
+    ]
+
+
+def load_moodle_enrolments(export_file: Path | str) -> list[Mapping[str, Any]]:
+    """Načte export zápisů účastníků v Moodle z JSON souboru."""
+    path = Path(export_file)
+    if not path.is_file():
+        raise FileNotFoundError(f"Chybí export zápisů Moodle: {path}")
+    parsed = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(parsed, list):
+        return [item for item in parsed if isinstance(item, Mapping)]
+    if isinstance(parsed, Mapping):
+        for key in ("enrolments", "enrollments", "records", "users"):
+            if isinstance(parsed.get(key), list):
+                return [item for item in parsed[key] if isinstance(item, Mapping)]
+    raise ValueError(f"Neplatný JSON formát exportu Moodle: {path}")
+
+
+def load_payment_records(payment_file: Path | str) -> list[Mapping[str, Any]]:
+    """Načte export objednávek / plateb ze staging Medusy z JSON souboru."""
+    path = Path(payment_file)
+    if not path.is_file():
+        raise FileNotFoundError(f"Chybí soubor plateb/objednávek: {path}")
+    parsed = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(parsed, list):
+        return [item for item in parsed if isinstance(item, Mapping)]
+    if isinstance(parsed, Mapping):
+        for key in ("orders", "payments", "records"):
+            if isinstance(parsed.get(key), list):
+                return [item for item in parsed[key] if isinstance(item, Mapping)]
+        if "order" in parsed and isinstance(parsed["order"], Mapping):
+            return [parsed["order"]]
+        return [parsed]
+    raise ValueError(f"Neplatný JSON formát platebních záznamů: {path}")
+
+
+def _extract_email_recipients(rec: Mapping[str, Any]) -> set[str]:
+    found: set[str] = set()
+    for key in ("to", "To", "recipients", "recipient", "email", "buyer_email"):
+        val = rec.get(key)
+        if isinstance(val, str):
+            for _, addr in getaddresses([val]):
+                if addr.strip():
+                    found.add(addr.strip().lower())
+            if "@" in val and not found:
+                found.add(val.strip().lower())
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    for _, addr in getaddresses([item]):
+                        if addr.strip():
+                            found.add(addr.strip().lower())
+                elif isinstance(item, Mapping):
+                    addr = str(item.get("Address") or item.get("address") or item.get("email") or "").strip().lower()
+                    if addr:
+                        found.add(addr)
+    return found
+
+
+def verify_payment_record(
+    payment_records: Sequence[Mapping[str, Any]],
+    *,
+    order_display_id: str,
+    buyer_email: str,
+    course_sku: str,
+    expected_price_czk: int,
+    order_id: str | None = None,
+) -> Mapping[str, Any]:
+    """Ověří korelaci objednávky a potvrzené úhrady (exact order_id/display_id, email, kurz, částka, stav)."""
+    normalized_email = buyer_email.strip().lower()
+    if not is_valid_buyer_email(normalized_email):
+        raise ValueError(f"Neplatný e-mail kupujícího pro kontrolu úhrady: {buyer_email!r}")
+    target_display = _normalize_id(order_display_id)
+    target_oid = _normalize_id(order_id) if order_id else ""
+    if not target_display and not target_oid:
+        raise ValueError("Chybí identifikátor objednávky (order_display_id / order_id).")
+
+    matches: list[Mapping[str, Any]] = []
+    for rec in payment_records:
+        rec_display = _normalize_id(rec.get("display_id") or rec.get("order_display_id"))
+        rec_oid = _normalize_id(rec.get("order_id") or rec.get("id"))
+        if target_display and rec_display != target_display:
+            continue
+        if target_oid and rec_oid and rec_oid != target_oid:
+            continue
+        if not target_display and target_oid and rec_oid != target_oid:
+            continue
+        matches.append(rec)
+
+    if len(matches) == 0:
+        raise ValueError(
+            f"Objednávka #{target_display or target_oid} nebyla nalezena v platebních záznamech."
+        )
+    if len(matches) > 1:
+        raise ValueError(
+            f"Duplicitní záznamy objednávky #{target_display or target_oid} v platebních záznamech ({len(matches)})."
+        )
+
+    rec = matches[0]
+    rec_email = str(rec.get("email") or rec.get("buyer_email") or "").strip().lower()
+    if rec_email != normalized_email:
+        raise ValueError(
+            f"E-mail objednávky #{target_display} ({rec_email!r}) nesouhlasí s kupujícím ({normalized_email!r})."
+        )
+
+    items = rec.get("items")
+    if isinstance(items, list) and items:
+        skus = {
+            str(it.get("variant_sku") or it.get("sku") or it.get("course_sku") or "").strip()
+            for it in items
+            if isinstance(it, Mapping)
+        }
+        if course_sku not in skus:
+            raise ValueError(
+                f"Objednávka #{target_display} neobsahuje kurz {course_sku!r} (položky: {sorted(skus)})."
+            )
+    else:
+        rec_sku = str(rec.get("course_sku") or rec.get("course_shortname") or rec.get("sku") or "").strip()
+        if rec_sku and rec_sku != course_sku:
+            raise ValueError(
+                f"Kurz v platbě ({rec_sku!r}) nesouhlasí s objednaným kurzem ({course_sku!r})."
+            )
+
+    raw_amount = rec.get("total")
+    if raw_amount is None:
+        raw_amount = rec.get("amount")
+    if raw_amount is None:
+        raw_amount = rec.get("price_czk")
+    if raw_amount is not None and int(raw_amount) != int(expected_price_czk):
+        raise ValueError(
+            f"Uhrazená částka ({raw_amount} Kč) nesouhlasí s katalogovou cenou ({expected_price_czk} Kč)."
+        )
+
+    pay_status = _extract_payment_status(rec)
+    if pay_status not in PAID_PAYMENT_STATUSES or pay_status in UNPAID_PAYMENT_STATUSES:
+        raise ValueError(
+            f"Objednávka #{target_display} nemá potvrzenou úhradu (stav platby: {pay_status or 'chybí'})."
+        )
+    return rec
+
+
+def verify_captured_email(
+    email_records: Sequence[Mapping[str, Any]],
+    *,
+    buyer_email: str,
+    course_sku: str,
+    order_display_id: str,
+    order_id: str | None = None,
+) -> Mapping[str, Any]:
+    """Ověří zachycený potvrzovací/přístupový e-mail pro konkrétního kupujícího, objednávku a kurz."""
+    normalized_email = buyer_email.strip().lower()
+    if not is_valid_buyer_email(normalized_email):
+        raise ValueError(f"Neplatný e-mail kupujícího pro kontrolu doručení e-mailu: {buyer_email!r}")
+    target_display = _normalize_id(order_display_id)
+    target_oid = _normalize_id(order_id) if order_id else ""
+
+    order_re = re.compile(rf"(?:#|\b){re.escape(target_display)}\b") if target_display else None
+    matches: list[Mapping[str, Any]] = []
+    for rec in email_records:
+        recipients = _extract_email_recipients(rec)
+        if normalized_email not in recipients:
+            continue
+        blob_parts = [
+            str(rec.get("subject") or rec.get("Subject") or ""),
+            str(rec.get("text") or rec.get("Text") or ""),
+            str(rec.get("html") or rec.get("HTML") or ""),
+            str(rec.get("body") or rec.get("Snippet") or ""),
+        ]
+        blob = "\n".join(blob_parts)
+
+        rec_display = _normalize_id(rec.get("order_display_id") or rec.get("display_id"))
+        rec_oid = _normalize_id(rec.get("order_id"))
+        order_matched = False
+        if target_display and (rec_display == target_display or (order_re and order_re.search(blob))):
+            order_matched = True
+        if target_oid and (rec_oid == target_oid or target_oid in blob):
+            order_matched = True
+        if not order_matched:
+            continue
+
+        rec_sku = str(rec.get("course_sku") or rec.get("course_shortname") or rec.get("sku") or "").strip()
+        if rec_sku:
+            if rec_sku != course_sku:
+                continue
+        elif course_sku not in blob:
+            continue
+
+        matches.append(rec)
+
+    if len(matches) == 0:
+        raise ValueError(
+            f"Nebyl nalezen zachycený e-mail pro {normalized_email} s objednávkou #{target_display} a kurzem {course_sku}."
+        )
+    return matches[0]
+
+
 def verify_participant_enrolment(
     enrolment_records: Sequence[Mapping[str, Any]],
     *,
@@ -169,23 +453,46 @@ def verify_participant_enrolment(
     course_sku: str,
     expected_price_czk: int | None = None,
     order_display_id: str | None = None,
+    order_id: str | None = None,
+    require_order_link: bool = False,
 ) -> Mapping[str, Any]:
-    """Ověří, že konkrétní účastník je zapsán přesně jednou se shodným e-mailem a kurzem."""
+    """Ověří, že konkrétní účastník je zapsán přesně jednou se shodným e-mailem, kurzem a objednávkou."""
     normalized_email = buyer_email.strip().lower()
     if not is_valid_buyer_email(normalized_email):
         raise ValueError(f"Neplatný e-mail kupujícího pro kontrolu zápisu: {buyer_email!r}")
 
-    matches: list[Mapping[str, Any]] = []
+    target_display = _normalize_id(order_display_id) if order_display_id is not None else None
+    target_oid = _normalize_id(order_id) if order_id is not None else None
+
+    buyer_course_rows: list[Mapping[str, Any]] = []
     for rec in enrolment_records:
         rec_email = str(rec.get("email") or rec.get("buyer_email") or "").strip().lower()
         rec_sku = str(
             rec.get("course_shortname") or rec.get("course_sku") or rec.get("sku") or ""
         ).strip()
-        if rec_email != normalized_email or rec_sku != course_sku:
+        if rec_email == normalized_email and rec_sku == course_sku:
+            buyer_course_rows.append(rec)
+
+    if require_order_link and len(buyer_course_rows) > 1:
+        raise ValueError(
+            f"Duplicitní zápis účastníka {normalized_email} do kurzu {course_sku} v Moodle ({len(buyer_course_rows)} záznamy)."
+        )
+
+    matches: list[Mapping[str, Any]] = []
+    for rec in buyer_course_rows:
+        rec_display = _normalize_id(rec.get("order_display_id") or rec.get("display_id"))
+        rec_oid = _normalize_id(rec.get("order_id"))
+
+        if target_display is not None:
+            if rec_display:
+                if rec_display != target_display:
+                    continue
+            elif require_order_link and not (target_oid and rec_oid == target_oid):
+                raise ValueError(
+                    f"Zápis účastníka {normalized_email} v kurzu {course_sku} neobsahuje vazbu na objednávku #{target_display}."
+                )
+        if target_oid is not None and rec_oid and rec_oid != target_oid:
             continue
-        if order_display_id is not None and rec.get("order_display_id") is not None:
-            if str(rec["order_display_id"]).strip() != str(order_display_id).strip():
-                continue
         if expected_price_czk is not None and rec.get("price_czk") is not None:
             if int(rec["price_czk"]) != int(expected_price_czk):
                 raise ValueError(
@@ -202,6 +509,90 @@ def verify_participant_enrolment(
             f"Duplicitní zápis účastníka {normalized_email} do kurzu {course_sku} ({len(matches)} záznamy)."
         )
     return matches[0]
+
+
+def verify_full_order_chain(
+    *,
+    order_display_id: str,
+    buyer_email: str,
+    course_sku: str,
+    expected_price_czk: int,
+    moodle_enrolments: Sequence[Mapping[str, Any]],
+    captured_emails: Sequence[Mapping[str, Any]],
+    payment_records: Sequence[Mapping[str, Any]] | None = None,
+    order_id: str | None = None,
+) -> dict[str, Any]:
+    """Ověří kompletní řetězec N34: objednávka -> potvrzená úhrada -> zachycený e-mail -> právě 1 zápis v Moodle."""
+    normalized_email = buyer_email.strip().lower()
+    if not is_valid_buyer_email(normalized_email):
+        raise ValueError(f"Neplatný e-mail kupujícího: {buyer_email!r}")
+    target_display = _normalize_id(order_display_id)
+    if not target_display:
+        raise ValueError("Chybí číslo objednávky (order_display_id).")
+
+    resolved_order_id = _normalize_id(order_id) if order_id else None
+    payment_status: str | None = None
+    if payment_records is not None:
+        payment_rec = verify_payment_record(
+            payment_records,
+            order_display_id=target_display,
+            buyer_email=normalized_email,
+            course_sku=course_sku,
+            expected_price_czk=expected_price_czk,
+            order_id=resolved_order_id,
+        )
+        payment_status = _extract_payment_status(payment_rec)
+        if not resolved_order_id:
+            cand_oid = _normalize_id(payment_rec.get("order_id") or payment_rec.get("id"))
+            if cand_oid:
+                resolved_order_id = cand_oid
+
+    enrolment_rec = verify_participant_enrolment(
+        moodle_enrolments,
+        buyer_email=normalized_email,
+        course_sku=course_sku,
+        expected_price_czk=expected_price_czk,
+        order_display_id=target_display,
+        order_id=resolved_order_id,
+        require_order_link=True,
+    )
+
+    if payment_status is None:
+        enrol_payment_status = _extract_payment_status(enrolment_rec)
+        if enrol_payment_status not in PAID_PAYMENT_STATUSES or enrol_payment_status in UNPAID_PAYMENT_STATUSES:
+            raise ValueError(
+                f"Chybí potvrzená úhrada objednávky #{target_display} "
+                f"(poskytněte --verify-payment-file nebo potvrzený payment_status v exportu; zjištěno: {enrol_payment_status or 'chybí'})."
+            )
+        payment_status = enrol_payment_status
+
+    if not resolved_order_id:
+        cand_oid = _normalize_id(enrolment_rec.get("order_id"))
+        if cand_oid:
+            resolved_order_id = cand_oid
+
+    email_rec = verify_captured_email(
+        captured_emails,
+        buyer_email=normalized_email,
+        course_sku=course_sku,
+        order_display_id=target_display,
+        order_id=resolved_order_id,
+    )
+
+    return {
+        "ok": True,
+        "order_display_id": target_display,
+        "order_id": resolved_order_id,
+        "buyer_email": normalized_email,
+        "course_sku": course_sku,
+        "price_czk": int(expected_price_czk),
+        "payment_confirmed": True,
+        "payment_status": payment_status,
+        "email_verified": True,
+        "email_message_id": email_rec.get("message_id") or email_rec.get("ID") or email_rec.get("id"),
+        "moodle_enrolment_count": 1,
+        "moodle_enrolment": dict(enrolment_rec),
+    }
 
 
 def _atomic_write_cart_state(state_file: Path, cart_id: str) -> None:
@@ -224,11 +615,22 @@ def run_browser_e2e(
     buyer_name: str = DEFAULT_TEST_BUYER_NAME,
     data_file: Path | str | None = None,
     enrolment_json: Path | None = None,
+    verify_email_file: Path | None = None,
+    verify_moodle_export: Path | None = None,
+    verify_payment_file: Path | None = None,
+    require_full_chain: bool = False,
     timeout_ms: int = 90000,
 ) -> dict[str, Any]:
     """Spustí kompletní prohlížečovou regresi 4kurzového e-shopu Akademie Polarita."""
     if not is_valid_buyer_email(buyer_email):
         raise ValueError(f"Neplatný nebo zakázaný e-mail kupujícího: {buyer_email!r}")
+
+    effective_moodle_export = verify_moodle_export or enrolment_json
+    if require_full_chain:
+        if verify_email_file is None or effective_moodle_export is None:
+            raise ValueError(
+                "Režim --require-full-chain vyžaduje zadání --verify-email-file i --verify-moodle-export."
+            )
 
     courses = load_expected_courses(data_file)
     courses_by_sku = {c["sku"]: c for c in courses}
@@ -353,17 +755,58 @@ def run_browser_e2e(
                 )
 
             enrolment_verified = False
-            if enrolment_json is not None:
-                enrolment_data = json.loads(enrolment_json.read_text(encoding="utf-8"))
-                rows = enrolment_data.get("enrolments", enrolment_data) if isinstance(enrolment_data, dict) else enrolment_data
-                verify_participant_enrolment(
-                    rows,
+            email_verified = False
+            payment_verified = False
+            chain_verification: dict[str, Any] | None = None
+
+            if require_full_chain or (verify_email_file is not None and effective_moodle_export is not None):
+                if verify_email_file is None or effective_moodle_export is None:
+                    raise ValueError(
+                        "Pro úplné ověření řetězce N34 jsou nutné oba vstupy (--verify-email-file a --verify-moodle-export)."
+                    )
+                captured_emails = load_captured_emails(verify_email_file)
+                moodle_rows = load_moodle_enrolments(effective_moodle_export)
+                payment_rows = load_payment_records(verify_payment_file) if verify_payment_file is not None else None
+                chain_verification = verify_full_order_chain(
+                    order_display_id=order_display_id,
                     buyer_email=buyer_email,
                     course_sku=target_course["sku"],
                     expected_price_czk=target_course["price_czk"],
-                    order_display_id=order_display_id,
+                    moodle_enrolments=moodle_rows,
+                    captured_emails=captured_emails,
+                    payment_records=payment_rows,
                 )
                 enrolment_verified = True
+                email_verified = True
+                payment_verified = True
+            else:
+                if verify_payment_file is not None:
+                    verify_payment_record(
+                        load_payment_records(verify_payment_file),
+                        order_display_id=order_display_id,
+                        buyer_email=buyer_email,
+                        course_sku=target_course["sku"],
+                        expected_price_czk=target_course["price_czk"],
+                    )
+                    payment_verified = True
+                if verify_email_file is not None:
+                    verify_captured_email(
+                        load_captured_emails(verify_email_file),
+                        buyer_email=buyer_email,
+                        course_sku=target_course["sku"],
+                        order_display_id=order_display_id,
+                    )
+                    email_verified = True
+                if effective_moodle_export is not None:
+                    rows = load_moodle_enrolments(effective_moodle_export)
+                    verify_participant_enrolment(
+                        rows,
+                        buyer_email=buyer_email,
+                        course_sku=target_course["sku"],
+                        expected_price_czk=target_course["price_czk"],
+                        order_display_id=order_display_id,
+                    )
+                    enrolment_verified = True
 
             return {
                 "ok": True,
@@ -375,6 +818,9 @@ def run_browser_e2e(
                 "order_display_id": order_display_id,
                 "receipt": receipt_text,
                 "enrolment_verified": enrolment_verified,
+                "email_verified": email_verified,
+                "payment_verified": payment_verified,
+                "chain_verification": chain_verification,
             }
         finally:
             browser.close()
@@ -392,6 +838,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--buyer-name", default=DEFAULT_TEST_BUYER_NAME, help="Jméno kupujícího.")
     parser.add_argument("--data-file", default=None, help="Cesta k akademie-kurzy-data.json.")
     parser.add_argument("--enrolment-json", default=None, help="Volitelný JSON zápisů účastníků k ověření.")
+    parser.add_argument(
+        "--verify-email-file",
+        default=None,
+        help="Cesta k zachycenému e-mailu (.eml nebo JSON export Mailpit/Stalwart) pro vazbu objednávky N34.",
+    )
+    parser.add_argument(
+        "--verify-moodle-export",
+        default=None,
+        help="Cesta k JSON exportu zápisů v Moodle pro striktní kontrolu právě 1 záznamu (N34).",
+    )
+    parser.add_argument(
+        "--verify-payment-file",
+        default=None,
+        help="Volitelná cesta k JSON exportu objednávky/úhrady ze staging Medusy (N34).",
+    )
+    parser.add_argument(
+        "--require-full-chain",
+        action="store_true",
+        help="Vynutí kompletní korelaci objednávka -> úhrada -> zachycený e-mail -> právě 1 zápis v Moodle (N34).",
+    )
     return parser
 
 
@@ -417,6 +883,10 @@ def main(argv: list[str] | None = None) -> int:
             buyer_name=args.buyer_name,
             data_file=args.data_file,
             enrolment_json=Path(args.enrolment_json) if args.enrolment_json else None,
+            verify_email_file=Path(args.verify_email_file) if args.verify_email_file else None,
+            verify_moodle_export=Path(args.verify_moodle_export) if args.verify_moodle_export else None,
+            verify_payment_file=Path(args.verify_payment_file) if args.verify_payment_file else None,
+            require_full_chain=bool(args.require_full_chain),
         )
     except Exception as exc:
         sys.exit(str(exc))

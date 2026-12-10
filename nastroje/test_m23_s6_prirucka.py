@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -705,6 +706,79 @@ class TestM23S6Prirucka(unittest.TestCase):
         for rc in ("902512/1234", "907512/1234", "9025121237", "9075121231"):
             codes = {f["code"] for f in s6_mod.scan_text_for_pii_and_secrets(f"RC {rc}")}
             self.assertIn("PII_RODNECISLO", codes, msg=rc)
+
+    def test_21_gitea_workflow_python_snippet_runs_on_python314_and_validates_all_6_specs(self) -> None:
+        """N29: přesný Python blok z Gitea workflow projde na Pythonu 3.14 bez AttributeError u dataclass."""
+        yml = WORKFLOW_PATH.read_text(encoding="utf-8")
+        match = re.search(r"python3 - <<'PY'\n(.*?)\n\s*PY\b", yml, re.S)
+        self.assertIsNotNone(match, "Ve workflow chybí validační blok python3 - <<'PY'.")
+        snippet = textwrap.dedent(match.group(1))
+        self.assertIn("sys.modules[spec.name] = mod", snippet)
+        self.assertLess(
+            snippet.index("sys.modules[spec.name] = mod"),
+            snippet.index("spec.loader.exec_module(mod)"),
+        )
+
+        env = os.environ.copy()
+        env["POLARITA_E2E_BASE_URL"] = "https://e2e.example.test"
+        proc = subprocess.run(
+            [sys.executable, "-c", snippet],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+        # Defenzivní kontrola: modul se načte na Pythonu 3.14 i bez předchozí registrace do sys.modules.
+        spec = importlib.util.spec_from_file_location("s6_unregistered_n29_test", SCRIPT_PATH)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertTrue(hasattr(mod, "UiLoopIterationInput"))
+
+    def test_22_all_6_e2e_specs_pass_boundaries_and_assert_real_workflow_actions(self) -> None:
+        """N29: všech 6 e2e/*.spec.ts projde kontrolou hranic (0 PII) i kontrolou skutečných pracovních akcí."""
+        e2e_dir = ROOT / "e2e"
+        specs = {p.name: p.read_text(encoding="utf-8") for p in sorted(e2e_dir.glob("*.spec.ts"))}
+        expected_files = {f"{pid}.spec.ts" for pid in s6_mod.COVERED_PROCESS_IDS}
+        self.assertEqual(set(specs.keys()), expected_files)
+
+        boundary_findings = s6_mod.validate_e2e_boundaries(
+            base_url="https://e2e.example.test",
+            e2e_specs=specs,
+        )
+        self.assertEqual(boundary_findings, [], msg=boundary_findings)
+
+        action_findings = s6_mod.validate_e2e_spec_actions(specs)
+        self.assertEqual(action_findings, [], msg=action_findings)
+
+        # Specifická kontrola 03-elektro-wms (výdej + zůstatek + pohyb) a 04-stavebni-denik (zápis + uložení + podpis)
+        wms_spec = specs["03-elektro-wms.spec.ts"]
+        self.assertIn("wms-balance-", wms_spec)
+        self.assertIn("wms-movement-log", wms_spec)
+        self.assertIn(".fill(", wms_spec)
+        self.assertIn(".click()", wms_spec)
+
+        diary_spec = specs["04-stavebni-denik.spec.ts"]
+        self.assertIn("diary-entries", diary_spec)
+        self.assertIn("diary-signature-block", diary_spec)
+        self.assertIn(".fill(", diary_spec)
+        self.assertIn(".click()", diary_spec)
+
+        # Negativní regresní zkouška: specifikace kontrolující jen nadpis musí být odmítnuta.
+        heading_only = {
+            "99-only-heading.spec.ts": (
+                "const u = process.env.POLARITA_E2E_BASE_URL;\n"
+                "await expect(page.getByRole('heading', { name: /Test/i })).toBeVisible();\n"
+            )
+        }
+        neg_codes = {f["code"] for f in s6_mod.validate_e2e_spec_actions(heading_only)}
+        self.assertIn("E2E_MISSING_USER_ACTION", neg_codes)
+        self.assertIn("E2E_HEADING_ONLY_ASSERTIONS", neg_codes)
 
 
 if __name__ == "__main__":

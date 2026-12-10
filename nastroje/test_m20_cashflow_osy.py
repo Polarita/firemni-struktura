@@ -544,6 +544,49 @@ class TestM20FourAxisCaseTracker(unittest.TestCase):
         with self.assertRaises(ValueError):
             m20.render_cashflow_svg(pred, width=920, height=-10)
 
+    def test_20_x05_n06_fx_conversion_and_paid_invoice_exclusion(self) -> None:
+        """X05/N06: 100 000 Kč - 1 000 EUR @ 25 = 75 000 Kč; předem uhrazená faktura 1 000 Kč -> 100 000 Kč."""
+        horizon = date(2026, 12, 14)
+
+        # 1. Cizoměnová faktura 1 000 EUR s kurzem 25 -> odtok 25 000 Kč, zůstatek 75 000 Kč
+        ds_eur = m20.CashFlowDataset(
+            opening_balance_czk=Decimal("100000.00"),
+            min_reserve_czk=Decimal("50000.00"),
+            received_invoices=(
+                m20.ReceivedInvoice(
+                    "FP-EUR-1",
+                    "Dodavatel EUR",
+                    horizon + timedelta(days=2),
+                    Decimal("1000.00"),
+                    currency="EUR",
+                    fx_rate_czk=Decimal("25"),
+                ),
+            ),
+        )
+        pred_eur = m20.CashFlow13WeekPredictor(ds_eur).predict(horizon_start=horizon)
+        w1_eur = pred_eur.scenarios["zakladni"].weeks[0]
+        self.assertEqual(w1_eur.total_outflow_czk, Decimal("25000.00"))
+        self.assertEqual(w1_eur.closing_balance_czk, Decimal("75000.00"))
+
+        # 2. Předem uhrazená faktura 1 000 Kč (paid_at / is_paid / payment_status='PAID') -> odtok 0 Kč, zůstatek 100 000 Kč
+        ds_paid = m20.CashFlowDataset(
+            opening_balance_czk=Decimal("100000.00"),
+            min_reserve_czk=Decimal("50000.00"),
+            received_invoices=(
+                m20.ReceivedInvoice("FP-PAID-1", "Dodavatel A", horizon + timedelta(days=2), Decimal("1000.00"), is_paid=True),
+                m20.ReceivedInvoice("FP-PAID-2", "Dodavatel B", horizon + timedelta(days=2), Decimal("1000.00"), paid_at=horizon - timedelta(days=2)),
+                m20.ReceivedInvoice("FP-PAID-3", "Dodavatel C", horizon + timedelta(days=2), Decimal("1000.00"), payment_status="PAID"),
+            ),
+        )
+        pred_paid = m20.CashFlow13WeekPredictor(ds_paid).predict(horizon_start=horizon)
+        w1_paid = pred_paid.scenarios["zakladni"].weeks[0]
+        self.assertEqual(w1_paid.total_outflow_czk, Decimal("0.00"))
+        self.assertEqual(w1_paid.closing_balance_czk, Decimal("100000.00"))
+
+        # 3. Cizoměnová faktura bez kurzu musí vyhodit ValueError (nikdy se nesmí započítat 1:1 jako CZK)
+        with self.assertRaises(ValueError):
+            m20.ReceivedInvoice("FP-EUR-NORATE", "Dodavatel EUR", horizon + timedelta(days=2), Decimal("1000.00"), currency="EUR")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

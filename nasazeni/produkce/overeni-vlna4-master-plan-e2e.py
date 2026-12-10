@@ -435,10 +435,16 @@ def run_dr_restore_drill(
     restic_snapshot_id = ""
     restore_completed_utc = ""
     restore_age_hours: float | None = None
+    last_recovered_tx_utc = ""
+    last_recovered_tx_source = ""
+    snapshot_time_utc = ""
+    backup_age_at_drill_seconds: float | None = None
     rpo_measured_seconds: float | None = None
     rpo_measured_minutes: float | None = None
     rto_measured_seconds: float | None = None
     rto_measured_minutes: float | None = None
+    claimed_remote_snapshot_id = ""
+    muj_profil_overeno = False
 
     if restore_err == "missing":
         errors.append({
@@ -478,24 +484,6 @@ def run_dr_restore_drill(
                 "message": f"Chybí nebo je neplatná numerická hodnota 'obnova_s' v {restore_path}.",
             })
 
-        raw_vek_s = restore_data.get("vek_zalohy_s")
-        if _is_non_negative_number(raw_vek_s):
-            rpo_measured_seconds = round(float(raw_vek_s), 6)
-            rpo_measured_minutes = round(float(raw_vek_s) / 60.0, 4)
-            if rpo_measured_minutes > float(rpo_sla_minutes):
-                errors.append({
-                    "code": "RPO_SLO_EXCEEDED",
-                    "message": (
-                        f"Změřené RPO {rpo_measured_minutes:.4f} min ({rpo_measured_seconds} s) "
-                        f"překračuje SLO {float(rpo_sla_minutes):.1f} min."
-                    ),
-                })
-        else:
-            errors.append({
-                "code": "RESTORE_BACKUP_AGE_INVALID",
-                "message": f"Chybí nebo je neplatná numerická hodnota 'vek_zalohy_s' v {restore_path}.",
-            })
-
         raw_done = restore_data.get("dokonceno_utc")
         done_dt = _parse_utc_iso(raw_done)
         if done_dt is None:
@@ -521,6 +509,87 @@ def run_dr_restore_drill(
                     ),
                 })
 
+        # Skutečný čas poslední obnovené transakce a reálné RPO (nikoli pouhé stáří snímku vek_zalohy_s, N25)
+        raw_last_tx = restore_data.get("posledni_transakce_utc")
+        last_tx_dt = _parse_utc_iso(raw_last_tx)
+        if last_tx_dt is None:
+            errors.append({
+                "code": "RESTORE_LAST_TX_TIMESTAMP_INVALID",
+                "message": f"Chybí nebo je neplatný čas poslední obnovené transakce 'posledni_transakce_utc' v {restore_path}.",
+            })
+        else:
+            last_recovered_tx_utc = str(raw_last_tx).strip()
+            last_recovered_tx_source = str(restore_data.get("posledni_transakce_zdroj") or "").strip()
+            if (eff_now - last_tx_dt).total_seconds() < -360.0 or (
+                done_dt is not None and (last_tx_dt - done_dt).total_seconds() > 5.0
+            ):
+                errors.append({
+                    "code": "RESTORE_LAST_TX_TIMESTAMP_INVALID",
+                    "message": f"Čas 'posledni_transakce_utc' ({last_recovered_tx_utc}) je v budoucnosti nebo po dokončení obnovy.",
+                })
+
+        raw_snap_time = restore_data.get("snimek_cas_utc")
+        snap_cut_dt: datetime | None = None
+        if raw_snap_time is not None:
+            snap_cut_dt = _parse_utc_iso(raw_snap_time)
+            if snap_cut_dt is None:
+                errors.append({
+                    "code": "RESTORE_SNAPSHOT_TIME_INVALID",
+                    "message": f"Neplatný čas snímku 'snimek_cas_utc' v {restore_path}.",
+                })
+            else:
+                snapshot_time_utc = str(raw_snap_time).strip()
+
+        raw_rpo_tx_s = restore_data.get("rpo_transakce_s")
+        if _is_non_negative_number(raw_rpo_tx_s):
+            rpo_measured_seconds = round(float(raw_rpo_tx_s), 6)
+            rpo_measured_minutes = round(float(raw_rpo_tx_s) / 60.0, 4)
+            if snap_cut_dt is not None and last_tx_dt is not None:
+                expected_lag_s = max(0.0, (snap_cut_dt - last_tx_dt).total_seconds())
+                if abs(float(raw_rpo_tx_s) - expected_lag_s) > 5.0:
+                    errors.append({
+                        "code": "RESTORE_RPO_TX_INCONSISTENT",
+                        "message": (
+                            f"Hodnota 'rpo_transakce_s' ({rpo_measured_seconds} s) neodpovídá rozdílu "
+                            f"snimek_cas_utc - posledni_transakce_utc ({expected_lag_s:.1f} s)."
+                        ),
+                    })
+            if rpo_measured_minutes > float(rpo_sla_minutes):
+                errors.append({
+                    "code": "RPO_SLO_EXCEEDED",
+                    "message": (
+                        f"Změřené transakční RPO {rpo_measured_minutes:.4f} min ({rpo_measured_seconds} s) "
+                        f"překračuje SLO {float(rpo_sla_minutes):.1f} min."
+                    ),
+                })
+        else:
+            errors.append({
+                "code": "RESTORE_RPO_TX_INVALID",
+                "message": f"Chybí nebo je neplatná numerická hodnota 'rpo_transakce_s' v {restore_path}.",
+            })
+
+        raw_vek_s = restore_data.get("vek_zalohy_s")
+        if raw_vek_s is not None:
+            if _is_non_negative_number(raw_vek_s):
+                backup_age_at_drill_seconds = round(float(raw_vek_s), 6)
+            else:
+                errors.append({
+                    "code": "RESTORE_BACKUP_AGE_INVALID",
+                    "message": f"Neplatná numerická hodnota 'vek_zalohy_s' v {restore_path}.",
+                })
+
+        if restore_data.get("muj_profil_overeno") is True:
+            muj_profil_overeno = True
+        else:
+            errors.append({
+                "code": "RESTORE_MUJ_PROFIL_UNVERIFIED",
+                "message": f"Důkaz obnovy nepotvrzuje obnovu state.db a audit.jsonl (muj_profil_overeno != True) v {restore_path}.",
+            })
+
+        claimed_remote_snapshot_id = str(
+            restore_data.get("vzdaleny_snimek_id") or restore_data.get("vzdaleny_zdroj_id") or ""
+        ).strip()
+
     restore_verified = len(errors) == restore_errors_start
 
     # 2. Ověření důkazu off-site replikace (posledni-offsite-zaloha.json)
@@ -531,6 +600,7 @@ def run_dr_restore_drill(
     offsite_age_hours: float | None = None
     offsite_snapshot_id = ""
     offsite_snapshot_count: int | None = None
+    remote_snapshot_map: dict[str, str] = {}
 
     if offsite_err == "missing":
         errors.append({
@@ -554,7 +624,34 @@ def run_dr_restore_drill(
                 "message": f"Off-site záloha nemá stav OK (status={offsite_status!r}) v {offsite_path}.",
             })
 
+        if "scope_verified" in offsite_data and offsite_data.get("scope_verified") is not True:
+            errors.append({
+                "code": "OFFSITE_SCOPE_UNVERIFIED",
+                "message": f"Off-site záloha nepotvrzuje obsah state.db a audit.jsonl (scope_verified != True) v {offsite_path}.",
+            })
+
         offsite_snapshot_id = str(offsite_data.get("posledni_snimek_id") or "").strip()
+        if not _SNAPSHOT_ID_RE.fullmatch(offsite_snapshot_id):
+            errors.append({
+                "code": "OFFSITE_SNAPSHOT_ID_INVALID",
+                "message": f"Chybí nebo je neplatné 'posledni_snimek_id' v {offsite_path}.",
+            })
+        else:
+            latest_orig = str(offsite_data.get("posledni_snimek_original") or "").strip()
+            if not latest_orig and offsite_data.get("lokalni_snimek_replikovan") is not False:
+                latest_orig = str(offsite_data.get("posledni_lokalni_snimek_id") or "").strip()
+            remote_snapshot_map[offsite_snapshot_id] = latest_orig if _SNAPSHOT_ID_RE.fullmatch(latest_orig) else ""
+
+        raw_replicated = offsite_data.get("replikovane_snimky")
+        if isinstance(raw_replicated, list):
+            for entry in raw_replicated:
+                if not isinstance(entry, dict):
+                    continue
+                rid = str(entry.get("id") or "").strip()
+                rorig = str(entry.get("original") or "").strip()
+                if _SNAPSHOT_ID_RE.fullmatch(rid):
+                    remote_snapshot_map[rid] = rorig if _SNAPSHOT_ID_RE.fullmatch(rorig) else remote_snapshot_map.get(rid, "")
+
         raw_cnt = offsite_data.get("pocet_snimku")
         if raw_cnt is not None:
             if isinstance(raw_cnt, int) and not isinstance(raw_cnt, bool) and raw_cnt >= 1:
@@ -610,7 +707,50 @@ def run_dr_restore_drill(
                     })
 
     offsite_verified = len(errors) == offsite_errors_start
-    drill_ok = len(errors) == 0 and restore_verified and offsite_verified
+
+    # 3. Vazba obnoveného snímku na konkrétní vzdálenou off-site kopii (N25, fail-closed)
+    linked_remote_snapshot_id = ""
+    remote_snapshot_linked = False
+    if restic_snapshot_id and remote_snapshot_map:
+        if claimed_remote_snapshot_id:
+            if not _SNAPSHOT_ID_RE.fullmatch(claimed_remote_snapshot_id) or claimed_remote_snapshot_id not in remote_snapshot_map:
+                errors.append({
+                    "code": "RESTORE_REMOTE_LINKAGE_MISMATCH",
+                    "message": (
+                        f"Uvedený vzdálený snímek '{claimed_remote_snapshot_id}' není doložen v off-site důkazu {offsite_path}."
+                    ),
+                })
+            else:
+                mapped_orig = remote_snapshot_map[claimed_remote_snapshot_id]
+                if claimed_remote_snapshot_id == restic_snapshot_id or mapped_orig == restic_snapshot_id:
+                    linked_remote_snapshot_id = claimed_remote_snapshot_id
+                    remote_snapshot_linked = True
+                else:
+                    errors.append({
+                        "code": "RESTORE_REMOTE_LINKAGE_MISMATCH",
+                        "message": (
+                            f"Vzdálený snímek '{claimed_remote_snapshot_id}' má původ '{mapped_orig or 'NEZNÁMÝ'}', "
+                            f"který neodpovídá obnovenému snímku '{restic_snapshot_id}'."
+                        ),
+                    })
+        else:
+            matched_rid = next(
+                (rid for rid, rorig in remote_snapshot_map.items() if rid == restic_snapshot_id or rorig == restic_snapshot_id),
+                "",
+            )
+            if matched_rid:
+                linked_remote_snapshot_id = matched_rid
+                remote_snapshot_linked = True
+            else:
+                errors.append({
+                    "code": "RESTORE_REMOTE_SNAPSHOT_UNLINKED",
+                    "message": (
+                        f"Obnovený snímek '{restic_snapshot_id}' nemá doloženou vazbu na žádný replikovaný "
+                        f"vzdálený snímek v {offsite_path}."
+                    ),
+                })
+
+    drill_ok = len(errors) == 0 and restore_verified and offsite_verified and remote_snapshot_linked
 
     return {
         "passed": drill_ok,
@@ -627,6 +767,11 @@ def run_dr_restore_drill(
         "total_databases_restored": (len(domain_dbs) + len(service_dbs)) if restore_verified else 0,
         "restic_snapshot_id": restic_snapshot_id,
         "restic_snapshot_verified": restore_verified,
+        "snapshot_time_utc": snapshot_time_utc,
+        "last_recovered_tx_utc": last_recovered_tx_utc,
+        "last_recovered_tx_source": last_recovered_tx_source,
+        "backup_age_at_drill_seconds": backup_age_at_drill_seconds,
+        "muj_profil_overeno": muj_profil_overeno,
         "restore_completed_utc": restore_completed_utc,
         "restore_age_hours": restore_age_hours,
         "max_restore_age_hours": float(max_restore_age_hours),
@@ -643,6 +788,8 @@ def run_dr_restore_drill(
         "max_offsite_age_hours": float(max_offsite_age_hours),
         "offsite_snapshot_id": offsite_snapshot_id,
         "offsite_snapshot_count": offsite_snapshot_count,
+        "linked_remote_snapshot_id": linked_remote_snapshot_id,
+        "remote_snapshot_linked": remote_snapshot_linked,
         "errors": errors,
     }
 
@@ -1070,6 +1217,10 @@ class Wave4MasterPlanRunner:
                 "domain_databases_count": drill["domain_databases_count"],
                 "service_databases_count": drill["service_databases_count"],
                 "restic_snapshot_id": drill["restic_snapshot_id"],
+                "last_recovered_tx_utc": drill["last_recovered_tx_utc"],
+                "linked_remote_snapshot_id": drill["linked_remote_snapshot_id"],
+                "remote_snapshot_linked": drill["remote_snapshot_linked"],
+                "muj_profil_overeno": drill["muj_profil_overeno"],
                 "restore_completed_utc": drill["restore_completed_utc"],
                 "restore_age_hours": drill["restore_age_hours"],
                 "rpo_measured_minutes": drill["rpo_measured_minutes"],
@@ -1539,7 +1690,8 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
         f"- **6 doménových databází:** {domain_list}",
         f"- **9 servisních databází:** {service_list}",
         f"- **`Restic` snapshot obnovy:** `{dr['restic_snapshot_id'] or 'CHYBÍ'}` (dokončeno `{dr['restore_completed_utc'] or 'N/A'}`, stáří `{dr['restore_age_hours']}` h / limit `{dr['max_restore_age_hours']}` h)",
-        f"- **Reálně změřené `RPO` / `RTO`:** `RPO = {dr['rpo_measured_minutes']} min` (SLO `<= {dr['rpo_sla_minutes']} min`), `RTO = {dr['rto_measured_seconds']} s` (`{dr['rto_measured_minutes']} min`, SLO `<= {dr['rto_sla_minutes']} min`)",
+        f"- **Poslední obnovená transakce a vazba na off-site:** `posledni_transakce_utc = {dr['last_recovered_tx_utc'] or 'CHYBÍ'}`, vzdálený snímek `{dr['linked_remote_snapshot_id'] or 'NEPROVÁZÁNO'}` (`remote_snapshot_linked={dr['remote_snapshot_linked']}`, `muj_profil_overeno={dr['muj_profil_overeno']}`)",
+        f"- **Reálně změřené transakční `RPO` / `RTO`:** `RPO = {dr['rpo_measured_minutes']} min` (SLO `<= {dr['rpo_sla_minutes']} min`), `RTO = {dr['rto_measured_seconds']} s` (`{dr['rto_measured_minutes']} min`, SLO `<= {dr['rto_sla_minutes']} min`)",
         f"- **Off-site replikace:** `status = {dr['offsite_status']}` (`offsite_verified={dr['offsite_verified']}`, čas `{dr['offsite_cas_utc'] or 'N/A'}`, stáří `{dr['offsite_age_hours']}` h / limit `{dr['max_offsite_age_hours']}` h)",
         "",
         "## 4. Roční soulad s právní a normovou bází (`06-REGISTR-OVERENI-PRAVA-A-NOREM.md`)",

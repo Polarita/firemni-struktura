@@ -15,12 +15,29 @@ CREATE TABLE IF NOT EXISTS polarita_vlna34.pwa_protokol (
     protocol_sha256       TEXT NOT NULL,
     pdf_path              TEXT NOT NULL DEFAULT '',
     status                TEXT NOT NULL DEFAULT 'SYNCED',
+    is_practice           BOOLEAN NOT NULL DEFAULT FALSE,
     payload               JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE polarita_vlna34.pwa_protokol
-    ADD COLUMN IF NOT EXISTS pdf_path TEXT NOT NULL DEFAULT '';
+    ADD COLUMN IF NOT EXISTS pdf_path TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS is_practice BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS idx_pwa_protokol_spis ON polarita_vlna34.pwa_protokol (spis_id);
+
+CREATE TABLE IF NOT EXISTS polarita_vlna34.terenni_vyjezd (
+    dispatch_id    TEXT PRIMARY KEY,
+    spis_id        TEXT NOT NULL,
+    dispatch_type  TEXT NOT NULL,
+    technician_id  TEXT NOT NULL,
+    scheduled_date DATE NOT NULL,
+    object_name    TEXT NOT NULL,
+    meter_code     TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'PLANNED',
+    notes          TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_terenni_vyjezd_tech
+    ON polarita_vlna34.terenni_vyjezd (technician_id, scheduled_date ASC);
 
 -- 2. M-14: Sklad ve vozidle (VAN-01) a pohyby na zakázku
 CREATE TABLE IF NOT EXISTS polarita_vlna34.van_sklad (
@@ -51,6 +68,18 @@ CREATE TABLE IF NOT EXISTS polarita_vlna34.van_pohyb (
 CREATE INDEX IF NOT EXISTS idx_van_pohyb_spis ON polarita_vlna34.van_pohyb (spis_id, created_at DESC);
 
 -- 3. M-14: Dílenský terminál S4 + půjčovna měřidel
+CREATE SEQUENCE IF NOT EXISTS polarita_vlna34.dilna_overeni_seq START WITH 1001;
+
+CREATE TABLE IF NOT EXISTS polarita_vlna34.dilna_zpusobilost (
+    person_no       INTEGER PRIMARY KEY,
+    certificate_no  TEXT NOT NULL,
+    scope           TEXT NOT NULL DEFAULT 'dilna_s4',
+    valid_until     DATE NOT NULL,
+    active          BOOLEAN NOT NULL DEFAULT TRUE,
+    granted_by      TEXT NOT NULL DEFAULT '1001',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS polarita_vlna34.dilna_overeni (
     verification_id    TEXT PRIMARY KEY,
     spis_id            TEXT NOT NULL,
@@ -135,17 +164,34 @@ CREATE TABLE IF NOT EXISTS polarita_vlna34.jednoklik_token (
 );
 
 CREATE TABLE IF NOT EXISTS polarita_vlna34.nabidka_vyber (
-    selection_id   TEXT PRIMARY KEY,
-    spis_id        TEXT NOT NULL,
-    client_name    TEXT NOT NULL,
-    variant_code   TEXT NOT NULL,
-    monthly_czk    NUMERIC(12,2) NOT NULL DEFAULT 0,
-    contact_name   TEXT NOT NULL,
-    contact_email  TEXT NOT NULL,
-    decisions_ref  TEXT NOT NULL DEFAULT '',
-    esign_state    TEXT NOT NULL DEFAULT 'WAITING_CLIENT',
-    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    selection_id     TEXT PRIMARY KEY,
+    idempotency_key  TEXT NOT NULL DEFAULT '',
+    spis_id          TEXT NOT NULL,
+    client_name      TEXT NOT NULL,
+    variant_code     TEXT NOT NULL,
+    monthly_czk      NUMERIC(12,2) NOT NULL DEFAULT 0,
+    contact_name     TEXT NOT NULL,
+    contact_email    TEXT NOT NULL,
+    decisions_ref    TEXT NOT NULL DEFAULT '',
+    handover_status  TEXT NOT NULL DEFAULT 'PENDING',
+    esign_state      TEXT NOT NULL DEFAULT 'WAITING_CLIENT',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE polarita_vlna34.nabidka_vyber
+    ADD COLUMN IF NOT EXISTS idempotency_key TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS handover_status TEXT NOT NULL DEFAULT 'DELIVERED';
+
+CREATE TABLE IF NOT EXISTS polarita_vlna34.decisions_navrh (
+    decision_id     TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    proposal_type   TEXT NOT NULL,
+    spis_id         TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending',
+    payload_json    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_navrh_spis
+    ON polarita_vlna34.decisions_navrh (spis_id, created_at DESC);
 
 -- 6. M-19: Přijaté faktury OCR, ADIS/4-eyes schvalování a ISDOC XML předávka
 CREATE TABLE IF NOT EXISTS polarita_vlna34.prijata_faktura_ocr (
@@ -179,7 +225,14 @@ ALTER TABLE polarita_vlna34.prijata_faktura_ocr
     ADD COLUMN IF NOT EXISTS substantive_decisions_ref TEXT NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS liquidity_actor TEXT NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS liquidity_at TIMESTAMPTZ,
-    ADD COLUMN IF NOT EXISTS liquidity_decisions_ref TEXT NOT NULL DEFAULT '';
+    ADD COLUMN IF NOT EXISTS liquidity_decisions_ref TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS currency TEXT NOT NULL DEFAULT 'CZK',
+    ADD COLUMN IF NOT EXISTS fx_rate_czk NUMERIC(12,6),
+    ADD COLUMN IF NOT EXISTS uhrazeno BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'UNPAID',
+    ADD COLUMN IF NOT EXISTS adis_checked_at_utc TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS adis_source TEXT NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS polarita_vlna34.ocr_rozhodnuti (
     decision_id   TEXT PRIMARY KEY,
@@ -292,6 +345,21 @@ INSERT INTO polarita_vlna34.pwa_protokol (
         '{"object_name":"SVJ Lipová 8 — podružný rozváděč R2","verdict":"BEZ_ZAVAD","offline_dictation":false}'::jsonb
     )
 ON CONFLICT (idempotency_key) DO NOTHING;
+
+INSERT INTO polarita_vlna34.terenni_vyjezd (
+    dispatch_id, spis_id, dispatch_type, technician_id, scheduled_date, object_name, meter_code, status, notes
+) VALUES
+    ('VYJ-2026-001', 'POL-2026-00101', 'revize_ez', '3403', CURRENT_DATE, 'SVJ Sluneční 14 — hlavní rozvodna', 'MER-E2A-001', 'PLANNED', 'Pravidelná revize společné rozvodny'),
+    ('VYJ-2026-002', 'POL-2026-00413', 'revize_ez', '3403', CURRENT_DATE, 'SVJ Lipová 8 — podružný rozváděč R2', 'MER-E2A-001', 'PLANNED', 'Kontrola podružného rozváděče'),
+    ('VYJ-2026-003', 'POL-2026-00103', 'montaz_rozvadece', '3404', CURRENT_DATE, 'Bytový dům Květnová 4 — hlavní rozváděč', 'MER-E2A-001', 'PLANNED', 'Osazení nového rozváděče')
+ON CONFLICT (dispatch_id) DO NOTHING;
+
+INSERT INTO polarita_vlna34.dilna_zpusobilost (
+    person_no, certificate_no, scope, valid_until, active, granted_by
+) VALUES
+    (1001, 'NV194-2026-1001', 'dilna_s4', '2028-12-31', TRUE, '1001'),
+    (3403, 'NV194-2026-3403', 'dilna_s4', '2028-12-31', TRUE, '1001')
+ON CONFLICT (person_no) DO NOTHING;
 
 INSERT INTO polarita_vlna34.van_sklad (
     van_code, sku, gtin, lot, name, unit, qty, unit_cost_czk, is_cable_drum, remaining_mm

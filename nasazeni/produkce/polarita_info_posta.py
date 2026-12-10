@@ -760,6 +760,7 @@ def forward_invoice_attachments_to_ocr(
     pg_database: str = DEFAULT_PG_DATABASE,
     state_file: Path | None = DEFAULT_OCR_STATE_FILE,
     existing_attachments_state: Mapping[str, Any] | None = None,
+    existing_ocr_invoice_id: str = "",
     fx_rates: Mapping[str, Any] | None = None,
     allow_live_fx: bool = True,
     ttl_seconds: int | None = None,
@@ -818,6 +819,7 @@ def forward_invoice_attachments_to_ocr(
     first_invoice_id = ""
     invoice_ids: list[str] = []
     details: list[dict[str, Any]] = []
+    legacy_invoice_id = str(existing_ocr_invoice_id or "").strip()
 
     for att in parsed.attachments:
         low_name = att.filename.lower()
@@ -914,6 +916,50 @@ def forward_invoice_attachments_to_ocr(
             })
             continue
 
+        # N17 zpětná kompatibilita: starší řádek vzniklý před zavedením per-attachment mapy
+        # (ocr_invoice_id <> '' a prázdný ocr_attachments_state) rozpozná již dříve naimportovanou přílohu bez duplikace.
+        if legacy_invoice_id:
+            ext_fields = extracted.get("fields") or {}
+            cand_ico = m19.normalize_ico(ext_fields.get("dodavatel_ico"))
+            cand_no = str(ext_fields.get("cislo_faktury") or "").strip()
+            if cand_ico and cand_no:
+                cand_ids = {mod.make_deterministic_invoice_id(cand_ico, cand_no)}
+                if not cand_no.upper().startswith("PROFORMA"):
+                    cand_ids.add(mod.make_deterministic_invoice_id(cand_ico, f"PROFORMA-{cand_no}"))
+                if legacy_invoice_id in cand_ids:
+                    duplicates += 1
+                    if not first_invoice_id:
+                        first_invoice_id = legacy_invoice_id
+                    if legacy_invoice_id not in invoice_ids:
+                        invoice_ids.append(legacy_invoice_id)
+                    state["processed_sha256"][att.sha256] = {
+                        "invoice_id": legacy_invoice_id,
+                        "cislo_faktury": cand_no,
+                        "dodavatel_ico": cand_ico,
+                        "is_proforma": bool(ext_fields.get("is_proforma")),
+                        "processed_at_utc": now_iso,
+                    }
+                    state_dirty = True
+                    attachments_state[att.sha256] = {
+                        "filename": att.filename,
+                        "sha256": att.sha256,
+                        "status": "SKIPPED_LEGACY_INGESTED",
+                        "ok": True,
+                        "invoice_id": legacy_invoice_id,
+                        "error_code": None,
+                        "updated_at_utc": now_iso,
+                    }
+                    details.append({
+                        "filename": att.filename,
+                        "sha256": att.sha256,
+                        "status": "SKIPPED_LEGACY_INGESTED",
+                        "ok": True,
+                        "invoice_id": legacy_invoice_id,
+                        "error_code": None,
+                        "message": "Příloha již byla dříve uložena pod ocr_invoice_id (N17 obnova staršího záznamu bez duplikace).",
+                    })
+                    continue
+
         try:
             validation = m19.validate_invoice_hard_guards(
                 extracted,
@@ -974,7 +1020,7 @@ def forward_invoice_attachments_to_ocr(
 
         fields = extracted["fields"]
         is_proforma = bool(validation.get("is_proforma") or fields.get("is_proforma"))
-        uhrazeno_predem = bool(fields.get("uhrazeno_predem"))
+        uhrazeno_predem = bool(fields.get("uhrazeno_predem") or fields.get("uhrazeno") or fields.get("paid"))
 
         try:
             # Zpětná kontrola validního ISDOC 6.0.1 XML pro ORG-UOL ještě před uložením.
@@ -1693,11 +1739,6 @@ class InMemoryInfoPostaBackend:
                 continue
             if bool(r.get("ocr_zpracovano")):
                 continue
-            att_state = r.get("ocr_attachments_state")
-            has_att_state = isinstance(att_state, Mapping) and len(att_state) > 0
-            # Zpětná kompatibilita pro starší záznamy bez per-attachment mapy, které už mají uložené ocr_invoice_id
-            if str(r.get("ocr_invoice_id") or "").strip() and not has_att_state:
-                continue
             out.append(deepcopy(r))
         out.sort(key=lambda x: (str(x.get("received_at") or ""), int(x.get("id") or 0)))
         return out[: max(1, int(limit))]
@@ -2015,7 +2056,6 @@ class PgInfoPostaBackend:
             "AND category = 'faktura_ocr' "
             "AND camel_flagged IS NOT TRUE "
             "AND ocr_zpracovano IS NOT TRUE "
-            "AND NOT (ocr_invoice_id <> '' AND (ocr_attachments_state IS NULL OR ocr_attachments_state = '{}'::jsonb)) "
             "ORDER BY received_at ASC, id ASC "
             "LIMIT " + _sql_int(max(1, int(limit)))
         )
@@ -2411,10 +2451,6 @@ def reprocess_unlinked_invoices(
             if str(row.get("mailbox") or DEFAULT_MAILBOX) == config.user
             and not bool(row.get("ocr_zpracovano"))
             and not bool(row.get("camel_flagged"))
-            and (
-                not str(row.get("ocr_invoice_id") or "").strip()
-                or bool(row.get("ocr_attachments_state"))
-            )
         ]
     uids = [int(r["imap_uid"]) for r in candidates if r.get("imap_uid")]
     fetched = fetch_forpsi_messages_by_uids(config, uids, imap_factory=imap_factory)
@@ -2447,6 +2483,7 @@ def reprocess_unlinked_invoices(
             pg_database=pg_database,
             state_file=state_file,
             existing_attachments_state=existing_att_state if isinstance(existing_att_state, Mapping) else None,
+            existing_ocr_invoice_id=str(row.get("ocr_invoice_id") or "").strip(),
         )
         ingested_total += int(ocr_res["ingested"])
         duplicates_total += int(ocr_res["duplicates"])

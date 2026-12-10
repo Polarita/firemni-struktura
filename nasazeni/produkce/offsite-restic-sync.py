@@ -91,33 +91,36 @@ def _normalize_posix_path(path_str: str) -> str:
 
 
 def _path_satisfies_requirement(candidate_path: str, required_path: str) -> bool:
-    """Ověří, zda zálohovaná cesta nebo položka snímku pokrývá požadovanou cestu souhlasů/auditu."""
+    """Ověří, zda konkrétní souborová položka snímku přesně odpovídá požadovanému souboru souhlasů/auditu.
+
+    NIKDY nepřijímá pouhý nadřazený adresář (např. /var/lib/polarita-muj-profil) jako důkaz existence souborů (N26).
+    """
     cand = _normalize_posix_path(candidate_path)
     req = _normalize_posix_path(required_path)
     if not cand or not req:
         return False
     if cand == req:
         return True
-    # Rodičovský adresář v snapshot.paths (např. /var/lib/polarita-muj-profil pokryje .../state.db i .../audit.jsonl)
-    # Zabraňujeme příliš obecnému matchi kořene '/' nebo '/var'.
     cand_parts = [p for p in cand.split("/") if p]
-    if len(cand_parts) >= 2 and req.startswith(cand + "/"):
-        return True
-    # Položka uvnitř snapshotu (např. při staging sběru /muj-profil/audit.jsonl nebo /polarita-muj-profil/state.db)
     req_parts = [p for p in req.split("/") if p]
+    if not cand_parts or not req_parts:
+        return False
+    # Název souboru musí sedět přesně (zabrání shodě nadřazeného adresáře).
+    if cand_parts[-1] != req_parts[-1]:
+        return False
     if len(req_parts) >= 2:
-        tail_two = "/".join(req_parts[-2:])
-        if cand.endswith("/" + tail_two) or cand == tail_two:
-            return True
-    elif len(req_parts) == 1:
-        if cand.endswith("/" + req_parts[0]) or cand == req_parts[0]:
-            return True
-    return False
+        req_parent = req_parts[-2]
+        if len(cand_parts) >= 2:
+            cand_parent = cand_parts[-2]
+            if cand_parent == req_parent or req_parent.endswith("-" + cand_parent):
+                return True
+        return False
+    return True
 
 
-def parse_restic_ls_json_paths(raw_stdout: str) -> list[str]:
-    """Vytáhne cesty souborů/adresářů z výstupu `restic ls --json` (JSON Lines)."""
-    paths: list[str] = []
+def parse_restic_ls_json_files(raw_stdout: str) -> list[dict[str, Any]]:
+    """Vytáhne výhradně neprázdné soubory (`type == "file"`, `size > 0`) z výstupu `restic ls --json`."""
+    files: list[dict[str, Any]] = []
     for line in (raw_stdout or "").splitlines():
         stripped = line.strip()
         if not stripped:
@@ -126,11 +129,23 @@ def parse_restic_ls_json_paths(raw_stdout: str) -> list[str]:
             obj = json.loads(stripped)
         except json.JSONDecodeError:
             continue
-        if isinstance(obj, Mapping) and obj.get("struct_type") == "node":
-            p = str(obj.get("path") or "").strip()
-            if p:
-                paths.append(p)
-    return paths
+        if not isinstance(obj, Mapping) or obj.get("struct_type") != "node":
+            continue
+        if obj.get("type") != "file":
+            continue
+        raw_size = obj.get("size")
+        if not isinstance(raw_size, int) or isinstance(raw_size, bool) or raw_size <= 0:
+            continue
+        norm_path = _normalize_posix_path(str(obj.get("path") or ""))
+        if not norm_path:
+            continue
+        files.append({"path": norm_path, "type": "file", "size": raw_size})
+    return files
+
+
+def parse_restic_ls_json_paths(raw_stdout: str) -> list[str]:
+    """Vytáhne cesty neprázdných souborů (`type == "file"`, `size > 0`) z výstupu `restic ls --json`."""
+    return [entry["path"] for entry in parse_restic_ls_json_files(raw_stdout)]
 
 
 def _snapshot_sort_key(snap: Mapping[str, Any]) -> tuple[float, str]:
@@ -209,7 +224,9 @@ def verify_offsite_sync_state(
     now_utc: dt.datetime | None = None,
     max_age_hours: float = DEFAULT_MAX_SNAPSHOT_AGE_HOURS,
     required_paths: Iterable[str] = DEFAULT_REQUIRED_SCOPE_PATHS,
-    snapshot_entries: Sequence[str] | None = None,
+    snapshot_entries: Sequence[Any] | None = None,
+    snapshot_files: Sequence[Mapping[str, Any]] | None = None,
+    ls_failed: bool = False,
 ) -> dict[str, Any]:
     """Ověří čerstvost off-site zálohy, přítomnost nejnovějšího lokálního snímku a rozsah souhlasů/auditu (N26)."""
     eff_now = (
@@ -227,9 +244,22 @@ def verify_offsite_sync_state(
     latest_local = local_sorted[-1] if local_sorted else {}
 
     latest_remote_id = str(latest_remote.get("id") or "")
+    latest_remote_original = str(latest_remote.get("original") or "").strip()
     latest_remote_time = str(latest_remote.get("time") or "")
     latest_local_id = str(latest_local.get("id") or "")
     latest_remote_age_hours: float | None = None
+
+    replicated_snapshots: list[dict[str, str]] = []
+    for rsnap in remote_sorted:
+        rid = str(rsnap.get("id") or "").strip()
+        if rid:
+            replicated_snapshots.append(
+                {
+                    "id": rid,
+                    "original": str(rsnap.get("original") or "").strip(),
+                    "time": str(rsnap.get("time") or "").strip(),
+                }
+            )
 
     # 1. Vzdálený seznam snímků nesmí být prázdný
     if not remote_sorted:
@@ -285,20 +315,58 @@ def verify_offsite_sync_state(
                 }
             )
 
-    # 4. Ověření rozsahu zálohy — musí obsahovat cesty souhlasů s nahráváním a auditní evidence portálu
+    # 4. Přísné ověření rozsahu zálohy přes reálné soubory z `restic ls --json` (`type == "file"`, `size > 0`).
+    #    Pouhý nadřazený adresář v snapshot["paths"] ani položka `type == "dir"` NIKDY nestačí (N26).
     remote_paths = [str(p) for p in (latest_remote.get("paths") or []) if str(p).strip()]
-    all_candidates = list(remote_paths) + [str(p) for p in (snapshot_entries or ()) if str(p).strip()]
+    verified_file_nodes: list[dict[str, Any]] = []
+    raw_file_sources: list[Any] = []
+    if snapshot_files is not None:
+        raw_file_sources.extend(snapshot_files)
+    if snapshot_entries is not None:
+        raw_file_sources.extend(snapshot_entries)
+    for item in raw_file_sources:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("type") != "file":
+            continue
+        raw_size = item.get("size")
+        if not isinstance(raw_size, int) or isinstance(raw_size, bool) or raw_size <= 0:
+            continue
+        norm_p = _normalize_posix_path(str(item.get("path") or ""))
+        if norm_p:
+            verified_file_nodes.append({"path": norm_p, "type": "file", "size": raw_size})
+
     missing_paths: list[str] = []
+    verified_required_files: dict[str, dict[str, Any]] = {}
     if req_paths:
+        if ls_failed:
+            errors.append(
+                {
+                    "code": "REMOTE_SNAPSHOT_LS_FAILED",
+                    "message": (
+                        f"Nepodařilo se přečíst obsah nejnovějšího vzdáleného snímku '{latest_remote_id}' "
+                        f"pomocí `restic ls --json`."
+                    ),
+                }
+            )
         for req_p in req_paths:
-            if not any(_path_satisfies_requirement(cand, req_p) for cand in all_candidates):
+            matched_node = next(
+                (node for node in verified_file_nodes if _path_satisfies_requirement(node["path"], req_p)),
+                None,
+            )
+            if matched_node is not None:
+                verified_required_files[req_p] = {
+                    "path": matched_node["path"],
+                    "size": matched_node["size"],
+                }
+            else:
                 missing_paths.append(req_p)
         if missing_paths:
             errors.append(
                 {
                     "code": "MISSING_REQUIRED_BACKUP_PATHS",
                     "message": (
-                        "Nejnovější vzdálený snapshot nepokrývá povinné cesty souhlasů/auditu: "
+                        "Nejnovější vzdálený snapshot nedoložil neprázdné soubory (type=file, size>0) pro: "
                         + ", ".join(missing_paths)
                     ),
                 }
@@ -312,6 +380,7 @@ def verify_offsite_sync_state(
         "remote_snapshot_count": len(remote_sorted),
         "local_snapshot_count": len(local_sorted),
         "latest_remote_id": latest_remote_id,
+        "latest_remote_original": latest_remote_original,
         "latest_remote_time": latest_remote_time,
         "latest_remote_age_hours": latest_remote_age_hours,
         "max_age_hours": float(max_age_hours),
@@ -320,7 +389,9 @@ def verify_offsite_sync_state(
         "remote_paths": remote_paths,
         "required_paths": list(req_paths),
         "missing_paths": missing_paths,
-        "scope_verified": len(missing_paths) == 0 and bool(remote_sorted),
+        "verified_required_files": verified_required_files,
+        "replicated_snapshots": replicated_snapshots,
+        "scope_verified": len(missing_paths) == 0 and bool(remote_sorted) and not ls_failed,
     }
 
 
@@ -374,25 +445,23 @@ def run_offsite_sync(
     if not isinstance(remote_snaps, list):
         remote_snaps = []
 
-    # Předběžná kontrola rozsahu dle snapshot["paths"]; při nenalezení zkusíme obsah snapshotu přes `restic ls --json`
+    # Vždy ověříme skutečné neprázdné soubory uvnitř nejnovějšího vzdáleného snímku přes `restic ls --json` (N26).
     req_tuple = tuple(str(p).strip() for p in required_paths if str(p).strip())
-    snapshot_entries: list[str] | None = None
-    pre_check = verify_offsite_sync_state(
-        remote_snaps,
-        local_snaps,
-        now_utc=eff_now,
-        max_age_hours=max_age_hours,
-        required_paths=req_tuple,
-    )
-    if pre_check["missing_paths"] and pre_check["latest_remote_id"]:
+    remote_sorted = sorted((dict(s) for s in remote_snaps if isinstance(s, Mapping)), key=_snapshot_sort_key)
+    latest_remote_id = str(remote_sorted[-1].get("id") or "").strip() if remote_sorted else ""
+    snapshot_files: list[dict[str, Any]] = []
+    ls_failed = False
+    if req_tuple and latest_remote_id:
         ls_res = restic_runner(
             combined_ca,
             remote_env,
-            ["ls", "--no-lock", "--json", pre_check["latest_remote_id"]],
+            ["ls", "--no-lock", "--json", latest_remote_id],
             False,
         )
         if ls_res.returncode == 0 and ls_res.stdout:
-            snapshot_entries = parse_restic_ls_json_paths(ls_res.stdout)
+            snapshot_files = parse_restic_ls_json_files(ls_res.stdout)
+        else:
+            ls_failed = True
 
     verification = verify_offsite_sync_state(
         remote_snaps,
@@ -400,7 +469,8 @@ def run_offsite_sync(
         now_utc=eff_now,
         max_age_hours=max_age_hours,
         required_paths=req_tuple,
-        snapshot_entries=snapshot_entries,
+        snapshot_files=snapshot_files,
+        ls_failed=ls_failed,
     )
 
     receipt: dict[str, Any] = {
@@ -409,6 +479,7 @@ def run_offsite_sync(
         "cas_utc": eff_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "pocet_snimku": verification["remote_snapshot_count"],
         "posledni_snimek_id": verification["latest_remote_id"],
+        "posledni_snimek_original": verification["latest_remote_original"],
         "posledni_snimek_cas": verification["latest_remote_time"],
         "posledni_lokalni_snimek_id": verification["latest_local_id"],
         "lokalni_snimek_replikovan": verification["latest_local_replicated"],
@@ -417,6 +488,8 @@ def run_offsite_sync(
         "scope_verified": verification["scope_verified"],
         "required_paths": verification["required_paths"],
         "missing_paths": verification["missing_paths"],
+        "verified_required_files": verification["verified_required_files"],
+        "replikovane_snimky": verification["replicated_snapshots"],
         "errors": verification["errors"],
         "ca_pem_sha256": cert_sha,
         "rezim": "append-only-rest-tls",

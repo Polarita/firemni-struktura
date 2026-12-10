@@ -12,7 +12,7 @@ install -d -m 0700 -o postgres -g postgres "$work" "$work/db" "$work/repo" "$wor
 cat >"$work/pgbackrest.conf" <<CONF
 [global]
 repo1-path=$work/repo
-process-max=1
+process-max=2
 log-level-console=warn
 log-level-file=off
 [polarita]
@@ -28,7 +28,7 @@ hba_file = '$work/pg_hba.conf'
 ident_file = '$work/pg_ident.conf'
 ssl = off
 shared_buffers = '16MB'
-max_connections = 48
+max_connections = 128
 archive_mode = off
 hot_standby = on
 CONF
@@ -45,4 +45,15 @@ for i in {1..60}; do
 done
 [[ $("${sql[@]}" -d postgres -c "SELECT pg_is_in_recovery() AND pg_get_wal_replay_pause_state()='paused' AND pg_last_wal_replay_lsn()>='$before'::pg_lsn AND pg_last_wal_replay_lsn()<'$after'::pg_lsn") == t ]]
 [[ $("${sql[@]}" -d keycloak -c "SELECT count(*) FROM user_entity WHERE username='spravce'") == 1 ]]
+"${sql[@]}" -d postgres -v target="$target" -v before="$before" -v after="$after" >"$source_dir/pitr-meta.json" <<'SQL'
+SELECT json_build_object(
+    'pitr_target', :'target',
+    'pitr_before_lsn', :'before',
+    'pitr_after_lsn', :'after',
+    'replay_lsn', pg_last_wal_replay_lsn()::text,
+    'last_xact_replay_utc', to_char(pg_last_xact_replay_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"+00:00"'),
+    'checkpoint_utc', to_char((SELECT checkpoint_time FROM pg_control_checkpoint()) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"+00:00"')
+)::text;
+SQL
+chmod 0644 "$source_dir/pitr-meta.json"
 echo 'pgBackRest obnovil z Restic kopie databázi Keycloak v zadaném bodě WAL. Pozdější WAL záznam se do obnovené databáze nepromítl.'
