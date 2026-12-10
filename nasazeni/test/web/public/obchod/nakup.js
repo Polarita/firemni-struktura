@@ -7,6 +7,14 @@ const emailPlaceholder = "jmeno@firma.cz";
 const academyStudyUrl = "https://akademie.polarita.cz/my/";
 const supportEmail = "info@polarita.cz";
 const supportPhone = "+420 217 217 314";
+const paymentBank = {
+    holder: "Polarita s.r.o.",
+    holderAscii: "POLARITA S.R.O.",
+    account: "6359094389/0800",
+    iban: "CZ5508000000006359094389",
+    ibanFormatted: "CZ55 0800 0000 0063 5909 4389",
+    bic: "GIBACZPX",
+};
 const forbiddenDefaultEmails = new Set([
     "objednavka@polarita.cz",
     "info@polarita.cz",
@@ -417,6 +425,505 @@ function renderPersistentOrderBanner() {
     box.hidden = false;
 }
 
+function formatSpaydAmount(rawTotal) {
+    const num = Number(rawTotal);
+    if (!Number.isFinite(num) || num <= 0) return "";
+    return num.toFixed(2);
+}
+
+function normalizeSpaydVs(rawDisplayId) {
+    return String(rawDisplayId || "").replace(/[^0-9]/g, "").slice(0, 10);
+}
+
+function buildSpaydString(order) {
+    if (!order || typeof order !== "object") return "";
+    const amount = formatSpaydAmount(order.total);
+    const vs = normalizeSpaydVs(order.display_id);
+    if (!amount || !vs) return "";
+    const currency = String(order.currency_code || "czk").trim().toUpperCase() || "CZK";
+    const msg = ("POLARITA AKADEMIE " + vs).replace(/[*]+/g, " ").slice(0, 60);
+    return (
+        "SPD*1.0"
+        + "*ACC:" + paymentBank.iban + "+" + paymentBank.bic
+        + "*AM:" + amount
+        + "*CC:" + currency
+        + "*RN:" + paymentBank.holderAscii
+        + "*MSG:" + msg
+        + "*X-VS:" + vs
+    );
+}
+
+/* QR Code encoder (Byte mode, ECC Level M, Versions 1-10, 0 external deps) */
+const QR_M_SPECS = [
+    null,
+    { ver: 1, total: 26, ecPerBlock: 10, g1Blocks: 1, g1Data: 16, g2Blocks: 0, g2Data: 0, align: [] },
+    { ver: 2, total: 44, ecPerBlock: 16, g1Blocks: 1, g1Data: 28, g2Blocks: 0, g2Data: 0, align: [6, 18] },
+    { ver: 3, total: 70, ecPerBlock: 26, g1Blocks: 1, g1Data: 44, g2Blocks: 0, g2Data: 0, align: [6, 22] },
+    { ver: 4, total: 100, ecPerBlock: 18, g1Blocks: 2, g1Data: 32, g2Blocks: 0, g2Data: 0, align: [6, 26] },
+    { ver: 5, total: 134, ecPerBlock: 24, g1Blocks: 2, g1Data: 43, g2Blocks: 0, g2Data: 0, align: [6, 30] },
+    { ver: 6, total: 172, ecPerBlock: 16, g1Blocks: 4, g1Data: 27, g2Blocks: 0, g2Data: 0, align: [6, 34] },
+    { ver: 7, total: 196, ecPerBlock: 18, g1Blocks: 4, g1Data: 31, g2Blocks: 0, g2Data: 0, align: [6, 22, 38] },
+    { ver: 8, total: 242, ecPerBlock: 22, g1Blocks: 2, g1Data: 38, g2Blocks: 2, g2Data: 39, align: [6, 24, 42] },
+    { ver: 9, total: 292, ecPerBlock: 22, g1Blocks: 3, g1Data: 36, g2Blocks: 2, g2Data: 37, align: [6, 26, 46] },
+    { ver: 10, total: 346, ecPerBlock: 26, g1Blocks: 4, g1Data: 43, g2Blocks: 1, g2Data: 44, align: [6, 28, 50] },
+];
+
+const QR_VERSION_BITS = {
+    7: 0x07C94,
+    8: 0x085BC,
+    9: 0x09A99,
+    10: 0x0A4D3,
+};
+
+function qrUtf8Bytes(str) {
+    const out = [];
+    for (let i = 0; i < str.length; i += 1) {
+        let code = str.charCodeAt(i);
+        if (code < 0x80) {
+            out.push(code);
+        } else if (code < 0x800) {
+            out.push(0xC0 | (code >> 6), 0x80 | (code & 0x3F));
+        } else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < str.length) {
+            const lo = str.charCodeAt(i + 1);
+            i += 1;
+            const cp = 0x10000 + (((code - 0xD800) << 10) | (lo - 0xDC00));
+            out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+        } else {
+            out.push(0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F));
+        }
+    }
+    return out;
+}
+
+function qrGfMul(a, b) {
+    let res = 0;
+    let x = a;
+    let y = b;
+    for (let i = 0; i < 8; i += 1) {
+        if (y & 1) res ^= x;
+        const hi = x & 0x80;
+        x = (x << 1) & 0xFF;
+        if (hi) x ^= 0x1D;
+        y >>= 1;
+    }
+    return res;
+}
+
+function qrRsGenerator(degree) {
+    let poly = [1];
+    let root = 1;
+    for (let i = 0; i < degree; i += 1) {
+        const next = new Array(poly.length + 1).fill(0);
+        for (let j = 0; j < poly.length; j += 1) {
+            next[j] ^= poly[j];
+            next[j + 1] ^= qrGfMul(poly[j], root);
+        }
+        poly = next;
+        root = qrGfMul(root, 2);
+    }
+    return poly;
+}
+
+function qrRsRemainder(data, ecLen) {
+    const gen = qrRsGenerator(ecLen);
+    const rem = new Array(ecLen).fill(0);
+    for (let i = 0; i < data.length; i += 1) {
+        const factor = data[i] ^ rem.shift();
+        rem.push(0);
+        for (let j = 0; j < ecLen; j += 1) {
+            rem[j] ^= qrGfMul(gen[j + 1], factor);
+        }
+    }
+    return rem;
+}
+
+function qrFormatBitsM(mask) {
+    const data = mask & 7; // ECC level M = 00 -> (0 << 3) | mask
+    let rem = data << 10;
+    for (let i = 4; i >= 0; i -= 1) {
+        if (rem & (1 << (i + 10))) {
+            rem ^= 0x537 << i;
+        }
+    }
+    return ((data << 10) | rem) ^ 0x5412;
+}
+
+function qrMaskCondition(mask, r, c) {
+    if (mask === 0) return ((r + c) % 2) === 0;
+    if (mask === 1) return (r % 2) === 0;
+    if (mask === 2) return (c % 3) === 0;
+    if (mask === 3) return ((r + c) % 3) === 0;
+    if (mask === 4) return ((Math.floor(r / 2) + Math.floor(c / 3)) % 2) === 0;
+    if (mask === 5) return (((r * c) % 2) + ((r * c) % 3)) === 0;
+    if (mask === 6) return ((((r * c) % 2) + ((r * c) % 3)) % 2) === 0;
+    return ((((r + c) % 2) + ((r * c) % 3)) % 2) === 0;
+}
+
+function qrPenaltyScore(mat) {
+    const n = mat.length;
+    let score = 0;
+    let dark = 0;
+    for (let r = 0; r < n; r += 1) {
+        let runColor = mat[r][0];
+        let runLen = 1;
+        for (let c = 1; c < n; c += 1) {
+            if (mat[r][c] === runColor) {
+                runLen += 1;
+            } else {
+                if (runLen >= 5) score += 3 + (runLen - 5);
+                runColor = mat[r][c];
+                runLen = 1;
+            }
+        }
+        if (runLen >= 5) score += 3 + (runLen - 5);
+    }
+    for (let c = 0; c < n; c += 1) {
+        let runColor = mat[0][c];
+        let runLen = 1;
+        for (let r = 1; r < n; r += 1) {
+            if (mat[r][c] === runColor) {
+                runLen += 1;
+            } else {
+                if (runLen >= 5) score += 3 + (runLen - 5);
+                runColor = mat[r][c];
+                runLen = 1;
+            }
+        }
+        if (runLen >= 5) score += 3 + (runLen - 5);
+    }
+    for (let r = 0; r < n - 1; r += 1) {
+        for (let c = 0; c < n - 1; c += 1) {
+            const v = mat[r][c];
+            if (v === mat[r][c + 1] && v === mat[r + 1][c] && v === mat[r + 1][c + 1]) {
+                score += 3;
+            }
+        }
+    }
+    for (let r = 0; r < n; r += 1) {
+        for (let c = 0; c < n; c += 1) {
+            if (mat[r][c]) dark += 1;
+        }
+    }
+    const pct = Math.abs(Math.floor((dark * 100) / (n * n)) - 50);
+    score += Math.floor(pct / 5) * 10;
+    return score;
+}
+
+function encodeQrMatrix(text) {
+    const bytes = qrUtf8Bytes(String(text || ""));
+    let spec = null;
+    for (let v = 1; v < QR_M_SPECS.length; v += 1) {
+        const s = QR_M_SPECS[v];
+        const totalData = s.g1Blocks * s.g1Data + s.g2Blocks * s.g2Data;
+        const countBits = v >= 10 ? 16 : 8;
+        const neededBits = 4 + countBits + bytes.length * 8;
+        if (neededBits <= totalData * 8) {
+            spec = s;
+            break;
+        }
+    }
+    if (!spec) {
+        throw new Error("QR payload překročil kapacitu verze 10.");
+    }
+
+    const totalData = spec.g1Blocks * spec.g1Data + spec.g2Blocks * spec.g2Data;
+    const bits = [];
+    const pushBits = (val, len) => {
+        for (let i = len - 1; i >= 0; i -= 1) {
+            bits.push((val >> i) & 1);
+        }
+    };
+    pushBits(0b0100, 4); // Byte mode
+    pushBits(bytes.length, spec.ver >= 10 ? 16 : 8);
+    bytes.forEach((b) => pushBits(b, 8));
+    const maxBits = totalData * 8;
+    const termLen = Math.min(4, maxBits - bits.length);
+    for (let i = 0; i < termLen; i += 1) bits.push(0);
+    while (bits.length % 8 !== 0) bits.push(0);
+
+    const dataCodewords = [];
+    for (let i = 0; i < bits.length; i += 8) {
+        let byteVal = 0;
+        for (let j = 0; j < 8; j += 1) byteVal = (byteVal << 1) | bits[i + j];
+        dataCodewords.push(byteVal);
+    }
+    let padToggle = 0;
+    while (dataCodewords.length < totalData) {
+        dataCodewords.push(padToggle % 2 === 0 ? 0xEC : 0x11);
+        padToggle += 1;
+    }
+
+    const blocks = [];
+    let offset = 0;
+    for (let b = 0; b < spec.g1Blocks; b += 1) {
+        const d = dataCodewords.slice(offset, offset + spec.g1Data);
+        offset += spec.g1Data;
+        blocks.push({ data: d, ec: qrRsRemainder(d, spec.ecPerBlock) });
+    }
+    for (let b = 0; b < spec.g2Blocks; b += 1) {
+        const d = dataCodewords.slice(offset, offset + spec.g2Data);
+        offset += spec.g2Data;
+        blocks.push({ data: d, ec: qrRsRemainder(d, spec.ecPerBlock) });
+    }
+
+    const interleaved = [];
+    const maxDataLen = Math.max(spec.g1Data, spec.g2Data);
+    for (let i = 0; i < maxDataLen; i += 1) {
+        blocks.forEach((blk) => {
+            if (i < blk.data.length) interleaved.push(blk.data[i]);
+        });
+    }
+    for (let i = 0; i < spec.ecPerBlock; i += 1) {
+        blocks.forEach((blk) => {
+            interleaved.push(blk.ec[i]);
+        });
+    }
+
+    const size = spec.ver * 4 + 17;
+    const mat = Array.from({ length: size }, () => new Array(size).fill(0));
+    const isFunc = Array.from({ length: size }, () => new Array(size).fill(false));
+
+    const setFunc = (r, c, dark) => {
+        if (r >= 0 && r < size && c >= 0 && c < size) {
+            mat[r][c] = dark ? 1 : 0;
+            isFunc[r][c] = true;
+        }
+    };
+
+    const drawFinder = (top, left) => {
+        for (let dr = -1; dr <= 7; dr += 1) {
+            for (let dc = -1; dc <= 7; dc += 1) {
+                const r = top + dr;
+                const c = left + dc;
+                if (r < 0 || r >= size || c < 0 || c >= size) continue;
+                const inOuter = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+                const dark = inOuter && (
+                    dr === 0 || dr === 6 || dc === 0 || dc === 6
+                    || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4)
+                );
+                setFunc(r, c, dark);
+            }
+        }
+    };
+
+    drawFinder(0, 0);
+    drawFinder(0, size - 7);
+    drawFinder(size - 7, 0);
+
+    for (let i = 8; i < size - 8; i += 1) {
+        setFunc(6, i, (i % 2) === 0);
+        setFunc(i, 6, (i % 2) === 0);
+    }
+
+    const align = spec.align;
+    for (let i = 0; i < align.length; i += 1) {
+        for (let j = 0; j < align.length; j += 1) {
+            const ar = align[i];
+            const ac = align[j];
+            if ((i === 0 && j === 0) || (i === 0 && j === align.length - 1) || (i === align.length - 1 && j === 0)) {
+                continue;
+            }
+            for (let dr = -2; dr <= 2; dr += 1) {
+                for (let dc = -2; dc <= 2; dc += 1) {
+                    const dist = Math.max(Math.abs(dr), Math.abs(dc));
+                    setFunc(ar + dr, ac + dc, dist !== 1);
+                }
+            }
+        }
+    }
+
+    // Reserve format areas + dark module
+    for (let i = 0; i <= 8; i += 1) {
+        if (i !== 6) {
+            setFunc(8, i, false);
+            setFunc(i, 8, false);
+        }
+    }
+    for (let i = size - 8; i < size; i += 1) {
+        setFunc(8, i, false);
+        setFunc(i, 8, false);
+    }
+    setFunc(size - 8, 8, true);
+
+    if (spec.ver >= 7 && QR_VERSION_BITS[spec.ver]) {
+        const vBits = QR_VERSION_BITS[spec.ver];
+        for (let i = 0; i < 18; i += 1) {
+            const bit = ((vBits >> i) & 1) === 1;
+            const a = Math.floor(i / 3);
+            const b = size - 11 + (i % 3);
+            setFunc(a, b, bit);
+            setFunc(b, a, bit);
+        }
+    }
+
+    const bitStream = [];
+    interleaved.forEach((cw) => {
+        for (let b = 7; b >= 0; b -= 1) {
+            bitStream.push((cw >> b) & 1);
+        }
+    });
+
+    let bitIdx = 0;
+    let upward = true;
+    for (let right = size - 1; right >= 1; right -= 2) {
+        if (right === 6) right = 5;
+        for (let step = 0; step < size; step += 1) {
+            const r = upward ? (size - 1 - step) : step;
+            for (let dx = 0; dx < 2; dx += 1) {
+                const c = right - dx;
+                if (!isFunc[r][c]) {
+                    mat[r][c] = bitIdx < bitStream.length ? bitStream[bitIdx] : 0;
+                    bitIdx += 1;
+                }
+            }
+        }
+        upward = !upward;
+    }
+
+    const writeFormat = (target, mask) => {
+        const fmt = qrFormatBitsM(mask);
+        for (let i = 0; i <= 5; i += 1) target[8][i] = (fmt >> (14 - i)) & 1;
+        target[8][7] = (fmt >> 8) & 1;
+        target[8][8] = (fmt >> 7) & 1;
+        target[7][8] = (fmt >> 6) & 1;
+        for (let i = 9; i < 15; i += 1) target[14 - i][8] = (fmt >> (14 - i)) & 1;
+
+        for (let i = 0; i < 8; i += 1) target[8][size - 1 - i] = (fmt >> i) & 1;
+        for (let i = 8; i < 15; i += 1) target[size - 15 + i][8] = (fmt >> i) & 1;
+        target[size - 8][8] = 1;
+    };
+
+    let bestMat = null;
+    let bestScore = Infinity;
+    for (let mask = 0; mask < 8; mask += 1) {
+        const cand = mat.map((row) => row.slice());
+        for (let r = 0; r < size; r += 1) {
+            for (let c = 0; c < size; c += 1) {
+                if (!isFunc[r][c] && qrMaskCondition(mask, r, c)) {
+                    cand[r][c] ^= 1;
+                }
+            }
+        }
+        writeFormat(cand, mask);
+        const s = qrPenaltyScore(cand);
+        if (s < bestScore) {
+            bestScore = s;
+            bestMat = cand;
+        }
+    }
+    return bestMat;
+}
+
+function createSvgNode(tag) {
+    if (typeof document !== "undefined" && typeof document.createElementNS === "function") {
+        return document.createElementNS("http://www.w3.org/2000/svg", tag);
+    }
+    return document.createElement(tag);
+}
+
+function buildQrSvgNode(spaydText, displayId) {
+    const matrix = encodeQrMatrix(spaydText);
+    const n = matrix.length;
+    const quiet = 4;
+    const full = n + quiet * 2;
+    const svg = createSvgNode("svg");
+    svg.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    svg.setAttribute("viewBox", "0 0 " + full + " " + full);
+    svg.setAttribute("width", "184");
+    svg.setAttribute("height", "184");
+    svg.setAttribute("class", "qr-platba-svg");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", "QR Platba pro objednávku #" + displayId);
+    svg.setAttribute("data-spayd", spaydText);
+
+    const bg = createSvgNode("rect");
+    bg.setAttribute("width", String(full));
+    bg.setAttribute("height", String(full));
+    bg.setAttribute("fill", "#ffffff");
+    svg.appendChild(bg);
+
+    const pathParts = [];
+    for (let r = 0; r < n; r += 1) {
+        let c = 0;
+        while (c < n) {
+            if (matrix[r][c]) {
+                const start = c;
+                while (c < n && matrix[r][c]) c += 1;
+                const w = c - start;
+                pathParts.push("M" + (start + quiet) + "," + (r + quiet) + "h" + w + "v1h-" + w + "z");
+            } else {
+                c += 1;
+            }
+        }
+    }
+    const path = createSvgNode("path");
+    path.setAttribute("d", pathParts.join(""));
+    path.setAttribute("fill", "#000000");
+    svg.appendChild(path);
+    return svg;
+}
+
+function renderQrPaymentBox(container, order) {
+    const spayd = buildSpaydString(order);
+    if (!spayd) return null;
+    const displayId = String(order.display_id || "");
+    const vs = normalizeSpaydVs(displayId);
+    const formattedTotal = money(order.total, order.currency_code || "czk");
+    const msg = "Polarita Akademie #" + vs;
+
+    const grid = createNode("div", "qr-platba-grid");
+    grid.setAttribute("data-qr-platba", "spayd-1.0");
+
+    const card = createNode("div", "qr-platba-karta");
+    card.appendChild(buildQrSvgNode(spayd, displayId));
+    card.appendChild(createNode("span", "qr-platba-stitek", "QR Platba"));
+    grid.appendChild(card);
+
+    const detailsWrap = createNode("div", "qr-platba-detail");
+    const dl = createNode("dl", "qr-platba-udaje");
+    const rows = [
+        ["Příjemce", paymentBank.holder],
+        ["Číslo účtu", paymentBank.account],
+        ["IBAN", paymentBank.ibanFormatted],
+        ["BIC (SWIFT)", paymentBank.bic],
+        ["Částka k úhradě", formattedTotal],
+        ["Variabilní symbol", vs],
+        ["Zpráva pro příjemce", msg],
+    ];
+    rows.forEach(([label, val]) => {
+        dl.appendChild(createNode("dt", null, label + ":"));
+        dl.appendChild(createNode("dd", null, val));
+    });
+    detailsWrap.appendChild(dl);
+
+    const copyRow = createNode("div", "qr-platba-kopie");
+    const addCopyBtn = (label, valueToCopy) => {
+        const btn = createNode("button", "btn-sekundarni btn-maly", label);
+        btn.type = "button";
+        btn.addEventListener("click", () => {
+            if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+                navigator.clipboard.writeText(valueToCopy).then(() => {
+                    btn.textContent = "Zkopírováno ✓";
+                    setTimeout(() => { btn.textContent = label; }, 1800);
+                }).catch(() => {});
+            }
+        });
+        copyRow.appendChild(btn);
+    };
+    addCopyBtn("Zkopírovat účet", paymentBank.account);
+    addCopyBtn("Zkopírovat IBAN", paymentBank.iban);
+    addCopyBtn("Zkopírovat VS", vs);
+    detailsWrap.appendChild(copyRow);
+
+    const spaydEl = createNode("div", "qr-platba-spayd", spayd);
+    spaydEl.setAttribute("data-spayd-text", spayd);
+    detailsWrap.appendChild(spaydEl);
+
+    grid.appendChild(detailsWrap);
+    container.appendChild(grid);
+    return spayd;
+}
+
 function receipt(order) {
     activeOrder = order;
     if (el("kosik")) el("kosik").hidden = true;
@@ -466,14 +973,15 @@ function receipt(order) {
     if (payBox) {
         payBox.textContent = "";
         const heading = createNode("p", null, "");
-        heading.appendChild(createNode("strong", null, "Platební postup a ověření stavu"));
+        heading.appendChild(createNode("strong", null, "QR Platba a bankovní převod"));
         payBox.appendChild(heading);
 
         payBox.appendChild(createNode(
             "p",
             null,
-            "Objednávka #" + displayId + " zatím není uhrazena. Uhraďte částku " + formattedTotal + " dle platebních podkladů zaslaných na váš e-mail (nebo dle smluvené platební metody) a uveďte variabilní symbol " + displayId + " (číslo objednávky)."
+            "Objednávka #" + displayId + " zatím není uhrazena. Uhraďte částku " + formattedTotal + " naskenováním QR kódu v mobilním bankovnictví nebo bankovním převodem na účet " + paymentBank.account + " (IBAN " + paymentBank.ibanFormatted + ") a uveďte variabilní symbol " + displayId + " (číslo objednávky)."
         ));
+        renderQrPaymentBox(payBox, order);
         payBox.appendChild(createNode(
             "p",
             null,
@@ -1084,6 +1592,7 @@ function handleOrderLookup() {
     if (saved && String(saved.display_id) === rawId) {
         const merged = Object.assign({}, saved, rawEmail ? { email: rawEmail } : {});
         renderSupportPanel(outBox, merged);
+        renderQrPaymentBox(outBox, merged);
         return;
     }
     renderSupportPanel(outBox, {

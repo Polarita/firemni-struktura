@@ -10,7 +10,7 @@
   <meta property="og:title" content="E-shop Akademie Polarita | Polarita s.r.o." />
   <meta property="og:description" content="Kurzy odborné způsobilosti v elektrotechnice a trenažér revizního technika TIČR — přehledný výběr, přímá objednávka a jasné platební pokyny." />
   <meta property="og:image" content="https://www.polarita.eu/brand/polarita-logo-stinovane.jpg" />
-  <script is:inline src="./nakup.js?v=20261210" defer></script>
+  <script is:inline src="./nakup.js?v=20261210qr" defer></script>
 </head>
 <body>
   <header>
@@ -211,6 +211,16 @@
     .platba-vyzva{padding:.85rem 1rem;margin:0 0 .85rem;background:#fffbeb;border:1px solid #f59e0b;border-left:5px solid #b45309;border-radius:.25rem;font-size:1.05rem;font-weight:700;color:#78350f}
     .platba-pokyny{padding:.85rem 1rem;margin:0 0 1rem;background:#f7f9f7;border:1px solid #d4ded6;border-radius:.25rem;font-size:.93rem;color:#223731}
     .platba-pokyny p{margin:.3rem 0}
+    .qr-platba-grid{display:grid;grid-template-columns:minmax(10.5rem,12.5rem) minmax(0,1fr);gap:1rem;align-items:start;margin:.8rem 0;padding:.9rem;background:#fff;border:1px solid #cdd9d1;border-radius:.3rem}
+    @media(max-width:620px){.qr-platba-grid{grid-template-columns:1fr}}
+    .qr-platba-karta{display:flex;flex-direction:column;align-items:center;gap:.4rem;padding:.55rem;background:#fff;border:2px solid #163a38;border-radius:.3rem}
+    .qr-platba-svg{display:block;width:100%;max-width:11rem;height:auto}
+    .qr-platba-stitek{font-size:.82rem;font-weight:750;letter-spacing:.04em;color:#163a38;text-transform:uppercase}
+    .qr-platba-udaje{display:grid;grid-template-columns:auto minmax(0,1fr);gap:.32rem .8rem;margin:0;font-size:.9rem}
+    .qr-platba-udaje dt{font-weight:700;color:#243b34}
+    .qr-platba-udaje dd{margin:0;color:#122b29;word-break:break-word;font-variant-numeric:tabular-nums}
+    .qr-platba-kopie{display:flex;flex-wrap:wrap;gap:.45rem;margin-top:.65rem}
+    .qr-platba-spayd{margin-top:.45rem;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.74rem;color:#4a5e63;word-break:break-all}
     .stav-sledovac{margin:1rem 0 1.1rem}
     .stav-kroky{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:.75rem}
     .stav-krok{padding:.8rem .9rem;border:1px solid #d4ded6;border-radius:.3rem;background:#fbfcfa;font-size:.88rem;color:#31464d}

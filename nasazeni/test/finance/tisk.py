@@ -10,7 +10,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pdf_qr import precti, vytiskni
 
 TEST_IBAN = "CZ7900000000000000000000"  # Nulový účet a kód banky 0000 pouze pro TEST.
+POLARITA_ACCOUNT = "6359094389/0800"
+POLARITA_IBAN = "CZ5508000000006359094389"
+POLARITA_BIC = "GIBACZPX"
+POLARITA_RECIPIENT = "POLARITA S.R.O."
 NSMAP = {"": NS}
+
+
+def spayd_pro_platbu(castka: str, vs: str, zprava: str = "", *, testovaci: bool = False) -> str:
+    """Sestaví český platební řetězec SPAYD 1.0 (QR Platba)."""
+    if not re.fullmatch(r"[0-9]{1,7}\.[0-9]{2}", str(castka)):
+        raise ValueError("Částku nelze zapsat do QR platby.")
+    vs_clean = re.sub(r"[^0-9]", "", str(vs or ""))[:10]
+    if not vs_clean:
+        raise ValueError("Variabilní symbol pro QR platbu musí obsahovat číslice.")
+    if testovaci:
+        return f"SPD*1.0*ACC:{TEST_IBAN}*AM:{castka}*CC:CZK*X-VS:{vs_clean}*MSG:TEST NEHRADIT"
+    msg_clean = re.sub(r"[*]+", " ", str(zprava or f"POLARITA {vs_clean}")).strip()[:60]
+    return (
+        f"SPD*1.0*ACC:{POLARITA_IBAN}+{POLARITA_BIC}"
+        f"*AM:{castka}*CC:CZK*RN:{POLARITA_RECIPIENT}"
+        f"*MSG:{msg_clean}*X-VS:{vs_clean}"
+    )
 
 
 def povinne(node, cesta):

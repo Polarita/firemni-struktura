@@ -7,6 +7,10 @@
     "ico": "14180324",
     "dic": "CZ14180324",
     "isds": "w9bbdva",
+    "bank_account": "6359094389/0800",
+    "iban": "CZ5508000000006359094389",
+    "iban_formatted": "CZ55 0800 0000 0063 5909 4389",
+    "bic": "GIBACZPX",
     "branch": "CZ-101",
     "central_warehouse": "MAIN-101"
   },

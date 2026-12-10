@@ -927,7 +927,9 @@ function createWaveDHarness(searchQuery, sharedLocalStorage, sharedSessionStorag
         Array,
         Object,
         JSON,
+        Math,
         encodeURIComponent,
+        setTimeout,
         window: {
             location: winLocation,
             history: {
@@ -951,6 +953,7 @@ function createWaveDHarness(searchQuery, sharedLocalStorage, sharedSessionStorag
         document: {
             getElementById(id) { return elements.get(id) || null; },
             createElement(tag) { return makeDomNode("", tag, null); },
+            createElementNS(_ns, tag) { return makeDomNode("", tag, null); },
             querySelectorAll() { return []; },
         },
         fetch: fetchImpl,
@@ -1134,9 +1137,28 @@ function createWaveDHarness(searchQuery, sharedLocalStorage, sharedSessionStorag
     assert.ok(stepsText.includes("3. Kurz zpřístupněn v Akademii"));
     assert.ok(stepsText.includes("4. E-mail nedorazil?"));
 
-    // Platební pokyny s variabilním symbolem = #display_id
+    // Platební pokyny s variabilním symbolem = #display_id a živým QR kódem SPAYD 1.0
     const payInstructions = collectText(hReload.elements.get("potvrzeno-platba"));
     assert.ok(payInstructions.includes("variabilní symbol 90042"));
+    assert.ok(payInstructions.includes("6359094389/0800"));
+    assert.ok(payInstructions.includes("CZ55 0800 0000 0063 5909 4389"));
+    assert.ok(payInstructions.includes("GIBACZPX"));
+    const expectedSpayd = "SPD*1.0*ACC:CZ5508000000006359094389+GIBACZPX*AM:3900.00*CC:CZK*RN:POLARITA S.R.O.*MSG:POLARITA AKADEMIE 90042*X-VS:90042";
+    assert.strictEqual(hReload.sandbox.buildSpaydString({ display_id: 90042, total: 3900, currency_code: "czk" }), expectedSpayd);
+    assert.ok(payInstructions.includes(expectedSpayd));
+    const findTag = (node, tagName, acc) => {
+        acc = acc || [];
+        if (!node) return acc;
+        if (node.tagName === tagName) acc.push(node);
+        (node.children || []).forEach((c) => findTag(c, tagName, acc));
+        return acc;
+    };
+    const qrSvgs = findTag(hReload.elements.get("potvrzeno-platba"), "SVG");
+    assert.strictEqual(qrSvgs.length, 1, "Potvrzení objednávky musí vykreslit přesně 1 QR Platba SVG.");
+    assert.strictEqual(qrSvgs[0].attrs["data-spayd"], expectedSpayd);
+    const qrPaths = findTag(qrSvgs[0], "PATH");
+    assert.strictEqual(qrPaths.length, 1);
+    assert.ok((qrPaths[0].attrs.d || "").length > 500, "QR SVG path musí obsahovat kompletní matici.");
 
     // 5. Po zavření prohlížeče (prázdná sessionStorage, zachovaná localStorage) funguje dohledání a Poslat přístup znovu bez nové objednávky
     const emptySessionAfterRestart = new Map();
@@ -1169,6 +1191,32 @@ function createWaveDHarness(searchQuery, sharedLocalStorage, sharedSessionStorag
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+
+    def test_qr_platba_spayd_and_corporate_bank_details(self) -> None:
+        kanon = json.loads((ROOT / "nastroje/kanon.json").read_text(encoding="utf-8"))
+        company = kanon["company"]
+        self.assertEqual(company["bank_account"], "6359094389/0800")
+        self.assertEqual(company["iban"], "CZ5508000000006359094389")
+        self.assertEqual(company["iban_formatted"], "CZ55 0800 0000 0063 5909 4389")
+        self.assertEqual(company["bic"], "GIBACZPX")
+
+        nakup_js = NAKUP_JS.read_text(encoding="utf-8")
+        for token in (
+            "6359094389/0800",
+            "CZ5508000000006359094389",
+            "CZ55 0800 0000 0063 5909 4389",
+            "GIBACZPX",
+            "buildSpaydString",
+            "encodeQrMatrix",
+            "renderQrPaymentBox",
+            "SPD*1.0",
+        ):
+            self.assertIn(token, nakup_js)
+
+        tisk_py = (ROOT / "nasazeni/test/finance/tisk.py").read_text(encoding="utf-8")
+        self.assertIn("POLARITA_IBAN = \"CZ5508000000006359094389\"", tisk_py)
+        self.assertIn("POLARITA_BIC = \"GIBACZPX\"", tisk_py)
+        self.assertIn("def spayd_pro_platbu(", tisk_py)
 
 
 if __name__ == "__main__":
