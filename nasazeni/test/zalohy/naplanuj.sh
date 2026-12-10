@@ -7,7 +7,13 @@ tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
 for phase in sber obnova hovory; do
     cmd=sber.py
-    if [[ $phase == obnova ]]; then cmd=obnov.py; fi
+    timeout_line="TimeoutStartSec=50min"
+    io_prio_line="IOSchedulingPriority=7"
+    if [[ $phase == obnova ]]; then
+        cmd=obnov.py
+        timeout_line="TimeoutStartSec=120min"
+        io_prio_line="IOSchedulingPriority=4"
+    fi
     if [[ $phase == hovory ]]; then cmd=hovory_sber.py; fi
     unit=polarita-restic-$phase
     cat >"$tmp/$unit.service" <<UNIT
@@ -18,10 +24,10 @@ RequiresMountsFor=/srv/polarita/backups/restic-test /srv/polarita/infra/restic-t
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 $src/$cmd
-TimeoutStartSec=50min
+$timeout_line
 Nice=10
 IOSchedulingClass=best-effort
-IOSchedulingPriority=7
+$io_prio_line
 UMask=0077
 UNIT
     install -m 0644 "$tmp/$unit.service" "$src/$unit.timer" /etc/systemd/system/

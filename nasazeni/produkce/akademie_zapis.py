@@ -9,11 +9,17 @@ helperu výhradně přes JSON na ``stdin`` (bez skládání shellových řetězc
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import argparse
+from email.message import EmailMessage
+from email.utils import formatdate, make_msgid
 import json
+import os
+from pathlib import Path
 import re
 import secrets
+import smtplib
+import ssl
 import subprocess
 import sys
 from typing import Any
@@ -37,6 +43,9 @@ DEFAULT_CONTAINER = "akademie-test"
 DEFAULT_BASE_URL = "https://akademie.polarita.cz"
 SUPPORT_PHONE = "+420 217 217 314"
 SUPPORT_EMAIL = "info@polarita.cz"
+DEFAULT_SMTP_ENV_FILE = Path("/etc/polarita-mail-ocr/forpsi-info.env")
+DEFAULT_SMTP_HOST = "smtp.forpsi.com"
+DEFAULT_SMTP_PORT = 465
 WWW_DATA_UID = "33"
 WWW_DATA_GID = "33"
 
@@ -316,6 +325,14 @@ class InputValidationError(ValueError):
 
 class BridgeExecutionError(RuntimeError):
     """Chyba při spuštění nebo odpovědi PHP helperu v Moodle."""
+
+
+class SmtpConfigurationError(RuntimeError):
+    """Chybějící nebo neplatná konfigurace SMTP odesílače."""
+
+
+class SmtpDeliveryError(RuntimeError):
+    """Chyba při skutečném předání e-mailové zprávy SMTP přepravci."""
 
 
 def validate_course(raw: str) -> str:
@@ -653,6 +670,175 @@ def build_access_email_payload(
     }
 
 
+def _parse_env_file(env_path: Path) -> dict[str, str]:
+    """Bezpečně načte KEY=VALUE proměnné z env souboru (komentáře a uvozovky ignoruje)."""
+    values: dict[str, str] = {}
+    if not env_path.is_file():
+        return values
+    for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+            val = val[1:-1]
+        values[key] = val
+    return values
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    if not secret:
+        return text
+    return text.replace(secret, "***REDACTED***")
+
+
+def load_forpsi_smtp_config(
+    env_file: Path | str | None = DEFAULT_SMTP_ENV_FILE,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Načte SMTP konfiguraci Forpsi z `/etc/polarita-mail-ocr/forpsi-info.env` a prostředí."""
+    file_vals: dict[str, str] = {}
+    resolved_path: str | None = None
+    if env_file is not None:
+        p = Path(env_file)
+        resolved_path = str(p)
+        if p.is_file():
+            file_vals = _parse_env_file(p)
+
+    env_map = dict(os.environ) if environ is None else dict(environ)
+
+    def _pick(key: str, default: str) -> str:
+        val = env_map.get(key)
+        if val is not None and val.strip() != "":
+            return val.strip()
+        val_f = file_vals.get(key)
+        if val_f is not None and val_f.strip() != "":
+            return val_f.strip()
+        return default
+
+    port_raw = _pick("FORPSI_SMTP_PORT", str(DEFAULT_SMTP_PORT))
+    try:
+        port = int(port_raw)
+    except ValueError as exc:
+        raise SmtpConfigurationError(f"Neplatný FORPSI_SMTP_PORT: {port_raw!r}") from exc
+    if port <= 0 or port > 65535:
+        raise SmtpConfigurationError(f"Neplatný rozsah FORPSI_SMTP_PORT: {port}")
+
+    starttls_raw = _pick("FORPSI_SMTP_STARTTLS", "").lower()
+    use_starttls = starttls_raw in {"1", "true", "yes", "on"} or (port == 587 and starttls_raw not in {"0", "false", "no", "off"})
+
+    return {
+        "env_file": resolved_path,
+        "user": _pick("FORPSI_MAIL_USER", SUPPORT_EMAIL),
+        "password": _pick("FORPSI_MAIL_PASS", ""),
+        "smtp_host": _pick("FORPSI_SMTP_HOST", DEFAULT_SMTP_HOST),
+        "smtp_port": port,
+        "use_starttls": use_starttls,
+    }
+
+
+def build_forpsi_smtp_sender(
+    env_file: Path | str | None = DEFAULT_SMTP_ENV_FILE,
+    *,
+    environ: Mapping[str, str] | None = None,
+    smtp_factory: Callable[..., Any] | None = None,
+    timeout: int = 20,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Sestaví skutečný SMTP odesílač přes Forpsi (SMTP_SSL / STARTTLS + login + send_message).
+
+    Nikdy netvrdí úspěch bez potvrzeného převzetí zprávy SMTP serverem.
+    """
+    cfg = load_forpsi_smtp_config(env_file=env_file, environ=environ)
+    user = str(cfg["user"]).strip()
+    password = str(cfg["password"])
+    host = str(cfg["smtp_host"]).strip()
+    port = int(cfg["smtp_port"])
+    use_starttls = bool(cfg["use_starttls"])
+
+    if not user or not host:
+        raise SmtpConfigurationError("Chybí konfigurace SMTP hostitele nebo odesílatele (FORPSI_SMTP_HOST / FORPSI_MAIL_USER).")
+    if not password and smtp_factory is None:
+        raise SmtpConfigurationError(
+            f"Chybí přihlašovací heslo FORPSI_MAIL_PASS v {cfg['env_file'] or 'prostředí'} pro skutečné SMTP odeslání."
+        )
+
+    def _send(mail_payload: dict[str, Any]) -> dict[str, Any]:
+        to_addr = validate_email(str(mail_payload.get("to") or ""))
+        subject = str(mail_payload.get("subject") or "").replace("\r", " ").replace("\n", " ").strip()
+        if not subject:
+            raise SmtpDeliveryError("Předmět přístupového e-mailu nesmí být prázdný.")
+        body = str(mail_payload.get("body") or "").strip()
+        if not body:
+            raise SmtpDeliveryError("Tělo přístupového e-mailu nesmí být prázdné.")
+
+        msg_id = make_msgid(domain="polarita.cz")
+        msg = EmailMessage()
+        msg["From"] = f"Akademie Polarita <{user}>"
+        msg["To"] = to_addr
+        msg["Subject"] = subject
+        msg["Date"] = formatdate(localtime=True)
+        msg["Message-ID"] = msg_id
+        msg.set_content(body, subtype="plain", charset="utf-8")
+
+        ssl_ctx = ssl.create_default_context()
+        try:
+            if smtp_factory is not None:
+                client = smtp_factory(host, port, context=ssl_ctx, timeout=timeout, use_starttls=use_starttls)
+            elif use_starttls:
+                client = smtplib.SMTP(host, port, timeout=timeout)
+            else:
+                client = smtplib.SMTP_SSL(host, port, context=ssl_ctx, timeout=timeout)
+
+            try:
+                if use_starttls:
+                    client.ehlo()
+                    client.starttls(context=ssl_ctx)
+                    client.ehlo()
+                client.login(user, password)
+                refused = client.send_message(msg)
+                if refused:
+                    raise SmtpDeliveryError(f"SMTP server odmítl příjemce: {sorted(refused.keys())}")
+            finally:
+                try:
+                    client.quit()
+                except Exception:
+                    pass
+        except SmtpDeliveryError:
+            raise
+        except Exception as exc:
+            safe_err = _redact_secret(str(exc), password)[:600]
+            raise SmtpDeliveryError(f"SMTP odeslání přes {host}:{port} selhalo: {safe_err}") from exc
+
+        return {
+            "accepted": True,
+            "sent": True,
+            "transport": "forpsi_smtp_starttls" if use_starttls else "forpsi_smtp_ssl",
+            "host": host,
+            "port": port,
+            "from": user,
+            "to": to_addr,
+            "message_id": msg_id,
+        }
+
+    return _send
+
+
+def _sender_confirmed_delivery(sender_res: Any) -> bool:
+    """Ověří, že přepravce výslovně potvrdil převzetí zprávy (fail-closed)."""
+    if not isinstance(sender_res, dict):
+        return False
+    if sender_res.get("ok") is False or sender_res.get("sent") is False or sender_res.get("accepted") is False:
+        return False
+    return bool(
+        sender_res.get("accepted") is True
+        or sender_res.get("sent") is True
+        or str(sender_res.get("message_id") or "").strip()
+    )
+
+
 def resend_access_for_order(
     *,
     order_ref: str,
@@ -667,10 +853,14 @@ def resend_access_for_order(
 ) -> dict[str, Any]:
     """Znovu doručí přístup pro 'E-mail nedorazil -> Poslat přístup znovu' bez nové objednávky ani duplicitního zápisu.
 
-    Jednoznačně rozlišuje tři stavy:
-      a) ``unpaid_order`` — objednávka nemá potvrzenou úhradu (neposílá přístup, nevytváří novou objednávku),
-      b) ``enrolment_missing`` / ``enrolment_failed`` — úhrada je potvrzena, ale zápis v Moodle chybí nebo ověření selhalo,
-      c) ``access_resent`` — úhrada i zápis v Moodle jsou ověřeny a přístupový e-mail s přímou URL kurzu je znovu odeslán.
+    Fail-closed chování — nikdy nevrací ``ok: True`` / ``status: "access_resent"`` bez skutečného
+    přepravce potvrzujícího převzetí zprávy:
+      a) ``unpaid_order`` — objednávka nemá potvrzenou úhradu,
+      b) ``enrolment_missing`` / ``enrolment_failed`` — zápis v Moodle chybí nebo ověření selhalo,
+      c) ``dry_run_prepared`` — režim ``dry_run=True`` (ověřen zápis a sestaven koncept, e-mail NEBYL odeslán),
+      d) ``not_sent_no_transport`` — není připojen skutečný SMTP přepravce (``ok=False, sent=False, retryable=True``),
+      e) ``send_failed`` — odeslání přes SMTP selhalo nebo nebylo potvrzeno (``ok=False, sent=False, retryable=True``),
+      f) ``access_resent`` — skutečný přepravce potvrdil převzetí zprávy (``ok=True, sent=True``).
     """
     clean_order_ref = validate_order_ref(order_ref)
     if not clean_order_ref:
@@ -685,7 +875,9 @@ def resend_access_for_order(
         return {
             "ok": False,
             "status": "unpaid_order",
+            "sent": False,
             "resend_performed": False,
+            "retryable": False,
             "enrolment_verified": False,
             "creates_new_order": False,
             "creates_duplicate_enrolment": False,
@@ -716,7 +908,9 @@ def resend_access_for_order(
         return {
             "ok": False,
             "status": "enrolment_failed",
+            "sent": False,
             "resend_performed": False,
+            "retryable": True,
             "enrolment_verified": False,
             "creates_new_order": False,
             "creates_duplicate_enrolment": False,
@@ -739,7 +933,9 @@ def resend_access_for_order(
         return {
             "ok": False,
             "status": "enrolment_missing",
+            "sent": False,
             "resend_performed": False,
+            "retryable": False,
             "enrolment_verified": False,
             "user_found": bool(enrolment_info.get("user_found", False)),
             "enrolment_count": enrolment_count,
@@ -776,20 +972,7 @@ def resend_access_for_order(
         base_url=clean_base,
     )
 
-    delivery: dict[str, Any]
-    if dry_run:
-        delivery = {"mode": "dry_run", "sent": False}
-    elif email_sender is not None:
-        sender_res = email_sender(mail_payload)
-        delivery = {"mode": "sender", "sent": True, "result": sender_res}
-    else:
-        delivery = {"mode": "prepared", "sent": True}
-
-    return {
-        "ok": True,
-        "status": "access_resent",
-        "resend_performed": not dry_run,
-        "dry_run": bool(dry_run),
+    base_meta = {
         "enrolment_verified": True,
         "enrolment_count": enrolment_count,
         "creates_new_order": False,
@@ -804,10 +987,113 @@ def resend_access_for_order(
         "course_url": course_url,
         "payment_status": norm_status,
         "mail": mail_payload,
-        "delivery": delivery,
+    }
+
+    if dry_run:
+        return {
+            **base_meta,
+            "ok": True,
+            "status": "dry_run_prepared",
+            "sent": False,
+            "resend_performed": False,
+            "retryable": True,
+            "dry_run": True,
+            "delivery": {"mode": "dry_run", "sent": False},
+            "message": (
+                f"Zápis ke kurzu {clean_course} pro objednávku {clean_order_ref} byl ověřen v režimu dry-run. "
+                f"Přístupový e-mail na adresu {clean_email} NEBYL odeslán."
+            ),
+        }
+
+    if email_sender is None:
+        return {
+            **base_meta,
+            "ok": False,
+            "status": "not_sent_no_transport",
+            "sent": False,
+            "resend_performed": False,
+            "retryable": True,
+            "dry_run": False,
+            "delivery": {"mode": "none", "sent": False, "reason": "no_transport_configured"},
+            "message": (
+                f"Zápis ke kurzu {clean_course} pro objednávku {clean_order_ref} byl ověřen, "
+                f"ale přístupový e-mail na adresu {clean_email} NEBYL odeslán, protože není připojen "
+                f"skutečný SMTP přepravce. Pro skutečné odeslání spusťte příkaz s --send-live-email "
+                f"a platnou konfigurací --smtp-env-file; opakování nevytvoří novou objednávku ani duplicitní zápis."
+            ),
+            "support_contact": {"phone": SUPPORT_PHONE, "email": SUPPORT_EMAIL},
+        }
+
+    try:
+        sender_res = email_sender(mail_payload)
+    except SmtpConfigurationError as exc:
+        return {
+            **base_meta,
+            "ok": False,
+            "status": "not_sent_no_transport",
+            "sent": False,
+            "resend_performed": False,
+            "retryable": True,
+            "dry_run": False,
+            "error": str(exc),
+            "delivery": {"mode": "none", "sent": False, "reason": "smtp_not_configured", "error": str(exc)},
+            "message": (
+                f"Zápis ke kurzu {clean_course} pro objednávku {clean_order_ref} byl ověřen, "
+                f"ale přístupový e-mail na adresu {clean_email} NEBYL odeslán — chybí platná konfigurace SMTP "
+                f"({exc}). Doplňte konfiguraci a bezpečně opakujte odeslání."
+            ),
+            "support_contact": {"phone": SUPPORT_PHONE, "email": SUPPORT_EMAIL},
+        }
+    except Exception as exc:
+        return {
+            **base_meta,
+            "ok": False,
+            "status": "send_failed",
+            "sent": False,
+            "resend_performed": False,
+            "retryable": True,
+            "dry_run": False,
+            "error": str(exc),
+            "delivery": {"mode": "sender", "sent": False, "error": str(exc)},
+            "message": (
+                f"Zápis ke kurzu {clean_course} pro objednávku {clean_order_ref} byl ověřen, "
+                f"ale předání přístupového e-mailu přepravci na adresu {clean_email} selhalo ({exc}). "
+                f"Opakujte odeslání po obnovení spojení — nový zápis ani objednávka se nevytváří."
+            ),
+            "support_contact": {"phone": SUPPORT_PHONE, "email": SUPPORT_EMAIL},
+        }
+
+    if not _sender_confirmed_delivery(sender_res):
+        return {
+            **base_meta,
+            "ok": False,
+            "status": "send_failed",
+            "sent": False,
+            "resend_performed": False,
+            "retryable": True,
+            "dry_run": False,
+            "error": "Přepravce nepotvrdil převzetí zprávy.",
+            "delivery": {"mode": "sender", "sent": False, "result": sender_res},
+            "message": (
+                f"Zápis ke kurzu {clean_course} pro objednávku {clean_order_ref} byl ověřen, "
+                f"ale e-mailový přepravce nepotvrdil převzetí zprávy pro {clean_email}. "
+                f"Požadavek není vyřízen — bezpečně opakujte odeslání."
+            ),
+            "support_contact": {"phone": SUPPORT_PHONE, "email": SUPPORT_EMAIL},
+        }
+
+    return {
+        **base_meta,
+        "ok": True,
+        "status": "access_resent",
+        "sent": True,
+        "resend_performed": True,
+        "retryable": False,
+        "dry_run": False,
+        "delivery": {"mode": "sender", "sent": True, "accepted": True, "result": sender_res},
         "message": (
             f"Přístup ke kurzu {clean_course} pro objednávku {clean_order_ref} byl ověřen "
-            f"a přístupový e-mail byl znovu připraven/odeslán na adresu {clean_email}."
+            f"a přístupový e-mail byl potvrzeně převzat přepravcem k doručení na adresu {clean_email}."
         ),
     }
 
@@ -905,6 +1191,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Ověří úhradu a zápis a připraví zprávu bez odeslání e-mailu.",
     )
+    p_resend.add_argument(
+        "--send-live-email",
+        action="store_true",
+        help="Odešle přístupový e-mail přes skutečný Forpsi SMTP přepravce (bez tohoto přepínače příkaz fail-closed vrátí not_sent_no_transport).",
+    )
+    p_resend.add_argument(
+        "--smtp-env-file",
+        default=str(DEFAULT_SMTP_ENV_FILE),
+        help=f"Cesta k souboru s SMTP přihlašovacími údaji (výchozí: {DEFAULT_SMTP_ENV_FILE}).",
+    )
     return parser
 
 
@@ -935,6 +1231,16 @@ def main(argv: list[str] | None = None) -> int:
             container, payload = build_list_payload(args)
             result = run_moodle_php(container, payload)
         elif args.command == "resend-access":
+            live_sender: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+            if not args.dry_run and bool(args.send_live_email):
+                smtp_env_file = args.smtp_env_file
+
+                def _lazy_forpsi_sender(mail_payload: dict[str, Any]) -> dict[str, Any]:
+                    sender_fn = build_forpsi_smtp_sender(env_file=smtp_env_file)
+                    return sender_fn(mail_payload)
+
+                live_sender = _lazy_forpsi_sender
+
             result = resend_access_for_order(
                 order_ref=args.order_ref,
                 email=args.email,
@@ -943,6 +1249,7 @@ def main(argv: list[str] | None = None) -> int:
                 container=args.container,
                 base_url=args.base_url,
                 dry_run=bool(args.dry_run),
+                email_sender=live_sender,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result.get("ok") else 1

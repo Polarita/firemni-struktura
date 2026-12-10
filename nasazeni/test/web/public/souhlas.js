@@ -3,7 +3,10 @@
   const panel = document.getElementById("reklamni-souhlas");
   if (!panel) return;
   const status = panel.querySelector("output");
-  const key = "polarita.web-test.reklama.v1";
+  const currentSrc = (document.currentScript && document.currentScript.getAttribute("src")) || "";
+  const isPreview = currentSrc.startsWith("/web-test/") || window.location.pathname.startsWith("/web-test/");
+  const basePath = isPreview ? "/web-test/" : "/";
+  const key = isPreview ? "polarita.web-test.reklama.v1" : "polarita.web.reklama.v1";
   let tag;
   let previous;
   try { previous = localStorage.getItem(key); } catch { /* Souhlas pak platí jen na stránce. */ }
@@ -23,7 +26,7 @@
     status.textContent = active ? "Reklamní měření je povolené." : "Reklamní měření je vypnuté.";
     if (active && !tag) {
       tag = document.createElement("script");
-      tag.src = "/web-test/reklama-test.js";
+      tag.src = basePath + "reklama-test.js";
       document.head.append(tag);
     } else if (!active && tag) {
       tag.remove();

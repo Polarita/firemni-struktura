@@ -51,8 +51,9 @@ def _load_approved_price_list() -> dict:
     return data
 
 
-def _build_valid_astro_dist(dist_dir: Path, ceny: dict) -> list[str]:
+def _build_valid_astro_dist(dist_dir: Path, ceny: dict, base: str = "/") -> list[str]:
     """Vytvoří kompletní 30souborový výstup Astro odpovídající všem kontrolám over.py."""
+    base = base if base.endswith("/") else base + "/"
     services_ld = [
         {
             "@type": "Service",
@@ -102,38 +103,50 @@ def _build_valid_astro_dist(dist_dir: Path, ceny: dict) -> list[str]:
         return (
             '<!doctype html><html lang="cs"><head>'
             '<meta name="robots" content="index,follow">'
-            '<script src="/web-test/souhlas.js" defer></script>'
-            f"{schema}</head><body>{body}</body></html>"
+            f'<link rel="icon" type="image/jpeg" href="{base}brand/polarita-logo.jpg">'
+            f'<script src="{base}souhlas.js" defer></script>'
+            f"{schema}</head><body>"
+            f'<header><img src="{base}brand/polarita-logo.jpg" alt="Polarita s.r.o.">'
+            f'<nav><a href="{base}akademie/">Akademie</a></nav></header>'
+            f"{body}"
+            f'<footer><img src="{base}brand/polarita-logo.jpg" alt="Polarita s.r.o."></footer>'
+            "</body></html>"
         )
 
     files: dict[str, str | bytes] = {
         "index.html": page_html(
-            '<a href="/web-test/kalkulacka-svj/">Kalkulačka</a>'
-            '<a href="/konfigurator">Konfigurátor</a>'
-            '<a href="/web-test/prevzeti-sanonu/">Převzetí</a>'
-            '<a href="/web-test/sluzby/">Služby</a>'
-            '<a href="/web-test/akademie/">Vybrat kurz</a>'
-            '<a href="/web-test/faq/">FAQ</a>'
-            '<a href="/web-test/clanky/">Články</a>'
+            f'<a href="{base}kalkulacka-svj/">Kalkulačka</a>'
+            f'<a href="{base}sluzby/#pausaly">Paušály</a>'
+            f'<a href="{base}prevzeti-sanonu/">Převzetí</a>'
+            f'<a href="{base}sluzby/">Služby</a>'
+            f'<a href="{base}akademie/">Vybrat kurz</a>'
+            f'<a href="{base}faq/">FAQ</a>'
+            f'<a href="{base}clanky/">Články</a>'
             f"<p>{visible_tariffs}</p>",
             home_graph,
         ),
-        "sluzby/index.html": page_html("<h1>Služby</h1>"),
+        "sluzby/index.html": page_html('<h1 id="pausaly">Služby</h1>'),
         "projekce-a-revize/index.html": page_html("<h1>Projekce a revize</h1>"),
         "rozvadece/index.html": page_html("<h1>Rozváděče</h1>"),
         "elektromobilita-dlm/index.html": page_html("<h1>Elektromobilita</h1>"),
-        "akademie/index.html": page_html("<h1>Akademie</h1>"),
+        "akademie/index.html": page_html(
+            "<h1>Akademie</h1>"
+            f'<a href="{base}akademie/poucena/">Poučená</a>'
+            f'<a href="{base}akademie/elektrotechnik-e2a/">E2A</a>'
+            f'<a href="{base}akademie/vedouci-elektrotechnik/">Vedoucí</a>'
+            f'<a href="{base}akademie/trenazer-rt/">Trenažér</a>'
+        ),
         "akademie/poucena/index.html": page_html(
-            '<h1>Osoba poučená</h1><a href="/web-test/obchod/?kurz=AKAD-POUCENA&amp;pridat=1">Objednat</a>'
+            f'<h1>Osoba poučená</h1><a href="{base}obchod/?kurz=AKAD-POUCENA&amp;pridat=1">Objednat</a>'
         ),
         "akademie/elektrotechnik-e2a/index.html": page_html(
-            '<h1>Elektrotechnik (E2A)</h1><a href="/web-test/obchod/?kurz=AKAD-E2A-ELEKTRO&amp;pridat=1">Objednat</a>'
+            f'<h1>Elektrotechnik (E2A)</h1><a href="{base}obchod/?kurz=AKAD-E2A-ELEKTRO&amp;pridat=1">Objednat</a>'
         ),
         "akademie/vedouci-elektrotechnik/index.html": page_html(
-            '<h1>Vedoucí elektrotechnik (E2A)</h1><a href="/web-test/obchod/?kurz=AKAD-E2A-VEDOUCI&amp;pridat=1">Objednat</a>'
+            f'<h1>Vedoucí elektrotechnik (E2A)</h1><a href="{base}obchod/?kurz=AKAD-E2A-VEDOUCI&amp;pridat=1">Objednat</a>'
         ),
         "akademie/trenazer-rt/index.html": page_html(
-            '<h1>Trenažér RT</h1><a href="/web-test/obchod/?kurz=AKAD-TRENAZER-RT&amp;pridat=1">Objednat</a>'
+            f'<h1>Trenažér RT</h1><a href="{base}obchod/?kurz=AKAD-TRENAZER-RT&amp;pridat=1">Objednat</a>'
         ),
         "o-nas/index.html": page_html("<h1>O nás</h1>"),
         "faq/index.html": page_html("<h1>FAQ</h1>", faq_graph),
@@ -141,14 +154,20 @@ def _build_valid_astro_dist(dist_dir: Path, ceny: dict) -> list[str]:
         "clanky/wallboxy-svj-dlm/index.html": page_html("<h1>Wallboxy</h1>", article_graph),
         "clanky/revize-svj-odpovednost/index.html": page_html("<h1>Revize SVJ</h1>", article_graph),
         "prevzeti-sanonu/index.html": page_html(
-            '<a href="/lhutnik-test/spisy">Spisy</a>',
+            '<a href="https://firma.polarita.cz/spisy">Spisy</a>',
             transfer_graph,
         ),
-        "kalkulacka-svj/index.html": page_html("<h1>Model roční úspory</h1>"),
+        "kalkulacka-svj/index.html": page_html(
+            f'<h1>Model roční úspory</h1><form method="post" action="{base}kalkulacka-svj/"></form>'
+            '<script data-polarita-calculator="svj">/* svj */</script>'
+        ),
         "obchod/index.html": (
             '<!doctype html><html lang="cs"><head>'
-            '<script src="./nakup.js?v=20261209" defer></script>'
-            '</head><body><button id="odeslat">Dokončit</button></body></html>'
+            f'<link rel="icon" type="image/jpeg" href="{base}brand/polarita-logo.jpg">'
+            '<script src="./nakup.js?v=20261210vs" defer></script>'
+            '</head><body>'
+            f'<img src="{base}brand/polarita-logo.jpg" alt="Polarita s.r.o.">'
+            '<button id="odeslat">Dokončit</button></body></html>'
         ),
         "obchod/nakup.js": NAKUP_JS.read_text(encoding="utf-8"),
         "llms.txt": PUBLIC_LLMS.read_text(encoding="utf-8"),
@@ -1217,6 +1236,330 @@ function createWaveDHarness(searchQuery, sharedLocalStorage, sharedSessionStorag
         self.assertIn("POLARITA_IBAN = \"CZ5508000000006359094389\"", tisk_py)
         self.assertIn("POLARITA_BIC = \"GIBACZPX\"", tisk_py)
         self.assertIn("def spayd_pro_platbu(", tisk_py)
+
+
+class TestWaveEPublicWebAuditFixes(unittest.TestCase):
+    """Wave E (audit 4.9): veřejná základní cesta /, audit odkazů v over.py, kalkulačka SVJ, opravy faktů a QR/VS UX."""
+
+    PAGES_DIR = WEB_DIR / "src" / "pages"
+    LAYOUT_PATH = WEB_DIR / "src" / "layouts" / "Web.astro"
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.tmpdir.name)
+        self.ceny = _load_approved_price_list()
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def _run_over_py(self, dist_dir: Path, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        import os
+
+        ceny_path = self.tmp / "cenik.json"
+        ceny_path.write_text(json.dumps(self.ceny, ensure_ascii=False), encoding="utf-8")
+        env = dict(os.environ)
+        env.pop("POLARITA_WEB_BASE", None)
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(OVER_PY), str(dist_dir), str(ceny_path)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    def test_astro_config_defaults_to_public_root_base_and_sestav_sh_valid(self) -> None:
+        cfg_src = (WEB_DIR / "astro.config.mjs").read_text(encoding="utf-8")
+        self.assertIn('base: process.env.POLARITA_WEB_BASE || "/"', cfg_src)
+        self.assertNotIn('base: "/web-test"', cfg_src)
+
+        sestav_sh = WEB_DIR / "sestav.sh"
+        sestav_src = sestav_sh.read_text(encoding="utf-8")
+        self.assertIn('POLARITA_WEB_BASE="${POLARITA_WEB_BASE:-/}"', sestav_src)
+        proc = subprocess.run(["bash", "-n", str(sestav_sh)], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_public_navigation_brand_images_and_no_broken_konfigurator_links(self) -> None:
+        web_layout = self.LAYOUT_PATH.read_text(encoding="utf-8")
+        index_src = (self.PAGES_DIR / "index.astro").read_text(encoding="utf-8")
+        sluzby_src = (self.PAGES_DIR / "sluzby.astro").read_text(encoding="utf-8")
+        obchod_src = (self.PAGES_DIR / "obchod.astro").read_text(encoding="utf-8")
+        souhlas_src = (WEB_DIR / "public" / "souhlas.js").read_text(encoding="utf-8")
+
+        # Horní menu Akademie musí vést na veřejný přehled /akademie/, ne na Moodle přihlášení
+        nav_match = re.search(r"<nav class=\"site-nav\"[^>]*>(.*?)</nav>", web_layout, flags=re.DOTALL)
+        self.assertIsNotNone(nav_match)
+        nav_html = nav_match.group(1)
+        self.assertIn('<a href={base + "akademie/"}>Akademie</a>', nav_html)
+        self.assertNotIn("https://akademie.polarita.cz/", nav_html)
+
+        # Obrázky značky používají base + "brand/polarita-logo.jpg" (tj. /brand/polarita-logo.jpg ve veřejném sestavení)
+        self.assertGreaterEqual(web_layout.count('src={base + "brand/polarita-logo.jpg"}'), 2)
+        self.assertGreaterEqual(obchod_src.count('src={base + "brand/polarita-logo.jpg"}'), 2)
+
+        # Žádný rozbitý odkaz /konfigurator na veřejném webu; kotva #pausaly existuje na /sluzby/
+        self.assertNotIn('href="/konfigurator', index_src)
+        self.assertIn('base + "sluzby/#pausaly"', index_src)
+        self.assertIn('id="pausaly"', sluzby_src)
+
+        # souhlas.js nesmí natvrdo načítat /web-test/reklama-test.js na veřejném webu
+        self.assertNotIn('tag.src = "/web-test/reklama-test.js"', souhlas_src)
+        self.assertIn('tag.src = basePath + "reklama-test.js"', souhlas_src)
+
+    def test_over_py_strict_rendered_html_link_and_image_audit(self) -> None:
+        # 1. Čistý veřejný výstup (base="/") projde
+        pub_dist = self.tmp / "pub_ok"
+        _build_valid_astro_dist(pub_dist, self.ceny, base="/")
+        proc_ok = self._run_over_py(pub_dist)
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stdout + "\n" + proc_ok.stderr)
+
+        # 2. Výstup s /web-test/ musí ve výchozím veřejném režimu selhat, ale s POLARITA_WEB_BASE=/web-test projde
+        preview_dist = self.tmp / "preview_dist"
+        _build_valid_astro_dist(preview_dist, self.ceny, base="/web-test/")
+        proc_preview_as_pub = self._run_over_py(preview_dist)
+        self.assertNotEqual(proc_preview_as_pub.returncode, 0, "over.py musí odmítnout /web-test/ ve veřejném režimu.")
+        self.assertIn("/web-test", proc_preview_as_pub.stderr)
+
+        proc_preview_ok = self._run_over_py(preview_dist, {"POLARITA_WEB_BASE": "/web-test"})
+        self.assertEqual(proc_preview_ok.returncode, 0, proc_preview_ok.stdout + "\n" + proc_preview_ok.stderr)
+
+        # 3. Rozbitý <a href="/konfigurator"> ve veřejném režimu musí selhat
+        bad_konf = self.tmp / "bad_konf"
+        _build_valid_astro_dist(bad_konf, self.ceny, base="/")
+        idx_file = bad_konf / "index.html"
+        idx_file.write_text(
+            idx_file.read_text(encoding="utf-8").replace("</body>", '<a href="/konfigurator">Rozbitý</a></body>'),
+            encoding="utf-8",
+        )
+        proc_konf = self._run_over_py(bad_konf)
+        self.assertNotEqual(proc_konf.returncode, 0, "over.py musí odmítnout neexistující /konfigurator ve veřejném sestavení.")
+
+        # 4. Rozbitý <img src="/brand/neexistuje.jpg"> musí selhat
+        bad_img = self.tmp / "bad_img"
+        _build_valid_astro_dist(bad_img, self.ceny, base="/")
+        sluzby_file = bad_img / "sluzby" / "index.html"
+        sluzby_file.write_text(
+            sluzby_file.read_text(encoding="utf-8").replace("</body>", '<img src="/brand/neexistuje.jpg" alt=""></body>'),
+            encoding="utf-8",
+        )
+        proc_img = self._run_over_py(bad_img)
+        self.assertNotEqual(proc_img.returncode, 0, "over.py musí odmítnout neexistující obrázek.")
+
+        # 5. <form action="/web-test/kalkulacka-svj/"> ve veřejném režimu musí selhat
+        bad_form = self.tmp / "bad_form"
+        _build_valid_astro_dist(bad_form, self.ceny, base="/")
+        calc_file = bad_form / "kalkulacka-svj" / "index.html"
+        calc_file.write_text(
+            calc_file.read_text(encoding="utf-8").replace('action="/kalkulacka-svj/"', 'action="/web-test/kalkulacka-svj/"'),
+            encoding="utf-8",
+        )
+        proc_form = self._run_over_py(bad_form)
+        self.assertNotEqual(proc_form.returncode, 0, "over.py musí odmítnout /web-test/ form action ve veřejném sestavení.")
+
+        # 6. Povolený reverse-proxied endpoint (/obchod/katalog.json) projde
+        ok_endpoint = self.tmp / "ok_endpoint"
+        _build_valid_astro_dist(ok_endpoint, self.ceny, base="/")
+        shop_file = ok_endpoint / "obchod" / "index.html"
+        shop_file.write_text(
+            shop_file.read_text(encoding="utf-8").replace("</body>", '<a href="/obchod/katalog.json">Katalog</a></body>'),
+            encoding="utf-8",
+        )
+        proc_ep = self._run_over_py(ok_endpoint)
+        self.assertEqual(proc_ep.returncode, 0, proc_ep.stdout + "\n" + proc_ep.stderr)
+
+    def test_kalkulacka_svj_no_web_test_action_and_client_side_model(self) -> None:
+        calc_src = (self.PAGES_DIR / "kalkulacka-svj.astro").read_text(encoding="utf-8")
+        self.assertNotIn("/web-test/", calc_src)
+        self.assertIn('action={base + "kalkulacka-svj/"}', calc_src)
+        self.assertIn('data-polarita-calculator="svj"', calc_src)
+        self.assertIn("event.preventDefault()", calc_src)
+        self.assertIn("computeSvjModel", calc_src)
+        self.assertIn("SVJ bez zaměstnanců", calc_src)
+        self.assertIn("SVJ se zaměstnanci", calc_src)
+        self.assertIn("Firma nebo podnikatel", calc_src)
+        self.assertIn("2 000 000 Kč", calc_src)
+        self.assertIn("Math.floor((energieHundredths * jednotka + 5000) / 10000)", calc_src)
+
+    def test_course_detail_pages_factual_corrections(self) -> None:
+        poucena_src = (self.PAGES_DIR / "akademie" / "poucena.astro").read_text(encoding="utf-8")
+        vedouci_src = (self.PAGES_DIR / "akademie" / "vedouci-elektrotechnik.astro").read_text(encoding="utf-8")
+        elektro_src = (self.PAGES_DIR / "akademie" / "elektrotechnik-e2a.astro").read_text(encoding="utf-8")
+        trenazer_src = (self.PAGES_DIR / "akademie" / "trenazer-rt.astro").read_text(encoding="utf-8")
+        akademie_src = (self.PAGES_DIR / "akademie.astro").read_text(encoding="utf-8")
+
+        # 1. Osoba poučená: žádné slibování okamžitého zákonného zápisu o poučení po online testu
+        self.assertIn("Potvrzení o absolvování obecné online přípravy osoby poučené", poucena_src)
+        self.assertIn("nevydává okamžitý zákonný zápis o poučení", poucena_src)
+        self.assertIn("specifikace konkrétního pracoviště a individuálního rozsahu", poucena_src)
+        self.assertIn("ověření pověřenou znalou osobou", poucena_src)
+        self.assertIn("stanovení lhůty opakování", poucena_src)
+        self.assertIn("zajištění obou podpisů", poucena_src)
+        self.assertNotIn("ihned odemkne zápis o poučení", poucena_src)
+        self.assertNotIn("zápis o poučení)</strong> ihned po splnění testu", poucena_src)
+
+        # 2. Vedoucí elektrotechnik & Akademie: přesné pravidlo praxe E2A, předseda komise, rozlišení platnosti 3 vs 5 let
+        for label, src in (("vedouci-elektrotechnik.astro", vedouci_src), ("akademie.astro", akademie_src)):
+            self.assertNotIn("odstupňovaná podle stupně vzdělání", src, label)
+            self.assertIn("2 roky praxe, z toho nejméně 1 rok na zařízení příslušného druhu a napětí", src, label)
+            self.assertIn("způsobilost k provádění revizí", src, label)
+            self.assertIn("výjimkou pro provozovatele sítí", src, label)
+            self.assertIn("tříletou platnost (3 roky)", src, label)
+            self.assertIn("pětiletou platnost (5 let)", src, label)
+
+        self.assertIn("způsobilost k provádění revizí", elektro_src)
+        self.assertIn("tříletou platností (3 roky)", elektro_src)
+        self.assertIn("pětiletou platnost (5 let)", elektro_src)
+        self.assertIn("pětiletou platnost (5 let)", trenazer_src)
+        self.assertIn("tříletou platnost (3 roky)", trenazer_src)
+
+        # 3. Žádné zakázané slogany ani čísla předpisů/norem na upravených stránkách
+        for src in (poucena_src, vedouci_src, elektro_src, trenazer_src, akademie_src):
+            self.assertNotIn("Oprávnění TIČR E2A · Praha / Česká republika", src)
+            self.assertNotRegex(src, r"§ ?\d|\d+/\d{4} Sb\.|ČSN ?\d")
+
+    def test_nakup_js_static_clipboard_fallback_and_tail_preserving_vs(self) -> None:
+        js_src = NAKUP_JS.read_text(encoding="utf-8")
+        vs_fn = _extract_js_function(js_src, "normalizeSpaydVs")
+        qr_fn = _extract_js_function(js_src, "renderQrPaymentBox")
+
+        self.assertIn(".slice(-10)", vs_fn)
+        self.assertNotIn(".slice(0, 10)", vs_fn)
+        self.assertIn("Automatické kopírování bylo blokováno", qr_fn)
+        self.assertIn("showManualCopyFallback", qr_fn)
+        self.assertIn("input.readOnly = true", qr_fn)
+        self.assertIn("input.focus()", qr_fn)
+        self.assertIn("input.select()", qr_fn)
+        self.assertIn(".catch(() => {", qr_fn)
+
+    @unittest.skipUnless(NODE_BIN is not None, "node runtime není na tomto hostiteli nainstalován")
+    def test_node_runtime_clipboard_fallback_and_unique_11_digit_vs(self) -> None:
+        harness = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const code = fs.readFileSync(process.argv[1], "utf8");
+
+function makeNode(tag) {
+    return {
+        tagName: (tag || "div").toUpperCase(),
+        _textContent: "",
+        get textContent() { return this._textContent; },
+        set textContent(v) { this._textContent = v == null ? "" : String(v); this.children = []; },
+        value: "",
+        type: "",
+        readOnly: false,
+        hidden: false,
+        className: "",
+        dataset: {},
+        attrs: {},
+        children: [],
+        listeners: {},
+        focused: false,
+        selected: false,
+        appendChild(c) { this.children.push(c); return c; },
+        addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        focus() { this.focused = true; },
+        select() { this.selected = true; },
+    };
+}
+
+function walk(node, pred, acc) {
+    acc = acc || [];
+    if (!node) return acc;
+    if (pred(node)) acc.push(node);
+    (node.children || []).forEach((c) => walk(c, pred, acc));
+    return acc;
+}
+
+function collectText(node) {
+    if (!node) return "";
+    return (node.textContent || "") + " " + (node.children || []).map(collectText).join(" ");
+}
+
+function loadSandbox(navigatorObj) {
+    const sandbox = {
+        console, Intl, URLSearchParams, Set, Map, Error, Number, String, Array, Object, JSON, Math,
+        encodeURIComponent, setTimeout,
+        navigator: navigatorObj,
+        document: {
+            getElementById() { return null; },
+            createElement(tag) { return makeNode(tag); },
+            createElementNS(_ns, tag) { return makeNode(tag); },
+            querySelectorAll() { return []; },
+        },
+        sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+        localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+        fetch: async () => { throw new Error("unexpected fetch"); },
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(code, sandbox);
+    return sandbox;
+}
+
+(async () => {
+    // 1. Jedinečnost 10místného VS pro dvě po sobě jdoucí 11místná čísla objednávek
+    const sb1 = loadSandbox({
+        clipboard: { writeText: () => Promise.reject(new Error("Permission denied")) },
+    });
+    const vs1 = sb1.normalizeSpaydVs("10000000001");
+    const vs2 = sb1.normalizeSpaydVs("10000000002");
+    assert.strictEqual(vs1.length, 10);
+    assert.strictEqual(vs2.length, 10);
+    assert.notStrictEqual(vs1, vs2, "Dvě po sobě jdoucí 11místná ID nesmí kolidovat na stejném VS.");
+    assert.strictEqual(vs1, "0000000001");
+    assert.strictEqual(vs2, "0000000002");
+    assert.strictEqual(sb1.normalizeSpaydVs(90042), "90042");
+
+    const spayd1 = sb1.buildSpaydString({ display_id: "10000000001", total: 3900, currency_code: "czk" });
+    const spayd2 = sb1.buildSpaydString({ display_id: "10000000002", total: 3900, currency_code: "czk" });
+    assert.ok(spayd1.includes("*X-VS:0000000001"));
+    assert.ok(spayd2.includes("*X-VS:0000000002"));
+
+    // 2. Zamítnutý zápis do schránky (Promise.reject) zobrazí ruční fallback a označí read-only input
+    const container1 = makeNode("div");
+    sb1.renderQrPaymentBox(container1, { display_id: "10000000001", total: 3900, currency_code: "czk" });
+    const buttons1 = walk(container1, (n) => n.tagName === "BUTTON");
+    assert.strictEqual(buttons1.length, 3);
+    for (const btn of buttons1) {
+        btn.listeners.click[0]();
+        await new Promise((r) => setTimeout(r, 0));
+        const fallback = walk(container1, (n) => n.className === "qr-platba-kopie-fallback")[0];
+        assert.strictEqual(fallback.hidden, false, "Fallback box musí být viditelný při zamítnutí schránky.");
+        assert.ok(collectText(fallback).includes("Automatické kopírování bylo blokováno"));
+        const inp = walk(fallback, (n) => n.tagName === "INPUT")[0];
+        assert.ok(inp && inp.readOnly === true && inp.focused === true && inp.selected === true);
+        assert.ok(inp.value.length > 0);
+    }
+
+    // 3. Chybějící navigator.clipboard rovněž zobrazí ruční fallback
+    const sb2 = loadSandbox({});
+    const container2 = makeNode("div");
+    sb2.renderQrPaymentBox(container2, { display_id: 90017, total: 1490, currency_code: "czk" });
+    const vsBtn = walk(container2, (n) => n.tagName === "BUTTON" && n.textContent === "Zkopírovat VS")[0];
+    assert.ok(vsBtn);
+    vsBtn.listeners.click[0]();
+    const fallback2 = walk(container2, (n) => n.className === "qr-platba-kopie-fallback")[0];
+    assert.strictEqual(fallback2.hidden, false);
+    const inp2 = walk(fallback2, (n) => n.tagName === "INPUT")[0];
+    assert.strictEqual(inp2.value, "90017");
+    assert.strictEqual(inp2.readOnly, true);
+    assert.strictEqual(inp2.focused, true);
+    assert.strictEqual(inp2.selected, true);
+})().catch((err) => {
+    console.error(err);
+    process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [NODE_BIN, "-e", harness, str(NAKUP_JS)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
 
 
 if __name__ == "__main__":

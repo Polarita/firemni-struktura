@@ -1,3 +1,7 @@
+---
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+---
 <!doctype html>
 <html lang="cs">
 <head>
@@ -6,17 +10,17 @@
   <title>E-shop Akademie Polarita | Polarita s.r.o.</title>
   <meta name="description" content="Kurzy odborné způsobilosti v elektrotechnice a zkušební trenažér revizního technika TIČR — Školení osob poučených (1 490 Kč), Elektrotechnik E2A (3 900 Kč), Vedoucí elektrotechnik E2A (4 900 Kč) a Trenažér RT (2 490 Kč)." />
   <meta name="robots" content="index,follow" />
-  <link rel="icon" type="image/jpeg" href="/brand/polarita-logo.jpg" />
+  <link rel="icon" type="image/jpeg" href={base + "brand/polarita-logo.jpg"} />
   <meta property="og:title" content="E-shop Akademie Polarita | Polarita s.r.o." />
   <meta property="og:description" content="Kurzy odborné způsobilosti v elektrotechnice a trenažér revizního technika TIČR — přehledný výběr, přímá objednávka a jasné platební pokyny." />
   <meta property="og:image" content="https://www.polarita.eu/brand/polarita-logo-stinovane.jpg" />
-  <script is:inline src="./nakup.js?v=20261210qr" defer></script>
+  <script is:inline src="./nakup.js?v=20261210vs" defer></script>
 </head>
 <body>
   <header>
     <div class="header-inner">
       <a href="https://www.polarita.cz/" class="brand" aria-label="Polarita s.r.o.">
-        <img src="/brand/polarita-logo.jpg" alt="Polarita s.r.o." class="brand-logo" width="144" height="44" />
+        <img src={base + "brand/polarita-logo.jpg"} alt="Polarita s.r.o." class="brand-logo" width="144" height="44" />
         <span>E-shop Polarita</span>
       </a>
       <nav aria-label="Hlavní navigace">
@@ -134,7 +138,7 @@
   </main>
   <footer>
     <div class="footer-inner">
-      <img src="/brand/polarita-logo.jpg" alt="Polarita s.r.o." class="footer-logo" width="132" height="40" />
+      <img src={base + "brand/polarita-logo.jpg"} alt="Polarita s.r.o." class="footer-logo" width="132" height="40" />
       <span>Polarita s.r.o. · <a href="tel:+420217217314">+420 217 217 314</a> · <a href="tel:+420217217315">+420 217 217 315</a> · <a href="mailto:info@polarita.cz">info@polarita.cz</a> · <a href="mailto:servis@polarita.cz">servis@polarita.cz</a> · <a href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer">akademie.polarita.cz</a></span>
     </div>
   </footer>
@@ -220,6 +224,9 @@
     .qr-platba-udaje dt{font-weight:700;color:#243b34}
     .qr-platba-udaje dd{margin:0;color:#122b29;word-break:break-word;font-variant-numeric:tabular-nums}
     .qr-platba-kopie{display:flex;flex-wrap:wrap;gap:.45rem;margin-top:.65rem}
+    .qr-platba-kopie-fallback{margin-top:.55rem;padding:.6rem .75rem;background:#fffbeb;border:1px solid #f59e0b;border-left:4px solid #b45309;border-radius:.25rem;font-size:.86rem;color:#78350f}
+    .qr-platba-kopie-zprava{margin:0 0 .4rem;font-weight:600}
+    .qr-platba-kopie-input{width:100%;max-width:24rem;font:inherit;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;padding:.35rem .55rem;border:1px solid #b45309;border-radius:.2rem;background:#fff;color:#122b29}
     .qr-platba-spayd{margin-top:.45rem;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.74rem;color:#4a5e63;word-break:break-all}
     .stav-sledovac{margin:1rem 0 1.1rem}
     .stav-kroky{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:.75rem}

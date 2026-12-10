@@ -60,7 +60,7 @@ const schema = ceny.mrr_tariffs.map((t) => ({
           <li><strong>1.</strong> <span><a href={base + "kalkulacka-svj/"} style="color:#fff">Kalkulačka SVJ</a> — podklad v PDF pro schůzi výboru a kontrola rizik po lhůtě revize.</span></li>
           <li><strong>2.</strong> <span><a href={base + "prevzeti-sanonu/"} style="color:#fff">48h převzetí šanonů</a> — digitalizace revizních zpráv a výkresů do elektronického spisu.</span></li>
           <li><strong>3.</strong> <span><a href={base + "akademie/"} style="color:#fff">Vybrat kurz v Akademii Polarita</a> — 4 kurzy odborné způsobilosti a trenažér TIČR; zapsaní studenti mohou rovnou <a href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer" style="color:#fff">pokračovat ve studiu</a>.</span></li>
-          <li><strong>4.</strong> <span><a href="/konfigurator" style="color:#fff">Konfigurátor paušálu</a> — orientační nastavení rozsahu pro váš bytový dům nebo areál.</span></li>
+          <li><strong>4.</strong> <span><a href={base + "sluzby/#pausaly"} style="color:#fff">Přehled paušálů elektro správy</a> — orientační nastavení rozsahu pro váš bytový dům nebo areál.</span></li>
         </ul>
       </aside>
     </div>
@@ -161,7 +161,7 @@ const schema = ceny.mrr_tariffs.map((t) => ({
         <h2 id="cenik-nadpis">Měsíční tarify elektro správy</h2>
         <p>Ceny za jeden objekt {ceny.meta.prices_exclude_vat ? "bez DPH" : "včetně DPH"}. Platné od {new Intl.DateTimeFormat("cs-CZ", { timeZone: "UTC" }).format(new Date(ceny.meta.valid_from + "T00:00:00Z"))}.</p>
       </div>
-      <a class="btn-ghost" href="/konfigurator">Spočítat paušál pro můj objekt →</a>
+      <a class="btn-ghost" href={base + "kalkulacka-svj/"}>Spočítat rizika a úspory pro můj objekt →</a>
     </div>
 
     <div class="tarify">

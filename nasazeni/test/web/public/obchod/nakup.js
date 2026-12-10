@@ -34,13 +34,13 @@ const courseDetailUrls = {
     "AKAD-TRENAZER-RT": "https://www.polarita.cz/akademie/trenazer-rt/",
 };
 const courseModeBadges = {
-    "AKAD-POUCENA": "100 % online · test a zápis o poučení",
+    "AKAD-POUCENA": "100 % online · obecná příprava a test",
     "AKAD-E2A-ELEKTRO": "Online příprava + prezenční komisionální přezkoušení",
     "AKAD-E2A-VEDOUCI": "Řízení činností · online příprava + prezenční komisionální přezkoušení",
     "AKAD-TRENAZER-RT": "100 % online trenažér · nenahrazuje zkoušku u TIČR",
 };
 const coursePriceHints = {
-    "AKAD-POUCENA": "V ceně: 4 online lekce, test (≥ 80 %) a zápis o poučení",
+    "AKAD-POUCENA": "V ceně: 4 online lekce, test (≥ 80 %) a Potvrzení o absolvování obecné online přípravy osoby poučené",
     "AKAD-E2A-ELEKTRO": "V ceně: 5 online lekcí, cvičný test (≥ 80 %) a 1 termín prezenční komisionální zkoušky",
     "AKAD-E2A-VEDOUCI": "V ceně: 6 online lekcí, cvičný test (≥ 80 %) a 1 termín prezenční komisionální zkoušky",
     "AKAD-TRENAZER-RT": "V ceně: 4 opakovací lekce a neomezený online trenažér (mimo úřední poplatek TIČR)",
@@ -432,7 +432,9 @@ function formatSpaydAmount(rawTotal) {
 }
 
 function normalizeSpaydVs(rawDisplayId) {
-    return String(rawDisplayId || "").replace(/[^0-9]/g, "").slice(0, 10);
+    const digits = String(rawDisplayId || "").replace(/[^0-9]/g, "");
+    if (!digits) return "";
+    return digits.length > 10 ? digits.slice(-10) : digits;
 }
 
 function buildSpaydString(order) {
@@ -897,15 +899,61 @@ function renderQrPaymentBox(container, order) {
     detailsWrap.appendChild(dl);
 
     const copyRow = createNode("div", "qr-platba-kopie");
+    const copyFallback = createNode("div", "qr-platba-kopie-fallback");
+    copyFallback.hidden = true;
+    copyFallback.setAttribute("role", "status");
+    copyFallback.setAttribute("aria-live", "polite");
+
+    const showManualCopyFallback = (label, valueToCopy) => {
+        copyFallback.textContent = "";
+        copyFallback.appendChild(createNode(
+            "p",
+            "qr-platba-kopie-zprava",
+            "Automatické kopírování bylo blokováno — zkopírujte hodnotu ručně (" + label + "): " + valueToCopy
+        ));
+        const input = createNode("input", "qr-platba-kopie-input");
+        input.type = "text";
+        input.readOnly = true;
+        input.setAttribute("readonly", "readonly");
+        input.setAttribute("aria-label", "Hodnota pro ruční zkopírování: " + label);
+        input.value = String(valueToCopy);
+        copyFallback.appendChild(input);
+        copyFallback.hidden = false;
+        if (typeof input.focus === "function") {
+            input.focus();
+        }
+        if (typeof input.select === "function") {
+            input.select();
+        }
+    };
+
     const addCopyBtn = (label, valueToCopy) => {
         const btn = createNode("button", "btn-sekundarni btn-maly", label);
         btn.type = "button";
         btn.addEventListener("click", () => {
             if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-                navigator.clipboard.writeText(valueToCopy).then(() => {
-                    btn.textContent = "Zkopírováno ✓";
-                    setTimeout(() => { btn.textContent = label; }, 1800);
-                }).catch(() => {});
+                try {
+                    const writeResult = navigator.clipboard.writeText(valueToCopy);
+                    if (writeResult && typeof writeResult.then === "function") {
+                        writeResult.then(() => {
+                            copyFallback.hidden = true;
+                            copyFallback.textContent = "";
+                            btn.textContent = "Zkopírováno ✓";
+                            setTimeout(() => { btn.textContent = label; }, 1800);
+                        }).catch(() => {
+                            showManualCopyFallback(label, valueToCopy);
+                        });
+                    } else {
+                        copyFallback.hidden = true;
+                        copyFallback.textContent = "";
+                        btn.textContent = "Zkopírováno ✓";
+                        setTimeout(() => { btn.textContent = label; }, 1800);
+                    }
+                } catch (_err) {
+                    showManualCopyFallback(label, valueToCopy);
+                }
+            } else {
+                showManualCopyFallback(label, valueToCopy);
             }
         });
         copyRow.appendChild(btn);
@@ -914,6 +962,7 @@ function renderQrPaymentBox(container, order) {
     addCopyBtn("Zkopírovat IBAN", paymentBank.iban);
     addCopyBtn("Zkopírovat VS", vs);
     detailsWrap.appendChild(copyRow);
+    detailsWrap.appendChild(copyFallback);
 
     const spaydEl = createNode("div", "qr-platba-spayd", spayd);
     spaydEl.setAttribute("data-spayd-text", spayd);
@@ -976,10 +1025,11 @@ function receipt(order) {
         heading.appendChild(createNode("strong", null, "QR Platba a bankovní převod"));
         payBox.appendChild(heading);
 
+        const paymentVs = normalizeSpaydVs(displayId) || String(displayId || "");
         payBox.appendChild(createNode(
             "p",
             null,
-            "Objednávka #" + displayId + " zatím není uhrazena. Uhraďte částku " + formattedTotal + " naskenováním QR kódu v mobilním bankovnictví nebo bankovním převodem na účet " + paymentBank.account + " (IBAN " + paymentBank.ibanFormatted + ") a uveďte variabilní symbol " + displayId + " (číslo objednávky)."
+            "Objednávka #" + displayId + " zatím není uhrazena. Uhraďte částku " + formattedTotal + " naskenováním QR kódu v mobilním bankovnictví nebo bankovním převodem na účet " + paymentBank.account + " (IBAN " + paymentBank.ibanFormatted + ") a uveďte variabilní symbol " + paymentVs + " (číslo objednávky)."
         ));
         renderQrPaymentBox(payBox, order);
         payBox.appendChild(createNode(

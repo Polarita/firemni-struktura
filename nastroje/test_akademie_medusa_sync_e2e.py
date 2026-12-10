@@ -493,6 +493,22 @@ class TestN11AkademieMedusaPriceSync(unittest.TestCase):
             self.assertEqual([p["action"] for p in summary2["products"]], ["unchanged"] * 4)
             self.assertEqual(server.post_requests(), [])
 
+    def test_wave_e_no_hardcoded_enrol_keys_in_catalog_or_medusa_payload(self) -> None:
+        raw_catalog = json.loads(COURSES_DATA_PATH.read_text(encoding="utf-8"))
+        for course in raw_catalog["courses"]:
+            self.assertNotIn("enrol_key", course)
+            self.assertNotIn("password", course)
+
+        courses = medusa_sync.load_courses(COURSES_DATA_PATH)
+        for course in courses:
+            payload = medusa_sync.build_product_create_payload(course, "pcol_01", "sc_01")
+            serialized = json.dumps(payload, ensure_ascii=False)
+            self.assertNotIn("POLARITA-POUCENA", serialized)
+            self.assertNotIn("POLARITA-E2A", serialized)
+            self.assertNotIn("POLARITA-VEDOUCI", serialized)
+            self.assertNotIn("POLARITA-RT", serialized)
+            self.assertNotIn("enrol_key", payload["metadata"])
+
 
 class TestN34ProhlizecObchoduAlignment(unittest.TestCase):
     """Testy pro N34: sladění `prohlizec_obchodu.py` se 4 kurzy Akademie a ochranou N09."""

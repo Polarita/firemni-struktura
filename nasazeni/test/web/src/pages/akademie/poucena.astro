@@ -9,7 +9,7 @@ const schema = [
     "@type": "Course",
     "name": "Školení osob poučených v elektrotechnice",
     "courseCode": "AKAD-POUCENA",
-    "description": "100 % online školení odborné způsobilosti pro osoby poučené v elektrotechnice včetně 4 studijních lekcí, závěrečného online testu a zápisu o poučení.",
+    "description": "100 % online obecná příprava odborné způsobilosti pro osoby poučené v elektrotechnice včetně 4 studijních lekcí, závěrečného online testu a Potvrzení o absolvování obecné online přípravy osoby poučené (zákonný zápis o poučení se uzavírá až po doplnění pracoviště, individuálního rozsahu, ověření pověřenou znalou osobou, stanovení lhůty opakování a zajištění obou podpisů).",
     "provider": { "@id": "https://www.polarita.cz/#firma" },
     "offers": {
       "@type": "Offer",
@@ -22,7 +22,7 @@ const schema = [
 ---
 <Web
   title="Školení osob poučených v elektrotechnice (AKAD-POUCENA) — 1 490 Kč | Akademie Polarita"
-  description="100 % online školení osob poučených v elektrotechnice za 1 490 Kč: 4 lekce, závěrečný online test (15 otázek / 30 min / 3 pokusy, hranice 80 %) a elektronický zápis o poučení."
+  description="100 % online příprava osob poučených v elektrotechnice za 1 490 Kč: 4 lekce, závěrečný online test (15 otázek / 30 min / 3 pokusy, hranice 80 %) a Potvrzení o absolvování obecné online přípravy osoby poučené jako podklad pro uzavření zápisu o poučení na pracovišti."
   canonicalPath="/akademie/poucena/"
   schema={schema}
 >
@@ -31,9 +31,9 @@ const schema = [
   </nav>
 
   <section class="page-hero">
-    <p class="eyebrow eyebrow-light">AKAD-POUCENA · 100 % online včetně testu a zápisu o poučení</p>
+    <p class="eyebrow eyebrow-light">AKAD-POUCENA · 100 % online obecná příprava a test</p>
     <h1>Školení osob poučených v elektrotechnice</h1>
-    <p>Kompletní vstupní i periodické online školení pro neelektrikáře, správce budov, údržbu a obsluhu elektrických zařízení podle platných předpisů o odborné způsobilosti v elektrotechnice. Celý kurz včetně testu a dokladu dokončíte 100 % online.</p>
+    <p>Kompletní vstupní i periodická obecná online příprava pro neelektrikáře, správce budov, údržbu a obsluhu elektrických zařízení podle platných předpisů o odborné způsobilosti v elektrotechnice. Online test vydává <strong>Potvrzení o absolvování obecné online přípravy osoby poučené</strong>; zákonný zápis o poučení se uzavírá pro konkrétní pracoviště s pověřenou znalou osobou.</p>
     <div class="cta-row">
       <a class="cta" href={base + "obchod/?kurz=AKAD-POUCENA&pridat=1"}>Objednat Školení osob poučených — 1 490 Kč</a>
       <a class="btn-secondary" href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer">Pokračovat ve studiu</a>
@@ -46,8 +46,8 @@ const schema = [
     </div>
   </section>
 
-  <div class="geo-summary">
-    <p><strong>Shrnutí před nákupem:</strong> Za <strong>1 490 Kč</strong> získáte plně online kurz <code>AKAD-POUCENA</code>. Nevyžaduje se žádná prezenční zkouška ani doplatek — po projití 4 lekcí a splnění online testu alespoň na 80 % se ihned odemkne zápis o poučení / osvědčení osoby poučené.</p>
+  <div class="callout callout-amber">
+    <p><strong>Shrnutí před nákupem a podmínky vzniku zápisu o poučení:</strong> Za <strong>1 490 Kč</strong> získáte plně online kurz <code>AKAD-POUCENA</code> (4 lekce a závěrečný online test s hranicí ≥ 80 %). Po splnění online testu získáte <strong>Potvrzení o absolvování obecné online přípravy osoby poučené</strong> — samotný online test <strong>nevydává okamžitý zákonný zápis o poučení</strong>. Zákonný <strong>zápis o poučení</strong> se uzavírá až po doplnění specifikace konkrétního pracoviště a individuálního rozsahu činností, ověření pověřenou znalou osobou, stanovení lhůty opakování a zajištění obou podpisů (poučené i znalé osoby).</p>
   </div>
 
   <section aria-labelledby="prehled-poucena">
@@ -81,7 +81,7 @@ const schema = [
           <ul>
             <li>Přístup do 4 praktických studijních lekcí v Akademii Polarita (účinky proudu, sítě a barvy vodičů, třídy ochrany a krytí IP, rozsah dovolených činností, první pomoc a hašení na elektrických zařízeních).</li>
             <li>Závěrečný online test v ceně (až 3 pokusy).</li>
-            <li>Elektronický doklad — <strong>Osvědčení o školení a přezkoušení osoby poučené (zápis o poučení)</strong> ihned po splnění testu.</li>
+            <li>Elektronický doklad — <strong>Potvrzení o absolvování obecné online přípravy osoby poučené</strong> po splnění testu (slouží jako ověřený podklad pro následné uzavření zákonného zápisu o poučení na konkrétním pracovišti).</li>
             <li>Žádné skryté doplatky za zkoušku ani za vystavení elektronického dokladu.</li>
           </ul>
         </div>
@@ -104,8 +104,15 @@ const schema = [
 
   <section aria-labelledby="doklad-poucena">
     <div class="callout">
-      <h2 id="doklad-poucena">5 · Jaký doklad vznikne a kdy se odemkne</h2>
-      <p>Po absolvování online lekcí a složení závěrečného online testu s výsledkem <strong>nejméně 80 %</strong> se vám v Akademii Polarita odemkne <strong>Osvědčení o školení a přezkoušení osoby poučené (zápis o poučení)</strong>. Pro konkrétní pracoviště a stroje doporučujeme doplnit místní seznámení s provozním zařízením u vašeho zaměstnavatele.</p>
+      <h2 id="doklad-poucena">5 · Jaký doklad vznikne a kdy se uzavře zákonný zápis o poučení</h2>
+      <p>Po absolvování 4 online lekcí a složení závěrečného online testu s výsledkem <strong>nejméně 80 %</strong> se vám v Akademii Polarita odemkne <strong>Potvrzení o absolvování obecné online přípravy osoby poučené</strong>. Tento online výstup pokrývá obecnou bezpečnostní část a sám o sobě <strong>není okamžitým zákonným zápisem o poučení</strong>.</p>
+      <p>Zákonný <strong>zápis o poučení</strong> pro výkon činnosti na konkrétním zařízení se uzavírá až po splnění všech náležitostí na pracovišti:</p>
+      <ul>
+        <li>doplnění <strong>specifikace konkrétního pracoviště a individuálního rozsahu</strong> dovolených činností a zařízení,</li>
+        <li><strong>ověření pověřenou znalou osobou</strong> (seznámení s místními podmínkami a obsluhou konkrétních zařízení),</li>
+        <li><strong>stanovení lhůty opakování</strong> poučení dle provozních předpisů zaměstnavatele či provozovatele,</li>
+        <li><strong>zajištění obou podpisů</strong> — poučené osoby i pověřené znalé osoby, která poučení provedla.</li>
+      </ul>
     </div>
   </section>
 

@@ -1,9 +1,16 @@
 ---
 import Web from "../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
 ---
-<Web title="Kalkulačka rizik a úspor" description="Podklad pro schůzi výboru SVJ nebo pro správu firemního objektu.">
-<div class="intro"><h1>Kalkulačka rizik a úspor</h1><p>Vezměte si poslední revizní zprávu a vyúčtování elektřiny za společné prostory. Výsledek můžete stáhnout jako PDF na schůzi výboru.</p></div>
-<form method="post" action="/web-test/kalkulacka-svj/">
+<Web
+  title="Kalkulačka rizik a úspor"
+  description="Podklad pro schůzi výboru SVJ nebo pro správu firemního objektu."
+  canonicalPath="/kalkulacka-svj/"
+>
+<div class="intro"><h1>Kalkulačka rizik a úspor</h1><p>Vezměte si poslední revizní zprávu a vyúčtování elektřiny za společné prostory. Výsledek můžete vytisknout nebo uložit jako PDF na schůzi výboru.</p></div>
+<form id="kalkulacka-svj-form" method="post" action={base + "kalkulacka-svj/"}>
 <fieldset><legend>Objekt a revize</legend>
 <label>Kdo objekt spravuje?<select required name="subjekt"><option value="">Vyberte správce</option><option value="svj">SVJ bez zaměstnanců</option><option value="svj-pracoviste">SVJ se zaměstnanci</option><option value="firma">Firma nebo podnikatel</option></select></label>
 <label>Co dokládá revizní zpráva?<select required name="revize"><option value="">Vyberte stav</option><option value="aktualni">Zprávu máme a termín další revize dosud nenastal</option><option value="po-lhute">Termín další revize uplynul</option><option value="nezjisteno">Zpráva chybí nebo termín neznáme</option></select></label></fieldset>
@@ -12,6 +19,200 @@ import Web from "../layouts/Web.astro";
 <label>Cena za odebranou kWh (Kč)<input name="cena" type="number" inputmode="decimal" required min="0.01" max="100" step="0.01" placeholder="5,50"/></label>
 <label>Odhad snížení spotřeby (%)<input name="procent" type="number" inputmode="numeric" required min="0" max="100" step="1" placeholder="10"/></label>
 <p>Použijte proměnnou cenu z vyúčtování. Odhad snížení spotřeby vychází z vašeho měření nebo návrhu úprav.</p></fieldset>
+<p id="kalkulacka-svj-chyba" class="svj-chyba" role="alert" aria-live="assertive" hidden></p>
 <button type="submit">Vypočítat úsporu a zobrazit rizika</button></form>
+<section id="kalkulacka-svj-vysledek" class="svj-vysledek" aria-live="polite" hidden></section>
+<script is:inline data-polarita-calculator="svj" data-base={base}>
+(() => {
+  const form = document.getElementById("kalkulacka-svj-form");
+  const errBox = document.getElementById("kalkulacka-svj-chyba");
+  const outBox = document.getElementById("kalkulacka-svj-vysledek");
+  if (!form || !outBox) return;
+
+  const scriptEl = document.currentScript;
+  const basePath = (scriptEl && scriptEl.getAttribute("data-base")) || "/";
+  const suipSource = "https://suip.gov.cz/web/oip03/informace-z-bozp-a-vtz/-/asset_publisher/pXSdESbU34gE/content/372604-10/20142";
+  const intRe = /^[0-9]{1,8}$/;
+  const priceRe = /^[0-9]{1,3}([.,][0-9]{1,2})?$/;
+
+  function parseIntRange(raw, max) {
+    const clean = String(raw || "").replace(/\s+/g, "");
+    if (!intRe.test(clean)) return null;
+    const val = Number.parseInt(clean, 10);
+    if (!Number.isSafeInteger(val) || val < 0 || val > max) return null;
+    return val;
+  }
+
+  function formatIntCs(n) {
+    return new Intl.NumberFormat("cs-CZ", { maximumFractionDigits: 0 }).format(n);
+  }
+
+  function formatHundredthsCs(hundredths) {
+    const whole = Math.floor(hundredths / 100);
+    const frac = hundredths % 100;
+    const wholeStr = formatIntCs(whole);
+    if (frac === 0) return wholeStr;
+    const fracStr = String(frac).padStart(2, "0").replace(/0+$/, "");
+    return wholeStr + "," + fracStr;
+  }
+
+  function computeSvjModel(input) {
+    const subjekt = String(input.subjekt || "").trim();
+    const revize = String(input.revize || "").trim();
+    let spravce = "";
+    let riziko = "";
+    if (subjekt === "svj") {
+      spravce = "SVJ bez zaměstnanců";
+      riziko = "Výbor by měl doložit péči o společné části domu. Projděte podmínky pojistné smlouvy, odpovědnost za škodu a oprávnění dodavatele revize.";
+    } else if (subjekt === "svj-pracoviste" || subjekt === "firma") {
+      spravce = subjekt === "svj-pracoviste" ? "SVJ se zaměstnanci" : "Firma nebo podnikatel";
+      riziko = "Ověřte bezpečnost pracoviště a oprávnění dodavatele. SÚIP uvádí horní hranici pokuty 2 000 000 Kč za provádění montáže, opravy, revize či zkoušky vyhrazeného zařízení bez příslušného oprávnění. Konkrétní postih závisí na zjištěném přestupku.";
+    } else {
+      return null;
+    }
+
+    let stav = "";
+    let revizniKrok = "";
+    if (revize === "aktualni") {
+      stav = "Revize doložena";
+      revizniKrok = "Ověřte odstranění závad uvedených ve zprávě a evidujte datum další revize.";
+    } else if (revize === "po-lhute") {
+      stav = "Termín revize uplynul";
+      revizniKrok = "Projednejte stav zařízení s revizním technikem a dohodněte další postup a termín.";
+    } else if (revize === "nezjisteno") {
+      stav = "Revize nedoložena";
+      revizniKrok = "Dohledejte revizní zprávu a ověřte s revizním technikem rozsah zařízení a termín další revize.";
+    } else {
+      return null;
+    }
+
+    const kwh = parseIntRange(input.kwh, 10000000);
+    const pct = parseIntRange(input.procent, 100);
+    const cenaRaw = String(input.cena || "").trim().replace(/\s+/g, "");
+    if (kwh === null || pct === null || !priceRe.test(cenaRaw)) return null;
+
+    const normalizedPrice = cenaRaw.replace(",", ".");
+    const parts = normalizedPrice.split(".");
+    const koruny = Number.parseInt(parts[0], 10);
+    const halere = Number.parseInt(((parts[1] || "") + "00").slice(0, 2), 10);
+    const jednotka = koruny * 100 + halere;
+    if (jednotka < 1 || jednotka > 10000) return null;
+
+    const energieHundredths = kwh * pct;
+    const uspora = Math.floor((energieHundredths * jednotka + 5000) / 10000);
+    return {
+      subjekt,
+      revize,
+      spravce,
+      stav,
+      revizniKrok,
+      riziko,
+      zdroj: suipSource,
+      kwh: formatIntCs(kwh),
+      cena: koruny + "," + String(halere).padStart(2, "0"),
+      procent: String(pct),
+      energie: formatHundredthsCs(energieHundredths),
+      uspora: formatIntCs(uspora),
+      usporaNum: uspora,
+    };
+  }
+
+  function makeEl(tag, text, cls) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function renderResult(model) {
+    outBox.textContent = "";
+    outBox.appendChild(makeEl("h2", "Podklad pro správu objektu"));
+    outBox.appendChild(makeEl("p", model.spravce + " · " + model.stav, "svj-meta"));
+
+    outBox.appendChild(makeEl("h3", "Modelovaná roční úspora"));
+    const savingP = makeEl("p", null, "svj-uspora");
+    savingP.appendChild(makeEl("strong", model.uspora + " Kč"));
+    savingP.appendChild(document.createTextNode(" při snížení odběru o " + model.energie + " kWh za rok."));
+    outBox.appendChild(savingP);
+
+    outBox.appendChild(makeEl(
+      "p",
+      "Roční odběr " + model.kwh + " kWh × cena " + model.cena + " Kč/kWh × úspora " + model.procent + " %. Částka zahrnuje proměnnou složku ceny elektřiny a zaokrouhluje se na celé koruny."
+    ));
+
+    outBox.appendChild(makeEl("h3", "Co projednat"));
+    outBox.appendChild(makeEl("p", model.revizniKrok));
+
+    const riskP = makeEl("p");
+    riskP.appendChild(document.createTextNode(model.riziko + " "));
+    const srcLink = makeEl("a", "Výklad inspekce práce");
+    srcLink.href = model.zdroj;
+    srcLink.target = "_blank";
+    srcLink.rel = "noopener noreferrer";
+    riskP.appendChild(srcLink);
+    outBox.appendChild(riskP);
+
+    const actions = makeEl("div", null, "svj-akce");
+    const printBtn = makeEl("button", "Vytisknout / uložit podklad jako PDF", "svj-btn-tisk");
+    printBtn.type = "button";
+    printBtn.addEventListener("click", () => {
+      if (typeof window.print === "function") window.print();
+    });
+    actions.appendChild(printBtn);
+
+    const tariffLink = makeEl("a", "Porovnat nabídku elektro správy", "btn-ghost");
+    tariffLink.href = basePath + "sluzby/#pausaly";
+    actions.appendChild(tariffLink);
+
+    const transferLink = makeEl("a", "Předat šanony do 48 hodin", "btn-ghost");
+    transferLink.href = basePath + "prevzeti-sanonu/";
+    actions.appendChild(transferLink);
+
+    outBox.appendChild(actions);
+    outBox.hidden = false;
+    if (typeof outBox.scrollIntoView === "function") {
+      outBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    const model = computeSvjModel({
+      subjekt: data.get("subjekt"),
+      revize: data.get("revize"),
+      kwh: data.get("kwh"),
+      cena: data.get("cena"),
+      procent: data.get("procent"),
+    });
+    if (!model) {
+      if (errBox) {
+        errBox.textContent = "Zkontrolujte výběr správce, stav revize, spotřebu (0 až 10 000 000 kWh), cenu (0,01 až 100 Kč/kWh) a odhad úspory (0 až 100 %).";
+        errBox.hidden = false;
+      }
+      outBox.hidden = true;
+      return;
+    }
+    if (errBox) {
+      errBox.textContent = "";
+      errBox.hidden = true;
+    }
+    renderResult(model);
+  });
+})();
+</script>
 </Web>
-<style>form{max-width:42rem}fieldset{border:1px solid #c4d2cb;border-radius:.5rem;margin:1.5rem 0;padding:1rem 1.4rem}legend{font-weight:700;padding:0 .35rem}label{display:grid;gap:.25rem;margin:.75rem 0}input,select,button{font:inherit;padding:.55rem;max-width:100%;min-width:0}button{background:#164c3f;color:white;border:0;border-radius:.3rem;cursor:pointer;padding:.7rem 1rem}button:focus-visible{outline:3px solid #d18b18}</style>
+<style>
+form{max-width:42rem}
+fieldset{border:1px solid #c4d2cb;border-radius:.5rem;margin:1.5rem 0;padding:1rem 1.4rem}
+legend{font-weight:700;padding:0 .35rem}
+label{display:grid;gap:.25rem;margin:.75rem 0}
+input,select,button{font:inherit;padding:.55rem;max-width:100%;min-width:0}
+button{background:#164c3f;color:white;border:0;border-radius:.3rem;cursor:pointer;padding:.7rem 1rem}
+button:focus-visible{outline:3px solid #d18b18}
+.svj-chyba{max-width:42rem;margin:.75rem 0;padding:.7rem 1rem;background:#fef2f2;border:1px solid #fecaca;border-left:4px solid #b91c1c;border-radius:.35rem;color:#991b1b;font-weight:600}
+.svj-vysledek{max-width:42rem;margin:1.5rem 0;padding:1.25rem 1.4rem;background:#f5f8f6;border:1px solid #c4d2cb;border-left:4px solid #164c3f;border-radius:.5rem}
+.svj-meta{font-weight:600;color:#164c3f}
+.svj-uspora strong{font-size:1.45rem;color:#164c3f}
+.svj-akce{display:flex;flex-wrap:wrap;gap:.75rem;align-items:center;margin-top:1.1rem}
+</style>

@@ -10,7 +10,7 @@
 - najde výchozí aktivní Sales Channel přes ``/admin/sales-channels``,
 - pro každý kurz idempotentně založí nebo aktualizuje produkt na ``status: "published"``
   bez duplikace (cena v celých CZK dle MedusaJS v2, ``manage_inventory: false``,
-  SKU = kód kurzu, bez vyzrazení interního ``enrol_key`` v metadatech).
+  SKU = kód kurzu, bez jakýchkoli registračních klíčů v metadatech — zápis probíhá přes enrol_manual).
 """
 
 from __future__ import annotations

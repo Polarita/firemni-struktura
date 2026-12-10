@@ -11,11 +11,14 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+import hashlib
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -29,9 +32,12 @@ ROOT = Path(__file__).resolve().parents[1]
 PROD_DIR = ROOT / "nasazeni" / "produkce"
 ZALOHY_DIR = ROOT / "nasazeni" / "test" / "zalohy"
 RETENTION_PY = PROD_DIR / "polarita-voice-retention.py"
+RETENTION_SERVICE = PROD_DIR / "polarita-voice-retention.service"
 OFFSITE_PY = PROD_DIR / "offsite-restic-sync.py"
 SBER_PY = ZALOHY_DIR / "sber.py"
 OBNOV_PY = ZALOHY_DIR / "obnov.py"
+HOVORY_SBER_PY = ZALOHY_DIR / "hovory_sber.py"
+NAPLANUJ_SH = ZALOHY_DIR / "naplanuj.sh"
 
 
 def _load_module(name: str, path: Path):
@@ -484,6 +490,192 @@ class TestOffsiteResticSyncN26(unittest.TestCase):
             (src_dir / "audit.jsonl").unlink()
             with self.assertRaises(RuntimeError):
                 sber_mod.collect_muj_profil(root / "stage-fail", source_dir=src_dir)
+
+
+class TestBackupTimeoutAndVoiceArchiveAlignment(unittest.TestCase):
+    """Vlna E (audit 4.9 str. 8): limit obnovy >= 120 min a 1:1 shoda cest hlasového archivu + SHA-256 obnova."""
+
+    @staticmethod
+    def _load_hovory_sber():
+        stub_sber = types.ModuleType("sber")
+        stub_sber.BACKUPS = Path("/tmp")
+        stub_sber.REPO = "rest:https://127.0.0.1:8443/firma/"
+        stub_sber.ensure_repo = lambda _env: None
+        stub_sber.provoz = types.SimpleNamespace()
+        stub_sber.rest = lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        stub_sber.rest_env = lambda repo=None: {"RESTIC_REPOSITORY": repo or stub_sber.REPO}
+        with patch.dict(sys.modules, {"sber": stub_sber}):
+            return _load_module("polarita_hovory_sber_e3_test", HOVORY_SBER_PY)
+
+    def test_01_naplanuj_sets_obnova_timeout_at_least_120min_and_io_priority_4(self) -> None:
+        script_text = NAPLANUJ_SH.read_text(encoding="utf-8")
+        self.assertIn("TimeoutStartSec=120min", script_text)
+        self.assertIn("IOSchedulingPriority=4", script_text)
+
+        # Spustíme čistou simulaci generovaného obsahu přímo z naplanuj.sh (bez zásahu do systemd)
+        sim = subprocess.run(
+            [
+                "bash",
+                "-c",
+                """
+                set -euo pipefail
+                src=/srv/polarita/infra/releases/0123456789abcdef0123456789abcdef01234567/nasazeni/test/zalohy
+                out=$(mktemp -d)
+                trap 'rm -rf "$out"' EXIT
+                awk '/^for phase in sber obnova hovory; do$/,/^done$/' "$1" \
+                  | sed "s|\\$tmp|$out|g; s|install -m 0644 .*|:|" > "$out/loop.sh"
+                bash "$out/loop.sh"
+                cat "$out/polarita-restic-obnova.service"
+                """,
+                "--",
+                str(NAPLANUJ_SH),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        unit_text = sim.stdout
+        self.assertIn("ExecStart=/usr/bin/python3", unit_text)
+        self.assertIn("obnov.py", unit_text)
+        self.assertNotIn("TimeoutStartSec=50min", unit_text)
+        m_timeout = re.search(r"^TimeoutStartSec=(\d+)min$", unit_text, flags=re.MULTILINE)
+        self.assertIsNotNone(m_timeout, msg=f"Chybí TimeoutStartSec v obnova unit:\n{unit_text}")
+        self.assertGreaterEqual(int(m_timeout.group(1)), 120)
+        self.assertIn("IOSchedulingPriority=4", unit_text)
+
+    def test_02_hovory_sber_matches_voice_retention_service_paths_exactly(self) -> None:
+        service_text = RETENTION_SERVICE.read_text(encoding="utf-8")
+        m_spool = re.search(r"--spool-dir\s+(\S+)", service_text)
+        m_transcripts = re.search(r"--transcripts-dir\s+(\S+)", service_text)
+        m_legal = re.search(r"--legal-archive-dir\s+(\S+)", service_text)
+        self.assertIsNotNone(m_spool)
+        self.assertIsNotNone(m_transcripts)
+        self.assertIsNotNone(m_legal)
+
+        expected_paths = {
+            "voice-spool": m_spool.group(1),
+            "voice-transcripts": m_transcripts.group(1),
+            "voice-legal-archive": m_legal.group(1),
+        }
+        self.assertEqual(expected_paths["voice-spool"], "/srv/polarita/data/voice-spool")
+        self.assertEqual(expected_paths["voice-transcripts"], "/srv/polarita/data/voice-transcripts")
+        self.assertEqual(expected_paths["voice-legal-archive"], "/srv/polarita/data/voice-legal-archive")
+
+        hovory_mod = self._load_hovory_sber()
+        actual_sources = {k: str(v) for k, v in hovory_mod.voice_archive_sources().items()}
+        self.assertEqual(actual_sources, expected_paths)
+
+    def test_03_synthetic_recording_and_later_added_transcript_manifest_and_restore_sha256(self) -> None:
+        hovory_mod = self._load_hovory_sber()
+        t0 = datetime(2026, 12, 10, 8, 0, 0, tzinfo=timezone.utc)
+        t1 = datetime(2026, 12, 10, 9, 15, 0, tzinfo=timezone.utc)
+
+        with tempfile.TemporaryDirectory(prefix="polarita_voice_archive_e3_") as tmp:
+            root = Path(tmp)
+            spool_dir = root / "voice-spool"
+            transcripts_dir = root / "voice-transcripts"
+            legal_dir = root / "voice-legal-archive"
+            backup_tmp = root / "backups"
+            for d in (spool_dir, transcripts_dir, legal_dir, backup_tmp):
+                d.mkdir(parents=True)
+
+            # 1) Syntetická nahrávka (v aktivním spoolu i v zadrženém legal-archive) před doručením přepisu
+            audio_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt-SYNTHETIC-VOICE-E3-001"
+            spool_wav = spool_dir / "call-synth-e3-001-in.wav"
+            legal_wav = legal_dir / "2026" / "call-synth-e3-001" / "call-synth-e3-001-in.wav"
+            legal_wav.parent.mkdir(parents=True)
+            spool_wav.write_bytes(audio_bytes)
+            legal_wav.write_bytes(audio_bytes)
+            expected_audio_sha = hashlib.sha256(audio_bytes).hexdigest()
+
+            stage_v1 = root / "stage-v1"
+            manifest_v1 = hovory_mod.stage_voice_archive(
+                stage_v1,
+                legal_archive_dir=legal_dir,
+                transcripts_dir=transcripts_dir,
+                spool_dir=spool_dir,
+                now=t0,
+            )
+            self.assertEqual(manifest_v1["file_count"], 2)
+            self.assertEqual(manifest_v1["audio_count"], 2)
+            self.assertEqual(manifest_v1["transcript_count"], 0)
+            self.assertEqual(
+                manifest_v1["files"]["voice-spool/call-synth-e3-001-in.wav"]["sha256"],
+                expected_audio_sha,
+            )
+            self.assertEqual(
+                manifest_v1["files"]["voice-legal-archive/2026/call-synth-e3-001/call-synth-e3-001-in.wav"]["sha256"],
+                expected_audio_sha,
+            )
+
+            # 2) Později doplněný přepis ke stejné existující nahrávce
+            transcript_payload = json.dumps(
+                {
+                    "schema": "polarita.fect3d.v1",
+                    "call_id": "call-synth-e3-001",
+                    "legal_hold": True,
+                    "transcript": "Syntetický přepis doplněný po uložení nahrávky.",
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ).encode("utf-8")
+            late_transcript = transcripts_dir / "call-synth-e3-001.fect3d.json"
+            late_transcript.write_bytes(transcript_payload)
+            expected_transcript_sha = hashlib.sha256(transcript_payload).hexdigest()
+
+            # Spuštění collect_voice_archive se zachycením zálohovaného stromu jako simulované obnovy
+            restored_dir = root / "restored-v2"
+
+            def fake_rest(_env, *args, cwd=None, **_kwargs):
+                self.assertEqual(args[0], "backup")
+                shutil.copytree(cwd, restored_dir)
+                summary = json.dumps({"message_type": "summary", "snapshot_id": "f" * 64})
+                return subprocess.CompletedProcess(args, 0, stdout=summary + "\n", stderr="")
+
+            result_v2 = hovory_mod.collect_voice_archive(
+                now=t1,
+                legal_archive_dir=legal_dir,
+                transcripts_dir=transcripts_dir,
+                spool_dir=spool_dir,
+                backup_dir=backup_tmp,
+                rest_fn=fake_rest,
+            )
+            manifest_v2 = result_v2["manifest"]
+            self.assertEqual(result_v2["snapshot_id"], "f" * 64)
+            self.assertEqual(manifest_v2["file_count"], 3)
+            self.assertEqual(manifest_v2["audio_count"], 2)
+            self.assertEqual(manifest_v2["transcript_count"], 1)
+            self.assertNotEqual(manifest_v1["manifest_sha256"], manifest_v2["manifest_sha256"])
+
+            # 3) Ověření obnovy syntetické nahrávky i později doplněného přepisu podle SHA-256
+            required_rel = (
+                "voice-spool/call-synth-e3-001-in.wav",
+                "voice-legal-archive/2026/call-synth-e3-001/call-synth-e3-001-in.wav",
+                "voice-transcripts/call-synth-e3-001.fect3d.json",
+            )
+            verified = hovory_mod.verify_voice_archive_restore(
+                restored_dir,
+                expected_manifest=manifest_v2,
+                required_paths=required_rel,
+            )
+            self.assertTrue(verified["ok"])
+            self.assertEqual(verified["verified_count"], 3)
+            self.assertEqual(verified["audio_count"], 2)
+            self.assertEqual(verified["transcript_count"], 1)
+            self.assertEqual(
+                verified["verified_files"]["voice-legal-archive/2026/call-synth-e3-001/call-synth-e3-001-in.wav"],
+                expected_audio_sha,
+            )
+            self.assertEqual(
+                verified["verified_files"]["voice-transcripts/call-synth-e3-001.fect3d.json"],
+                expected_transcript_sha,
+            )
+
+            # 4) Poškození obnoveného přepisu -> ověření MUSÍ selhat (fail-closed)
+            corrupted = restored_dir / "voice-transcripts" / "call-synth-e3-001.fect3d.json"
+            corrupted.write_bytes(transcript_payload[:-1] + b"X")
+            with self.assertRaises(RuntimeError):
+                hovory_mod.verify_voice_archive_restore(restored_dir, expected_manifest=manifest_v2)
 
 
 if __name__ == "__main__":

@@ -1281,5 +1281,358 @@ class TestWaveDIdempotentEnrolmentAndResendAccess(unittest.TestCase):
         self.assertFalse(cli_out["creates_new_order"])
 
 
+class TestWaveEAcademyAuditFixes(unittest.TestCase):
+    """Wave E: odstranění klíčů, fail-closed SMTP resend, opravy obsahu/TIČR 2027, 1. běh PDF, losování a kalendář 2027."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.raw_json_text = DATA_JSON_PATH.read_text(encoding="utf-8")
+        cls.data = json.loads(cls.raw_json_text)
+        cls.courses_by_code = {c["code"]: c for c in cls.data["courses"]}
+        cls.questions_by_code = {
+            q["code"]: q
+            for cat in cls.data["question_categories"]
+            for q in cat["questions"]
+        }
+        cls.php_source = MOODLE_PROVISION_PHP_PATH.read_text(encoding="utf-8")
+
+    def _enrolled_lookup_ok(self, email: str, course: str) -> dict[str, object]:
+        return {
+            "user_found": True,
+            "user_id": 88,
+            "username": email,
+            "suspended": False,
+            "course_id": 4,
+            "course_shortname": course,
+            "course_fullname": "Elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+            "course_url": "https://akademie.polarita.cz/course/view.php?id=4",
+            "enrolled": True,
+            "enrolment_count": 1,
+        }
+
+    def test_no_hardcoded_enrol_keys_and_self_enrol_disabled_by_default(self) -> None:
+        # 1. Žádné statické enrol_key / hesla v akademie-kurzy-data.json.
+        for secret_token in (
+            "enrol_key",
+            "POLARITA-POUCENA-2026",
+            "POLARITA-E2A-2026",
+            "POLARITA-VEDOUCI-2026",
+            "POLARITA-RT-2026",
+        ):
+            self.assertNotIn(secret_token, self.raw_json_text)
+
+        for course in self.data["courses"]:
+            self.assertNotIn("enrol_key", course)
+            self.assertNotIn("password", course)
+
+        # 2. PHP provisioning ve výchozím stavu zakazuje enrol_self (ENROL_INSTANCE_DISABLED) a čistí heslo.
+        self.assertIn("function polarita_resolve_runtime_self_enrol_key(", self.php_source)
+        self.assertIn("POLARITA_MOODLE_ENROL_KEY_", self.php_source)
+        self.assertIn("strlen($key) < 16", self.php_source)
+        self.assertIn("ENROL_INSTANCE_DISABLED", self.php_source)
+        self.assertIn("$DB->set_field('enrol', 'password', '', ['id' => $selfInstance->id]);", self.php_source)
+        self.assertNotIn("$courseData['enrol_key']", self.php_source)
+
+    def test_resend_access_fails_closed_without_transport_or_on_smtp_error(self) -> None:
+        # (a) Bez připojeného odesílače -> fail-closed not_sent_no_transport (NIKDY ok=True ani access_resent!).
+        res_no_sender = akademie_zapis.resend_access_for_order(
+            order_ref="ORD-95001",
+            email="ucastnik@priklad.cz",
+            course="AKAD-E2A-ELEKTRO",
+            payment_status="paid",
+            enrolment_lookup=self._enrolled_lookup_ok,
+            email_sender=None,
+        )
+        self.assertFalse(res_no_sender["ok"])
+        self.assertEqual(res_no_sender["status"], "not_sent_no_transport")
+        self.assertNotEqual(res_no_sender["status"], "access_resent")
+        self.assertFalse(res_no_sender["sent"])
+        self.assertFalse(res_no_sender["resend_performed"])
+        self.assertTrue(res_no_sender["retryable"])
+        self.assertFalse(res_no_sender["delivery"]["sent"])
+
+        # (b) Offline síť / chyba SMTP -> fail-closed send_failed (NIKDY ok=True ani access_resent!).
+        def offline_sender(_mail: dict[str, object]) -> dict[str, object]:
+            raise OSError("Network is unreachable")
+
+        res_offline = akademie_zapis.resend_access_for_order(
+            order_ref="ORD-95002",
+            email="ucastnik@priklad.cz",
+            course="AKAD-E2A-ELEKTRO",
+            payment_status="captured",
+            enrolment_lookup=self._enrolled_lookup_ok,
+            email_sender=offline_sender,
+        )
+        self.assertFalse(res_offline["ok"])
+        self.assertEqual(res_offline["status"], "send_failed")
+        self.assertNotEqual(res_offline["status"], "access_resent")
+        self.assertFalse(res_offline["sent"])
+        self.assertFalse(res_offline["resend_performed"])
+        self.assertTrue(res_offline["retryable"])
+        self.assertIn("Network is unreachable", str(res_offline.get("error")))
+
+        # (c) Odesílač bez potvrzení přijetí -> fail-closed send_failed.
+        res_unconfirmed = akademie_zapis.resend_access_for_order(
+            order_ref="ORD-95003",
+            email="ucastnik@priklad.cz",
+            course="AKAD-E2A-ELEKTRO",
+            payment_status="paid",
+            enrolment_lookup=self._enrolled_lookup_ok,
+            email_sender=lambda _mail: {"sent": False},
+        )
+        self.assertFalse(res_unconfirmed["ok"])
+        self.assertEqual(res_unconfirmed["status"], "send_failed")
+        self.assertFalse(res_unconfirmed["sent"])
+        self.assertTrue(res_unconfirmed["retryable"])
+
+        # (d) dry_run nesmí tvrdit access_resent ani sent=True.
+        res_dry = akademie_zapis.resend_access_for_order(
+            order_ref="ORD-95004",
+            email="ucastnik@priklad.cz",
+            course="AKAD-E2A-ELEKTRO",
+            payment_status="paid",
+            dry_run=True,
+            enrolment_lookup=self._enrolled_lookup_ok,
+            email_sender=None,
+        )
+        self.assertTrue(res_dry["ok"])
+        self.assertEqual(res_dry["status"], "dry_run_prepared")
+        self.assertNotEqual(res_dry["status"], "access_resent")
+        self.assertFalse(res_dry["sent"])
+        self.assertFalse(res_dry["resend_performed"])
+
+    def test_forpsi_smtp_sender_delivers_and_confirms_access_resent(self) -> None:
+        recorded: dict[str, object] = {}
+
+        class FakeSmtpClient:
+            def __init__(self, host: str, port: int, **_kwargs: object) -> None:
+                recorded["host"] = host
+                recorded["port"] = port
+                recorded["ehlo_count"] = 0
+                recorded["starttls"] = False
+                recorded["quit"] = False
+
+            def ehlo(self) -> None:
+                recorded["ehlo_count"] = int(recorded["ehlo_count"]) + 1
+
+            def starttls(self, context=None) -> None:
+                recorded["starttls"] = True
+
+            def login(self, user: str, password: str) -> None:
+                recorded["login_user"] = user
+                recorded["login_pass"] = password
+
+            def send_message(self, msg) -> dict[str, object]:
+                recorded["to"] = msg["To"]
+                recorded["subject"] = msg["Subject"]
+                recorded["message_id"] = msg["Message-ID"]
+                recorded["body"] = msg.get_content()
+                return {}
+
+            def quit(self) -> None:
+                recorded["quit"] = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / "forpsi-info.env"
+            env_file.write_text(
+                "FORPSI_MAIL_USER=info@polarita.cz\n"
+                "FORPSI_MAIL_PASS=tajne-smtp-heslo-123\n"
+                "FORPSI_SMTP_HOST=smtp.forpsi.com\n"
+                "FORPSI_SMTP_PORT=465\n",
+                encoding="utf-8",
+            )
+            sender = akademie_zapis.build_forpsi_smtp_sender(
+                env_file=env_file,
+                environ={},
+                smtp_factory=lambda h, p, **kw: FakeSmtpClient(h, p, **kw),
+            )
+            res_ok = akademie_zapis.resend_access_for_order(
+                order_ref="ORD-95010",
+                email="absolvent@priklad.cz",
+                course="AKAD-E2A-ELEKTRO",
+                payment_status="paid",
+                enrolment_lookup=self._enrolled_lookup_ok,
+                email_sender=sender,
+            )
+
+        self.assertTrue(res_ok["ok"])
+        self.assertTrue(res_ok["sent"])
+        self.assertTrue(res_ok["resend_performed"])
+        self.assertEqual(res_ok["status"], "access_resent")
+        self.assertFalse(res_ok["retryable"])
+        self.assertEqual(recorded["host"], "smtp.forpsi.com")
+        self.assertEqual(recorded["port"], 465)
+        self.assertEqual(recorded["login_user"], "info@polarita.cz")
+        self.assertEqual(recorded["to"], "absolvent@priklad.cz")
+        self.assertTrue(recorded["quit"])
+        self.assertIn("ORD-95010", str(recorded["body"]))
+
+        # Chybějící heslo bez mock factory musí selhat konfigurací (fail-closed).
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_env = Path(tmp) / "missing.env"
+            with self.assertRaises(akademie_zapis.SmtpConfigurationError):
+                akademie_zapis.build_forpsi_smtp_sender(env_file=empty_env, environ={})
+
+        # CLI přepínače --send-live-email a --smtp-env-file jsou registrovány.
+        parsed = akademie_zapis.build_parser().parse_args(
+            [
+                "--resend-access",
+                "--order-ref",
+                "ORD-95011",
+                "--email",
+                "ucastnik@priklad.cz",
+                "--course",
+                "AKAD-POUCENA",
+                "--payment-status",
+                "paid",
+                "--send-live-email",
+                "--smtp-env-file",
+                "/tmp/custom-forpsi.env",
+            ]
+        )
+        self.assertTrue(parsed.send_live_email)
+        self.assertEqual(parsed.smtp_env_file, "/tmp/custom-forpsi.env")
+
+    def test_factual_content_fixes_and_ticr_2027_governance_metadata(self) -> None:
+        # 1. AKAD-POUCENA: správný název online výstupu + náležitosti zákonného zápisu u zaměstnavatele.
+        poucena = self.courses_by_code["AKAD-POUCENA"]
+        self.assertEqual(
+            poucena["certificate_title"],
+            "Potvrzení o absolvování obecné online přípravy osoby poučené",
+        )
+        poucena_m03 = next(m for m in poucena["modules"] if m["code"] == "POUCENA-M03")["content_html"]
+        for phrase in (
+            "Potvrzení o absolvování obecné online přípravy osoby poučené",
+            "specifikace pracoviště",
+            "individuální rozsah",
+            "pověřenou znalou osobou",
+            "lhůta opakování",
+            "podpisy",
+        ):
+            self.assertIn(phrase.casefold(), poucena_m03.casefold())
+
+        # 2. Platnost dokladů: zkouška osoby znalé = 3 roky, úřední osvědčení RT (TIČR) = 5 let.
+        q002 = self.questions_by_code["VEDENI_PROVOZ-002"]
+        correct_002 = next(a for a in q002["answers"] if float(a["fraction"]) == 1.0)
+        self.assertIn("3 roky", correct_002["text"])
+        self.assertIn("5 let", correct_002["text"])
+        self.assertIn("TIČR", correct_002["text"])
+
+        q013 = self.questions_by_code["VEDENI_PROVOZ-013"]
+        correct_013 = next(a for a in q013["answers"] if float(a["fraction"]) == 1.0)
+        self.assertIn("5 let", correct_013["text"])
+
+        ved_m01 = next(m for m in self.courses_by_code["AKAD-E2A-VEDOUCI"]["modules"] if m["code"] == "E2A-VED-M01")["content_html"]
+        self.assertIn("tříletou platnost (3 roky)", ved_m01)
+        self.assertIn("pětiletou platnost (5 let)", ved_m01)
+        self.assertNotIn("revizního technika má platnost maximálně <strong>3 roky</strong>", ved_m01)
+
+        rt_m04 = next(m for m in self.courses_by_code["AKAD-TRENAZER-RT"]["modules"] if m["code"] == "RT-M04")["content_html"]
+        self.assertIn("3letou platnost", rt_m04)
+        self.assertIn("5letou platnost", rt_m04)
+        self.assertNotIn("vedoucích elektrotechniků i revizních techniků", rt_m04)
+
+        # 3. Předseda komise (způsobilost k provádění revizí + výjimka pro provozovatele sítí) a praxe E2A (2 roky / 1 rok).
+        q003 = self.questions_by_code["VEDENI_PROVOZ-003"]
+        correct_003 = next(a for a in q003["answers"] if float(a["fraction"]) == 1.0)
+        self.assertIn("způsobilostí k provádění revizí", correct_003["text"])
+        self.assertIn("provozovatele sítí", correct_003["text"])
+        self.assertNotIn("vyšší kvalifikací", correct_003["text"])
+
+        q004 = self.questions_by_code["VEDENI_PROVOZ-004"]
+        correct_004 = next(a for a in q004["answers"] if float(a["fraction"]) == 1.0)
+        self.assertIn("nejméně 2 roky", correct_004["text"])
+        self.assertIn("nejméně 1 rok na elektrickém zařízení příslušného druhu a napětí", correct_004["text"])
+        self.assertNotIn("dle stupně vzdělání", correct_004["text"])
+
+        self.assertIn("způsobilostí k provádění revizí", ved_m01)
+        self.assertIn("provozovatele sítí", ved_m01)
+        self.assertIn("nejméně 2 roky odborné praxe, z toho nejméně 1 rok na elektrickém zařízení příslušného druhu a napětí", ved_m01)
+
+        # 4. RT lekce 1: povinné údaje v revizní zprávě.
+        rt_m01 = next(m for m in self.courses_by_code["AKAD-TRENAZER-RT"]["modules"] if m["code"] == "RT-M01")["content_html"]
+        for mandatory_field in (
+            "Datum zahájení a datum ukončení revize",
+            "datum předání revizní zprávy",
+            "potvrzení o předání nebo převzetí",
+            "uznávaným elektronickým podpisem",
+        ):
+            self.assertIn(mandatory_field.casefold(), rt_m01.casefold())
+
+        # 5. TIČR 2027 versioning & governance metadata na úrovni katalogu, kategorií i každé otázky.
+        required_gov_keys = ("verze", "ucinnost_od", "zdroj", "schvalil_garant", "posledni_kontrola_ticr")
+        self.assertIn("catalog_governance", self.data)
+        for key in required_gov_keys:
+            self.assertTrue(str(self.data["catalog_governance"].get(key, "")).strip())
+        self.assertEqual(self.data["catalog_governance"]["ucinnost_od"], "2027-01-01")
+
+        for cat in self.data["question_categories"]:
+            for key in required_gov_keys:
+                self.assertTrue(str(cat.get(key, "")).strip(), f"Chybí {key} v kategorii {cat['code']}")
+            for q in cat["questions"]:
+                for key in required_gov_keys:
+                    self.assertTrue(str(q.get(key, "")).strip(), f"Chybí {key} v otázce {q['code']}")
+                self.assertEqual(q["ucinnost_od"], "2027-01-01")
+
+        # 6. Žádné zakázané citace paragrafů ani čísel předpisů/norem dle kanon.json.
+        for forbidden_re in (r"§ ?\d", r"\d+/\d{4} Sb\.", r"ČSN ?(EN|IEC|ISO|\d)"):
+            self.assertIsNone(re.search(forbidden_re, self.raw_json_text), f"Nalezen zakázaný vzor {forbidden_re} v JSON.")
+            self.assertIsNone(re.search(forbidden_re, self.php_source), f"Nalezen zakázaný vzor {forbidden_re} v PHP.")
+
+    def test_php_first_run_customcert_fix_random_quiz_and_2027_calendar(self) -> None:
+        src = self.php_source
+
+        # 1. Oprava 1. běhu customcert PDF: data se naplní před factory->create() + okamžitá kontrola a post-condition assert.
+        m_cert = re.search(r"function polarita_ensure_certificate\(.*?\n\}\n", src, flags=re.DOTALL)
+        self.assertIsNotNone(m_cert)
+        cert_fn = m_cert.group(0)
+        pos_data_assign = cert_fn.index("$record->data = $jsonData;")
+        pos_instance_create = cert_fn.index("$elementInstance = $factory->create($elType, $record);")
+        pos_repo_create = cert_fn.index("$elements->create($elementInstance, element_layout::from_record($record));")
+        self.assertLess(pos_data_assign, pos_instance_create)
+        self.assertLess(pos_instance_create, pos_repo_create)
+        self.assertIn("nema po 1. behu ulozena kompletni data prvku", cert_fn)
+
+        # Obohacené prvky šablon: E2A/Vedoucí (platnost_do, predseda_komise, podpis, odborná kvalifikace) a Poučená.
+        self.assertIn("platnost_do", src)
+        self.assertIn("predseda_komise", src)
+        self.assertIn("Podpis předsedy komise", src)
+        self.assertIn("Odborná kvalifikace", src)
+        self.assertIn("Potvrzení o absolvování obecné online přípravy osoby poučené", src)
+        self.assertIn("specifikace pracoviště", src)
+        self.assertIn("individuálního rozsahu", src)
+        self.assertIn("ověření pověřenou znalou osobou", src)
+        self.assertIn("lhůty opakování", src)
+        self.assertIn("podpisů obou osob", src)
+
+        # 2. Náhodný výběr otázek v online testech přes question_set_references / add_random_questions.
+        self.assertIn("function polarita_plan_random_counts_by_category(", src)
+        self.assertIn("function polarita_add_random_slots_for_category(", src)
+        self.assertIn("add_random_questions(", src)
+        self.assertIn("question_set_references", src)
+        self.assertIn("includesubcategories", src)
+        self.assertIn("$DB->set_field('quiz_sections', 'shufflequestions', 1", src)
+        self.assertIn("$verifiedRandom !== $targetCount || $verifiedFixed !== 0", src)
+
+        # 3. Publikované termíny prezenčních zkoušek od ledna 2027 v kurzovém kalendáři Moodle + kapacita 12 + náhradníci.
+        self.assertIn("require_once $CFG->dirroot . '/calendar/lib.php';", src)
+        self.assertIn("function polarita_ensure_exam_calendar_events(", src)
+        self.assertIn("calendar_event::create($eventPayload, false)", src)
+        self.assertIn("2027-01-14", src)
+        self.assertIn("2027-01-28", src)
+        self.assertIn("2027-02-11", src)
+        self.assertIn("09:00 CET", src)
+        self.assertIn("waitlist", src.lower())
+
+        for in_person_code in ("AKAD-E2A-ELEKTRO", "AKAD-E2A-VEDOUCI"):
+            exam_dates = self.courses_by_code[in_person_code].get("exam_dates")
+            self.assertIsInstance(exam_dates, list)
+            self.assertGreaterEqual(len(exam_dates), 3)
+            for slot in exam_dates:
+                self.assertGreaterEqual(slot["date"], "2027-01-01")
+                self.assertEqual(slot["capacity"], 12)
+                self.assertTrue(slot["waitlist_enabled"])
+
+
 if __name__ == "__main__":
     unittest.main()

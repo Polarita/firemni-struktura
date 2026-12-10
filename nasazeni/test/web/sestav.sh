@@ -16,7 +16,7 @@ case "$phase" in
         rm -rf src public dist .astro
         cp -r /opt/polarita-web-src/{src,public} .
         cp /opt/polarita-web-src/{astro.config.mjs,tsconfig.json} .
-        npm run build
+        POLARITA_WEB_BASE="${POLARITA_WEB_BASE:-/}" npm run build
         ;;
     *) exit 2 ;;
 esac

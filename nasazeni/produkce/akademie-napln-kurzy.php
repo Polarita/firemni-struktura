@@ -34,6 +34,7 @@ require_once $CFG->libdir . '/questionlib.php';
 require_once $CFG->dirroot . '/question/engine/bank.php';
 require_once $CFG->libdir . '/resourcelib.php';
 require_once $CFG->libdir . '/completionlib.php';
+require_once $CFG->dirroot . '/calendar/lib.php';
 require_once $CFG->dirroot . '/mod/quiz/lib.php';
 require_once $CFG->dirroot . '/mod/quiz/locallib.php';
 require_once $CFG->dirroot . '/mod/offlinequiz/lib.php';
@@ -163,10 +164,53 @@ function polarita_ensure_course(array $courseData): stdClass {
 }
 
 /**
- * Nastavi v kurzu enrol_manual (enabled) a enrol_self (enabled, klic, role student).
+ * Bezpecne nacte volitelny neveřejny registracni klic pro self-enrol z runtime prostredi.
+ *
+ * V repozitari ani v akademie-kurzy-data.json nesmi byt zadne pevne registracni klice.
+ * Self-enrol zustava ve vychozim stavu vypnuty, pokud pri nasazeni neni explicitne predana
+ * promenna POLARITA_MOODLE_ENROL_KEY_<SHORTNAME> o delce alespon 16 znaku.
  */
-function polarita_ensure_enrolments(stdClass $course, string $enrolKey, int $studentRoleId): void {
+function polarita_resolve_runtime_self_enrol_key(string $shortname): ?string {
+    $normalized = strtoupper((string)preg_replace('/[^A-Za-z0-9]+/', '_', $shortname));
+    $candidates = array_values(array_unique([
+        'POLARITA_MOODLE_ENROL_KEY_' . $normalized,
+        'POLARITA_MOODLE_ENROL_KEY_' . strtoupper($shortname),
+    ]));
+
+    foreach ($candidates as $envName) {
+        $raw = getenv($envName);
+        if ($raw === false) {
+            continue;
+        }
+        $key = trim((string)$raw);
+        if ($key === '') {
+            continue;
+        }
+        if (strlen($key) < 16) {
+            throw new RuntimeException(
+                "Promenna {$envName} pro self-enrol kurzu {$shortname} musi mit alespon 16 znaku."
+            );
+        }
+        return $key;
+    }
+
+    return null;
+}
+
+/**
+ * Nastavi v kurzu enrol_manual (enabled) a enrol_self (ve vychozim stavu DISABLED bez hesla).
+ *
+ * Zapis ucastniku probiha primarne pres enrol_manual (akademie_zapis.py po overeni uhrady).
+ * Metoda enrol_self se aktivuje vyhradne pri explicitnim runtime klici (>= 16 znaku).
+ */
+function polarita_ensure_enrolments(stdClass $course, int $studentRoleId, ?string $runtimeSelfEnrolKey = null): void {
     global $DB;
+
+    if ($runtimeSelfEnrolKey !== null && strlen($runtimeSelfEnrolKey) < 16) {
+        throw new RuntimeException(
+            "Runtime klic pro self-enrol kurzu {$course->shortname} musi mit alespon 16 znaku."
+        );
+    }
 
     $manualPlugin = enrol_get_plugin('manual');
     if (!$manualPlugin) {
@@ -190,13 +234,30 @@ function polarita_ensure_enrolments(stdClass $course, string $enrolKey, int $stu
         throw new RuntimeException('Chybi plugin enrol_self.');
     }
     $selfInstance = $DB->get_record('enrol', ['courseid' => $course->id, 'enrol' => 'self']);
+
+    if ($runtimeSelfEnrolKey === null) {
+        if ($selfInstance) {
+            $update = clone $selfInstance;
+            $update->status = ENROL_INSTANCE_DISABLED;
+            $update->roleid = $studentRoleId;
+            $update->password = '';
+            $update->customint6 = 0;
+            $selfPlugin->update_instance($selfInstance, $update);
+            $selfPlugin->update_status($selfInstance, ENROL_INSTANCE_DISABLED);
+            // Vynuluj pripadne historicky ulozene heslo i primo v tabulce enrol.
+            $DB->set_field('enrol', 'password', '', ['id' => $selfInstance->id]);
+            $DB->set_field('enrol', 'status', ENROL_INSTANCE_DISABLED, ['id' => $selfInstance->id]);
+        }
+        return;
+    }
+
     if (!$selfInstance) {
         $selfId = $selfPlugin->add_default_instance($course);
         if (!$selfId) {
             $selfId = $selfPlugin->add_instance($course, [
                 'status' => ENROL_INSTANCE_ENABLED,
                 'roleid' => $studentRoleId,
-                'password' => $enrolKey,
+                'password' => $runtimeSelfEnrolKey,
                 'customint6' => 1,
             ]);
         }
@@ -206,7 +267,7 @@ function polarita_ensure_enrolments(stdClass $course, string $enrolKey, int $stu
     $update = clone $selfInstance;
     $update->status = ENROL_INSTANCE_ENABLED;
     $update->roleid = $studentRoleId;
-    $update->password = $enrolKey;
+    $update->password = $runtimeSelfEnrolKey;
     $update->customint6 = 1;
     $selfPlugin->update_instance($selfInstance, $update);
 }
@@ -274,8 +335,10 @@ function polarita_import_questions(stdClass $bankCm, array $categoryCodes, array
     $bankContext = context_module::instance($bankCm->id);
     $defaultCat = question_get_default_category($bankContext->id, true);
     $imported = 0;
+    $updated = 0;
     $total = 0;
     $byCategory = [];
+    $categoryIds = [];
 
     $editor = static fn(string $html): array => ['text' => $html, 'format' => FORMAT_HTML];
     $empty = $editor('');
@@ -304,10 +367,49 @@ function polarita_import_questions(stdClass $bankCm, array $categoryCodes, array
             ];
             $qcat->id = $DB->insert_record('question_categories', $qcat);
         }
+        $categoryIds[$catCode] = (int)$qcat->id;
 
         $byCategory[$catCode] = [];
         foreach ($catData['questions'] as $q) {
             $qCode = (string)$q['code'];
+            $answersEditor = [];
+            $feedbacksEditor = [];
+            $fractions = [];
+            $expectedAnswersSig = [];
+            foreach ($q['answers'] as $ans) {
+                $ansHtml = $toHtml((string)$ans['text']);
+                $fbHtml = $toHtml((string)($ans['feedback'] ?? ''));
+                $frac = (float)$ans['fraction'];
+                $answersEditor[] = $editor($ansHtml);
+                $feedbacksEditor[] = $editor($fbHtml);
+                $fractions[] = $frac;
+                $expectedAnswersSig[] = [
+                    'answer' => trim($ansHtml),
+                    'feedback' => trim($fbHtml),
+                    'fraction' => round($frac, 4),
+                ];
+            }
+            $expectedQuestionHtml = $toHtml((string)$q['text']);
+            $expectedName = (string)$q['name'];
+
+            $form = (object)[
+                'category' => (string)$qcat->id,
+                'name' => $expectedName,
+                'idnumber' => $qCode,
+                'defaultmark' => 1,
+                'questiontext' => $editor($expectedQuestionHtml),
+                'generalfeedback' => $empty,
+                'single' => 1,
+                'shuffleanswers' => 1,
+                'answernumbering' => 'abc',
+                'answer' => $answersEditor,
+                'feedback' => $feedbacksEditor,
+                'fraction' => $fractions,
+                'correctfeedback' => $empty,
+                'partiallycorrectfeedback' => $empty,
+                'incorrectfeedback' => $empty,
+            ];
+
             $entry = $DB->get_record_sql(
                 "SELECT qbe.id
                    FROM {question_bank_entries} qbe
@@ -330,33 +432,38 @@ function polarita_import_questions(stdClass $bankCm, array $categoryCodes, array
                 }
                 $qid = (int)reset($versions)->questionid;
                 $entryId = (int)$entry->id;
-            } else {
-                $answersEditor = [];
-                $feedbacksEditor = [];
-                $fractions = [];
-                foreach ($q['answers'] as $ans) {
-                    $answersEditor[] = $editor($toHtml((string)$ans['text']));
-                    $feedbacksEditor[] = $editor($toHtml((string)($ans['feedback'] ?? '')));
-                    $fractions[] = (float)$ans['fraction'];
-                }
 
-                $form = (object)[
-                    'category' => (string)$qcat->id,
-                    'name' => (string)$q['name'],
-                    'idnumber' => $qCode,
-                    'defaultmark' => 1,
-                    'questiontext' => $editor($toHtml((string)$q['text'])),
-                    'generalfeedback' => $empty,
-                    'single' => 1,
-                    'shuffleanswers' => 1,
-                    'answernumbering' => 'abc',
-                    'answer' => $answersEditor,
-                    'feedback' => $feedbacksEditor,
-                    'fraction' => $fractions,
-                    'correctfeedback' => $empty,
-                    'partiallycorrectfeedback' => $empty,
-                    'incorrectfeedback' => $empty,
-                ];
+                $existingQ = $DB->get_record('question', ['id' => $qid]);
+                $existingAns = array_values($DB->get_records('question_answers', ['question' => $qid], 'id ASC'));
+                $currentAnswersSig = [];
+                foreach ($existingAns as $ea) {
+                    $currentAnswersSig[] = [
+                        'answer' => trim((string)$ea->answer),
+                        'feedback' => trim((string)$ea->feedback),
+                        'fraction' => round((float)$ea->fraction, 4),
+                    ];
+                }
+                $needsUpdate = !$existingQ
+                    || trim((string)$existingQ->name) !== trim($expectedName)
+                    || trim((string)$existingQ->questiontext) !== trim($expectedQuestionHtml)
+                    || $currentAnswersSig !== $expectedAnswersSig;
+
+                if ($needsUpdate) {
+                    $existingQuestionData = question_bank::load_question_data($qid);
+                    $updateForm = clone $form;
+                    $updateForm->id = $qid;
+                    $updateForm->category = "{$qcat->id},{$bankContext->id}";
+                    $saved = question_bank::get_qtype('multichoice')->save_question($existingQuestionData, $updateForm);
+                    $qid = (int)$saved->id;
+                    $entryId = (int)$DB->get_field(
+                        'question_versions',
+                        'questionbankentryid',
+                        ['questionid' => $qid],
+                        MUST_EXIST
+                    );
+                    $updated++;
+                }
+            } else {
                 $saved = question_bank::get_qtype('multichoice')->save_question(
                     (object)['qtype' => 'multichoice'],
                     $form
@@ -382,8 +489,11 @@ function polarita_import_questions(stdClass $bankCm, array $categoryCodes, array
 
     return [
         'imported' => $imported,
+        'updated' => $updated,
         'total' => $total,
         'by_category' => $byCategory,
+        'category_ids' => $categoryIds,
+        'bank_context_id' => (int)$bankContext->id,
     ];
 }
 
@@ -599,7 +709,7 @@ HTML;
 <div class="polarita-test-pokyny">
   <p><strong>Parametry online testu:</strong></p>
   <ul>
-    <li><strong>Rozsah a čas:</strong> {$qCount} otázek, časový limit {$timeLimit} minut.</li>
+    <li><strong>Rozsah a čas:</strong> {$qCount} náhodně losovaných otázek bez duplicit z tematické banky kurzu, časový limit {$timeLimit} minut.</li>
     <li><strong>Hranice úspěchu a pokusy:</strong> hranice úspěchu {$passingPct} %, {$attemptsLabel} (zbývající pokusy jsou uvedeny přímo níže).</li>
     {$prereqLine}
   </ul>
@@ -610,7 +720,124 @@ HTML;
 }
 
 /**
- * Idempotentne vytvori nebo aktualizuje online test (mod_quiz), naplni sloty bez duplicit a nastavi gradepass i dostupnost po lekcich.
+ * Rovnomerne (round-robin) rozdeli pozadovany pocet nahodne losovanych otazek mezi kategorie testu.
+ *
+ * @return array<string, int>
+ */
+function polarita_plan_random_counts_by_category(array $categoryCodes, array $byCategory, int $targetCount): array {
+    $counts = [];
+    $available = [];
+    foreach ($categoryCodes as $catCode) {
+        $counts[$catCode] = 0;
+        $available[$catCode] = count($byCategory[$catCode] ?? []);
+    }
+
+    $assigned = 0;
+    while ($assigned < $targetCount) {
+        $addedInRound = false;
+        foreach ($categoryCodes as $catCode) {
+            if ($counts[$catCode] < $available[$catCode]) {
+                $counts[$catCode]++;
+                $assigned++;
+                $addedInRound = true;
+                if ($assigned >= $targetCount) {
+                    break 2;
+                }
+            }
+        }
+        if (!$addedInRound) {
+            break;
+        }
+    }
+
+    if ($assigned < $targetCount) {
+        throw new RuntimeException(
+            'Nedostatek otazek pro nahodne losovani v kategoriich (' . implode(',', $categoryCodes) . '): pozadovano ' . $targetCount . ', dostupnych ' . $assigned
+        );
+    }
+
+    return $counts;
+}
+
+/**
+ * Prida nahodne losovane sloty z dane kategorie banky otazek pres Moodle 5.x question_set_references API.
+ */
+function polarita_add_random_slots_for_category(
+    \mod_quiz\quiz_settings $quizObj,
+    stdClass $quiz,
+    int $categoryId,
+    int $bankContextId,
+    int $count
+): void {
+    global $DB;
+
+    if ($count <= 0) {
+        return;
+    }
+
+    $jointype = class_exists('\core\output\datafilter')
+        ? \core\output\datafilter::JOINTYPE_ANY
+        : 1;
+    $catJointype = class_exists('\core_question\local\bank\condition')
+        ? \core_question\local\bank\condition::JOINTYPE_DEFAULT
+        : 1;
+    $filtercondition = [
+        'cat' => "{$categoryId},{$bankContextId}",
+        'jointype' => $jointype,
+        'filter' => [
+            'category' => [
+                'jointype' => $catJointype,
+                'values' => [$categoryId],
+                'filteroptions' => [
+                    'includesubcategories' => false,
+                ],
+            ],
+        ],
+        'qpage' => 0,
+        'qperpage' => 100,
+        'tabname' => 'questions',
+    ];
+
+    $structure = $quizObj->get_structure();
+    if (method_exists($structure, 'add_random_questions')) {
+        $structure->add_random_questions(0, $count, $filtercondition);
+        return;
+    }
+
+    if (function_exists('quiz_add_random_questions')) {
+        quiz_add_random_questions($quiz, 0, $categoryId, $count);
+        return;
+    }
+
+    // Bezpecny zalozni zapis primo do quiz_slots + question_set_references (Moodle 4.3+ / 5.x schema).
+    $quizContext = context_module::instance((int)$quiz->cmid);
+    $maxSlot = (int)$DB->get_field_sql(
+        'SELECT COALESCE(MAX(slot), 0) FROM {quiz_slots} WHERE quizid = :quizid',
+        ['quizid' => $quiz->id]
+    );
+    $filterJson = json_encode($filtercondition, JSON_THROW_ON_ERROR);
+    for ($i = 0; $i < $count; $i++) {
+        $nextSlot = $maxSlot + $i + 1;
+        $slotId = (int)$DB->insert_record('quiz_slots', (object)[
+            'slot' => $nextSlot,
+            'quizid' => (int)$quiz->id,
+            'page' => $nextSlot,
+            'requireprevious' => 0,
+            'maxmark' => 1.0,
+        ]);
+        $DB->insert_record('question_set_references', (object)[
+            'usingcontextid' => (int)$quizContext->id,
+            'component' => 'mod_quiz',
+            'questionarea' => 'slot',
+            'itemid' => $slotId,
+            'questionscontextid' => $bankContextId,
+            'filtercondition' => $filterJson,
+        ]);
+    }
+}
+
+/**
+ * Idempotentne vytvori nebo aktualizuje online test (mod_quiz), nastavi nahodny vyber bez duplicit (question_set_references), gradepass i dostupnost po lekcich.
  */
 function polarita_ensure_quiz(stdClass $course, array $courseData, array $byCategory, array $lessonCms = []): stdClass {
     global $DB;
@@ -708,46 +935,111 @@ function polarita_ensure_quiz(stdClass $course, array $courseData, array $byCate
     $quiz = $DB->get_record('quiz', ['id' => $cm->instance], '*', MUST_EXIST);
     $quiz->cmid = $cm->id;
 
-    // Zkontroluj existujici sloty v quiz_slots + question_references pred pridanim.
+    // Zkontroluj existujici sloty: rozlis pevne (question_references) vs nahodne losovane (question_set_references).
     $existingSlots = $DB->get_records_sql(
-        "SELECT qs.id, qs.slot, qr.questionbankentryid
+        "SELECT qs.id, qs.slot, qr.id AS fixedrefid, qsr.id AS randomrefid
            FROM {quiz_slots} qs
            LEFT JOIN {question_references} qr
              ON qr.itemid = qs.id AND qr.component = 'mod_quiz' AND qr.questionarea = 'slot'
+           LEFT JOIN {question_set_references} qsr
+             ON qsr.itemid = qs.id AND qsr.component = 'mod_quiz' AND qsr.questionarea = 'slot'
           WHERE qs.quizid = :quizid
           ORDER BY qs.slot ASC",
         ['quizid' => $quiz->id]
     );
 
-    $existingEntries = [];
+    $fixedSlotCount = 0;
+    $randomSlotCount = 0;
     foreach ($existingSlots as $slotRow) {
-        if (!empty($slotRow->questionbankentryid)) {
-            $existingEntries[(int)$slotRow->questionbankentryid] = true;
+        if (!empty($slotRow->fixedrefid)) {
+            $fixedSlotCount++;
+        }
+        if (!empty($slotRow->randomrefid)) {
+            $randomSlotCount++;
         }
     }
 
-    $currentCount = count($existingSlots);
     $targetCount = (int)$quizData['question_count'];
-    $addedAny = false;
+    $hasRealAttempts = $DB->record_exists('quiz_attempts', ['quiz' => $quiz->id, 'preview' => 0]);
+    $needsRandomRebuild = ($fixedSlotCount > 0 || $randomSlotCount !== $targetCount || count($existingSlots) !== $targetCount);
+    $rebuiltSlots = false;
 
-    if ($currentCount < $targetCount) {
-        $candidates = polarita_select_questions_balanced($quizData['categories'], $byCategory, $targetCount);
-        foreach ($candidates as $item) {
-            if ($currentCount >= $targetCount) {
-                break;
+    if ($needsRandomRebuild && !$hasRealAttempts) {
+        $quizObjForEdit = \mod_quiz\quiz_settings::create((int)$quiz->id);
+        $structure = $quizObjForEdit->get_structure();
+        if (!empty($existingSlots)) {
+            $slotsDesc = array_reverse(array_values($existingSlots));
+            foreach ($slotsDesc as $slotRow) {
+                $structure->remove_slot((int)$slotRow->slot);
             }
-            if (isset($existingEntries[$item['entryid']])) {
+        }
+
+        $planByCategory = polarita_plan_random_counts_by_category($quizData['categories'], $byCategory, $targetCount);
+        foreach ($planByCategory as $catCode => $drawCount) {
+            if ($drawCount <= 0) {
                 continue;
             }
-            if (quiz_add_quiz_question($item['questionid'], $quiz) !== false) {
-                $existingEntries[$item['entryid']] = true;
-                $currentCount++;
-                $addedAny = true;
+            $firstItem = $byCategory[$catCode][0] ?? null;
+            if (!$firstItem || empty($firstItem['entryid'])) {
+                throw new RuntimeException("Chybi otazky v kategorii {$catCode} pro nahodny vyber testu {$shortname}-QUIZ.");
             }
+            $catRow = $DB->get_record_sql(
+                "SELECT qc.id, qc.contextid
+                   FROM {question_categories} qc
+                   JOIN {question_bank_entries} qbe ON qbe.questioncategoryid = qc.id
+                  WHERE qbe.id = :entryid",
+                ['entryid' => (int)$firstItem['entryid']],
+                MUST_EXIST
+            );
+            $quizObjStep = \mod_quiz\quiz_settings::create((int)$quiz->id);
+            polarita_add_random_slots_for_category(
+                $quizObjStep,
+                $quiz,
+                (int)$catRow->id,
+                (int)$catRow->contextid,
+                $drawCount
+            );
+        }
+
+        if (function_exists('quiz_repaginate_questions')) {
+            quiz_repaginate_questions((int)$quiz->id, 1);
+        }
+        $rebuiltSlots = true;
+
+        // Post-condition overeni: zadne pevne sloty, presne targetCount nahodnych slotu v question_set_references.
+        $verifiedTotal = (int)$DB->count_records('quiz_slots', ['quizid' => $quiz->id]);
+        $verifiedRandom = (int)$DB->count_records_sql(
+            "SELECT COUNT(qsr.id)
+               FROM {quiz_slots} qs
+               JOIN {question_set_references} qsr
+                 ON qsr.itemid = qs.id AND qsr.component = 'mod_quiz' AND qsr.questionarea = 'slot'
+              WHERE qs.quizid = :quizid",
+            ['quizid' => $quiz->id]
+        );
+        $verifiedFixed = (int)$DB->count_records_sql(
+            "SELECT COUNT(qr.id)
+               FROM {quiz_slots} qs
+               JOIN {question_references} qr
+                 ON qr.itemid = qs.id AND qr.component = 'mod_quiz' AND qr.questionarea = 'slot'
+              WHERE qs.quizid = :quizid",
+            ['quizid' => $quiz->id]
+        );
+        if ($verifiedTotal !== $targetCount || $verifiedRandom !== $targetCount || $verifiedFixed !== 0) {
+            throw new RuntimeException(
+                "Online test {$shortname}-QUIZ nema korektni nahodny vyber: total={$verifiedTotal}, random={$verifiedRandom}, fixed={$verifiedFixed}, cil={$targetCount}."
+            );
         }
     }
 
-    if ($addedAny) {
+    // Zapni promichani poradi otazek v sekcich testu pro kazdy novy pokus.
+    $sections = $DB->get_records('quiz_sections', ['quizid' => $quiz->id]);
+    foreach ($sections as $sectionRow) {
+        if ((int)$sectionRow->shufflequestions !== 1) {
+            $DB->set_field('quiz_sections', 'shufflequestions', 1, ['id' => $sectionRow->id]);
+        }
+    }
+
+    if ($rebuiltSlots) {
         quiz_delete_previews($quiz);
     }
 
@@ -981,6 +1273,136 @@ HTML;
 }
 
 /**
+ * Vychozi publikovane terminy prezencnich komisionalnich zkousek od ledna 2027 (CET, kapacita 12, nahradnici).
+ *
+ * @return list<array<string, mixed>>
+ */
+function polarita_default_exam_dates_2027(): array {
+    return [
+        [
+            'code' => 'TERM-2027-01-14',
+            'date' => '2027-01-14',
+            'start_iso' => '2027-01-14T09:00:00+01:00',
+            'duration_minutes' => 180,
+            'capacity' => 12,
+            'waitlist_enabled' => true,
+            'location' => 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)',
+        ],
+        [
+            'code' => 'TERM-2027-01-28',
+            'date' => '2027-01-28',
+            'start_iso' => '2027-01-28T09:00:00+01:00',
+            'duration_minutes' => 180,
+            'capacity' => 12,
+            'waitlist_enabled' => true,
+            'location' => 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)',
+        ],
+        [
+            'code' => 'TERM-2027-02-11',
+            'date' => '2027-02-11',
+            'start_iso' => '2027-02-11T09:00:00+01:00',
+            'duration_minutes' => 180,
+            'capacity' => 12,
+            'waitlist_enabled' => true,
+            'location' => 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)',
+        ],
+        [
+            'code' => 'TERM-2027-02-25',
+            'date' => '2027-02-25',
+            'start_iso' => '2027-02-25T09:00:00+01:00',
+            'duration_minutes' => 180,
+            'capacity' => 12,
+            'waitlist_enabled' => true,
+            'location' => 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)',
+        ],
+    ];
+}
+
+/**
+ * Idempotentne publikuje konkretni terminy prezencnich zkousek od ledna 2027 do kurzoveho kalendare Moodle.
+ */
+function polarita_ensure_exam_calendar_events(stdClass $course, array $courseData): int {
+    global $DB, $USER;
+
+    $shortname = (string)$courseData['code'];
+    $courseName = (string)$courseData['name'];
+    $examDates = !empty($courseData['exam_dates']) && is_array($courseData['exam_dates'])
+        ? array_values($courseData['exam_dates'])
+        : polarita_default_exam_dates_2027();
+
+    $esc = static fn(string $text): string => htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    $minStartTs = strtotime('2027-01-01T00:00:00+01:00');
+    $readyCount = 0;
+
+    foreach ($examDates as $slot) {
+        $startIso = (string)($slot['start_iso'] ?? '');
+        $timestart = strtotime($startIso);
+        if ($timestart === false || $timestart < $minStartTs) {
+            throw new RuntimeException("Neplatny termin prezencni zkousky pro {$shortname}: {$startIso}");
+        }
+        $durationMinutes = max(60, (int)($slot['duration_minutes'] ?? 180));
+        $capacity = max(1, (int)($slot['capacity'] ?? 12));
+        $location = (string)($slot['location'] ?? 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)');
+        $dateLabel = (string)($slot['date'] ?? date('Y-m-d', $timestart));
+        $termCode = (string)($slot['code'] ?? ('TERM-' . $dateLabel));
+
+        $eventName = "Prezenční komisionální zkouška — {$shortname} ({$dateLabel}, 09:00 CET)";
+        $descHtml = '<div class="polarita-kalendar-termin">'
+            . '<p><strong>Program:</strong> ' . $esc($courseName) . ' (<code>' . $esc($shortname) . '</code>)</p>'
+            . '<p><strong>Termín a čas:</strong> ' . $esc($dateLabel) . ', 09:00 CET (trvání ' . $durationMinutes . ' minut — písemný test arch A/B + ústní přezkoušení před 3člennou komisí Polarita s.r.o., kód termínu <code>' . $esc($termCode) . '</code>).</p>'
+            . '<p><strong>Místo konání:</strong> ' . $esc($location) . '</p>'
+            . '<p><strong>Kapacita:</strong> ' . $capacity . ' účastníků. Po naplnění kapacity se uplatňuje seznam <strong>náhradníků (waitlist)</strong> — při uvolnění místa nebo vypsání doplňkového termínu vás studijní oddělení neprodleně kontaktuje.</p>'
+            . '<p><strong>Rezervace a potvrzení účasti:</strong> Po složení online testu (&ge; 80 %) potvrďte zvolený termín studijnímu oddělení na <a href="tel:+420217217314">+420 217 217 314</a> nebo <a href="mailto:info@polarita.cz">info@polarita.cz</a> (uveďte číslo objednávky a kód termínu <code>' . $esc($termCode) . '</code>).</p>'
+            . '</div>';
+
+        $eventPayload = (object)[
+            'name' => $eventName,
+            'description' => $descHtml,
+            'format' => FORMAT_HTML,
+            'courseid' => (int)$course->id,
+            'groupid' => 0,
+            'userid' => (int)($USER->id ?? 2),
+            'modulename' => '',
+            'instance' => 0,
+            'eventtype' => 'course',
+            'type' => defined('CALENDAR_EVENT_TYPE_STANDARD') ? CALENDAR_EVENT_TYPE_STANDARD : 0,
+            'timestart' => $timestart,
+            'timeduration' => $durationMinutes * 60,
+            'visible' => 1,
+            'location' => $location,
+        ];
+
+        $existing = $DB->get_record('event', [
+            'courseid' => (int)$course->id,
+            'eventtype' => 'course',
+            'modulename' => '',
+            'timestart' => $timestart,
+        ]);
+
+        if ($existing) {
+            $calEvent = calendar_event::load((int)$existing->id);
+            $calEvent->update($eventPayload, false);
+        } else {
+            calendar_event::create($eventPayload, false);
+        }
+        $readyCount++;
+    }
+
+    $verifiedEvents = (int)$DB->count_records_select(
+        'event',
+        "courseid = :courseid AND eventtype = 'course' AND timestart >= :minstart AND visible = 1",
+        ['courseid' => (int)$course->id, 'minstart' => $minStartTs]
+    );
+    if ($verifiedEvents < count($examDates)) {
+        throw new RuntimeException(
+            "Kalendar kurzu {$shortname} nema vsechny publikovane terminy od ledna 2027 (overeno {$verifiedEvents}, pozadovano " . count($examDates) . ")."
+        );
+    }
+
+    return $readyCount;
+}
+
+/**
  * Idempotentne vytvori nebo aktualizuje mezistupen po online testu (>= 80 %) pro kurzy s prezencni zkouskou.
  */
 function polarita_ensure_online_prep_confirmation(stdClass $course, array $courseData, stdClass $quiz): stdClass {
@@ -1011,15 +1433,36 @@ function polarita_ensure_online_prep_confirmation(stdClass $course, array $cours
         'showc' => [true],
     ];
 
+    $examDates = !empty($courseData['exam_dates']) && is_array($courseData['exam_dates'])
+        ? array_values($courseData['exam_dates'])
+        : polarita_default_exam_dates_2027();
+    $dateRowsHtml = '';
+    foreach ($examDates as $slot) {
+        $dCode = $esc((string)($slot['code'] ?? ''));
+        $dDate = $esc((string)($slot['date'] ?? ''));
+        $dCap = (int)($slot['capacity'] ?? 12);
+        $dLoc = $esc((string)($slot['location'] ?? 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)'));
+        $dateRowsHtml .= "      <tr><td><code>{$dCode}</code></td><td>{$dDate}, 09:00 CET</td><td>{$dCap} míst (+ náhradníci / waitlist)</td><td>{$dLoc}</td></tr>\n";
+    }
+
     $html = <<<HTML
 <div class="polarita-online-priprava-potvrzeni">
   <h3>Potvrzení o absolvování online přípravy</h3>
   <p>Gratulujeme! Úspěšně jste splnil(a) online přípravný test v programu <strong>{$courseName}</strong> (kód <code>{$shortname}</code>) s výsledkem alespoň <strong>{$passingInt} %</strong>.</p>
   <p><strong>Důležité upozornění:</strong> Toto potvrzení dokládá dokončení online přípravné části a <strong>nenahrazuje konečný doklad o složení zkoušky</strong> odborné způsobilosti v elektrotechnice.</p>
+  <h4>Vypsané termíny prezenčních komisionálních zkoušek od ledna 2027</h4>
+  <p>Aktuální termíny jsou zveřejněny také přímo v <strong>kalendáři tohoto kurzu</strong>. Při naplnění kapacity 12 účastníků vedeme pořadník náhradníků (waitlist) s přednostním zařazením.</p>
+  <table>
+    <thead>
+      <tr><th>Kód termínu</th><th>Datum a čas</th><th>Kapacita</th><th>Místo konání</th></tr>
+    </thead>
+    <tbody>
+{$dateRowsHtml}    </tbody>
+  </table>
   <h4>Jak vybrat termín prezenční komisionální zkoušky</h4>
   <ol>
     <li>Připravte si číslo své objednávky, doklad o ukončeném elektrotechnickém vzdělání, potvrzení o odborné praxi a platný lékařský posudek o zdravotní způsobilosti.</li>
-    <li>Pro rezervaci termínu prezenční komisionální zkoušky (zahrnuté v ceně kurzu) kontaktujte studijní oddělení Akademie Polarita na telefonu <a href="tel:+420217217314">+420 217 217 314</a> nebo e-mailu <a href="mailto:info@polarita.cz">info@polarita.cz</a> (uveďte kód kurzu <code>{$shortname}</code> a číslo objednávky).</li>
+    <li>Pro rezervaci vybraného termínu prezenční komisionální zkoušky (zahrnuté v ceně kurzu) kontaktujte studijní oddělení Akademie Polarita na telefonu <a href="tel:+420217217314">+420 217 217 314</a> nebo e-mailu <a href="mailto:info@polarita.cz">info@polarita.cz</a> (uveďte kód kurzu <code>{$shortname}</code>, kód termínu a číslo objednávky).</li>
     <li>Prezenční zkouška probíhá před 3člennou zkušební komisí (písemný test arch A/B + ústní přezkoušení).</li>
     <li>Konečný <strong>„{$certTitle}“</strong> v sekci <em>Osvědčení</em> se odemkne výhradně až po zaznamenání vyhovujícího výsledku prezenční komisionální zkoušky (min. {$passingInt} % a splnění prezenčního modulu) a schválení zkušební komisí.</li>
   </ol>
@@ -1048,7 +1491,80 @@ HTML;
 }
 
 /**
+ * Sestavi seznam prvku sablony customcert podle typu kurzu (E2A/Vedouci, Poucena, Trenazer RT).
+ *
+ * @return list<array{0: string, 1: string, 2: string, 3: int, 4: int}>
+ */
+function polarita_build_certificate_layout(array $courseData, string $shortname, string $certTitle, bool $requiresInPerson): array {
+    $qualType = (string)($courseData['qualification_type'] ?? '');
+    $courseName = (string)$courseData['name'];
+
+    if ($requiresInPerson) {
+        $qualDetail = $qualType === 'vedouci'
+            ? 'Odborná kvalifikace: Vedoucí elektrotechnik — rozsah E2A (zařízení do 1000 V AC / 1500 V DC bez nebezpečí výbuchu)'
+            : 'Odborná kvalifikace: Elektrotechnik — rozsah E2A (zařízení do 1000 V AC / 1500 V DC bez nebezpečí výbuchu)';
+
+        return [
+            ['Vydavatel', 'text', 'Polarita s.r.o. · IČO 14180324 · Elektro Akademie Polarita', 18, 11],
+            ['Název osvědčení', 'text', $certTitle, 32, 18],
+            ['Potvrzení', 'text', 'Toto osvědčení potvrzuje, že', 52, 11],
+            ['Jméno absolventa', 'studentname', '', 62, 17],
+            ['Kurz', 'text', 'úspěšně složil(a) komisionální zkoušku v programu: ' . $courseName, 78, 12],
+            ['Odborná kvalifikace', 'text', $qualDetail, 94, 10],
+            ['Kód programu', 'text', 'Kód programu: ' . $shortname . ' · Forma: online příprava + prezenční komisionální zkouška', 110, 10],
+            ['Popisek data vydání', 'text', 'Datum složení zkoušky / vydání dokladu:', 124, 10],
+            ['Datum vydání', 'date', '', 131, 11],
+            ['Platnost do', 'text', 'Platnost do (tříletá platnost — platnost_do): 3 roky ode dne složení zkoušky (uplynutím 3 let pozbývá doklad platnosti).', 145, 10],
+            ['Předseda komise', 'text', 'Předseda zkušební komise (predseda_komise): Václav Šercl (1001) — způsobilost k provádění revizí', 160, 10],
+            ['Členové komise', 'text', 'Členové zkušební komise: Martin Pokorný (3404); Lukáš Král (3403)', 170, 10],
+            ['Podpis předsedy komise', 'text', 'Podpis předsedy komise: ____________________________________   Razítko / QES: Polarita s.r.o.', 184, 10],
+            ['Popisek ověřovacího kódu', 'text', 'Ověřovací kód osvědčení:', 202, 10],
+            ['Ověřovací kód', 'code', '', 209, 10],
+            ['Ověření QR kódem', 'qrcode', '', 222, 0],
+        ];
+    }
+
+    if ($qualType === 'pouceni') {
+        $poucenaTitle = 'Potvrzení o absolvování obecné online přípravy osoby poučené';
+        return [
+            ['Vydavatel', 'text', 'Polarita s.r.o. · IČO 14180324 · Elektro Akademie Polarita', 18, 11],
+            ['Název osvědčení', 'text', $poucenaTitle, 32, 16],
+            ['Potvrzení', 'text', 'Toto potvrzení dokládá, že', 52, 11],
+            ['Jméno absolventa', 'studentname', '', 62, 17],
+            ['Kurz', 'text', 'úspěšně absolvoval(a) obecnou online přípravu a test (min. 80 %) v programu: ' . $courseName, 78, 12],
+            ['Kód programu', 'text', 'Kód programu: ' . $shortname . ' · Rozsah: obecná teoretická část bezpečnosti práce a první pomoci', 94, 10],
+            ['Upozornění k zápisu o poučení', 'text', 'Zákonný zápis o poučení pro konkrétní pracoviště dokončuje zaměstnavatel doplněním: (1) specifikace pracoviště a zařízení, (2) individuálního rozsahu činností, (3) ověření pověřenou znalou osobou, (4) lhůty opakování a (5) podpisů obou osob.', 108, 10],
+            ['Doplňovací pole zaměstnavatele', 'text', 'Pracoviště / zařízení: ____________________________   Individuální rozsah a lhůta opakování: ________________', 142, 9],
+            ['Podpisy k zápisu o poučení', 'text', 'Podpis poučené osoby: ______________________   Ověřil (pověřená znalá osoba, podpis): ______________________', 156, 9],
+            ['Popisek data vydání', 'text', 'Datum vydání potvrzení online přípravy:', 174, 10],
+            ['Datum vydání', 'date', '', 181, 11],
+            ['Popisek ověřovacího kódu', 'text', 'Ověřovací kód potvrzení:', 198, 10],
+            ['Ověřovací kód', 'code', '', 205, 10],
+            ['Ověření QR kódem', 'qrcode', '', 220, 0],
+        ];
+    }
+
+    return [
+        ['Vydavatel', 'text', 'Polarita s.r.o. · IČO 14180324 · Elektro Akademie Polarita', 20, 11],
+        ['Název osvědčení', 'text', $certTitle, 36, 18],
+        ['Potvrzení', 'text', 'Toto potvrzení dokládá, že', 58, 11],
+        ['Jméno absolventa', 'studentname', '', 68, 17],
+        ['Kurz', 'text', 'úspěšně absolvoval(a) cvičný test v programu: ' . $courseName, 86, 12],
+        ['Upozornění RT', 'text', 'Upozornění: Toto potvrzení dokládá absolvování přípravného trenažéru a nenahrazuje úřední zkoušku ani pětileté osvědčení revizního technika (TIČR).', 104, 10],
+        ['Kód programu', 'text', 'Kód programu: ' . $shortname, 124, 10],
+        ['Popisek data vydání', 'text', 'Datum vydání:', 138, 10],
+        ['Datum vydání', 'date', '', 145, 11],
+        ['Popisek ověřovacího kódu', 'text', 'Ověřovací kód potvrzení:', 164, 10],
+        ['Ověřovací kód', 'code', '', 171, 10],
+        ['Ověření QR kódem', 'qrcode', '', 188, 0],
+    ];
+}
+
+/**
  * Idempotentne vytvori nebo aktualizuje mod_customcert s ostrou sablonou Polarita s.r.o. a dvoustupnovou podminkou pro E2A/Vedouci.
+ *
+ * Opravena chyba 1. behu: $record->data se vypocte a priradi PRED volanim $factory->create() a $elements->create()
+ * a ihned po vlozeni se overi neprázdnost vsech radku v tabulce customcert_elements.
  */
 function polarita_ensure_certificate(stdClass $course, array $courseData, stdClass $quiz, ?stdClass $offlineQuiz = null): stdClass {
     global $DB;
@@ -1125,22 +1641,11 @@ function polarita_ensure_certificate(stdClass $course, array $courseData, stdCla
     $factory = element_factory::build_with_defaults();
     $elements = new element_repository($factory);
 
-    $layoutRows = [
-        ['Vydavatel', 'text', 'Polarita s.r.o. · IČO 14180324', 24, 12],
-        ['Název osvědčení', 'text', $certTitle, 42, 20],
-        ['Potvrzení', 'text', 'Toto osvědčení potvrzuje, že', 70, 12],
-        ['Jméno absolventa', 'studentname', '', 82, 18],
-        ['Kurz', 'text', 'úspěšně absolvoval(a) program: ' . (string)$courseData['name'], 102, 13],
-        ['Kód programu', 'text', 'Kód programu: ' . $shortname, 124, 11],
-        ['Popisek data vydání', 'text', 'Datum vydání:', 142, 11],
-        ['Datum vydání', 'date', '', 150, 12],
-        ['Popisek ověřovacího kódu', 'text', 'Ověřovací kód osvědčení:', 170, 10],
-        ['Ověřovací kód', 'code', '', 177, 10],
-        ['Ověření QR kódem', 'qrcode', '', 196, 0],
-    ];
+    $layoutRows = polarita_build_certificate_layout($courseData, $shortname, $certTitle, $requiresInPerson);
+    $expectedDataByKey = [];
 
     foreach ($layoutRows as [$elName, $elType, $elText, $posY, $fontSize]) {
-        $record = (object)[
+        $baseRecord = (object)[
             'pageid' => $page->id,
             'name' => $elName,
             'element' => $elType,
@@ -1149,7 +1654,7 @@ function polarita_ensure_certificate(stdClass $course, array $courseData, stdCla
             'refpoint' => 0,
             'alignment' => 'L',
         ];
-        $elementInstance = $factory->create($elType, $record);
+        $probeInstance = $factory->create($elType, $baseRecord);
 
         if ($elType === 'qrcode') {
             $form = (object)['width' => 32, 'height' => 32];
@@ -1191,7 +1696,31 @@ function polarita_ensure_certificate(stdClass $course, array $courseData, stdCla
             ];
         }
 
-        $record->data = persistence_helper::to_json_data($elementInstance, $form);
+        $jsonData = (string)persistence_helper::to_json_data($probeInstance, $form);
+        if (trim($jsonData) === '') {
+            throw new RuntimeException("Sablona {$shortname}-CERT vygenerovala prazdna data pro prvek {$elName} ({$elType}).");
+        }
+
+        $record = clone $baseRecord;
+        $record->data = $jsonData;
+        if (isset($form->font)) {
+            $record->font = $form->font;
+        }
+        if (isset($form->fontsize)) {
+            $record->fontsize = $form->fontsize;
+        }
+        if (isset($form->colour)) {
+            $record->colour = $form->colour;
+        }
+        if (isset($form->width)) {
+            $record->width = $form->width;
+        }
+
+        // Kriticka oprava 1. behu: elementInstance se vytvari AZ s naplnenym $record->data.
+        $elementInstance = $factory->create($elType, $record);
+        $elKey = $elType . '::' . $elName;
+        $expectedDataByKey[$elKey] = $jsonData;
+
         $existingEl = $DB->get_record('customcert_elements', [
             'pageid' => $page->id,
             'name' => $elName,
@@ -1199,10 +1728,10 @@ function polarita_ensure_certificate(stdClass $course, array $courseData, stdCla
         ]);
 
         if ($existingEl) {
-            if ($existingEl->data !== $record->data
+            if ((string)($existingEl->data ?? '') !== $jsonData
                     || (int)$existingEl->posx !== 20
                     || (int)$existingEl->posy !== $posY) {
-                $existingEl->data = $record->data;
+                $existingEl->data = $jsonData;
                 $existingEl->posx = 20;
                 $existingEl->posy = $posY;
                 $DB->update_record('customcert_elements', $existingEl);
@@ -1211,6 +1740,44 @@ function polarita_ensure_certificate(stdClass $course, array $courseData, stdCla
         }
 
         $elements->create($elementInstance, element_layout::from_record($record));
+
+        // Okamzita kontrola a dosyceni po 1. vlozeni, aby prvek nikdy nezustal s prazdnym polem data.
+        $createdEl = $DB->get_record('customcert_elements', [
+            'pageid' => $page->id,
+            'name' => $elName,
+            'element' => $elType,
+        ], '*', MUST_EXIST);
+        if ((string)($createdEl->data ?? '') !== $jsonData
+                || (int)$createdEl->posx !== 20
+                || (int)$createdEl->posy !== $posY) {
+            $createdEl->data = $jsonData;
+            $createdEl->posx = 20;
+            $createdEl->posy = $posY;
+            $DB->update_record('customcert_elements', $createdEl);
+        }
+    }
+
+    // Odstran pripadne zastarale prvky z predchozi verze sablony.
+    $allPageElements = $DB->get_records('customcert_elements', ['pageid' => $page->id]);
+    foreach ($allPageElements as $elRow) {
+        $rowKey = (string)$elRow->element . '::' . (string)$elRow->name;
+        if (!isset($expectedDataByKey[$rowKey])) {
+            $DB->delete_records('customcert_elements', ['id' => $elRow->id]);
+        }
+    }
+
+    // Tvrdá post-condition kontrola hned po 1. behu: vsechny ocekavane prvky existuji a maji neprazdna data.
+    $finalElements = $DB->get_records('customcert_elements', ['pageid' => $page->id]);
+    $finalByKey = [];
+    foreach ($finalElements as $elRow) {
+        $finalByKey[(string)$elRow->element . '::' . (string)$elRow->name] = (string)($elRow->data ?? '');
+    }
+    foreach ($expectedDataByKey as $elKey => $expectedJson) {
+        if (!array_key_exists($elKey, $finalByKey) || trim($finalByKey[$elKey]) === '' || $finalByKey[$elKey] !== $expectedJson) {
+            throw new RuntimeException(
+                "Sablona customcert {$shortname}-CERT nema po 1. behu ulozena kompletni data prvku {$elKey}."
+            );
+        }
     }
 
     return $cert;
@@ -1235,9 +1802,11 @@ $summary = [
     'courses_created_or_updated' => 0,
     'lessons_count' => 0,
     'questions_imported' => 0,
+    'questions_updated' => 0,
     'quizzes_ready' => 0,
     'offlinequizzes_ready' => 0,
     'online_prep_confirmations_ready' => 0,
+    'calendar_events_ready' => 0,
     'certs_ready' => 0,
 ];
 
@@ -1250,7 +1819,8 @@ foreach ($payload['courses'] as $courseData) {
     $GLOBALS['PAGE'] = $PAGE;
     $PAGE->set_course($course);
 
-    polarita_ensure_enrolments($course, (string)$courseData['enrol_key'], $studentRoleId);
+    $runtimeSelfKey = polarita_resolve_runtime_self_enrol_key($shortname);
+    polarita_ensure_enrolments($course, $studentRoleId, $runtimeSelfKey);
 
     $bankCm = polarita_ensure_qbank($course, "{$shortname}-QBANK", "Banka otázek — {$shortname}");
     $neededCategories = array_values(array_unique(array_merge(
@@ -1260,6 +1830,7 @@ foreach ($payload['courses'] as $courseData) {
 
     $qResult = polarita_import_questions($bankCm, $neededCategories, $categoriesByCode);
     $summary['questions_imported'] += $qResult['imported'];
+    $summary['questions_updated'] += (int)($qResult['updated'] ?? 0);
 
     $lessonCms = polarita_ensure_lessons($course, $shortname, $courseData['modules'] ?? []);
     $summary['lessons_count'] += count($lessonCms);
@@ -1284,6 +1855,7 @@ foreach ($payload['courses'] as $courseData) {
     if ($offlineQuiz !== null) {
         polarita_ensure_online_prep_confirmation($course, $courseData, $quiz);
         $summary['online_prep_confirmations_ready']++;
+        $summary['calendar_events_ready'] += polarita_ensure_exam_calendar_events($course, $courseData);
     }
     polarita_ensure_certificate($course, $courseData, $quiz, $offlineQuiz);
     $summary['certs_ready']++;

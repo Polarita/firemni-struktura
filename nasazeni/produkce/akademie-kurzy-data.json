@@ -1,5 +1,12 @@
 {
   "schema_version": 1,
+  "catalog_governance": {
+    "verze": "2027-01-r1",
+    "ucinnost_od": "2027-01-01",
+    "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+    "posledni_kontrola_ticr": "2026-12-10",
+    "zdroj": "Polarita Elektro Akademie — odborné sylaby a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)"
+  },
   "question_categories": [
     {
       "code": "BEZP",
@@ -30,7 +37,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Vodič PEN v pevné instalaci musí mít minimální průřez 10 mm² Cu (16 mm² Al) a proudový chránič nesmí být zapojen v obvodu s vodičem PEN."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus bezpečnosti práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "BEZP-002",
@@ -57,7 +69,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Střední vodič N v části TN-S spínat společně s fázemi lze (např. dvoupólovým chráničem nebo hlavním vypínačem), zakázáno je spínat nebo jistit samostatně ochranný vodič PE."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus bezpečnosti práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "BEZP-003",
@@ -84,7 +101,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Ochranný vodič PE se nikdy nesmí přerušovat ani odpojovat."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus bezpečnosti práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "BEZP-004",
@@ -111,7 +133,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Při první poruše v síti IT se odpojení nepožaduje a ochranné přístroje neodpojují pouze jednotlivé fáze mimo specifické případy."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus bezpečnosti práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "BEZP-005",
@@ -138,7 +165,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Černá, hnědá a šedá barva jsou vyhrazeny pro fázové vodiče L1, L2, L3."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus bezpečnosti práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "BEZP-006",
@@ -165,7 +197,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Ochrana před úrazem elektrickým proudem chrání osoby a zvířata, nikoli jen vodiče proti přetížení."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus bezpečnosti práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "BEZP-007",
@@ -192,7 +229,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Oba systémy lze realizovat jak pro střídavý, tak pro stejnosměrný proud při splnění podmínek bezpečného zdroje."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus bezpečnosti práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "BEZP-008",
@@ -219,7 +261,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Proudový chránič svodový proud proti zemi detekuje a odpojuje obvod dříve, než se rozvine tepelná porucha."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus bezpečnosti práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "BEZP-009",
@@ -246,7 +293,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Popis odpovídá zastaralé třídě ochrany 0, která není v běžném provozu v ČR přípustná."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus bezpečnosti práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "BEZP-010",
@@ -273,7 +325,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Stejnosměrný proud má při stejném fyziologickém účinku vyšší mez než střídavý proud síťového kmitočtu; hranice 100 V pro oba druhy neplatí."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus bezpečnosti práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "BEZP-011",
@@ -300,7 +357,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. 0,04 s (40 ms) je typická reakce chrániče při 5× IΔn, nikoli obecný limit doby odpojení pro všechny koncové obvody TN."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus bezpečnosti práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "BEZP-012",
@@ -327,9 +389,19 @@
               "fraction": 0.0,
               "feedback": "Chybně. Střídavý proud 50 Hz je pro srdeční rytmus mimořádně nebezpečný právě kvůli frekvenci blízké srdeční aktivitě."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus bezpečnosti práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         }
-      ]
+      ],
+      "verze": "2027-01-r1",
+      "ucinnost_od": "2027-01-01",
+      "zdroj": "Polarita Elektro Akademie — sylabus bezpečnosti práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+      "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+      "posledni_kontrola_ticr": "2026-12-10"
     },
     {
       "code": "PRVNI_POMOC",
@@ -360,7 +432,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Kovová tyč vede elektrický proud a zachránce by se okamžitě dostal pod napětí."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRVNI_POMOC-002",
@@ -387,7 +464,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Přibližování k vodiči vn se sypkým materiálem je krajně nebezpečné a písek vysoké napětí spolehlivě neizoluje."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRVNI_POMOC-003",
@@ -414,7 +496,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Odstranění obuvi sníží přechodový odpor kůže vůči zemi a běžná délka kroku udrží nebezpečné krokové napětí."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRVNI_POMOC-004",
@@ -441,7 +528,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Po úrazu elektrickým proudem dochází často k zástavě oběhu (fibrilaci), takže stlačování hrudníku je naprosto klíčové."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRVNI_POMOC-005",
@@ -468,7 +560,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Během výboje platí přísný zákaz dotyku postiženého pro všechny přítomné."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRVNI_POMOC-006",
@@ -495,7 +592,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Linka 112 je jednotné evropské číslo tísňového volání pro všechny složky IZS."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRVNI_POMOC-007",
@@ -522,7 +624,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Při hašení pod napětím se musí dodržet bezpečný odstup uvedený na štítku přístroje a používá se také CO2."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRVNI_POMOC-008",
@@ -549,7 +656,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. CO2 je nehořlavý inertní plyn, který hoření dusí, nikoli výbušná látka."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRVNI_POMOC-009",
@@ -576,7 +688,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Při 12 V běžnou suchou kůží neprojde proud schopný způsobit tepelnou destrukci tkání (vyjma lokálního zkratu např. kovového prstenu na baterii)."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRVNI_POMOC-010",
@@ -603,7 +720,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Alkohol dráždí poškozenou tkáň, odnímá vodu a způsobuje krutou bolest i vstřebávání toxických látek."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRVNI_POMOC-011",
@@ -630,7 +752,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Povinnost lékařského vyšetření platí při každém průchodu nebezpečného elektrického proudu tělem (mimo zanedbatelné statické výboje)."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRVNI_POMOC-012",
@@ -657,9 +784,19 @@
               "fraction": 0.0,
               "feedback": "Chybně. Zrcátko je nespolehlivé a dvouminutové čekání drasticky snižuje šanci na přežití."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         }
-      ]
+      ],
+      "verze": "2027-01-r1",
+      "ucinnost_od": "2027-01-01",
+      "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+      "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+      "posledni_kontrola_ticr": "2026-12-10"
     },
     {
       "code": "PRACE_EZ",
@@ -690,7 +827,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Zkratování se smí provést až po spolehlivém ověření beznapěťového stavu."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus obsluhy a práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRACE_EZ-002",
@@ -717,7 +859,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Záměrné vyvolání zkratu šroubovákem je hrubým porušením bezpečnosti práce a hrozí obloukovým popálením."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus obsluhy a práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRACE_EZ-003",
@@ -744,7 +891,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Kdekoli může k vypínacímu prvku přistoupit jiná osoba, je zajištění proti opětovnému zapnutí povinné."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus obsluhy a práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRACE_EZ-004",
@@ -771,7 +923,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Pořadí připojení a odpojení je zásadní bezpečnostní pravidlo."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus obsluhy a práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRACE_EZ-005",
@@ -798,7 +955,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Kožené rukavice nechrání spolehlivě před úrazem elektrickým proudem a mohou být zvlhlé či vodivé."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus obsluhy a práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRACE_EZ-006",
@@ -825,7 +987,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Déšť a zvýšená vlhkost naopak výrazně zhoršují izolační vlastnosti a zakazují práce v blízkosti či pod napětím na venkovních zařízeních."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus obsluhy a práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRACE_EZ-007",
@@ -852,7 +1019,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Revize instalací se dokumentují revizní zprávou, nikoli příkazem B."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus obsluhy a práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRACE_EZ-008",
@@ -879,7 +1051,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Řízení činnosti elektrotechniků přísluší vedoucímu elektrotechnikovi s odpovídající kvalifikací."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus obsluhy a práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRACE_EZ-009",
@@ -906,7 +1083,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Právě složením zkoušky elektrotechnika získává způsobilost k samostatné odborné činnosti."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus obsluhy a práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRACE_EZ-010",
@@ -933,7 +1115,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Vedoucí elektrotechnik může vykonávat veškeré činnosti elektrotechnika a navíc činnosti řídit."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus obsluhy a práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRACE_EZ-011",
@@ -960,7 +1147,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Oba pojmy označují rozdílnou míru kontroly a odpovědnosti vedoucího pracovníka."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus obsluhy a práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "PRACE_EZ-012",
@@ -987,9 +1179,19 @@
               "fraction": 0.0,
               "feedback": "Chybně. Záložní (hybridní) střídače mohou udržovat napětí na zálohovaných výstupech a kondenzátory vyžadují ověření vybití."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus obsluhy a práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         }
-      ]
+      ],
+      "verze": "2027-01-r1",
+      "ucinnost_od": "2027-01-01",
+      "zdroj": "Polarita Elektro Akademie — sylabus obsluhy a práce na EZ a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+      "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+      "posledni_kontrola_ticr": "2026-12-10"
     },
     {
       "code": "ROZVADECE",
@@ -1020,7 +1222,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Písmeno charakteristiky definuje právě pásmo okamžitého elektromagnetického vypnutí."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus rozváděčů nn, jištění a SPD a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "ROZVADECE-002",
@@ -1047,7 +1254,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Bimetalový pásek tepelné spouště mechanicky uvolní zámek jističe a obvod při přetížení odpojí."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus rozváděčů nn, jištění a SPD a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "ROZVADECE-003",
@@ -1074,7 +1286,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Mechanismus jističe má volnoběžku, takže vypne i při podržení páčky, a blokování vypnutí při poruše by bylo nebezpečné."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus rozváděčů nn, jištění a SPD a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "ROZVADECE-004",
@@ -1101,7 +1318,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Průřez 10 mm² Cu se používá pro hlavní přívody či vodič PEN, do běžné zásuvkové svorky by se ani nevešel."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus rozváděčů nn, jištění a SPD a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "ROZVADECE-005",
@@ -1128,7 +1350,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Proudový chránič je ochranný vypínací prvek, nikoli záložní zdroj energie."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus rozváděčů nn, jištění a SPD a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "ROZVADECE-006",
@@ -1155,7 +1382,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Jistič charakteristiky D chrání pouze proti nadproudu a zkratu, nikoli proti malým reziduálním proudům."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus rozváděčů nn, jištění a SPD a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "ROZVADECE-007",
@@ -1182,7 +1414,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Jemná ochrana T3 chrání jen nejbližší spotřebiče a nenahrazuje hrubý a střední stupeň T1/T2."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus rozváděčů nn, jištění a SPD a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "ROZVADECE-008",
@@ -1209,7 +1446,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Ochrana proti dotyku prstem bez ochrany proti vodě je stupeň krytí IP20."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus rozváděčů nn, jištění a SPD a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "ROZVADECE-009",
@@ -1236,7 +1478,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. IP68 je krytí pro trvalé ponoření pod vodu a v suchých interiérech by bránilo běžnému provozu i chlazení."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus rozváděčů nn, jištění a SPD a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "ROZVADECE-010",
@@ -1263,7 +1510,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Takové zapojení by nevytvořilo síť TN-S a znemožnilo by použití proudových chráničů."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus rozváděčů nn, jištění a SPD a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "ROZVADECE-011",
@@ -1290,7 +1542,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Zkušební či izolační napětí se označuje písmeny Ui nebo Uimp ve voltech/kilovoltech, nikoli číslem v rámečku v ampérech."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus rozváděčů nn, jištění a SPD a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "ROZVADECE-012",
@@ -1317,9 +1574,19 @@
               "fraction": 0.0,
               "feedback": "Chybně. Čistý proudový chránič (RCCB) nemá tepelnou spoušť a při trvalém proudu nad In shoří (výjimkou je kombinovaný přístroj RCBO)."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — sylabus rozváděčů nn, jištění a SPD a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         }
-      ]
+      ],
+      "verze": "2027-01-r1",
+      "ucinnost_od": "2027-01-01",
+      "zdroj": "Polarita Elektro Akademie — sylabus rozváděčů nn, jištění a SPD a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+      "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+      "posledni_kontrola_ticr": "2026-12-10"
     },
     {
       "code": "REVIZE_MERENI",
@@ -1350,7 +1617,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Výchozí revize je zákonnou povinností u vyhrazených a nových instalací a provádí ji výhradně revizní technik včetně předepsaných měření."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "REVIZE_MERENI-002",
@@ -1377,7 +1649,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Napětí 5000 V DC by poškodilo izolaci běžné domovní instalace nízkého napětí."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "REVIZE_MERENI-003",
@@ -1404,7 +1681,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Ověření izolačního odporu je základní revizní zkouškou každé elektroinstalace."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "REVIZE_MERENI-004",
@@ -1431,7 +1713,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Při Zs = 50 Ω by poruchový proud v síti 230 V činil jen 4,6 A, což by nevybavilo ani běžný jistič B10."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "REVIZE_MERENI-005",
@@ -1458,7 +1745,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Při impedanci 5,0 Ω by zkratový proud byl jen 46 A a elektromagnetická spoušť B16 by spolehlivě nezapůsobila."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "REVIZE_MERENI-006",
@@ -1485,7 +1777,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Takové parametry neodpovídají požadavkům na měření spojitosti ochranného vodiče."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "REVIZE_MERENI-007",
@@ -1512,7 +1809,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Tlačítko T pouze kontroluje mechanickou funkci uživatelem, revizní technik musí změřit přesný čas i proud vybavení kalibrovaným přístrojem."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "REVIZE_MERENI-008",
@@ -1539,7 +1841,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Proudový chránič neobsahuje tavnou pojistku, kterou by šlo tlačítkem resetovat."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "REVIZE_MERENI-009",
@@ -1566,7 +1873,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Skutečný zemní odpor závisí na měrném odporu půdy a kvalitě spojů, proto jej lze určit pouze měřením."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "REVIZE_MERENI-010",
@@ -1574,9 +1886,9 @@
           "text": "Co nesmí chybět v závěru řádně vypracované revizní zprávy elektrického zařízení?",
           "answers": [
             {
-              "text": "Jednoznačný celkový posudek, zda je elektrické zařízení z hlediska bezpečnosti schopno provozu (případně za jakých podmínek), soupis závad, použité kalibrované přístroje, datum a podpis revizního technika s číslem oprávnění/osvědčení.",
+              "text": "Jednoznačný celkový posudek o schopnosti bezpečného provozu, soupis závad, použité kalibrované přístroje, datum zahájení a ukončení revize, datum vyhotovení a předání zprávy, potvrzení o předání nebo převzetí a identifikace s podpisem revizního technika (u elektronického předání uznávaný elektronický podpis).",
               "fraction": 1.0,
-              "feedback": "Správně. Revizní zpráva je právně závazný technický dokument, který musí obsahovat jasný závěr o bezpečnosti provozu a prokazatelnou identifikaci technika i přístrojů."
+              "feedback": "Správně. Revizní zpráva musí obsahovat jednoznačný závěr o bezpečnosti provozu, datum zahájení a ukončení revize, datum vyhotovení a předání zprávy, potvrzení o předání nebo převzetí a podpis revizního technika (při elektronickém předání uznávaný elektronický podpis)."
             },
             {
               "text": "Pouze celková cena za opravu instalace bez naměřených hodnot a bez posudku.",
@@ -1593,7 +1905,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Každá revize vyžaduje nejen prohlídku, ale i měření a zkoušky uvedenými kalibrovanými přístroji."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "REVIZE_MERENI-011",
@@ -1620,7 +1937,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Pravidelné revize jsou pro vyhrazená a provozovaná elektrická zařízení povinné (u soukromých bytů pak důrazně doporučené pro bezpečnost a pojištění)."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "REVIZE_MERENI-012",
@@ -1647,9 +1969,19 @@
               "fraction": 0.0,
               "feedback": "Chybně. Lhůty revizí se vždy stanovují podle druhu prostoru a působících vnějších vlivů."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         }
-      ]
+      ],
+      "verze": "2027-01-r1",
+      "ucinnost_od": "2027-01-01",
+      "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
+      "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+      "posledni_kontrola_ticr": "2026-12-10"
     },
     {
       "code": "VEDENI_PROVOZ",
@@ -1680,88 +2012,108 @@
               "fraction": 0.0,
               "feedback": "Chybně. Funkčnost osvětlení neznamená bezpečnost; řada nebezpečných závad (např. přerušený vodič PE) provoz spotřebičů na první pohled nezastaví."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "VEDENI_PROVOZ-002",
-          "name": "Platnost zkoušky odborné způsobilosti",
-          "text": "Jaká je maximální doba platnosti dokladu o složení zkoušky pro elektrotechnika, vedoucího elektrotechnika a revizního technika?",
+          "name": "Platnost dokladu o zkoušce osoby znalé (elektrotechnik a vedoucí elektrotechnik)",
+          "text": "Jaká je zákonná doba platnosti dokladu o složení zkoušky osoby znalé (elektrotechnika a vedoucího elektrotechnika) a jak se liší od platnosti úředního osvědčení revizního technika?",
           "answers": [
             {
-              "text": "3 roky od data úspěšného složení zkoušky.",
+              "text": "Doklad o složení zkoušky elektrotechnika a vedoucího elektrotechnika platí 3 roky; úřední osvědčení revizního technika vydané pověřenou organizací (TIČR) platí 5 let.",
               "fraction": 1.0,
-              "feedback": "Správně. Odborná způsobilost v elektrotechnice musí být pravidelně ověřována periodickým přezkoušením nejpozději každé 3 roky."
+              "feedback": "Správně. Zkouška osoby znalé (elektrotechnik i vedoucí elektrotechnik) má tříletou platnost (3 roky), zatímco úřední osvědčení revizního technika (TIČR) má pětiletou platnost (5 let)."
             },
             {
-              "text": "Zkouška platí doživotně ihned po vyučení bez nutnosti přezkoušení.",
+              "text": "Všechny doklady — elektrotechnik, vedoucí elektrotechnik i úřední osvědčení revizního technika — platí shodně 3 roky.",
               "fraction": 0.0,
-              "feedback": "Chybně. Normy i právní předpisy se vyvíjejí a znalosti bezpečnosti je nutné obnovovat každé 3 roky."
+              "feedback": "Chybně. Tříletá platnost platí pro doklad o zkoušce osoby znalé (elektrotechnik a vedoucí elektrotechnik); úřední osvědčení revizního technika (TIČR) má pětiletou platnost (5 let)."
             },
             {
-              "text": "10 let pro všechny stupně kvalifikace.",
+              "text": "Doklad o zkoušce elektrotechnika i osvědčení revizního technika platí doživotně bez nutnosti periodického přezkoušení.",
               "fraction": 0.0,
-              "feedback": "Chybně. Desetiletá platnost v české legislativě pro zkoušky odborné způsobilosti v elektrotechnice neexistuje."
+              "feedback": "Chybně. Zkouška osoby znalé se obnovuje každé 3 roky a úřední osvědčení revizního technika (TIČR) každých 5 let."
             },
             {
-              "text": "6 měsíců od data vydání osvědčení.",
+              "text": "Doklad o zkoušce elektrotechnika platí 10 let a osvědčení revizního technika platí 6 měsíců.",
               "fraction": 0.0,
-              "feedback": "Chybně. Půlroční lhůta platí např. pro revize zařízení staveniště, nikoli pro platnost zkoušky elektrotechnika."
+              "feedback": "Chybně. Zákonná platnost činí 3 roky pro zkoušku osoby znalé (elektrotechnik, vedoucí elektrotechnik) a 5 let pro úřední osvědčení revizního technika (TIČR)."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "VEDENI_PROVOZ-003",
-          "name": "Zkušební komise při přezkoušení elektrotechniků",
-          "text": "Jak musí být složena zkušební komise při zkoušce elektrotechnika a vedoucího elektrotechnika a jak se zkouška dokládá?",
+          "name": "Složení zkušební komise a způsobilost předsedy komise",
+          "text": "Jak musí být složena zkušební komise při zkoušce elektrotechnika a vedoucího elektrotechnika a jakou způsobilost musí mít její předseda?",
           "answers": [
             {
-              "text": "Komise musí být minimálně tříčlenná s předsedou s odpovídající vyšší kvalifikací; o výsledku zkoušky se vyhotovuje písemný zápis a vydává doklad o složení zkoušky.",
+              "text": "Komise musí být nejméně tříčlenná a jejím předsedou musí být osoba se způsobilostí k provádění revizí (se zvláštní výjimkou pro provozovatele sítí); o zkoušce se vyhotovuje písemný protokol a vydává doklad o složení zkoušky.",
               "fraction": 1.0,
-              "feedback": "Správně. Tříčlenná zkušební komise a řádně vedený zápis o zkoušce garantují objektivitu a prokazatelnost splnění zákonných požadavků."
+              "feedback": "Správně. Obecným pravidlem je minimálně tříčlenná zkušební komise v čele s předsedou se způsobilostí k provádění revizí příslušného rozsahu, se zvláštní zákonnou výjimkou pro provozovatele přenosové a distribuční soustavy a provozovatele sítí."
             },
             {
-              "text": "Zkoušku provádí jediný pracovník (např. účetní firmy) ústním pohovorem bez zápisu.",
+              "text": "Stačí tříčlenná komise vedená libovolným pracovníkem s blíže neurčenou vyšší kvalifikací nebo vedoucí funkcí bez způsobilosti k provádění revizí.",
               "fraction": 0.0,
-              "feedback": "Chybně. Jednočlenné přezkoušení bez odborné komise a písemného zápisu je neplatné."
+              "feedback": "Chybně. Neurčitá „vyšší kvalifikace“ nestačí — obecné pravidlo vyžaduje u předsedy zkušební komise způsobilost k provádění revizí (mimo výslovnou zákonnou výjimku pro provozovatele sítí)."
             },
             {
-              "text": "Komise má 2 členy bez elektrotechnického vzdělání a doklad stačí uložit jako neoficiální poznámku.",
+              "text": "Zkoušku provádí jediný pracovník (např. účetní firmy) ústním pohovorem bez písemného zápisu.",
               "fraction": 0.0,
-              "feedback": "Chybně. Komise musí mít nejméně 3 členy s příslušnou odbornou způsobilostí a doklad má stanovené náležitosti."
+              "feedback": "Chybně. Jednočlenné přezkoušení bez nejméně tříčlenné odborné komise a písemného protokolu je neplatné."
             },
             {
-              "text": "Zkouška se koná výhradně formou praktické výměny žárovky bez písemného záznamu.",
+              "text": "Komise má dva členy bez elektrotechnického vzdělání a výsledek stačí poznamenat do provozního deníku.",
               "fraction": 0.0,
-              "feedback": "Chybně. Zkouška ověřuje teoretické znalosti předpisů, norem, bezpečnosti práce i první pomoci a musí být písemně zdokumentována."
+              "feedback": "Chybně. Komise musí mít nejméně 3 členy, předseda musí mít způsobilost k provádění revizí (se zvláštní výjimkou pro provozovatele sítí) a vydává se řádný protokol a doklad."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "VEDENI_PROVOZ-004",
-          "name": "Předpoklady pro kvalifikaci vedoucího elektrotechnika",
-          "text": "Které základní předpoklady musí splnit uchazeč o získání kvalifikace vedoucího elektrotechnika (pro rozsah E2A)?",
+          "name": "Předpoklady a délka praxe pro kvalifikaci vedoucího elektrotechnika (E2A)",
+          "text": "Jaké předpoklady a jakou minimální délku odborné praxe musí splnit uchazeč o kvalifikaci vedoucího elektrotechnika pro rozsah E2A?",
           "answers": [
             {
-              "text": "Ukončené odborné elektrotechnické vzdělání, splnění předepsané délky odborné praxe (delší než u elektrotechnika dle stupně vzdělání), zdravotní způsobilost a úspěšné složení zkoušky před komisí.",
+              "text": "Ukončené odborné elektrotechnické vzdělání, zdravotní způsobilost, zkoušku před komisí a pro rozsah E2A nejméně 2 roky praxe, z toho nejméně 1 rok na elektrickém zařízení příslušného druhu a napětí.",
               "fraction": 1.0,
-              "feedback": "Správně. Vedoucí elektrotechnik nemůže být bez elektrotechnického vzdělání ani bez praxe; vyžaduje se doložitelná odborná praxe na zařízeních příslušného druhu a napětí."
+              "feedback": "Správně. Pro vedoucího elektrotechnika rozsahu E2A je předepsáno nejméně 2 roky odborné praxe, z toho nejméně 1 rok na zařízení příslušného druhu a napětí (nejde o pouhé odvození ze stupně vzdělání; zákonné výjimky či odlišné délky se uplatňují jen u specifických provozů, vyšších napětí nebo prostředí s nebezpečím výbuchu)."
             },
             {
-              "text": "Stačí jakékoli základní vzdělání a 14 dnů brigády v elektroprodejně.",
+              "text": "Délka praxe pro E2A se odvozuje výhradně ze stupně dosaženého vzdělání (vyučení, maturita, VŠ) bez pevně daného minima 2 let a 1 roku na příslušném druhu a napětí.",
               "fraction": 0.0,
-              "feedback": "Chybně. Pro elektrotechnika i vedoucího elektrotechnika je podmínkou odborné elektrotechnické vzdělání a odpovídající praxe v oboru."
+              "feedback": "Chybně. Současná právní úprava stanoví pro vedoucího elektrotechnika E2A konkrétní minimální požadavek: nejméně 2 roky praxe, z toho nejméně 1 rok na zařízení příslušného druhu a napětí."
             },
             {
-              "text": "Kvalifikaci lze získat bez zkoušky pouhým jmenováním do funkce manažera provozu.",
+              "text": "Stačí jakékoli základní vzdělání, 14 dnů praxe v elektroprodejně a jmenování do funkce manažera provozu.",
               "fraction": 0.0,
-              "feedback": "Chybně. Manažerská funkce bez odborného vzdělání, praxe a platné zkoušky před komisí nezakládá odbornou způsobilost vedoucího elektrotechnika."
+              "feedback": "Chybně. Podmínkou je odborné elektrotechnické vzdělání, zdravotní způsobilost, stanovená délka odborné praxe a složení komisionální zkoušky."
             },
             {
-              "text": "Podmínkou je pouze vlastnictví řidičského průkazu skupiny B a školení práce ve výškách.",
+              "text": "Kvalifikaci lze získat bez jakékoli předchozí praxe ihned po absolvování online školení osoby poučené.",
               "fraction": 0.0,
-              "feedback": "Chybně. Tyto doklady nesouvisí s odbornou elektrotechnickou způsobilostí."
+              "feedback": "Chybně. Pro vedoucího elektrotechnika E2A je povinná doložitelná odborná praxe nejméně 2 roky (z toho nejméně 1 rok na zařízení příslušného druhu a napětí) a komisionální zkouška."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "VEDENI_PROVOZ-005",
@@ -1788,7 +2140,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Naopak přesně definuje, jak bezpečně údržbu, vypínání a opravy provádět."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "VEDENI_PROVOZ-006",
@@ -1815,7 +2172,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Výměna ložisek je servisní oprava, nikoli provozní kontrola bezpečnosti před použitím."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "VEDENI_PROVOZ-007",
@@ -1842,7 +2204,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. I v kancelářských prostorách provozovatele podléhají spotřebiče pravidelným revizím a kontrolám v rámci BOZP."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "VEDENI_PROVOZ-008",
@@ -1869,7 +2236,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Každá změna zapojení či jištění musí být do dokumentace skutečného provedení řádně zanesena."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "VEDENI_PROVOZ-009",
@@ -1896,7 +2268,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Výstražný nápis nenahrazuje odstranění nebezpečné závady ani odstavení vadného zařízení."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "VEDENI_PROVOZ-010",
@@ -1923,7 +2300,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. U kolektivní práce musí být vždy jednoznačně určen vedoucí práce odpovědný za organizaci a bezpečnost."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "VEDENI_PROVOZ-011",
@@ -1950,7 +2332,12 @@
               "fraction": 0.0,
               "feedback": "Chybně. Po 3 letech doklad pozbývá platnosti a musí proběhnout nové přezkoušení."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         },
         {
           "code": "VEDENI_PROVOZ-012",
@@ -1977,21 +2364,62 @@
               "fraction": 0.0,
               "feedback": "Chybně. Poučení provádí pověřený elektrotechnik nebo vedoucí elektrotechnik (dle rozsahu) a vyhotovuje se písemný zápis."
             }
-          ]
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
+        },
+        {
+          "code": "VEDENI_PROVOZ-013",
+          "name": "Platnost úředního osvědčení revizního technika (TIČR)",
+          "text": "Jaká je zákonná doba platnosti úředního osvědčení revizního technika vyhrazených elektrických zařízení vydávaného pověřenou organizací (TIČR)?",
+          "answers": [
+            {
+              "text": "5 let ode dne vydání osvědčení pověřenou organizací (TIČR).",
+              "fraction": 1.0,
+              "feedback": "Správně. Úřední osvědčení revizního technika vydané pověřenou organizací (TIČR) má pětiletou platnost (5 let), na rozdíl od tříleté platnosti zkoušky osoby znalé (elektrotechnik a vedoucí elektrotechnik)."
+            },
+            {
+              "text": "3 roky stejně jako doklad o zkoušce elektrotechnika a vedoucího elektrotechnika.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Tříletá platnost se vztahuje na zkoušku osoby znalé (elektrotechnik, vedoucí elektrotechnik), nikoli na úřední osvědčení revizního technika u TIČR, které platí 5 let."
+            },
+            {
+              "text": "1 rok s automatickým prodloužením na základě čestného prohlášení.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Osvědčení revizního technika platí 5 let a před uplynutím lhůty vyžaduje nové přezkoušení u pověřené organizace (TIČR)."
+            },
+            {
+              "text": "Osvědčení revizního technika je časově neomezené a po vydání nikdy neexpiruje.",
+              "fraction": 0.0,
+              "feedback": "Chybně. Platnost úředního osvědčení revizního technika je zákonem omezena na 5 let."
+            }
+          ],
+          "verze": "2027-01-r1",
+          "ucinnost_od": "2027-01-01",
+          "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+          "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+          "posledni_kontrola_ticr": "2026-12-10"
         }
-      ]
+      ],
+      "verze": "2027-01-r1",
+      "ucinnost_od": "2027-01-01",
+      "zdroj": "Polarita Elektro Akademie — řízení činnosti, provoz EZ a kvalifikační požadavky ve vazbě na sady TIČR (vydání účinné od 1. 1. 2027)",
+      "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
+      "posledni_kontrola_ticr": "2026-12-10"
     }
   ],
   "courses": [
     {
       "code": "AKAD-POUCENA",
       "name": "Školení osob poučených v elektrotechnice",
-      "summary": "100 % online vstupní i periodické školení a přezkoušení osob poučených v elektrotechnice: působení proudu, sítě nn, barvy vodičů, třídy ochrany spotřebičů, rozsah dovolených činností, první pomoc a hašení pod napětím. Po splnění online testu (min. 80 %) získáte doklad o poučení.",
+      "summary": "100 % online obecná vstupní i periodická příprava osob poučených v elektrotechnice: působení proudu, sítě nn, barvy vodičů, třídy ochrany spotřebičů, rozsah dovolených činností, první pomoc a hašení pod napětím. Po splnění online testu (min. 80 %) získáte Potvrzení o absolvování obecné online přípravy osoby poučené; zákonný zápis o poučení dokončí zaměstnavatel doplněním specifikace pracoviště, individuálního rozsahu, ověřením pověřenou znalou osobou, lhůtou opakování a podpisy obou osob.",
       "qualification_type": "pouceni",
       "requires_in_person_exam": false,
       "passing_grade_pct": 80,
       "price_czk": 1490,
-      "enrol_key": "POLARITA-POUCENA-2026",
       "modules": [
         {
           "code": "POUCENA-M01",
@@ -2006,7 +2434,7 @@
         {
           "code": "POUCENA-M03",
           "name": "Rozsah činnosti osoby poučené, bezpečná obsluha a zakázané úkony",
-          "content_html": "<h3>3. Co smí a co nesmí osoba poučená vykonávat na elektrických zařízeních</h3>\n<p>Kvalifikace <strong>osoba poučená</strong> neopravňuje k samostatným elektroinstalačním montážím ani ke složitým opravám, ale umožňuje bezpečně obsluhovat stanovená elektrická zařízení a provádět přesně vymezené jednoduché úkony podle písemného záznamu o poučení.</p>\n\n<h4>Povolené činnosti osoby poučené</h4>\n<ul>\n  <li><strong>Samostatná obsluha:</strong> Zapínání a vypínání jednoduchých elektrických zařízení malého a nízkého napětí (stroje, rozváděče s uzavřeným krytím, spínání jističů či vypínačů v běžném provedení).</li>\n  <li><strong>Úkony bez napětí v blízkosti krytých živých částí:</strong> Výměna světelných zdrojů (žárovek, zářivkových trubic) a šroubových nebo válcových pojistek příslušného provedení, pokud konstrukce zaručuje krytí před náhodným dotykem živých částí a pracovník byl pro tento úkon konkrétně poučen.</li>\n  <li><strong>Činnosti pod dozorem nebo dohledem:</strong> Pomocné práce na odpojených zařízeních pod vedením elektrotechnika nebo vedoucího elektrotechnika, který zajistil beznapěťový stav pracoviště.</li>\n  <li><strong>Prohlídka a kontrola nářadí před použitím:</strong> Vizuální kontrola přívodního kabelu, vidlice, vypínače a zkouška chodu elektrického ručního nářadí před zahájením práce.</li>\n</ul>\n\n<h4>Přísně zakázané činnosti</h4>\n<ul>\n  <li>Nikdy samostatně neotevírejte kryty rozváděčů s odkrytými živými částmi pod napětím a nevstupujte do prostor rozvoden bez oprávnění.</li>\n  <li>Nikdy neprovádějte opravy poškozených zásuvek, prodlužovacích šňůr ani vnitřní zapojování strojů na vlastní pěst.</li>\n  <li>Nikdy neobejděte bezpečnostní pojistky, koncové spínače krytů ani nepřemosťujte vypadávající jistič nebo proudový chránič.</li>\n  <li>Nikdy nepracujte s elektrickým nářadím na mokré podlaze, pokud není napájeno přes bezpečné malé napětí nebo přes funkční proudový chránič 30 mA v dobrém technickém stavu.</li>\n</ul>\n\n<table>\n  <thead>\n    <tr><th>Situace v provozu</th><th>Správná reakce osoby poučené</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Vypadne jistič nebo proudový chránič</td><td>Odpojit naposledy zapojený spotřebič; při opakovaném výpadku ihned zavolat elektrotechnika.</td></tr>\n    <tr><td>Jiskření ze zásuvky nebo zápach spáleniny</td><td>Pokud lze bezpečně, vypnout příslušný jistič v rozváděči, zásuvku nepoužívat a nahlásit závadu.</td></tr>\n    <tr><td>Spotřebič při dotyku „brní“ nebo „kope“</td><td>Okamžitě odpojit ze sítě, označit štítkem „Vadné – nezapínat“ a odevzdat k revizi/opravě.</td></tr>\n  </tbody>\n</table>\n<p><strong>Pravidlo odpovědnosti:</strong> Každé poučení je vázáno na konkrétní pracoviště a zařízení. Pokud jste převedeni na jiný stroj nebo technologii, vyžádejte si nové prokazatelné poučení.</p>"
+          "content_html": "<h3>3. Co smí a co nesmí osoba poučená vykonávat na elektrických zařízeních</h3>\n<p>Kvalifikace <strong>osoba poučená</strong> neopravňuje k samostatným elektroinstalačním montážím ani ke složitým opravám, ale umožňuje bezpečně obsluhovat stanovená elektrická zařízení a provádět přesně vymezené jednoduché úkony podle písemného záznamu o poučení.</p>\n\n<h4>Povolené činnosti osoby poučené</h4>\n<ul>\n  <li><strong>Samostatná obsluha:</strong> Zapínání a vypínání jednoduchých elektrických zařízení malého a nízkého napětí (stroje, rozváděče s uzavřeným krytím, spínání jističů či vypínačů v běžném provedení).</li>\n  <li><strong>Úkony bez napětí v blízkosti krytých živých částí:</strong> Výměna světelných zdrojů (žárovek, zářivkových trubic) a šroubových nebo válcových pojistek příslušného provedení, pokud konstrukce zaručuje krytí před náhodným dotykem živých částí a pracovník byl pro tento úkon konkrétně poučen.</li>\n  <li><strong>Činnosti pod dozorem nebo dohledem:</strong> Pomocné práce na odpojených zařízeních pod vedením elektrotechnika nebo vedoucího elektrotechnika, který zajistil beznapěťový stav pracoviště.</li>\n  <li><strong>Prohlídka a kontrola nářadí před použitím:</strong> Vizuální kontrola přívodního kabelu, vidlice, vypínače a zkouška chodu elektrického ručního nářadí před zahájením práce.</li>\n</ul>\n\n<h4>Přísně zakázané činnosti</h4>\n<ul>\n  <li>Nikdy samostatně neotevírejte kryty rozváděčů s odkrytými živými částmi pod napětím a nevstupujte do prostor rozvoden bez oprávnění.</li>\n  <li>Nikdy neprovádějte opravy poškozených zásuvek, prodlužovacích šňůr ani vnitřní zapojování strojů na vlastní pěst.</li>\n  <li>Nikdy neobejděte bezpečnostní pojistky, koncové spínače krytů ani nepřemosťujte vypadávající jistič nebo proudový chránič.</li>\n  <li>Nikdy nepracujte s elektrickým nářadím na mokré podlaze, pokud není napájeno přes bezpečné malé napětí nebo přes funkční proudový chránič 30 mA v dobrém technickém stavu.</li>\n</ul>\n\n<table>\n  <thead>\n    <tr><th>Situace v provozu</th><th>Správná reakce osoby poučené</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Vypadne jistič nebo proudový chránič</td><td>Odpojit naposledy zapojený spotřebič; při opakovaném výpadku ihned zavolat elektrotechnika.</td></tr>\n    <tr><td>Jiskření ze zásuvky nebo zápach spáleniny</td><td>Pokud lze bezpečně, vypnout příslušný jistič v rozváděči, zásuvku nepoužívat a nahlásit závadu.</td></tr>\n    <tr><td>Spotřebič při dotyku „brní“ nebo „kope“</td><td>Okamžitě odpojit ze sítě, označit štítkem „Vadné – nezapínat“ a odevzdat k revizi/opravě.</td></tr>\n  </tbody>\n</table>\n<p><strong>Pravidlo odpovědnosti:</strong> Každé poučení je vázáno na konkrétní pracoviště a zařízení. Pokud jste převedeni na jiný stroj nebo technologii, vyžádejte si nové prokazatelné poučení.</p>\n\n<h4>Dokončení zákonného zápisu o poučení u zaměstnavatele</h4>\n<p>Po úspěšném dokončení tohoto online kurzu a testu získáte <strong>Potvrzení o absolvování obecné online přípravy osoby poučené</strong>, které dokládá obecnou teoretickou část. Samotný zákonný <strong>zápis o poučení</strong> pro konkrétní pracoviště musí vždy uzavřít zaměstnavatel doplněním následujících náležitostí:</p>\n<ol>\n  <li><strong>Specifikace pracoviště a zařízení:</strong> přesné označení pracoviště, strojů nebo elektrických zařízení, na nichž pracovník činnost vykonává.</li>\n  <li><strong>Individuální rozsah činností:</strong> konkrétní vymezení povolených i zakázaných úkonů pro daného pracovníka.</li>\n  <li><strong>Ověření pověřenou znalou osobou:</strong> místní seznámení a ověření znalostí provedené pověřeným elektrotechnikem nebo vedoucím elektrotechnikem.</li>\n  <li><strong>Lhůta opakování:</strong> stanovení lhůty periodického opakování poučení podle rizik pracoviště zaměstnavatelem.</li>\n  <li><strong>Podpisy obou osob:</strong> datum a podpisy jak poučené osoby, tak pověřené znalé osoby, která poučení provedla.</li>\n</ol>"
         },
         {
           "code": "POUCENA-M04",
@@ -2027,7 +2455,7 @@
         "passing_grade_pct": 80
       },
       "offline_quiz": null,
-      "certificate_title": "Osvědčení o školení a přezkoušení osoby poučené"
+      "certificate_title": "Potvrzení o absolvování obecné online přípravy osoby poučené"
     },
     {
       "code": "AKAD-E2A-ELEKTRO",
@@ -2037,7 +2465,6 @@
       "requires_in_person_exam": true,
       "passing_grade_pct": 80,
       "price_czk": 3900,
-      "enrol_key": "POLARITA-E2A-2026",
       "modules": [
         {
           "code": "E2A-EL-M01",
@@ -2091,7 +2518,45 @@
         "passing_grade_pct": 80
       },
       "online_prep_confirmation_title": "Potvrzení o absolvování online přípravy a výběr termínu prezenční zkoušky",
-      "certificate_title": "Doklad o složení zkoušky — Elektrotechnik (E2A)"
+      "certificate_title": "Doklad o složení zkoušky — Elektrotechnik (E2A)",
+      "exam_dates": [
+        {
+          "code": "TERM-2027-01-14",
+          "date": "2027-01-14",
+          "start_iso": "2027-01-14T09:00:00+01:00",
+          "duration_minutes": 180,
+          "capacity": 12,
+          "waitlist_enabled": true,
+          "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
+        },
+        {
+          "code": "TERM-2027-01-28",
+          "date": "2027-01-28",
+          "start_iso": "2027-01-28T09:00:00+01:00",
+          "duration_minutes": 180,
+          "capacity": 12,
+          "waitlist_enabled": true,
+          "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
+        },
+        {
+          "code": "TERM-2027-02-11",
+          "date": "2027-02-11",
+          "start_iso": "2027-02-11T09:00:00+01:00",
+          "duration_minutes": 180,
+          "capacity": 12,
+          "waitlist_enabled": true,
+          "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
+        },
+        {
+          "code": "TERM-2027-02-25",
+          "date": "2027-02-25",
+          "start_iso": "2027-02-25T09:00:00+01:00",
+          "duration_minutes": 180,
+          "capacity": 12,
+          "waitlist_enabled": true,
+          "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
+        }
+      ]
     },
     {
       "code": "AKAD-E2A-VEDOUCI",
@@ -2101,12 +2566,11 @@
       "requires_in_person_exam": true,
       "passing_grade_pct": 80,
       "price_czk": 4900,
-      "enrol_key": "POLARITA-VEDOUCI-2026",
       "modules": [
         {
           "code": "E2A-VED-M01",
           "name": "Právní rámec, předpoklady praxe, zkoušky před komisí a odpovědnost",
-          "content_html": "<h3>1. Role a odpovědnost vedoucího elektrotechnika v systému řízení bezpečnosti</h3>\n<p>Vedoucí elektrotechnik představuje klíčový článek mezi provozovatelem vyhrazeného elektrického zařízení a výkonnými pracovníky v terénu. Vedle hlubokých odborných znalostí nese odpovědnost za organizaci prací, metodické vedení čety a dodržování zákonných povinností.</p>\n\n<h4>Předpoklady pro získání a udržení kvalifikace</h4>\n<ul>\n  <li><strong>Odborné vzdělání a praxe:</strong> Podmínkou pro stupeň vedoucího elektrotechnika je ukončené elektrotechnické vzdělání, zdravotní způsobilost a doložitelná délka odborné praxe na elektrických zařízeních příslušného druhu a napěťové hladiny (např. E2A — zařízení do 1000 V AC / 1500 V DC v prostředí bez nebezpečí výbuchu). Délka požadované praxe je vyšší než u běžného elektrotechnika a odstupňuje se podle dosaženého vzdělání (vyučení, maturita, VŠ elektro).</li>\n  <li><strong>Zkouška před tříčlennou komisí:</strong> Zkouška se koná před nejméně tříčlennou zkušební komisí v čele s předsedou s vyšší nebo odpovídající kvalifikací. O zkoušce se sepisuje podrobný písemný zápis a vydává doklad o složení zkoušky.</li>\n  <li><strong>Platnost dokladu:</strong> Doklad o složení zkoušky elektrotechnika, vedoucího elektrotechnika i revizního technika má platnost maximálně <strong>3 roky</strong>. Propadnutí termínu znamená ztrátu oprávnění vykonávat činnost až do úspěšného přezkoušení.</li>\n</ul>\n\n<table>\n  <thead>\n    <tr><th>Úroveň kvalifikace</th><th>Hlavní oprávnění</th><th>Hranice oprávnění</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Osoba poučená</td><td>Obsluha jednoduchých zařízení, výměna pojistek/svítidel dle poučení.</td><td>Zákaz samostatné práce na odkrytých živých částech.</td></tr>\n    <tr><td>Elektrotechnik</td><td>Samostatné montáže, opravy a údržba bez napětí i v blízkosti živých částí.</td><td>Nesmí řídit složitou činnost vyžadující vedoucího elektrotechnika; neprovádí revize.</td></tr>\n    <tr><td>Vedoucí elektrotechnik</td><td>Veškeré činnosti elektrotechnika + řízení činnosti pracovníků a organizace pracoviště.</td><td>Neprovádí úřední revize bez samostatného osvědčení revizního technika.</td></tr>\n    <tr><td>Revizní technik</td><td>Výchozí, pravidelné a mimořádné revize vyhrazených EZ, vydávání revizních zpráv.</td><td>Musí složit samostatnou zkoušku před pověřeným orgánem (TIČR) a držet platné oprávnění.</td></tr>\n  </tbody>\n</table>\n<p><strong>Evidence u zaměstnavatele:</strong> Vedoucí elektrotechnik dohlíží, aby každý člen jeho týmu měl platný doklad o zkoušce nebo aktuální zápis o poučení (opakované poučení osob poučených obvykle každé 1–3 roky a vždy při změně technologie) a platnou lékařskou prohlídku.</p>"
+          "content_html": "<h3>1. Role a odpovědnost vedoucího elektrotechnika v systému řízení bezpečnosti</h3>\n<p>Vedoucí elektrotechnik představuje klíčový článek mezi provozovatelem vyhrazeného elektrického zařízení a výkonnými pracovníky v terénu. Vedle hlubokých odborných znalostí nese odpovědnost za organizaci prací, metodické vedení čety a dodržování zákonných povinností.</p>\n\n<h4>Předpoklady pro získání a udržení kvalifikace</h4>\n<ul>\n  <li><strong>Odborné vzdělání a požadovaná praxe:</strong> Podmínkou pro stupeň vedoucího elektrotechnika je ukončené odborné elektrotechnické vzdělání, zdravotní způsobilost a doložitelná odborná praxe na elektrických zařízeních. Pro rozsah <strong>E2A</strong> (zařízení do 1000 V AC / 1500 V DC v objektech třídy A bez nebezpečí výbuchu) činí zákonný požadavek <strong>nejméně 2 roky odborné praxe, z toho nejméně 1 rok na elektrickém zařízení příslušného druhu a napětí</strong> (délka praxe se tedy neodvozuje pouhým odstupňováním podle stupně dosaženého vzdělání; zákonné výjimky či odchylky se vztahují výhradně na přesně vymezené případy — například specifické činnosti provozovatelů sítí, zatímco u zařízení nad 1000 V nebo v prostorech s nebezpečím výbuchu se požadovaná praxe příslušně prodlužuje).</li>\n  <li><strong>Zkouška před tříčlennou komisí a předseda komise:</strong> Zkouška se koná před nejméně tříčlennou zkušební komisí. Obecným pravidlem je, že <strong>předsedou zkušební komise musí být osoba se způsobilostí k provádění revizí</strong> příslušného druhu a napětí, se zvláštní zákonnou výjimkou pro provozovatele přenosové a distribuční soustavy a provozovatele sítí. O zkoušce se sepisuje podrobný písemný protokol a vydává doklad o složení zkoušky.</li>\n  <li><strong>Platnost dokladů:</strong> Doklad o složení zkoušky osoby znalé (elektrotechnika i vedoucího elektrotechnika) má <strong>tříletou platnost (3 roky)</strong>. Naproti tomu úřední osvědčení revizního technika vydávané pověřenou organizací (TIČR) má <strong>pětiletou platnost (5 let)</strong>. Propadnutí termínu znamená ztrátu oprávnění vykonávat příslušnou činnost až do úspěšného přezkoušení.</li>\n</ul>\n\n<table>\n  <thead>\n    <tr><th>Úroveň kvalifikace</th><th>Hlavní oprávnění</th><th>Platnost dokladu a hranice oprávnění</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Osoba poučená</td><td>Obsluha jednoduchých zařízení, výměna pojistek/svítidel dle písemného zápisu o poučení na konkrétním pracovišti.</td><td>Lhůtu opakování stanoví zaměstnavatel; zákaz samostatné práce na odkrytých živých částech.</td></tr>\n    <tr><td>Elektrotechnik</td><td>Samostatné montáže, opravy a údržba bez napětí i v blízkosti živých částí.</td><td>Platnost dokladu o zkoušce <strong>3 roky</strong>; neřídí činnosti vyžadující vedoucího elektrotechnika a neprovádí revize.</td></tr>\n    <tr><td>Vedoucí elektrotechnik</td><td>Veškeré činnosti elektrotechnika + řízení činnosti pracovníků a organizace pracoviště.</td><td>Platnost dokladu o zkoušce <strong>3 roky</strong>; pro E2A vyžaduje min. 2 roky praxe (z toho min. 1 rok na zařízení příslušného druhu a napětí); neprovádí úřední revize bez osvědčení RT.</td></tr>\n    <tr><td>Revizní technik</td><td>Výchozí, pravidelné a mimořádné revize vyhrazených EZ, vydávání revizních zpráv.</td><td>Úřední osvědčení pověřené organizace (TIČR) s platností <strong>5 let</strong>.</td></tr>\n  </tbody>\n</table>\n<p><strong>Evidence u zaměstnavatele:</strong> Vedoucí elektrotechnik dohlíží, aby každý člen jeho týmu měl platný doklad o zkoušce nebo aktuální zápis o poučení pro konkrétní pracoviště a platnou lékařskou prohlídku.</p>"
         },
         {
           "code": "E2A-VED-M02",
@@ -2162,7 +2626,45 @@
         "passing_grade_pct": 80
       },
       "online_prep_confirmation_title": "Potvrzení o absolvování online přípravy a výběr termínu prezenční zkoušky",
-      "certificate_title": "Doklad o složení zkoušky — Vedoucí elektrotechnik (E2A)"
+      "certificate_title": "Doklad o složení zkoušky — Vedoucí elektrotechnik (E2A)",
+      "exam_dates": [
+        {
+          "code": "TERM-2027-01-14",
+          "date": "2027-01-14",
+          "start_iso": "2027-01-14T09:00:00+01:00",
+          "duration_minutes": 180,
+          "capacity": 12,
+          "waitlist_enabled": true,
+          "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
+        },
+        {
+          "code": "TERM-2027-01-28",
+          "date": "2027-01-28",
+          "start_iso": "2027-01-28T09:00:00+01:00",
+          "duration_minutes": 180,
+          "capacity": 12,
+          "waitlist_enabled": true,
+          "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
+        },
+        {
+          "code": "TERM-2027-02-11",
+          "date": "2027-02-11",
+          "start_iso": "2027-02-11T09:00:00+01:00",
+          "duration_minutes": 180,
+          "capacity": 12,
+          "waitlist_enabled": true,
+          "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
+        },
+        {
+          "code": "TERM-2027-02-25",
+          "date": "2027-02-25",
+          "start_iso": "2027-02-25T09:00:00+01:00",
+          "duration_minutes": 180,
+          "capacity": 12,
+          "waitlist_enabled": true,
+          "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
+        }
+      ]
     },
     {
       "code": "AKAD-TRENAZER-RT",
@@ -2172,12 +2674,11 @@
       "requires_in_person_exam": false,
       "passing_grade_pct": 80,
       "price_czk": 2490,
-      "enrol_key": "POLARITA-RT-2026",
       "modules": [
         {
           "code": "RT-M01",
           "name": "Metodika revizí (výchozí, pravidelná, mimořádná) a náležitosti revizní zprávy",
-          "content_html": "<h3>1. Systematika revizní činnosti a právní kvalita revizní zprávy</h3>\n<p>Příprava ke zkoušce revizního technika (TIČR) vyžaduje nejen rutinní zvládnutí měřicích postupů, ale především přesnou znalost rozlišení jednotlivých druhů revizí a bezchybné sestavení revizní zprávy, která obstojí při kontrole inspekčních orgánů i v soudním řízení.</p>\n\n<h4>Tři druhy revizí elektrických zařízení</h4>\n<ul>\n  <li><strong>Výchozí revize:</strong> Provádí se vždy u nově zřízeného elektrického zařízení nebo po jeho podstatné změně, rekonstrukci či rozšíření před uvedením do trvalého provozu. Podkladem je projektová dokumentace skutečného provedení, protokoly o vnějších vlivech a prohlášení o shodě použitých rozváděčů.</li>\n  <li><strong>Pravidelná (periodická) revize:</strong> Provádí se v předepsaných lhůtách podle druhu prostoru a vnějších vlivů za účelem ověření, že zařízení během provozu neztratilo svoji bezpečnost.</li>\n  <li><strong>Mimořádná revize:</strong> Provádí se po mimořádných událostech (úraz elektrickým proudem, požár, záplava, úder blesku), po závažném technologickém zásahu nebo na vyžádání orgánu dozoru.</li>\n</ul>\n\n<h4>Povinné náležitosti revizní zprávy</h4>\n<table>\n  <thead>\n    <tr><th>Část zprávy</th><th>Povinný obsah</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Identifikace</td><td>Objednavatel/provozovatel, přesná specifikace místa a vymezení revidovaného zařízení, druh revize.</td></tr>\n    <tr><td>Revizní technik</td><td>Jméno, příjmení, evidenční číslo platného osvědčení a oprávnění revizního technika, podpis.</td></tr>\n    <tr><td>Přístroje a podklady</td><td>Typ, výrobní číslo a číslo kalibračního listu všech použitých měřicích přístrojů; soupis předložené dokumentace.</td></tr>\n    <tr><td>Výsledky a závady</td><td>Konkrétní naměřené hodnoty (Riso, Zs, PE, RCD, RE) a přesný soupis zjištěných závad s odkazem na porušené požadavky.</td></tr>\n    <tr><td>Celkový posudek</td><td>Jednoznačné prohlášení, zda je elektrické zařízení <strong>schopno bezpečného provozu</strong> (ano / ne), datum vyhotovení a doporučená lhůta příští revize.</td></tr>\n  </tbody>\n</table>\n<p><strong>Pozor na častou chybu u zkoušek:</strong> Revizní zpráva nesmí mít nejednoznačný závěr typu „schopno s výhradou odstranění závady bez uvedení lhůty“. Bezpečnost ohrožující závada vylučuje kladný celkový posudek až do jejího odstranění a ověření.</p>"
+          "content_html": "<h3>1. Systematika revizní činnosti a právní kvalita revizní zprávy</h3>\n<p>Příprava ke zkoušce revizního technika (TIČR) vyžaduje nejen rutinní zvládnutí měřicích postupů, ale především přesnou znalost rozlišení jednotlivých druhů revizí a bezchybné sestavení revizní zprávy, která obstojí při kontrole inspekčních orgánů i v soudním řízení.</p>\n\n<h4>Tři druhy revizí elektrických zařízení</h4>\n<ul>\n  <li><strong>Výchozí revize:</strong> Provádí se vždy u nově zřízeného elektrického zařízení nebo po jeho podstatné změně, rekonstrukci či rozšíření před uvedením do trvalého provozu. Podkladem je projektová dokumentace skutečného provedení, protokoly o vnějších vlivech a prohlášení o shodě použitých rozváděčů.</li>\n  <li><strong>Pravidelná (periodická) revize:</strong> Provádí se v předepsaných lhůtách podle druhu prostoru a vnějších vlivů za účelem ověření, že zařízení během provozu neztratilo svoji bezpečnost.</li>\n  <li><strong>Mimořádná revize:</strong> Provádí se po mimořádných událostech (úraz elektrickým proudem, požár, záplava, úder blesku), po závažném technologickém zásahu nebo na vyžádání orgánu dozoru.</li>\n</ul>\n\n<h4>Povinné náležitosti revizní zprávy</h4>\n<table>\n  <thead>\n    <tr><th>Část zprávy</th><th>Povinný obsah</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Identifikace</td><td>Objednavatel/provozovatel, přesná specifikace místa a vymezení revidovaného zařízení, druh revize.</td></tr>\n    <tr><td>Časové údaje revize</td><td><strong>Datum zahájení a datum ukončení revize</strong>, datum vyhotovení revizní zprávy a <strong>datum předání revizní zprávy</strong>.</td></tr>\n    <tr><td>Revizní technik a podpis</td><td>Jméno, příjmení, evidenční číslo platného osvědčení (platnost 5 let u TIČR) a oprávnění revizního technika a jeho podpis; při elektronickém předání musí být zpráva opatřena <strong>uznávaným elektronickým podpisem</strong>.</td></tr>\n    <tr><td>Přístroje a podklady</td><td>Typ, výrobní číslo a číslo kalibračního listu všech použitých měřicích přístrojů; soupis předložené dokumentace.</td></tr>\n    <tr><td>Výsledky a závady</td><td>Konkrétní naměřené hodnoty (Riso, Zs, PE, RCD, RE) a přesný soupis zjištěných závad s odkazem na porušené požadavky.</td></tr>\n    <tr><td>Celkový posudek</td><td>Jednoznačné prohlášení, zda je elektrické zařízení <strong>schopno bezpečného provozu</strong> (ano / ne), a doporučená lhůta příští revize.</td></tr>\n    <tr><td>Předání a převzetí</td><td><strong>Datum předání revizní zprávy</strong> a prokazatelné <strong>potvrzení o předání nebo převzetí</strong> revizní zprávy objednatelem/provozovatelem (u elektronického předání s <strong>uznávaným elektronickým podpisem</strong>).</td></tr>\n  </tbody>\n</table>\n<p><strong>Pozor na častou chybu u zkoušek:</strong> Revizní zpráva nesmí mít nejednoznačný závěr typu „schopno s výhradou odstranění závady bez uvedení lhůty“. Bezpečnost ohrožující závada vylučuje kladný celkový posudek až do jejího odstranění a ověření. Nezapomeňte uvést datum zahájení a ukončení revize, datum předání, potvrzení o předání nebo převzetí a při elektronické formě zajistit uznávaný elektronický podpis.</p>"
         },
         {
           "code": "RT-M02",
@@ -2192,7 +2693,7 @@
         {
           "code": "RT-M04",
           "name": "Zkoušení proudových chráničů (AC, A, F, B), lhůty revizí a legislativa",
-          "content_html": "<h3>4. Revize proudových chráničů, lhůty revizí a legislativní požadavky</h3>\n<p>Revizní technik musí rozlišovat typy proudových chráničů podle charakteru reziduálního proudu, správně vyhodnotit jejich měřené parametry a stanovit odpovídající lhůtu příští pravidelné revize podle zjištěných vnějších vlivů.</p>\n\n<h4>Kritéria zkoušení proudových chráničů (RCD)</h4>\n<ul>\n  <li><strong>Zkušební tlačítko T:</strong> Slouží pouze pro pravidelnou funkční kontrolu uživatelem; při revizi nikdy nenahrazuje měření přístrojem.</li>\n  <li><strong>Vybavovací proud:</strong> Chránič nesmí vypnout při proudu <strong>0,5 × IΔn</strong> (např. 15 mA u 30mA chrániče) a musí spolehlivě vybavit v rozmezí <strong>0,5 × IΔn až 1,0 × IΔn</strong>.</li>\n  <li><strong>Vybavovací čas (obecný nezpožděný typ):</strong> Při proudu 1 × IΔn nejvýše <strong>300 ms</strong>; při proudu 5 × IΔn nejvýše <strong>40 ms</strong>. U selektivních chráničů typu S je vypnutí záměrně zpožděno (např. 130–500 ms při 1 × IΔn) pro dosažení selektivity s koncovými chrániči.</li>\n  <li><strong>Typy AC, A, F, B:</strong> Typ AC pouze střídavé proudy; typ A střídavé + pulzující DC; typ F navíc jednofázové frekvenční měniče do 1 kHz; typ B navíc hladké DC reziduální proudy (třífázové měniče, wallboxy bez DC 6 mA hlídače).</li>\n</ul>\n\n<h4>Přehled základních lhůt pravidelných revizí</h4>\n<table>\n  <thead>\n    <tr><th>Druh prostoru / zařízení</th><th>Lhůta pravidelné revize</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Normální prostory (obytné a administrativní budovy bez zvláštních vlivů)</td><td><strong>5 let</strong></td></tr>\n    <tr><td>Prostory se zvýšeným nebezpečím (vlhké, mokré, horké, venkovní, prašné)</td><td><strong>1 až 3 roky</strong> (dle intenzity vlivů)</td></tr>\n    <tr><td>Prozatímní elektrická zařízení na staveništích</td><td><strong>6 měsíců</strong></td></tr>\n    <tr><td>Elektrické ruční nářadí a přenosné spotřebiče</td><td>Podle skupiny užívání a třídy ochrany (3 až 24 měsíců)</td></tr>\n  </tbody>\n</table>\n<p><strong>Legislativní souvislosti provozu:</strong> Osoba odpovědná za elektrické zařízení zajišťuje vedení aktuální dokumentace skutečného provedení, vydání MPBP pro složité či rizikové provozy, platnou 3letou periodu přezkoušení elektrotechniků, vedoucích elektrotechniků i revizních techniků před 3člennou komisí a neodkladné odstavení zařízení při zjištění nebezpečné závady.</p>"
+          "content_html": "<h3>4. Revize proudových chráničů, lhůty revizí a legislativní požadavky</h3>\n<p>Revizní technik musí rozlišovat typy proudových chráničů podle charakteru reziduálního proudu, správně vyhodnotit jejich měřené parametry a stanovit odpovídající lhůtu příští pravidelné revize podle zjištěných vnějších vlivů.</p>\n\n<h4>Kritéria zkoušení proudových chráničů (RCD)</h4>\n<ul>\n  <li><strong>Zkušební tlačítko T:</strong> Slouží pouze pro pravidelnou funkční kontrolu uživatelem; při revizi nikdy nenahrazuje měření přístrojem.</li>\n  <li><strong>Vybavovací proud:</strong> Chránič nesmí vypnout při proudu <strong>0,5 × IΔn</strong> (např. 15 mA u 30mA chrániče) a musí spolehlivě vybavit v rozmezí <strong>0,5 × IΔn až 1,0 × IΔn</strong>.</li>\n  <li><strong>Vybavovací čas (obecný nezpožděný typ):</strong> Při proudu 1 × IΔn nejvýše <strong>300 ms</strong>; při proudu 5 × IΔn nejvýše <strong>40 ms</strong>. U selektivních chráničů typu S je vypnutí záměrně zpožděno (např. 130–500 ms při 1 × IΔn) pro dosažení selektivity s koncovými chrániči.</li>\n  <li><strong>Typy AC, A, F, B:</strong> Typ AC pouze střídavé proudy; typ A střídavé + pulzující DC; typ F navíc jednofázové frekvenční měniče do 1 kHz; typ B navíc hladké DC reziduální proudy (třífázové měniče, wallboxy bez DC 6 mA hlídače).</li>\n</ul>\n\n<h4>Přehled základních lhůt pravidelných revizí</h4>\n<table>\n  <thead>\n    <tr><th>Druh prostoru / zařízení</th><th>Lhůta pravidelné revize</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Normální prostory (obytné a administrativní budovy bez zvláštních vlivů)</td><td><strong>5 let</strong></td></tr>\n    <tr><td>Prostory se zvýšeným nebezpečím (vlhké, mokré, horké, venkovní, prašné)</td><td><strong>1 až 3 roky</strong> (dle intenzity vlivů)</td></tr>\n    <tr><td>Prozatímní elektrická zařízení na staveništích</td><td><strong>6 měsíců</strong></td></tr>\n    <tr><td>Elektrické ruční nářadí a přenosné spotřebiče</td><td>Podle skupiny užívání a třídy ochrany (3 až 24 měsíců)</td></tr>\n  </tbody>\n</table>\n<p><strong>Legislativní souvislosti provozu:</strong> Osoba odpovědná za elektrické zařízení zajišťuje vedení aktuální dokumentace skutečného provedení, vydání MPBP pro složité či rizikové provozy, platnou <strong>3letou platnost</strong> zkoušky osob znalých (elektrotechniků a vedoucích elektrotechniků) před 3člennou komisí, <strong>5letou platnost</strong> úředního osvědčení revizního technika vydávaného pověřenou organizací (TIČR) a neodkladné odstavení zařízení při zjištění nebezpečné závady.</p>"
         }
       ],
       "quiz": {
