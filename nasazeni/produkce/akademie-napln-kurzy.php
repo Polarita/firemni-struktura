@@ -73,15 +73,28 @@ function polarita_configure_site(): void {
     $siteSummary = <<<'HTML'
 <div class="polarita-akademie-intro">
   <p>Vítejte ve vzdělávacím portálu <strong>Elektro Akademie Polarita</strong> společnosti <strong>Polarita s.r.o.</strong></p>
-  <p>Akademie poskytuje odbornou teoretickou přípravu, online přezkoušení a podklady k prezenčním zkouškám v těchto čtyřech programech:</p>
+  <p>Akademie poskytuje odbornou teoretickou přípravu, online přezkoušení a podklady k prezenčním komisionálním zkouškám v těchto čtyřech programech:</p>
   <ul>
-    <li><strong>Osoba poučená</strong> (<code>AKAD-POUCENA</code>) – vstupní a periodické školení bezpečnosti práce a první pomoci pro osoby poučené.</li>
-    <li><strong>Elektrotechnik E2A</strong> (<code>AKAD-E2A-ELEKTRO</code>) – komplexní příprava a přezkoušení pro samostatnou činnost na elektrických zařízeních nn.</li>
-    <li><strong>Vedoucí elektrotechnik E2A</strong> (<code>AKAD-E2A-VEDOUCI</code>) – příprava pro řízení činností, dohled, dozor, dokumentaci a provoz elektrických zařízení.</li>
-    <li><strong>Online trenažér RT</strong> (<code>AKAD-TRENAZER-RT</code>) – neomezený zkušební trenažér a opakování pro uchazeče o osvědčení revizního technika.</li>
+    <li><strong>Školení osob poučených v elektrotechnice</strong> (<code>AKAD-POUCENA</code>) – 100 % online vstupní i periodické školení bezpečnosti práce a první pomoci.</li>
+    <li><strong>Elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení</strong> (<code>AKAD-E2A-ELEKTRO</code>) – online studium a test + prezenční zkouška před 3člennou komisí.</li>
+    <li><strong>Vedoucí elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení</strong> (<code>AKAD-E2A-VEDOUCI</code>) – online příprava pro řízení činností a provozu EZ + prezenční zkouška před komisí.</li>
+    <li><strong>Zkušební trenažér revizního technika (TIČR)</strong> (<code>AKAD-TRENAZER-RT</code>) – 100 % online neomezený zkušební trenažér pro přípravu ke zkoušce u TIČR.</li>
   </ul>
+  <p><a class="btn btn-primary" href="https://www.polarita.cz/akademie/">Vybrat kurz</a></p>
 </div>
 HTML;
+
+    $authInstructions = <<<'HTML'
+<div class="polarita-login-navod">
+  <h4>První návštěva Akademie Polarita?</h4>
+  <p>Přístup do kurzů získáte zakoupením vybraného programu v e-shopu Polarita. Přihlašovací údaje a přímý odkaz do vašeho kurzu vám dorazí e-mailem po potvrzení úhrady.</p>
+  <p><a class="btn btn-primary" href="https://www.polarita.cz/akademie/">Ještě nemám kurz – vybrat kurz</a></p>
+  <hr />
+  <p><small><strong>Přihlášení pro zaměstnance:</strong> Tlačítko přihlášení přes <em>Ředitelství Polarity</em> (OIDC) je určeno výhradně pro zaměstnance a lektory společnosti Polarita s.r.o. Externí účastníci kurzů se přihlašují e-mailem a heslem ve formuláři.</small></p>
+  <p><small>Nedorazil vám přístupový e-mail? Kontaktujte podporu Akademie na <a href="tel:+420217217314">+420 217 217 314</a> nebo <a href="mailto:info@polarita.cz">info@polarita.cz</a> a uveďte číslo své objednávky.</small></p>
+</div>
+HTML;
+    set_config('auth_instructions', $authInstructions);
 
     $site = $DB->get_record('course', ['id' => SITEID], '*', MUST_EXIST);
     $site->fullname = 'Elektro Akademie Polarita';
@@ -419,15 +432,17 @@ function polarita_select_questions_balanced(array $categoryCodes, array $byCateg
 }
 
 /**
- * Idempotentne vytvori nebo aktualizuje mod_page lekce.
+ * Idempotentne vytvori nebo aktualizuje mod_page lekce a vrati jejich course_modules.
+ *
+ * @return list<stdClass>
  */
-function polarita_ensure_lessons(stdClass $course, string $shortname, array $modules): int {
-    $count = 0;
+function polarita_ensure_lessons(stdClass $course, string $shortname, array $modules): array {
+    $lessonCms = [];
     foreach (array_values($modules) as $index => $mod) {
         $idx = $index + 1;
         $cmIdnumber = "{$shortname}-MOD-{$idx}";
         $html = (string)$mod['content_html'];
-        polarita_upsert_module($course, 'page', $cmIdnumber, (string)$mod['name'], [
+        $lessonCms[] = polarita_upsert_module($course, 'page', $cmIdnumber, (string)$mod['name'], [
             'section' => 1,
             'visible' => 1,
             'display' => RESOURCELIB_DISPLAY_AUTO,
@@ -439,15 +454,165 @@ function polarita_ensure_lessons(stdClass $course, string $shortname, array $mod
             'completion' => 2,
             'completionview' => 1,
         ]);
-        $count++;
     }
-    return $count;
+    return $lessonCms;
 }
 
 /**
- * Idempotentne vytvori nebo aktualizuje online test (mod_quiz), naplni sloty bez duplicit a nastavi gradepass.
+ * Sestavi uvodni pruvodce kurzem (nazev, osnova, tlacitka "Zacit prvni lekci" a "Pokracovat").
  */
-function polarita_ensure_quiz(stdClass $course, array $courseData, array $byCategory): stdClass {
+function polarita_build_course_intro_html(stdClass $course, array $courseData, array $lessonCms): string {
+    $esc = static fn(string $text): string => htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    $courseName = $esc((string)$courseData['name']);
+    $courseSummary = $esc((string)($courseData['summary'] ?? ''));
+    $requiresInPerson = !empty($courseData['requires_in_person_exam']) || !empty($courseData['offline_quiz']);
+    $quizData = $courseData['quiz'] ?? [];
+    $qCount = (int)($quizData['question_count'] ?? 0);
+    $timeLimit = (int)($quizData['time_limit_minutes'] ?? 0);
+    $passingPct = (int)round((float)($quizData['passing_grade_pct'] ?? 80));
+    $attempts = (int)($quizData['attempts_allowed'] ?? 0);
+    $attemptsText = $attempts > 0 ? "maximálně {$attempts} pokusy" : 'neomezený počet pokusů';
+
+    $firstLessonUrl = '#section-1';
+    if (!empty($lessonCms)) {
+        $firstLessonUrl = '/mod/page/view.php?id=' . (int)$lessonCms[0]->id;
+    }
+
+    $syllabusItems = '';
+    foreach (array_values($courseData['modules'] ?? []) as $idx => $mod) {
+        $num = $idx + 1;
+        $modName = $esc((string)($mod['name'] ?? "Lekce {$num}"));
+        $syllabusItems .= "<li><strong>Lekce {$num}:</strong> {$modName}</li>\n";
+    }
+    $syllabusItems .= "<li><strong>Online test:</strong> {$qCount} otázek, časový limit {$timeLimit} minut, hranice úspěchu {$passingPct} %, {$attemptsText}.</li>\n";
+    if ($requiresInPerson) {
+        $syllabusItems .= "<li><strong>Potvrzení online přípravy a výběr termínu:</strong> po úspěšném online testu (&ge; {$passingPct} %) se odemkne potvrzení o online přípravě a pokyn k výběru termínu prezenční zkoušky.</li>\n";
+        $syllabusItems .= "<li><strong>Prezenční komisionální zkouška a konečný doklad:</strong> písemný test (arch A/B) a ústní přezkoušení před 3člennou komisí; konečný doklad o složení zkoušky se zpřístupní výhradně až po vyhovující prezenční zkoušce.</li>\n";
+    } else {
+        $certTitle = $esc((string)($courseData['certificate_title'] ?? 'Osvědčení'));
+        $syllabusItems .= "<li><strong>Výstup kurzu:</strong> {$certTitle} (zpřístupní se po splnění online testu na alespoň {$passingPct} %).</li>\n";
+    }
+
+    return <<<HTML
+<div class="polarita-kurz-uvod">
+  <h3>{$courseName}</h3>
+  <p>{$courseSummary}</p>
+  <p class="polarita-kurz-akce">
+    <a class="btn btn-primary" href="{$firstLessonUrl}">Začít první lekci</a>
+    <a class="btn btn-secondary" href="#section-1">Pokračovat</a>
+  </p>
+  <p><small>Při prvním vstupu zvolte <strong>Začít první lekci</strong>. Při návratu ke studiu zvolte <strong>Pokračovat</strong> — splněné lekce jsou označeny jako dokončené a navážete přímo na zbývající části.</small></p>
+  <h4>Osnova kurzu</h4>
+  <ol>
+{$syllabusItems}  </ol>
+  <p><small>Potřebujete poradit s postupem nebo termínem zkoušky? Kontaktujte podporu Akademie Polarita: <a href="tel:+420217217314">+420 217 217 314</a> · <a href="mailto:info@polarita.cz">info@polarita.cz</a>.</small></p>
+</div>
+HTML;
+}
+
+/**
+ * Nastavi pruvodni texty sekci kurzu (sekce 0: nazev, osnova, "Zacit prvni lekci" / "Pokracovat").
+ */
+function polarita_ensure_course_guidance(stdClass $course, array $courseData, array $lessonCms): void {
+    global $DB;
+
+    $introHtml = polarita_build_course_intro_html($course, $courseData, $lessonCms);
+    $requiresInPerson = !empty($courseData['requires_in_person_exam']) || !empty($courseData['offline_quiz']);
+
+    $sectionMeta = [
+        0 => [
+            'name' => 'Přehled a osnova kurzu',
+            'summary' => $introHtml,
+        ],
+        1 => [
+            'name' => 'Studijní materiály',
+            'summary' => '<p>Projděte postupně všechny studijní lekce níže. Každá lekce se po zobrazení označí jako splněná a odemkne závěrečný online test.</p>',
+        ],
+        2 => [
+            'name' => 'Ověření znalostí',
+            'summary' => $requiresInPerson
+                ? '<p>Nejprve dokončete všechny studijní lekce a složte online test (min. 80 %). Následuje prezenční komisionální zkouška před 3člennou komisí.</p>'
+                : '<p>Po projití studijních lekcí spusťte online test. Podmínkou úspěšného splnění je dosažení alespoň 80 %.</p>',
+        ],
+        3 => [
+            'name' => 'Osvědčení',
+            'summary' => $requiresInPerson
+                ? '<p>Po úspěšném online testu (&ge; 80 %) se odemkne <strong>Potvrzení o absolvování online přípravy a výběr termínu prezenční zkoušky</strong>. Konečný <strong>Doklad o složení zkoušky</strong> se zpřístupní výhradně až po zaznamenání vyhovující prezenční komisionální zkoušky.</p>'
+                : '<p>Po úspěšném splnění online testu (&ge; 80 %) je zde připraveno potvrzení / osvědčení o absolvování programu.</p>',
+        ],
+    ];
+
+    foreach ($sectionMeta as $secNum => $meta) {
+        $sec = $DB->get_record('course_sections', ['course' => $course->id, 'section' => $secNum]);
+        if ($sec) {
+            course_update_section($course, $sec, [
+                'name' => $meta['name'],
+                'summary' => $meta['summary'],
+                'summaryformat' => FORMAT_HTML,
+            ]);
+        }
+    }
+}
+
+/**
+ * Sestavi srozumitelne zadani pred spustenim online testu (pocet otazek, cas, hranice, pokusy, oprava, podpora).
+ */
+function polarita_build_quiz_intro_html(array $courseData): string {
+    $quizData = $courseData['quiz'];
+    $qCount = (int)$quizData['question_count'];
+    $timeLimit = (int)$quizData['time_limit_minutes'];
+    $passingPct = (int)round((float)$quizData['passing_grade_pct']);
+    $attempts = (int)$quizData['attempts_allowed'];
+    $isTrenazer = (($courseData['qualification_type'] ?? '') === 'trenazer');
+    $requiresInPerson = !empty($courseData['requires_in_person_exam']) || !empty($courseData['offline_quiz']);
+
+    $attemptsLabel = $attempts > 0 ? "maximálně {$attempts} pokusy" : 'neomezený počet pokusů';
+    $prereqLine = $isTrenazer
+        ? '<li><strong>Zpětná vazba:</strong> Cvičný režim s okamžitým vyhodnocením odpovědí pro přípravu na zkoušku u TIČR.</li>'
+        : '<li><strong>Podmínka spuštění:</strong> Nejprve zobrazte a projděte všechny studijní lekce v sekci <em>Studijní materiály</em>.</li>';
+
+    if ($attempts === 2) {
+        $retryBlock = <<<HTML
+  <p><strong>Postup při neúspěchu:</strong></p>
+  <ul>
+    <li><strong>Po neúspěšném 1. pokusu:</strong> Využijte <strong>opravný 2. pokus</strong> — doporučujeme si nejprve zopakovat příslušné lekce ve studijních materiálech. Počet zbývajících pokusů vidíte přímo pod tímto zadáním.</li>
+    <li><strong>Po vyčerpání obou pokusů:</strong> Kontaktujte podporu Akademie Polarita pro domluvení nového termínu na telefonu <a href="tel:+420217217314">+420 217 217 314</a> nebo e-mailu <a href="mailto:info@polarita.cz">info@polarita.cz</a> (uveďte číslo objednávky a e-mail účastníka).</li>
+  </ul>
+HTML;
+    } elseif ($attempts > 2) {
+        $retryBlock = <<<HTML
+  <p><strong>Postup při neúspěchu:</strong></p>
+  <ul>
+    <li><strong>Po neúspěšném pokusu:</strong> Využijte další opravný pokus (celkem máte {$attempts} pokusy; zbývající pokusy jsou zobrazeny níže).</li>
+    <li><strong>Po vyčerpání všech pokusů:</strong> Kontaktujte podporu Akademie Polarita pro nový termín na telefonu <a href="tel:+420217217314">+420 217 217 314</a> nebo e-mailu <a href="mailto:info@polarita.cz">info@polarita.cz</a>.</li>
+  </ul>
+HTML;
+    } else {
+        $retryBlock = '<p><strong>Opakování:</strong> Trenažér nabízí neomezený počet pokusů. V případě technických dotazů kontaktujte podporu na <a href="tel:+420217217314">+420 217 217 314</a> nebo <a href="mailto:info@polarita.cz">info@polarita.cz</a>.</p>';
+    }
+
+    $outcomeNote = $requiresInPerson
+        ? '<p><strong>Co odemkne úspěšný online test (&ge; ' . $passingPct . ' %):</strong> Úspěšný online test odemkne <strong>Potvrzení o absolvování online přípravy a výběr termínu prezenční zkoušky</strong>. Samotný online test neodemkne konečný doklad o složení zkoušky — ten se zpřístupní výhradně až po vyhovující prezenční komisionální zkoušce.</p>'
+        : '<p><strong>Výsledek:</strong> Po dosažení alespoň ' . $passingPct . ' % se zpřístupní výstupní potvrzení v sekci <em>Osvědčení</em>.</p>';
+
+    return <<<HTML
+<div class="polarita-test-pokyny">
+  <p><strong>Parametry online testu:</strong></p>
+  <ul>
+    <li><strong>Rozsah a čas:</strong> {$qCount} otázek, časový limit {$timeLimit} minut.</li>
+    <li><strong>Hranice úspěchu a pokusy:</strong> hranice úspěchu {$passingPct} %, {$attemptsLabel} (zbývající pokusy jsou uvedeny přímo níže).</li>
+    {$prereqLine}
+  </ul>
+{$retryBlock}
+{$outcomeNote}
+</div>
+HTML;
+}
+
+/**
+ * Idempotentne vytvori nebo aktualizuje online test (mod_quiz), naplni sloty bez duplicit a nastavi gradepass i dostupnost po lekcich.
+ */
+function polarita_ensure_quiz(stdClass $course, array $courseData, array $byCategory, array $lessonCms = []): stdClass {
     global $DB;
 
     $shortname = (string)$courseData['code'];
@@ -455,10 +620,32 @@ function polarita_ensure_quiz(stdClass $course, array $courseData, array $byCate
     $isTrenazer = (($courseData['qualification_type'] ?? '') === 'trenazer');
     $behaviour = $isTrenazer ? 'immediatefeedback' : 'deferredfeedback';
     $passingPct = (float)$quizData['passing_grade_pct'];
+    $quizIntroHtml = polarita_build_quiz_intro_html($courseData);
+
+    $quizAvailability = null;
+    if (!$isTrenazer && !empty($lessonCms)) {
+        $lessonConditions = [];
+        $lessonShowc = [];
+        foreach ($lessonCms as $lessonCm) {
+            $lessonConditions[] = [
+                'type' => 'completion',
+                'cm' => (int)$lessonCm->id,
+                'e' => 1,
+            ];
+            $lessonShowc[] = true;
+        }
+        $quizAvailability = [
+            'op' => '&',
+            'c' => $lessonConditions,
+            'showc' => $lessonShowc,
+        ];
+    }
 
     $quizOptions = [
         'section' => 2,
         'visible' => 1,
+        'introeditor' => ['text' => $quizIntroHtml, 'format' => FORMAT_HTML, 'itemid' => 0],
+        'showdescription' => 1,
         'timeopen' => 0,
         'timeclose' => 0,
         'timelimit' => (int)$quizData['time_limit_minutes'] * 60,
@@ -510,8 +697,14 @@ function polarita_ensure_quiz(stdClass $course, array $courseData, array $byCate
         'rightanswerclosed' => $isTrenazer ? 1 : 0,
         'overallfeedbackclosed' => 1,
     ];
+    if ($quizAvailability !== null) {
+        $quizOptions['availabilityconditionsjson'] = json_encode($quizAvailability, JSON_THROW_ON_ERROR);
+    }
 
     $cm = polarita_upsert_module($course, 'quiz', "{$shortname}-QUIZ", (string)$quizData['name'], $quizOptions);
+    if ($quizAvailability !== null && json_decode($cm->availability ?? 'null', true) != $quizAvailability) {
+        throw new RuntimeException("Online test {$shortname}-QUIZ nema nastavenou podminku predchoziho splneni vsech lekci.");
+    }
     $quiz = $DB->get_record('quiz', ['id' => $cm->instance], '*', MUST_EXIST);
     $quiz->cmid = $cm->id;
 
@@ -589,20 +782,34 @@ function polarita_ensure_quiz(stdClass $course, array $courseData, array $byCate
 }
 
 /**
- * Idempotentne vytvori nebo aktualizuje mod_offlinequiz (2 skupiny A/B a PDF archy), dle vzoru kurz.php.
+ * Idempotentne vytvori nebo aktualizuje mod_offlinequiz (2 skupiny A/B, PDF archy, grade_item a completion).
  */
-function polarita_ensure_offlinequiz(stdClass $course, string $shortname, array $offlineData, array $byCategory): stdClass {
+function polarita_ensure_offlinequiz(stdClass $course, string $shortname, array $offlineData, array $byCategory, float $passingPct = 80.0): stdClass {
     global $DB;
 
     $cmIdnumber = "{$shortname}-OFFLINE";
     $existingCm = $DB->get_record('course_modules', ['course' => $course->id, 'idnumber' => $cmIdnumber]);
+    $passingInt = (int)round($passingPct);
+    $offlineIntroHtml = <<<HTML
+<div class="polarita-prezencni-pokyny">
+  <p><strong>Prezenční komisionální zkouška:</strong> Součástí programu je prezenční písemný test (arch A/B) a ústní přezkoušení před 3člennou zkušební komisí Polarita s.r.o.</p>
+  <p>Podmínkou splnění prezenční části je dosažení alespoň <strong>{$passingInt} %</strong> a vyhovující výsledek komisionální zkoušky. Výsledek do Moodle zaznamenává pověřený člen zkušební komise.</p>
+</div>
+HTML;
 
     if (!$existingCm) {
         $cm = polarita_upsert_module($course, 'offlinequiz', $cmIdnumber, (string)$offlineData['name'], [
             'section' => 2,
             'visible' => 1,
+            'introeditor' => ['text' => $offlineIntroHtml, 'format' => FORMAT_HTML, 'itemid' => 0],
+            'showdescription' => 1,
             'groupmode' => NOGROUPS,
             'numgroups' => 2,
+            'grade' => 100.0,
+            'gradepass' => $passingPct,
+            'completion' => 2,
+            'completionusegrade' => 1,
+            'completionpassgrade' => 1,
             'pdfintro' => '',
             'timeopen' => 0,
             'timeclose' => 0,
@@ -624,17 +831,45 @@ function polarita_ensure_offlinequiz(stdClass $course, string $shortname, array 
             $cm = polarita_upsert_module($course, 'offlinequiz', $cmIdnumber, (string)$offlineData['name'], [
                 'section' => 2,
                 'visible' => 1,
+                'introeditor' => ['text' => $offlineIntroHtml, 'format' => FORMAT_HTML, 'itemid' => 0],
+                'showdescription' => 1,
                 'groupmode' => NOGROUPS,
                 'numgroups' => 2,
+                'grade' => 100.0,
+                'gradepass' => $passingPct,
+                'completion' => 2,
+                'completionusegrade' => 1,
+                'completionpassgrade' => 1,
             ]);
-        } elseif ($existingQuiz->name !== (string)$offlineData['name']) {
-            $DB->set_field('offlinequiz', 'name', (string)$offlineData['name'], ['id' => $existingQuiz->id]);
-            rebuild_course_cache((int)$course->id, true);
+        } else {
+            $updatedFields = false;
+            if ($existingQuiz->name !== (string)$offlineData['name']) {
+                $DB->set_field('offlinequiz', 'name', (string)$offlineData['name'], ['id' => $existingQuiz->id]);
+                $updatedFields = true;
+            }
+            if ((string)$existingQuiz->intro !== $offlineIntroHtml || (int)$existingQuiz->introformat !== FORMAT_HTML) {
+                $DB->set_field('offlinequiz', 'intro', $offlineIntroHtml, ['id' => $existingQuiz->id]);
+                $DB->set_field('offlinequiz', 'introformat', FORMAT_HTML, ['id' => $existingQuiz->id]);
+                $updatedFields = true;
+            }
+            if ((int)$cm->showdescription !== 1) {
+                $DB->set_field('course_modules', 'showdescription', 1, ['id' => $cm->id]);
+                $updatedFields = true;
+            }
+            if ((int)$cm->completion !== 2 || (int)($cm->completiongradeitemnumber ?? -1) !== 0 || (int)($cm->completionpassgrade ?? 0) !== 1) {
+                $DB->set_field('course_modules', 'completion', 2, ['id' => $cm->id]);
+                $DB->set_field('course_modules', 'completiongradeitemnumber', 0, ['id' => $cm->id]);
+                $DB->set_field('course_modules', 'completionpassgrade', 1, ['id' => $cm->id]);
+                $updatedFields = true;
+            }
+            if ($updatedFields) {
+                rebuild_course_cache((int)$course->id, true);
+            }
         }
     }
 
     $quiz = $DB->get_record('offlinequiz', ['id' => $cm->instance], '*', MUST_EXIST);
-    $quiz->cmid = $cm->id;
+    $quiz->cmid = (int)$cm->id;
     $modulecontext = context_module::instance($cm->id);
 
     $targetCount = (int)$offlineData['question_count'];
@@ -681,18 +916,84 @@ function polarita_ensure_offlinequiz(stdClass $course, string $shortname, array 
         ])->trigger();
     }
 
-    return $DB->get_record('offlinequiz', ['id' => $quiz->id], '*', MUST_EXIST);
+    if ((float)$quiz->grade <= 0.0) {
+        $DB->set_field('offlinequiz', 'grade', 100.0, ['id' => $quiz->id]);
+        $quiz->grade = 100.0;
+    }
+    if (function_exists('offlinequiz_grade_item_update')) {
+        offlinequiz_grade_item_update($quiz);
+    }
+
+    $gradeItem = grade_item::fetch([
+        'courseid' => $course->id,
+        'itemtype' => 'mod',
+        'itemmodule' => 'offlinequiz',
+        'iteminstance' => $quiz->id,
+        'itemnumber' => 0,
+    ]);
+    if (!$gradeItem) {
+        grade_update(
+            'mod/offlinequiz',
+            $course->id,
+            'mod',
+            'offlinequiz',
+            $quiz->id,
+            0,
+            null,
+            [
+                'itemname' => $quiz->name,
+                'gradetype' => GRADE_TYPE_VALUE,
+                'grademax' => 100.0,
+                'grademin' => 0.0,
+                'gradepass' => $passingPct,
+            ]
+        );
+        $gradeItem = grade_item::fetch([
+            'courseid' => $course->id,
+            'itemtype' => 'mod',
+            'itemmodule' => 'offlinequiz',
+            'iteminstance' => $quiz->id,
+            'itemnumber' => 0,
+        ]);
+    }
+    if (!$gradeItem) {
+        throw new RuntimeException("Chybi grade_item pro prezencni zkousku {$shortname}-OFFLINE.");
+    }
+    $gMax = (float)$gradeItem->grademax > 0.0 ? (float)$gradeItem->grademax : 100.0;
+    $targetGradePass = round($gMax * ($passingPct / 100.0), 2);
+    $giChanged = false;
+    if ((float)$gradeItem->grademax <= 0.0) {
+        $gradeItem->grademax = 100.0;
+        $giChanged = true;
+    }
+    if ((float)$gradeItem->gradepass !== $targetGradePass) {
+        $gradeItem->gradepass = $targetGradePass;
+        $giChanged = true;
+    }
+    if ($giChanged) {
+        $gradeItem->update();
+    }
+
+    $resultQuiz = $DB->get_record('offlinequiz', ['id' => $quiz->id], '*', MUST_EXIST);
+    $resultQuiz->cmid = (int)$cm->id;
+    $resultQuiz->gradeitemid = (int)$gradeItem->id;
+    return $resultQuiz;
 }
 
 /**
- * Idempotentne vytvori nebo aktualizuje mod_customcert s ostrou sablonou Polarita s.r.o. a podminkou ze zkousky.
+ * Idempotentne vytvori nebo aktualizuje mezistupen po online testu (>= 80 %) pro kurzy s prezencni zkouskou.
  */
-function polarita_ensure_certificate(stdClass $course, array $courseData, stdClass $quiz): stdClass {
+function polarita_ensure_online_prep_confirmation(stdClass $course, array $courseData, stdClass $quiz): stdClass {
     global $DB;
 
     $shortname = (string)$courseData['code'];
     $passingPct = (float)$courseData['quiz']['passing_grade_pct'];
-    $certTitle = (string)$courseData['certificate_title'];
+    $passingInt = (int)round($passingPct);
+    $esc = static fn(string $text): string => htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    $moduleTitle = (string)($courseData['online_prep_confirmation_title']
+        ?? 'Potvrzení o absolvování online přípravy a výběr termínu prezenční zkoušky');
+    $certTitle = $esc((string)$courseData['certificate_title']);
+    $courseName = $esc((string)$courseData['name']);
 
     $quizGradeItemId = (int)$DB->get_field('grade_items', 'id', [
         'courseid' => $course->id,
@@ -704,13 +1005,105 @@ function polarita_ensure_certificate(stdClass $course, array $courseData, stdCla
 
     $condition = [
         'op' => '&',
-        'c' => [['type' => 'grade', 'id' => $quizGradeItemId, 'min' => $passingPct]],
+        'c' => [
+            ['type' => 'grade', 'id' => $quizGradeItemId, 'min' => $passingPct],
+        ],
         'showc' => [true],
     ];
+
+    $html = <<<HTML
+<div class="polarita-online-priprava-potvrzeni">
+  <h3>Potvrzení o absolvování online přípravy</h3>
+  <p>Gratulujeme! Úspěšně jste splnil(a) online přípravný test v programu <strong>{$courseName}</strong> (kód <code>{$shortname}</code>) s výsledkem alespoň <strong>{$passingInt} %</strong>.</p>
+  <p><strong>Důležité upozornění:</strong> Toto potvrzení dokládá dokončení online přípravné části a <strong>nenahrazuje konečný doklad o složení zkoušky</strong> odborné způsobilosti v elektrotechnice.</p>
+  <h4>Jak vybrat termín prezenční komisionální zkoušky</h4>
+  <ol>
+    <li>Připravte si číslo své objednávky, doklad o ukončeném elektrotechnickém vzdělání, potvrzení o odborné praxi a platný lékařský posudek o zdravotní způsobilosti.</li>
+    <li>Pro rezervaci termínu prezenční komisionální zkoušky (zahrnuté v ceně kurzu) kontaktujte studijní oddělení Akademie Polarita na telefonu <a href="tel:+420217217314">+420 217 217 314</a> nebo e-mailu <a href="mailto:info@polarita.cz">info@polarita.cz</a> (uveďte kód kurzu <code>{$shortname}</code> a číslo objednávky).</li>
+    <li>Prezenční zkouška probíhá před 3člennou zkušební komisí (písemný test arch A/B + ústní přezkoušení).</li>
+    <li>Konečný <strong>„{$certTitle}“</strong> v sekci <em>Osvědčení</em> se odemkne výhradně až po zaznamenání vyhovujícího výsledku prezenční komisionální zkoušky (min. {$passingInt} % a splnění prezenčního modulu) a schválení zkušební komisí.</li>
+  </ol>
+</div>
+HTML;
+
+    $cm = polarita_upsert_module($course, 'page', "{$shortname}-ONLINE-PREP", $moduleTitle, [
+        'section' => 3,
+        'visible' => 1,
+        'display' => RESOURCELIB_DISPLAY_AUTO,
+        'printintro' => 0,
+        'printlastmodified' => 0,
+        'contentformat' => FORMAT_HTML,
+        'content' => $html,
+        'page' => ['text' => $html, 'format' => FORMAT_HTML, 'itemid' => 0],
+        'completion' => 2,
+        'completionview' => 1,
+        'availabilityconditionsjson' => json_encode($condition, JSON_THROW_ON_ERROR),
+    ]);
+
+    if (json_decode($cm->availability ?? 'null', true) != $condition) {
+        throw new RuntimeException("Potvrzeni online pripravy {$shortname}-ONLINE-PREP nema nastavenou podminku {$passingPct} % z online testu.");
+    }
+
+    return $cm;
+}
+
+/**
+ * Idempotentne vytvori nebo aktualizuje mod_customcert s ostrou sablonou Polarita s.r.o. a dvoustupnovou podminkou pro E2A/Vedouci.
+ */
+function polarita_ensure_certificate(stdClass $course, array $courseData, stdClass $quiz, ?stdClass $offlineQuiz = null): stdClass {
+    global $DB;
+
+    $shortname = (string)$courseData['code'];
+    $passingPct = (float)$courseData['quiz']['passing_grade_pct'];
+    $certTitle = (string)$courseData['certificate_title'];
+    $requiresInPerson = !empty($courseData['requires_in_person_exam']) || !empty($courseData['offline_quiz']);
+
+    $quizGradeItemId = (int)$DB->get_field('grade_items', 'id', [
+        'courseid' => $course->id,
+        'itemtype' => 'mod',
+        'itemmodule' => 'quiz',
+        'iteminstance' => $quiz->id,
+        'itemnumber' => 0,
+    ], MUST_EXIST);
+
+    if ($requiresInPerson) {
+        if (!$offlineQuiz || empty($offlineQuiz->cmid)) {
+            throw new RuntimeException("Kurz {$shortname} vyzaduje prezencni zkousku, ale chybi modul offlinequiz pro podminku dokladu.");
+        }
+        $offlineGradeItemId = (int)($offlineQuiz->gradeitemid ?? $DB->get_field('grade_items', 'id', [
+            'courseid' => $course->id,
+            'itemtype' => 'mod',
+            'itemmodule' => 'offlinequiz',
+            'iteminstance' => $offlineQuiz->id,
+            'itemnumber' => 0,
+        ], MUST_EXIST));
+        $offlinePassingPct = (float)($courseData['offline_quiz']['passing_grade_pct'] ?? $passingPct);
+
+        // Dvoustupnova AND podminka: online test >= 80 % A ZAROVEN prezencni komisionalni zkouska >= 80 % + splneni modulu.
+        $condition = [
+            'op' => '&',
+            'c' => [
+                ['type' => 'grade', 'id' => $quizGradeItemId, 'min' => $passingPct],
+                ['type' => 'grade', 'id' => $offlineGradeItemId, 'min' => $offlinePassingPct],
+                ['type' => 'completion', 'cm' => (int)$offlineQuiz->cmid, 'e' => 1],
+            ],
+            'showc' => [true, true, true],
+        ];
+        $certIntroHtml = '<p><strong>Podmínka zpřístupnění konečného dokladu:</strong> Tento doklad se zpřístupní výhradně po splnění obou částí programu — online přípravného testu (&ge; ' . (int)round($passingPct) . ' %) <strong>a zároveň</strong> vyhovující prezenční komisionální zkoušky (&ge; ' . (int)round($offlinePassingPct) . ' % a potvrzení splnění komisí). Automatické vydání bez schválení komise je vypnuto.</p>';
+    } else {
+        $condition = [
+            'op' => '&',
+            'c' => [['type' => 'grade', 'id' => $quizGradeItemId, 'min' => $passingPct]],
+            'showc' => [true],
+        ];
+        $certIntroHtml = '<p><strong>Podmínka zpřístupnění:</strong> Doklad se zpřístupní po dosažení alespoň ' . (int)round($passingPct) . ' % z online testu.</p>';
+    }
 
     $cm = polarita_upsert_module($course, 'customcert', "{$shortname}-CERT", $certTitle, [
         'section' => 3,
         'visible' => 1,
+        'introeditor' => ['text' => $certIntroHtml, 'format' => FORMAT_HTML, 'itemid' => 0],
+        'showdescription' => 1,
         'availabilityconditionsjson' => json_encode($condition, JSON_THROW_ON_ERROR),
         'emailothers' => '',
         'emailstudents' => 0,
@@ -719,7 +1112,7 @@ function polarita_ensure_certificate(stdClass $course, array $courseData, stdCla
     ]);
 
     if (json_decode($cm->availability ?? 'null', true) != $condition) {
-        throw new RuntimeException("Osvedceni {$shortname}-CERT nema nastavenou podminku {$passingPct} % ze zkousky.");
+        throw new RuntimeException("Osvedceni {$shortname}-CERT nema nastavenou pozadovanou podminku dostupnosti.");
     }
 
     $cert = $DB->get_record('customcert', ['id' => $cm->instance], '*', MUST_EXIST);
@@ -844,6 +1237,7 @@ $summary = [
     'questions_imported' => 0,
     'quizzes_ready' => 0,
     'offlinequizzes_ready' => 0,
+    'online_prep_confirmations_ready' => 0,
     'certs_ready' => 0,
 ];
 
@@ -867,22 +1261,33 @@ foreach ($payload['courses'] as $courseData) {
     $qResult = polarita_import_questions($bankCm, $neededCategories, $categoriesByCode);
     $summary['questions_imported'] += $qResult['imported'];
 
-    $summary['lessons_count'] += polarita_ensure_lessons($course, $shortname, $courseData['modules'] ?? []);
+    $lessonCms = polarita_ensure_lessons($course, $shortname, $courseData['modules'] ?? []);
+    $summary['lessons_count'] += count($lessonCms);
 
-    $quiz = polarita_ensure_quiz($course, $courseData, $qResult['by_category']);
+    polarita_ensure_course_guidance($course, $courseData, $lessonCms);
+
+    $quiz = polarita_ensure_quiz($course, $courseData, $qResult['by_category'], $lessonCms);
     $summary['quizzes_ready']++;
-
-    polarita_ensure_certificate($course, $courseData, $quiz);
-    $summary['certs_ready']++;
 
     $transaction->allow_commit();
 
+    $offlineQuiz = null;
     if (!empty($courseData['offline_quiz'])) {
         $offlineTx = $DB->start_delegated_transaction();
-        polarita_ensure_offlinequiz($course, $shortname, $courseData['offline_quiz'], $qResult['by_category']);
+        $offlinePassingPct = (float)($courseData['offline_quiz']['passing_grade_pct'] ?? $courseData['passing_grade_pct'] ?? 80.0);
+        $offlineQuiz = polarita_ensure_offlinequiz($course, $shortname, $courseData['offline_quiz'], $qResult['by_category'], $offlinePassingPct);
         $offlineTx->allow_commit();
         $summary['offlinequizzes_ready']++;
     }
+
+    $certTx = $DB->start_delegated_transaction();
+    if ($offlineQuiz !== null) {
+        polarita_ensure_online_prep_confirmation($course, $courseData, $quiz);
+        $summary['online_prep_confirmations_ready']++;
+    }
+    polarita_ensure_certificate($course, $courseData, $quiz, $offlineQuiz);
+    $summary['certs_ready']++;
+    $certTx->allow_commit();
 
     rebuild_course_cache((int)$course->id, true);
     $summary['courses_created_or_updated']++;

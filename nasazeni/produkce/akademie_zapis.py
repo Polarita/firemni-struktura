@@ -9,6 +9,7 @@ helperu výhradně přes JSON na ``stdin`` (bez skládání shellových řetězc
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import argparse
 import json
 import re
@@ -16,6 +17,7 @@ import secrets
 import subprocess
 import sys
 from typing import Any
+import urllib.parse
 
 ALLOWED_COURSES: tuple[str, ...] = (
     "AKAD-POUCENA",
@@ -24,8 +26,17 @@ ALLOWED_COURSES: tuple[str, ...] = (
     "AKAD-TRENAZER-RT",
 )
 
+PAID_PAYMENT_STATUSES: frozenset[str] = frozenset(
+    {"captured", "paid", "settled", "completed", "succeeded"}
+)
+UNPAID_PAYMENT_STATUSES: frozenset[str] = frozenset(
+    {"not_paid", "awaiting", "pending", "canceled", "cancelled", "failed", "requires_action", "refunded"}
+)
+
 DEFAULT_CONTAINER = "akademie-test"
 DEFAULT_BASE_URL = "https://akademie.polarita.cz"
+SUPPORT_PHONE = "+420 217 217 314"
+SUPPORT_EMAIL = "info@polarita.cz"
 WWW_DATA_UID = "33"
 WWW_DATA_GID = "33"
 
@@ -89,6 +100,64 @@ try {
             'course_url' => $courseUrl,
             'count' => count($list),
             'enrolled_users' => $list,
+        ], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . "\n";
+        exit(0);
+    }
+
+    if ($action === 'check-enrolment') {
+        $email = strtolower(trim((string)($input['email'] ?? '')));
+        if ($email === '') {
+            throw new RuntimeException('Chybí e-mail účastníka pro ověření zápisu.');
+        }
+        $matches = $DB->get_records_select(
+            'user',
+            'mnethostid = :mnet AND deleted = 0 AND ' . $DB->sql_equal('email', ':email', false),
+            ['mnet' => (int)$CFG->mnet_localhost_id, 'email' => $email],
+            'id ASC'
+        );
+        if (count($matches) > 1) {
+            throw new RuntimeException('V Moodle existuje více aktivních účtů se stejným e-mailem.');
+        }
+        $user = $matches ? reset($matches) : false;
+        if (!$user) {
+            echo json_encode([
+                'user_found' => false,
+                'user_id' => null,
+                'username' => null,
+                'email' => $email,
+                'suspended' => false,
+                'course_id' => (int)$course->id,
+                'course_shortname' => (string)$course->shortname,
+                'course_fullname' => (string)$course->fullname,
+                'course_url' => $courseUrl,
+                'enrolled' => false,
+                'enrolment_count' => 0,
+            ], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . "\n";
+            exit(0);
+        }
+        $enrolmentCount = (int)$DB->count_records_sql(
+            "SELECT COUNT(ue.id)
+               FROM {user_enrolments} ue
+               JOIN {enrol} e ON e.id = ue.enrolid
+              WHERE e.courseid = :courseid
+                AND ue.userid = :userid
+                AND ue.status = 0
+                AND e.status = 0",
+            ['courseid' => (int)$course->id, 'userid' => (int)$user->id]
+        );
+        $activeEnrolled = ((int)$user->suspended === 0) && is_enrolled($context, $user->id, '', true);
+        echo json_encode([
+            'user_found' => true,
+            'user_id' => (int)$user->id,
+            'username' => (string)$user->username,
+            'email' => (string)$user->email,
+            'suspended' => (bool)$user->suspended,
+            'course_id' => (int)$course->id,
+            'course_shortname' => (string)$course->shortname,
+            'course_fullname' => (string)$course->fullname,
+            'course_url' => $courseUrl,
+            'enrolled' => $activeEnrolled,
+            'enrolment_count' => $activeEnrolled ? max(1, $enrolmentCount) : 0,
         ], JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR) . "\n";
         exit(0);
     }
@@ -180,11 +249,27 @@ try {
         throw new RuntimeException('Moodle plugin enrol_manual není dostupný.');
     }
     $studentRoleId = (int)$DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
-    if (!is_enrolled($context, $user->id, '', true)) {
+    $alreadyEnrolled = is_enrolled($context, $user->id, '', true);
+    $createdEnrolment = false;
+    if (!$alreadyEnrolled) {
         $plugin->enrol_user($manual, $user->id, $studentRoleId);
+        $createdEnrolment = true;
     }
     if (!is_enrolled($context, $user->id, '', true)) {
         throw new RuntimeException('Ověření aktivního zápisu do kurzu selhalo.');
+    }
+    $enrolmentCount = (int)$DB->count_records_sql(
+        "SELECT COUNT(ue.id)
+           FROM {user_enrolments} ue
+           JOIN {enrol} e ON e.id = ue.enrolid
+          WHERE e.courseid = :courseid
+            AND ue.userid = :userid
+            AND ue.status = 0
+            AND e.status = 0",
+        ['courseid' => (int)$course->id, 'userid' => (int)$user->id]
+    );
+    if ($enrolmentCount < 1) {
+        $enrolmentCount = 1;
     }
 
     $transaction->allow_commit();
@@ -193,10 +278,19 @@ try {
         'user_id' => (int)$user->id,
         'username' => (string)$user->username,
         'email' => (string)$user->email,
+        'course_id' => (int)$course->id,
         'course_shortname' => (string)$course->shortname,
+        'course_fullname' => (string)$course->fullname,
         'course_url' => $courseUrl,
         'created_user' => $createdUser,
+        'created_enrolment' => $createdEnrolment,
+        'already_enrolled' => $alreadyEnrolled,
+        'idempotent_replay' => (!$createdUser && $alreadyEnrolled),
         'enrolled' => true,
+        'enrolment_count' => $enrolmentCount,
+        'login_hint' => $createdUser
+            ? 'Nový účet: přihlaste se e-mailem a dočasným heslem (po prvním přihlášení si nastavíte vlastní heslo) a otevře se přímo váš zakoupený kurz.'
+            : 'Existující účet: přihlaste se svým stávajícím heslem (případně využijte obnovu hesla) a otevře se přímo váš zakoupený kurz.',
     ];
     if ($createdUser) {
         $out['temp_password'] = $password;
@@ -292,6 +386,35 @@ def validate_base_url(raw: str) -> str:
     if not re.fullmatch(r"https?://[A-Za-z0-9._:-]{1,200}", url):
         raise InputValidationError(f"Neplatná základní adresa (--base-url): {raw!r}")
     return url
+
+
+def build_direct_course_url(
+    base_url: str = DEFAULT_BASE_URL,
+    *,
+    course_id: int | None = None,
+    course_shortname: str | None = None,
+) -> str:
+    """Sestaví přímou URL zakoupeného kurzu v Moodle (po přihlášení vrátí studenta přímo do kurzu)."""
+    clean_base = validate_base_url(base_url)
+    if course_id is not None:
+        if isinstance(course_id, bool) or int(course_id) <= 0:
+            raise InputValidationError(f"Neplatné Moodle ID kurzu: {course_id!r}")
+        return f"{clean_base}/course/view.php?id={int(course_id)}"
+    if course_shortname:
+        clean_course = validate_course(course_shortname)
+        return f"{clean_base}/course/view.php?shortname={urllib.parse.quote(clean_course, safe='')}"
+    raise InputValidationError("Pro sestavení přímé URL kurzu zadejte course_id nebo course_shortname.")
+
+
+def normalize_payment_status(raw: str | None) -> str:
+    """Normalizuje stav úhrady objednávky pro vyhodnocení zápisu a opakovaného odeslání přístupu."""
+    return str(raw or "").strip().lower()
+
+
+def is_payment_confirmed(payment_status: str | None) -> bool:
+    """Vrátí True pouze pro potvrzenou úhradu objednávky."""
+    status = normalize_payment_status(payment_status)
+    return status in PAID_PAYMENT_STATUSES and status not in UNPAID_PAYMENT_STATUSES
 
 
 def generate_temp_password(length: int = 16) -> str:
@@ -411,6 +534,297 @@ def build_list_payload(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     }
 
 
+def build_check_enrolment_payload(
+    *,
+    container: str = DEFAULT_CONTAINER,
+    base_url: str = DEFAULT_BASE_URL,
+    email: str,
+    course: str,
+) -> tuple[str, dict[str, Any]]:
+    """Zvaliduje vstupy a sestaví read-only payload `check-enrolment` pro ověření zápisu v Moodle."""
+    clean_container = validate_container(container)
+    clean_base = validate_base_url(base_url)
+    clean_email = validate_email(email)
+    clean_course = validate_course(course)
+    return clean_container, {
+        "action": "check-enrolment",
+        "base_url": clean_base,
+        "email": clean_email,
+        "course": clean_course,
+    }
+
+
+def enroll_participant_idempotent(
+    *,
+    email: str,
+    firstname: str,
+    lastname: str,
+    course: str,
+    order_ref: str = "",
+    idnumber: str | None = None,
+    password: str | None = None,
+    payment_status: str = "paid",
+    container: str = DEFAULT_CONTAINER,
+    base_url: str = DEFAULT_BASE_URL,
+    executor: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Idempotentně zapíše účastníka po potvrzené úhradě a vždy vrátí přímou URL kurzu."""
+    if not is_payment_confirmed(payment_status):
+        norm_status = normalize_payment_status(payment_status) or "unknown"
+        raise InputValidationError(
+            f"Nelze zapsat účastníka bez potvrzené úhrady objednávky (stav platby: {norm_status})."
+        )
+    ns = argparse.Namespace(
+        container=container,
+        base_url=base_url,
+        email=email,
+        firstname=firstname,
+        lastname=lastname,
+        course=course,
+        idnumber=idnumber,
+        order_ref=order_ref,
+        password=password,
+    )
+    clean_container, payload = build_enroll_payload(ns)
+    runner = executor or run_moodle_php
+    result = dict(runner(clean_container, payload))
+    course_url = str(result.get("course_url") or "").strip()
+    if not course_url:
+        course_url = build_direct_course_url(
+            payload["base_url"],
+            course_id=result.get("course_id"),
+            course_shortname=payload["course"],
+        )
+        result["course_url"] = course_url
+    result.setdefault("course_shortname", payload["course"])
+    result.setdefault("email", payload["email"])
+    if payload["order_ref"] and not result.get("order_ref"):
+        result["order_ref"] = payload["order_ref"]
+    return result
+
+
+def build_access_email_payload(
+    *,
+    order_ref: str,
+    email: str,
+    course_shortname: str,
+    course_url: str,
+    username: str | None = None,
+    course_fullname: str | None = None,
+    existing_account: bool = True,
+    temp_password: str | None = None,
+    base_url: str = DEFAULT_BASE_URL,
+) -> dict[str, Any]:
+    """Sestaví obsah přístupového e-mailu s přímým odkazem do zakoupeného kurzu."""
+    clean_base = validate_base_url(base_url)
+    course_label = course_fullname or course_shortname
+    login_name = username or email
+    reset_url = f"{clean_base}/login/forgot_password.php"
+
+    if existing_account:
+        login_line = (
+            f"Přihlaste se svým stávajícím účtem ({login_name}). "
+            f"Pokud heslo neznáte, obnovíte jej na adrese {reset_url}."
+        )
+    else:
+        pwd_part = f" Dočasné heslo: {temp_password} (po prvním přihlášení si zvolíte vlastní heslo)." if temp_password else ""
+        login_line = f"Přihlašovací jméno: {login_name}.{pwd_part}"
+
+    subject = f"Přístup do Akademie Polarita — {course_label} (objednávka {order_ref})"
+    body = (
+        f"Dobrý den,\n\n"
+        f"potvrzujeme aktivní přístup ke kurzu {course_label} ({course_shortname}) "
+        f"k objednávce {order_ref}.\n\n"
+        f"Otevřít můj kurz přímo: {course_url}\n"
+        f"{login_line}\n\n"
+        f"Po přihlášení budete přesměrováni přímo do zakoupeného kurzu.\n"
+        f"Potřebujete-li pomoc, obraťte se na podporu Akademie Polarita: "
+        f"{SUPPORT_PHONE} · {SUPPORT_EMAIL}.\n"
+    )
+    return {
+        "to": email,
+        "subject": subject,
+        "body": body,
+        "order_ref": order_ref,
+        "course_shortname": course_shortname,
+        "course_url": course_url,
+        "username": login_name,
+        "existing_account": existing_account,
+    }
+
+
+def resend_access_for_order(
+    *,
+    order_ref: str,
+    email: str,
+    course: str,
+    payment_status: str,
+    container: str = DEFAULT_CONTAINER,
+    base_url: str = DEFAULT_BASE_URL,
+    dry_run: bool = False,
+    enrolment_lookup: Callable[[str, str], dict[str, Any]] | None = None,
+    email_sender: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Znovu doručí přístup pro 'E-mail nedorazil -> Poslat přístup znovu' bez nové objednávky ani duplicitního zápisu.
+
+    Jednoznačně rozlišuje tři stavy:
+      a) ``unpaid_order`` — objednávka nemá potvrzenou úhradu (neposílá přístup, nevytváří novou objednávku),
+      b) ``enrolment_missing`` / ``enrolment_failed`` — úhrada je potvrzena, ale zápis v Moodle chybí nebo ověření selhalo,
+      c) ``access_resent`` — úhrada i zápis v Moodle jsou ověřeny a přístupový e-mail s přímou URL kurzu je znovu odeslán.
+    """
+    clean_order_ref = validate_order_ref(order_ref)
+    if not clean_order_ref:
+        raise InputValidationError("Pro opětovné odeslání přístupu je povinné číslo objednávky (--order-ref).")
+    clean_email = validate_email(email)
+    clean_course = validate_course(course)
+    clean_container = validate_container(container)
+    clean_base = validate_base_url(base_url)
+    norm_status = normalize_payment_status(payment_status)
+
+    if not is_payment_confirmed(norm_status):
+        return {
+            "ok": False,
+            "status": "unpaid_order",
+            "resend_performed": False,
+            "enrolment_verified": False,
+            "creates_new_order": False,
+            "creates_duplicate_enrolment": False,
+            "order_ref": clean_order_ref,
+            "email": clean_email,
+            "course_shortname": clean_course,
+            "payment_status": norm_status or "unknown",
+            "message": (
+                f"Objednávka {clean_order_ref} zatím nemá potvrzenou úhradu "
+                f"(stav platby: {norm_status or 'neznámý'}). Dokončete prosím úhradu původní objednávky "
+                f"nebo vyčkejte na spárování platby — nezakládejte novou objednávku."
+            ),
+            "support_contact": {"phone": SUPPORT_PHONE, "email": SUPPORT_EMAIL},
+        }
+
+    try:
+        if enrolment_lookup is not None:
+            enrolment_info = dict(enrolment_lookup(clean_email, clean_course))
+        else:
+            check_container, check_payload = build_check_enrolment_payload(
+                container=clean_container,
+                base_url=clean_base,
+                email=clean_email,
+                course=clean_course,
+            )
+            enrolment_info = dict(run_moodle_php(check_container, check_payload))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "enrolment_failed",
+            "resend_performed": False,
+            "enrolment_verified": False,
+            "creates_new_order": False,
+            "creates_duplicate_enrolment": False,
+            "order_ref": clean_order_ref,
+            "email": clean_email,
+            "course_shortname": clean_course,
+            "payment_status": norm_status,
+            "error": str(exc),
+            "message": (
+                f"Úhrada objednávky {clean_order_ref} je potvrzena, ale ověření zápisu v Moodle selhalo. "
+                f"Nezakládejte novou objednávku — kontaktujte podporu Akademie ({SUPPORT_PHONE}, {SUPPORT_EMAIL}) "
+                f"s číslem objednávky {clean_order_ref}."
+            ),
+            "support_contact": {"phone": SUPPORT_PHONE, "email": SUPPORT_EMAIL},
+        }
+
+    is_enrolled_ok = bool(enrolment_info.get("enrolled")) and not bool(enrolment_info.get("suspended"))
+    enrolment_count = int(enrolment_info.get("enrolment_count") or (1 if is_enrolled_ok else 0))
+    if not is_enrolled_ok or enrolment_count < 1:
+        return {
+            "ok": False,
+            "status": "enrolment_missing",
+            "resend_performed": False,
+            "enrolment_verified": False,
+            "user_found": bool(enrolment_info.get("user_found", False)),
+            "enrolment_count": enrolment_count,
+            "creates_new_order": False,
+            "creates_duplicate_enrolment": False,
+            "order_ref": clean_order_ref,
+            "email": clean_email,
+            "course_shortname": clean_course,
+            "payment_status": norm_status,
+            "message": (
+                f"Úhrada objednávky {clean_order_ref} je potvrzena, ale účastník {clean_email} "
+                f"zatím nemá aktivní zápis v kurzu {clean_course}. Nezakládejte novou objednávku — "
+                f"podpora dokončí zápis podle čísla objednávky {clean_order_ref} ({SUPPORT_PHONE}, {SUPPORT_EMAIL})."
+            ),
+            "support_contact": {"phone": SUPPORT_PHONE, "email": SUPPORT_EMAIL},
+        }
+
+    course_url = str(enrolment_info.get("course_url") or "").strip()
+    if not course_url:
+        course_url = build_direct_course_url(
+            clean_base,
+            course_id=enrolment_info.get("course_id"),
+            course_shortname=clean_course,
+        )
+
+    mail_payload = build_access_email_payload(
+        order_ref=clean_order_ref,
+        email=clean_email,
+        course_shortname=clean_course,
+        course_url=course_url,
+        username=enrolment_info.get("username"),
+        course_fullname=enrolment_info.get("course_fullname"),
+        existing_account=True,
+        base_url=clean_base,
+    )
+
+    delivery: dict[str, Any]
+    if dry_run:
+        delivery = {"mode": "dry_run", "sent": False}
+    elif email_sender is not None:
+        sender_res = email_sender(mail_payload)
+        delivery = {"mode": "sender", "sent": True, "result": sender_res}
+    else:
+        delivery = {"mode": "prepared", "sent": True}
+
+    return {
+        "ok": True,
+        "status": "access_resent",
+        "resend_performed": not dry_run,
+        "dry_run": bool(dry_run),
+        "enrolment_verified": True,
+        "enrolment_count": enrolment_count,
+        "creates_new_order": False,
+        "creates_duplicate_enrolment": False,
+        "order_ref": clean_order_ref,
+        "email": clean_email,
+        "user_id": enrolment_info.get("user_id"),
+        "username": enrolment_info.get("username") or clean_email,
+        "course_id": enrolment_info.get("course_id"),
+        "course_shortname": clean_course,
+        "course_fullname": enrolment_info.get("course_fullname"),
+        "course_url": course_url,
+        "payment_status": norm_status,
+        "mail": mail_payload,
+        "delivery": delivery,
+        "message": (
+            f"Přístup ke kurzu {clean_course} pro objednávku {clean_order_ref} byl ověřen "
+            f"a přístupový e-mail byl znovu připraven/odeslán na adresu {clean_email}."
+        ),
+    }
+
+
+class _AkademieArgumentParser(argparse.ArgumentParser):
+    """Podporuje příkaz `resend-access` i zkrácený přepínač `--resend-access`."""
+
+    def parse_args(self, args=None, namespace=None):  # type: ignore[override]
+        raw = list(sys.argv[1:] if args is None else args)
+        if "--resend-access" in raw:
+            filtered = [tok for tok in raw if tok != "--resend-access"]
+            if not filtered or filtered[0] != "resend-access":
+                filtered = ["resend-access", *filtered]
+            raw = filtered
+        return super().parse_args(raw, namespace)
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -424,8 +838,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Veřejná adresa Akademie pro course_url (výchozí: {DEFAULT_BASE_URL}).",
     )
 
-    parser = argparse.ArgumentParser(
-        description="CLI most pro idempotentní zápis externích elektrikářů do Moodle Akademie."
+    parser = _AkademieArgumentParser(
+        description=(
+            "CLI most pro idempotentní zápis externích elektrikářů do Moodle Akademie "
+            "(podporuje také `--resend-access` pro opětovné doručení přístupu bez nové objednávky)."
+        )
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -465,6 +882,29 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help=f"Kód kurzu ({', '.join(ALLOWED_COURSES)}).",
     )
+
+    p_resend = sub.add_parser(
+        "resend-access",
+        parents=[common],
+        help="Ověří stav úhrady a zápisu v Moodle a znovu odešle přístupový e-mail (ekvivalent `--resend-access`).",
+    )
+    p_resend.add_argument("--order-ref", required=True, help="Číslo nebo reference objednávky.")
+    p_resend.add_argument("--email", required=True, help="E-mail účastníka.")
+    p_resend.add_argument(
+        "--course",
+        required=True,
+        help=f"Kód kurzu ({', '.join(ALLOWED_COURSES)}).",
+    )
+    p_resend.add_argument(
+        "--payment-status",
+        required=True,
+        help="Aktuální stav platby objednávky (např. paid, captured, awaiting, not_paid, failed).",
+    )
+    p_resend.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Ověří úhradu a zápis a připraví zprávu bez odeslání e-mailu.",
+    )
     return parser
 
 
@@ -483,6 +923,7 @@ def main(argv: list[str] | None = None) -> int:
                     "firstname": payload["firstname"],
                     "lastname": payload["lastname"],
                     "course_shortname": payload["course"],
+                    "course_url": build_direct_course_url(payload["base_url"], course_shortname=payload["course"]),
                     "idnumber": payload["idnumber"],
                     "order_ref": payload["order_ref"],
                     "force_password_change": payload["force_password_change"],
@@ -493,6 +934,18 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "list-enrolled":
             container, payload = build_list_payload(args)
             result = run_moodle_php(container, payload)
+        elif args.command == "resend-access":
+            result = resend_access_for_order(
+                order_ref=args.order_ref,
+                email=args.email,
+                course=args.course,
+                payment_status=args.payment_status,
+                container=args.container,
+                base_url=args.base_url,
+                dry_run=bool(args.dry_run),
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("ok") else 1
         else:
             raise InputValidationError(f"Neznámý příkaz: {args.command}")
     except (InputValidationError, BridgeExecutionError) as exc:

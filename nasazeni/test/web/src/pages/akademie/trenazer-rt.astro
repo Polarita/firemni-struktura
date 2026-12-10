@@ -1,0 +1,119 @@
+---
+import Web from "../../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+
+const schema = [
+  {
+    "@type": "Course",
+    "name": "Zkušební trenažér revizního technika (TIČR)",
+    "courseCode": "AKAD-TRENAZER-RT",
+    "description": "100 % online opakovací kurz a neomezený zkušební trenažér k přípravě na úřední zkoušku revizního technika u TIČR. Nenahrazuje úřední zkoušku ani osvědčení TIČR.",
+    "provider": { "@id": "https://www.polarita.cz/#firma" },
+    "offers": {
+      "@type": "Offer",
+      "priceCurrency": "CZK",
+      "price": 2490,
+      "url": "https://www.polarita.cz/obchod/?kurz=AKAD-TRENAZER-RT&pridat=1"
+    }
+  }
+];
+---
+<Web
+  title="Zkušební trenažér revizního technika (TIČR, AKAD-TRENAZER-RT) — 2 490 Kč | Akademie Polarita"
+  description="100 % online zkušební trenažér revizního technika (TIČR) za 2 490 Kč: 4 opakovací lekce, neomezený počet cvičných testů (30 otázek / 45 min, hranice 80 %). Nenahrazuje úřední zkoušku u TIČR."
+  canonicalPath="/akademie/trenazer-rt/"
+  schema={schema}
+>
+  <nav class="breadcrumbs" aria-label="Drobečková navigace">
+    <a href={base}>Úvod</a> / <a href={base + "akademie/"}>Akademie Polarita</a> / <span>Zkušební trenažér RT (TIČR)</span>
+  </nav>
+
+  <section class="page-hero">
+    <p class="eyebrow eyebrow-light">AKAD-TRENAZER-RT · 100 % online příprava na úřední zkoušku u TIČR</p>
+    <h1>Zkušební trenažér revizního technika (TIČR)</h1>
+    <p>Intenzivní online opakovací kurz a neomezený zkušební trenažér pro uchazeče o osvědčení revizního technika elektrických zařízení i pro stávající revizní techniky před periodickým přezkoušením u TIČR.</p>
+    <div class="cta-row">
+      <a class="cta" href={base + "obchod/?kurz=AKAD-TRENAZER-RT&pridat=1"}>Objednat Zkušební trenažér RT (TIČR) — 2 490 Kč</a>
+      <a class="btn-secondary" href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer">Pokračovat ve studiu</a>
+      <a class="btn-secondary" href={base + "akademie/"}>Zpět na přehled kurzů</a>
+    </div>
+    <div class="badge-row">
+      <span class="badge">Cena: 2 490 Kč</span>
+      <span class="badge">100 % online · neomezený počet pokusů</span>
+      <span class="badge">Nenahrazuje úřední zkoušku u TIČR</span>
+    </div>
+  </section>
+
+  <div class="callout callout-amber">
+    <p><strong>Důležité upozornění před nákupem:</strong> Tento produkt je <strong>100 % online přípravný zkušební trenažér</strong>. <strong>Nenahrazuje úřední zkoušku u Technické inspekce České republiky (TIČR)</strong> a jeho cena <strong>2 490 Kč nezahrnuje správní poplatek ani přihlášku ke zkoušce u TIČR</strong>. Termín a poplatek úřední zkoušky si uchazeč zajišťuje samostatně přímo u TIČR.</p>
+  </div>
+
+  <section aria-labelledby="podrobnosti-rt">
+    <h2 id="podrobnosti-rt">Co přesně kupujete a jak trenažér funguje</h2>
+    <div class="grid-2">
+      <article class="card">
+        <div>
+          <p class="card-num">1 · Pro koho je trenažér určen</p>
+          <h3>Uchazeči o úřední zkoušku RT i stávající revizní technici</h3>
+          <ul>
+            <li>Elektrotechnici a vedoucí elektrotechnici připravující se na písemnou i ústní část zkoušky revizního technika u TIČR.</li>
+            <li>Stávající revizní technici před periodickým prodloužením platnosti osvědčení.</li>
+            <li><em>Potřebujete nejprve kvalifikaci vedoucího elektrotechnika?</em> Prohlédněte si <a href={base + "akademie/vedouci-elektrotechnik/"}>Vedoucí elektrotechnik (E2A)</a>.</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">2 · Vstupní předpoklady</p>
+          <h3>Pro nákup trenažéru bez omezení; pro úřední zkoušku dle podmínek TIČR</h3>
+          <ul>
+            <li><strong>Vstup do online trenažéru:</strong> Trenažér si může objednat každý zájemce o revizní problematiku kdykoli během přípravy.</li>
+            <li><strong>Předpoklady pro samotnou úřední zkoušku u TIČR:</strong> Ukončené elektrotechnické vzdělání, předepsaná délka odborné praxe na vyhrazených elektrických zařízeních, zdravotní způsobilost a podání přihlášky přímo u TIČR.</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">3 · Co přesně zahrnuje cena 2 490 Kč</p>
+          <h3>4 opakovací lekce a neomezený testovací režim</h3>
+          <ul>
+            <li>Přístup ke <strong>4 odborným opakovacím lekcím</strong> (metodika výchozích, pravidelných a mimořádných revizí a náležitosti revizní zprávy; měření izolačního odporu, spojitosti PE a zemního odporu; výpočty impedance smyčky Zs, jištění a selektivita; zkoušení proudových chráničů AC/A/F/B a lhůty revizí).</li>
+            <li><strong>Neomezený počet pokusů</strong> cvičného testu s okamžitým vysvětlením správných a chybných odpovědí.</li>
+            <li>Elektronické <strong>Potvrzení o absolvování přípravného trenažéru RT</strong> po dosažení alespoň 80 %.</li>
+            <li><em>Samostatně mimo cenu:</em> úřední zkouška a poplatky u TIČR.</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">4 · Jak probíhá online část a jaký doklad vznikne</p>
+          <h3>Test po 30 otázkách (45 min), neomezené pokusy, cílová hranice 80 %</h3>
+          <ul>
+            <li><strong>Parametry cvičného testu:</strong> <strong>30 náhodně losovaných otázek</strong> na pokus, časový limit <strong>45 minut</strong>, <strong>neomezený počet pokusů</strong>, cílová hranice úspěchu <strong>80 %</strong>.</li>
+            <li><strong>Prezenční zkouška u Polarity:</strong> <strong>Není součástí</strong> — trenažér je 100 % online příprava na úřední zkoušku u TIČR.</li>
+            <li><strong>Výsledný doklad:</strong> Po dosažení ≥ 80 % se odemkne <strong>Potvrzení o absolvování přípravného trenažéru RT</strong> (pro osobní či firemní evidenci přípravy; <strong>nenahrazuje úřední osvědčení revizního technika TIČR</strong>).</li>
+          </ul>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section>
+    <div class="feature-banner">
+      <div>
+        <p class="eyebrow">Přímý přenos do košíku</p>
+        <h2>Objednat Zkušební trenažér RT (TIČR) — 2 490 Kč</h2>
+        <p>Jedním kliknutím přidáte <code>AKAD-TRENAZER-RT</code> do objednávky. Po úhradě získáte online přístup do Akademie Polarita s neomezeným tréninkem.</p>
+      </div>
+      <div class="cta-row" style="margin-top:0">
+        <a class="btn-primary" href={base + "obchod/?kurz=AKAD-TRENAZER-RT&pridat=1"}>Objednat Zkušební trenažér RT (TIČR)</a>
+        <a class="btn-ghost" href={base + "akademie/"}>Zpět na všechny kurzy</a>
+      </div>
+    </div>
+  </section>
+</Web>

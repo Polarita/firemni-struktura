@@ -59,7 +59,7 @@ const schema = ceny.mrr_tariffs.map((t) => ({
         <ul>
           <li><strong>1.</strong> <span><a href={base + "kalkulacka-svj/"} style="color:#fff">Kalkulačka SVJ</a> — podklad v PDF pro schůzi výboru a kontrola rizik po lhůtě revize.</span></li>
           <li><strong>2.</strong> <span><a href={base + "prevzeti-sanonu/"} style="color:#fff">48h převzetí šanonů</a> — digitalizace revizních zpráv a výkresů do elektronického spisu.</span></li>
-          <li><strong>3.</strong> <span><a href={base + "obchod/"} style="color:#fff">E-shop Akademie Polarita</a> — 4 online kurzy a zkušební trenažér TIČR s okamžitým přístupem.</span></li>
+          <li><strong>3.</strong> <span><a href={base + "akademie/"} style="color:#fff">Vybrat kurz v Akademii Polarita</a> — 4 kurzy odborné způsobilosti a trenažér TIČR; zapsaní studenti mohou rovnou <a href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer" style="color:#fff">pokračovat ve studiu</a>.</span></li>
           <li><strong>4.</strong> <span><a href="/konfigurator" style="color:#fff">Konfigurátor paušálu</a> — orientační nastavení rozsahu pro váš bytový dům nebo areál.</span></li>
         </ul>
       </aside>
@@ -144,9 +144,12 @@ const schema = ceny.mrr_tariffs.map((t) => ({
           </span>
           <p class="card-num">Pilíř 05</p>
           <h3>Akademie Polarita &amp; E-shop</h3>
-          <p>Online školení odborné způsobilosti v elektrotechnice (osoba poučená, elektrotechnik, vedoucí elektrotechnik) a zkušební trenažér revizního technika TIČR s okamžitým přístupem.</p>
+          <p>Školení odborné způsobilosti v elektrotechnice (osoba poučená 100 % online, elektrotechnik E2A a vedoucí elektrotechnik E2A včetně prezenčního komisionálního přezkoušení) a online zkušební trenažér revizního technika TIČR.</p>
         </div>
-        <a class="card-link" href={base + "akademie/"}>Prozkoumat Akademii a E-shop →</a>
+        <div class="cta-row" style="margin-top:1rem">
+          <a class="card-link" style="margin-top:0" href={base + "akademie/"}>Vybrat kurz →</a>
+          <a class="card-link" style="margin-top:0" href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer">Pokračovat ve studiu →</a>
+        </div>
       </article>
     </div>
   </section>
@@ -192,13 +195,13 @@ const schema = ceny.mrr_tariffs.map((t) => ({
 
       <div class="card">
         <div>
-          <p class="card-num">Akademie Polarita · živý e-shop</p>
-          <h3>4 online kurzy a zkušební trenažér TIČR</h3>
-          <p>Školení osob poučených, příprava ke zkoušce elektrotechnika a vedoucího elektrotechnika E2A i trenažér revizního technika. Objednávka online s přístupem do portálu <a href="https://akademie.polarita.cz/" target="_blank" rel="noopener noreferrer">akademie.polarita.cz</a>.</p>
+          <p class="card-num">Akademie Polarita · výběr kurzu i návrat ke studiu</p>
+          <h3>4 kurzy odborné způsobilosti a trenažér TIČR</h3>
+          <p>Poprvé u nás? Prohlédněte si jasné detaily kurzů včetně ceny, vstupních předpokladů a průběhu zkoušky, nebo rovnou objednejte v <a href={base + "obchod/"}>e-shopu</a>. Již zapsaní studenti pokračují přímo ve svém studiu v Akademii.</p>
         </div>
         <div class="cta-row">
-          <a class="btn-primary" href={base + "obchod/"}>Přejít do e-shopu kurzů</a>
-          <a class="btn-ghost" href="https://akademie.polarita.cz/" target="_blank" rel="noopener noreferrer">Portál Akademie →</a>
+          <a class="btn-primary" href={base + "akademie/"}>Vybrat kurz</a>
+          <a class="btn-ghost" href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer">Pokračovat ve studiu →</a>
         </div>
       </div>
     </div>

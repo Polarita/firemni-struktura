@@ -1,0 +1,125 @@
+---
+import Web from "../../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+
+const schema = [
+  {
+    "@type": "Course",
+    "name": "Školení osob poučených v elektrotechnice",
+    "courseCode": "AKAD-POUCENA",
+    "description": "100 % online školení odborné způsobilosti pro osoby poučené v elektrotechnice včetně 4 studijních lekcí, závěrečného online testu a zápisu o poučení.",
+    "provider": { "@id": "https://www.polarita.cz/#firma" },
+    "offers": {
+      "@type": "Offer",
+      "priceCurrency": "CZK",
+      "price": 1490,
+      "url": "https://www.polarita.cz/obchod/?kurz=AKAD-POUCENA&pridat=1"
+    }
+  }
+];
+---
+<Web
+  title="Školení osob poučených v elektrotechnice (AKAD-POUCENA) — 1 490 Kč | Akademie Polarita"
+  description="100 % online školení osob poučených v elektrotechnice za 1 490 Kč: 4 lekce, závěrečný online test (15 otázek / 30 min / 3 pokusy, hranice 80 %) a elektronický zápis o poučení."
+  canonicalPath="/akademie/poucena/"
+  schema={schema}
+>
+  <nav class="breadcrumbs" aria-label="Drobečková navigace">
+    <a href={base}>Úvod</a> / <a href={base + "akademie/"}>Akademie Polarita</a> / <span>Školení osob poučených</span>
+  </nav>
+
+  <section class="page-hero">
+    <p class="eyebrow eyebrow-light">AKAD-POUCENA · 100 % online včetně testu a zápisu o poučení</p>
+    <h1>Školení osob poučených v elektrotechnice</h1>
+    <p>Kompletní vstupní i periodické online školení pro neelektrikáře, správce budov, údržbu a obsluhu elektrických zařízení podle platných předpisů o odborné způsobilosti v elektrotechnice. Celý kurz včetně testu a dokladu dokončíte 100 % online.</p>
+    <div class="cta-row">
+      <a class="cta" href={base + "obchod/?kurz=AKAD-POUCENA&pridat=1"}>Objednat Školení osob poučených — 1 490 Kč</a>
+      <a class="btn-secondary" href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer">Pokračovat ve studiu</a>
+      <a class="btn-secondary" href={base + "akademie/"}>Zpět na přehled kurzů</a>
+    </div>
+    <div class="badge-row">
+      <span class="badge">Cena: 1 490 Kč</span>
+      <span class="badge">100 % online bez osobní zkoušky</span>
+      <span class="badge">4 lekce · test 15 otázek / 30 min / 3 pokusy</span>
+    </div>
+  </section>
+
+  <div class="geo-summary">
+    <p><strong>Shrnutí před nákupem:</strong> Za <strong>1 490 Kč</strong> získáte plně online kurz <code>AKAD-POUCENA</code>. Nevyžaduje se žádná prezenční zkouška ani doplatek — po projití 4 lekcí a splnění online testu alespoň na 80 % se ihned odemkne zápis o poučení / osvědčení osoby poučené.</p>
+  </div>
+
+  <section aria-labelledby="prehled-poucena">
+    <h2 id="prehled-poucena">Vše, co potřebujete vědět před vložením do košíku</h2>
+    <div class="grid-2">
+      <article class="card">
+        <div>
+          <p class="card-num">1 · Pro koho je kurz určen</p>
+          <h3>Obsluha elektrických zařízení a správci bez elektro vzdělání</h3>
+          <p>Pro pracovníky, kteří obsluhují stroje, technologické linky a elektrická zařízení nízkého napětí, správce budov, členy výborů SVJ, techniky údržby a administrativní či provozní pracovníky vykonávající vymezené jednoduché úkony (např. výměna světelných zdrojů nebo jištění v krytém provedení dle poučení).</p>
+          <p><strong>Hledáte samostatnou elektro montáž nebo řízení prací?</strong> Zvolte vyšší stupeň <a href={base + "akademie/elektrotechnik-e2a/"}>Elektrotechnik (E2A)</a> nebo <a href={base + "akademie/vedouci-elektrotechnik/"}>Vedoucí elektrotechnik (E2A)</a>.</p>
+        </div>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">2 · Vstupní předpoklady</p>
+          <h3>Bez požadavku na odborné elektrotechnické vzdělání</h3>
+          <ul>
+            <li><strong>Vzdělání:</strong> Nevyžaduje se výuční list ani maturita v oboru elektro — určeno pro osoby bez elektrotechnické kvalifikace.</li>
+            <li><strong>Odborná praxe:</strong> Nevyžaduje se předchozí praxe v elektrotechnice.</li>
+            <li><strong>Zdravotní způsobilost:</strong> Běžná zdravotní způsobilost pro danou pracovní pozici v souladu s pracovnělékařskými předpisy zaměstnavatele.</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">3 · Co přesně zahrnuje cena 1 490 Kč</p>
+          <h3>Konečná cena bez dalších poplatků</h3>
+          <ul>
+            <li>Přístup do 4 praktických studijních lekcí v Akademii Polarita (účinky proudu, sítě a barvy vodičů, třídy ochrany a krytí IP, rozsah dovolených činností, první pomoc a hašení na elektrických zařízeních).</li>
+            <li>Závěrečný online test v ceně (až 3 pokusy).</li>
+            <li>Elektronický doklad — <strong>Osvědčení o školení a přezkoušení osoby poučené (zápis o poučení)</strong> ihned po splnění testu.</li>
+            <li>Žádné skryté doplatky za zkoušku ani za vystavení elektronického dokladu.</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">4 · Jak probíhá online část</p>
+          <h3>Studium vlastním tempem a závěrečný online test</h3>
+          <ul>
+            <li><strong>Studijní obsah:</strong> 4 přehledné online lekce s příklady z provozu.</li>
+            <li><strong>Online test:</strong> 15 otázek, časový limit <strong>30 minut</strong>, až <strong>3 pokusy</strong>, hranice úspěchu <strong>80 %</strong>.</li>
+            <li><strong>Prezenční zkouška:</strong> <strong>Není vyžadována</strong> — kurz je 100 % online a nevyžaduje výběr osobního termínu.</li>
+            <li><strong>Oprava neúspěšného pokusu:</strong> Po neúspěšném pokusu ihned vidíte výsledek a můžete zopakovat test v rámci zbývajících pokusů (celkem 3 pokusy v ceně).</li>
+          </ul>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section aria-labelledby="doklad-poucena">
+    <div class="callout">
+      <h2 id="doklad-poucena">5 · Jaký doklad vznikne a kdy se odemkne</h2>
+      <p>Po absolvování online lekcí a složení závěrečného online testu s výsledkem <strong>nejméně 80 %</strong> se vám v Akademii Polarita odemkne <strong>Osvědčení o školení a přezkoušení osoby poučené (zápis o poučení)</strong>. Pro konkrétní pracoviště a stroje doporučujeme doplnit místní seznámení s provozním zařízením u vašeho zaměstnavatele.</p>
+    </div>
+  </section>
+
+  <section>
+    <div class="feature-banner">
+      <div>
+        <p class="eyebrow">Přímá objednávka bez hledání v katalogu</p>
+        <h2>Objednat Školení osob poučených (1 490 Kč)</h2>
+        <p>Jedním kliknutím vložíte právě kurz <code>AKAD-POUCENA</code> do košíku a můžete rovnou zadat e-mail účastníka, na který po úhradě odešleme studijní přístup.</p>
+      </div>
+      <div class="cta-row" style="margin-top:0">
+        <a class="btn-primary" href={base + "obchod/?kurz=AKAD-POUCENA&pridat=1"}>Objednat Školení osob poučených</a>
+        <a class="btn-ghost" href={base + "akademie/"}>Porovnat s ostatními kurzy</a>
+      </div>
+    </div>
+  </section>
+</Web>

@@ -52,7 +52,7 @@ def _load_approved_price_list() -> dict:
 
 
 def _build_valid_astro_dist(dist_dir: Path, ceny: dict) -> list[str]:
-    """Vytvoří kompletní 26souborový výstup Astro odpovídající všem kontrolám over.py."""
+    """Vytvoří kompletní 30souborový výstup Astro odpovídající všem kontrolám over.py."""
     services_ld = [
         {
             "@type": "Service",
@@ -112,6 +112,7 @@ def _build_valid_astro_dist(dist_dir: Path, ceny: dict) -> list[str]:
             '<a href="/konfigurator">Konfigurátor</a>'
             '<a href="/web-test/prevzeti-sanonu/">Převzetí</a>'
             '<a href="/web-test/sluzby/">Služby</a>'
+            '<a href="/web-test/akademie/">Vybrat kurz</a>'
             '<a href="/web-test/faq/">FAQ</a>'
             '<a href="/web-test/clanky/">Články</a>'
             f"<p>{visible_tariffs}</p>",
@@ -122,6 +123,18 @@ def _build_valid_astro_dist(dist_dir: Path, ceny: dict) -> list[str]:
         "rozvadece/index.html": page_html("<h1>Rozváděče</h1>"),
         "elektromobilita-dlm/index.html": page_html("<h1>Elektromobilita</h1>"),
         "akademie/index.html": page_html("<h1>Akademie</h1>"),
+        "akademie/poucena/index.html": page_html(
+            '<h1>Osoba poučená</h1><a href="/web-test/obchod/?kurz=AKAD-POUCENA&amp;pridat=1">Objednat</a>'
+        ),
+        "akademie/elektrotechnik-e2a/index.html": page_html(
+            '<h1>Elektrotechnik (E2A)</h1><a href="/web-test/obchod/?kurz=AKAD-E2A-ELEKTRO&amp;pridat=1">Objednat</a>'
+        ),
+        "akademie/vedouci-elektrotechnik/index.html": page_html(
+            '<h1>Vedoucí elektrotechnik (E2A)</h1><a href="/web-test/obchod/?kurz=AKAD-E2A-VEDOUCI&amp;pridat=1">Objednat</a>'
+        ),
+        "akademie/trenazer-rt/index.html": page_html(
+            '<h1>Trenažér RT</h1><a href="/web-test/obchod/?kurz=AKAD-TRENAZER-RT&amp;pridat=1">Objednat</a>'
+        ),
         "o-nas/index.html": page_html("<h1>O nás</h1>"),
         "faq/index.html": page_html("<h1>FAQ</h1>", faq_graph),
         "clanky/index.html": page_html("<h1>Články</h1>"),
@@ -246,7 +259,7 @@ class TestN08WebInstallerAndLlms(unittest.TestCase):
             encoding="utf-8",
         )
         expected_files = _build_valid_astro_dist(out_dir, self.ceny)
-        self.assertEqual(len(expected_files), 26)
+        self.assertEqual(len(expected_files), 30)
 
         rev = "a" * 64
         script = f"""
@@ -698,6 +711,450 @@ function createHarness(fetchImpl) {
     failMode = "410";
     await h2.sandbox.syncCart();
     assert.strictEqual(JSON.parse(h2.sandbox.sessionStorage.getItem("polarita-obchod-v2")).cart, undefined);
+})().catch((err) => {
+    console.error(err);
+    process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [NODE_BIN, "-e", harness, str(NAKUP_JS)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+
+
+class TestWaveDE2ACustomerJourney(unittest.TestCase):
+    """Wave D: zákaznická cesta E2A od výběru kurzu po 4stavové potvrzení a dohledání."""
+
+    PAGES_DIR = WEB_DIR / "src" / "pages"
+    DETAIL_SPECS = {
+        "poucena.astro": {
+            "sku": "AKAD-POUCENA",
+            "price": "1 490 Kč",
+            "must_contain": ("100 % online", "15 otázek", "30 minut", "3 pokusy", "80 %", "zápis o poučení"),
+        },
+        "elektrotechnik-e2a.astro": {
+            "sku": "AKAD-E2A-ELEKTRO",
+            "price": "3 900 Kč",
+            "must_contain": (
+                "Objednat Elektrotechnik (E2A)",
+                "5 online lekcí",
+                "25 otázek",
+                "45 minut",
+                "2 pokusy",
+                "80 %",
+                "prezenční komisionální",
+                "Potvrzení o absolvování online přípravy",
+                "Vedoucí elektrotechnik (E2A)",
+            ),
+        },
+        "vedouci-elektrotechnik.astro": {
+            "sku": "AKAD-E2A-VEDOUCI",
+            "price": "4 900 Kč",
+            "must_contain": (
+                "Objednat Vedoucí elektrotechnik (E2A)",
+                "6 online lekcí",
+                "30 otázek",
+                "60 minut",
+                "2 pokusy",
+                "80 %",
+                "prezenční komisionální",
+                "Potvrzení o absolvování online přípravy",
+                "Elektrotechnik (E2A)",
+            ),
+        },
+        "trenazer-rt.astro": {
+            "sku": "AKAD-TRENAZER-RT",
+            "price": "2 490 Kč",
+            "must_contain": (
+                "100 % online",
+                "Nenahrazuje úřední zkoušku",
+                "TIČR",
+                "30",
+                "45 minut",
+                "80 %",
+            ),
+        },
+    }
+
+    def test_two_unmistakable_entries_and_no_forbidden_prague_slogan(self) -> None:
+        index_src = (self.PAGES_DIR / "index.astro").read_text(encoding="utf-8")
+        akademie_src = (self.PAGES_DIR / "akademie.astro").read_text(encoding="utf-8")
+        obchod_src = (self.PAGES_DIR / "obchod.astro").read_text(encoding="utf-8")
+
+        for label, src in (("index.astro", index_src), ("akademie.astro", akademie_src), ("obchod.astro", obchod_src)):
+            self.assertIn("Vybrat kurz", src, f"{label} musí nabízet vstup 'Vybrat kurz'.")
+            self.assertIn("Pokračovat ve studiu", src, f"{label} musí nabízet vstup 'Pokračovat ve studiu'.")
+            self.assertIn("https://akademie.polarita.cz/my/", src, f"{label} musí směrovat zapsané studenty na /my/.")
+            self.assertNotIn("Oprávnění TIČR E2A · Praha / Česká republika", src)
+
+        for slug, spec in self.DETAIL_SPECS.items():
+            detail_slug = slug.removesuffix(".astro")
+            self.assertIn(f'akademie/{detail_slug}/', akademie_src)
+            self.assertIn(f'obchod/?kurz={spec["sku"]}&pridat=1', akademie_src)
+
+    def test_four_public_course_detail_pages_complete_before_cart(self) -> None:
+        detail_dir = self.PAGES_DIR / "akademie"
+        for filename, spec in self.DETAIL_SPECS.items():
+            path = detail_dir / filename
+            self.assertTrue(path.is_file(), f"Chybí veřejný detail kurzu: {path}")
+            src = path.read_text(encoding="utf-8")
+            self.assertNotIn("Oprávnění TIČR E2A · Praha / Česká republika", src)
+            self.assertIn(spec["sku"], src)
+            self.assertIn(spec["price"], src)
+            self.assertIn(f'obchod/?kurz={spec["sku"]}&pridat=1', src)
+            self.assertIn("Vstupní předpoklady", src)
+            self.assertIn("https://akademie.polarita.cz/my/", src)
+            for snippet in spec["must_contain"]:
+                self.assertIn(snippet, src, f"{filename} musí obsahovat '{snippet}'.")
+
+    def test_obchod_and_nakup_js_have_public_detail_links_and_4state_receipt_hooks(self) -> None:
+        obchod_src = (self.PAGES_DIR / "obchod.astro").read_text(encoding="utf-8")
+        js_src = NAKUP_JS.read_text(encoding="utf-8")
+
+        for url in (
+            "https://www.polarita.cz/akademie/poucena/",
+            "https://www.polarita.cz/akademie/elektrotechnik-e2a/",
+            "https://www.polarita.cz/akademie/vedouci-elektrotechnik/",
+            "https://www.polarita.cz/akademie/trenazer-rt/",
+        ):
+            self.assertIn(url, js_src)
+
+        self.assertIn("Detail kurzu", js_src)
+        self.assertNotIn("Detail v Akademii", js_src)
+        self.assertIn("Objednávka je přijata. Zbývá zaplatit ", js_src)
+        self.assertIn("Poslat přístup znovu / Podpora", obchod_src)
+        for dom_id in (
+            "kosik-vice-mist",
+            "kosik-souhrn",
+            "potvrzeno-stav-platby",
+            "potvrzeno-detail",
+            "potvrzeno-platba",
+            "potvrzeno-kroky",
+            "znovu-poslat-pristup",
+            "znovu-poslat-panel",
+            "dohledani-objednavky",
+            "posledni-objednavka-box",
+            "dohledat-cislo",
+            "dohledat-email",
+            "dohledat-btn",
+            "dohledat-vysledek",
+        ):
+            self.assertIn(f'id="{dom_id}"', obchod_src)
+
+    @unittest.skipUnless(NODE_BIN is not None, "node runtime není na tomto hostiteli nainstalován")
+    def test_node_runtime_wave_d_query_preserve_summary_and_4state_receipt(self) -> None:
+        harness = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const code = fs.readFileSync(process.argv[1], "utf8");
+
+function makeDomNode(id, tag, registry) {
+    const node = {
+        id: id || "",
+        tagName: (tag || "div").toUpperCase(),
+        textContent: "",
+        value: "",
+        placeholder: "",
+        href: "",
+        hidden: false,
+        disabled: false,
+        type: "",
+        className: "",
+        dataset: {},
+        children: [],
+        listeners: {},
+        attrs: {},
+        focused: false,
+        scrolled: false,
+        onclick: null,
+        appendChild(child) { this.children.push(child); return child; },
+        addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        focus() { this.focused = true; },
+        scrollIntoView() { this.scrolled = true; },
+    };
+    if (id && registry) registry.set(id, node);
+    return node;
+}
+
+function collectText(node) {
+    if (!node) return "";
+    return (node.textContent || "") + " " + (node.children || []).map(collectText).join(" ");
+}
+
+function findLinks(node, acc) {
+    acc = acc || [];
+    if (!node) return acc;
+    if (node.tagName === "A") acc.push(node);
+    (node.children || []).forEach((c) => findLinks(c, acc));
+    return acc;
+}
+
+function createWaveDHarness(searchQuery, sharedLocalStorage, sharedSessionStorage, fetchImpl) {
+    const elements = new Map();
+    [
+        "katalog", "katalog-seznam", "kosik", "kosik-polozky", "kosik-vice-mist", "kosik-souhrn",
+        "doprava", "celkem", "zakaznik-email", "zakaznik-jmeno", "odeslat", "odeslat-chyba",
+        "odeslat-stav", "potvrzeno", "potvrzeno-stav-platby", "doklad", "potvrzeno-detail",
+        "potvrzeno-platba", "potvrzeno-kroky", "znovu-poslat-pristup", "otevrit-kurz-odkaz",
+        "znovu-poslat-panel", "dohledani-objednavky", "posledni-objednavka-box",
+        "dohledat-cislo", "dohledat-email", "dohledat-btn", "dohledat-vysledek",
+        "novy", "opakovat", "stav"
+    ].forEach((id) => makeDomNode(id, "div", elements));
+
+    const winLocation = {
+        pathname: "/obchod/",
+        search: searchQuery || "",
+        hash: "",
+    };
+    const replacedUrls = [];
+    const sandbox = {
+        console,
+        Intl,
+        URLSearchParams,
+        Set,
+        Map,
+        Error,
+        Number,
+        String,
+        Array,
+        Object,
+        JSON,
+        encodeURIComponent,
+        window: {
+            location: winLocation,
+            history: {
+                replaceState(_state, _title, nextUrl) {
+                    replacedUrls.push(nextUrl);
+                    const qIdx = nextUrl.indexOf("?");
+                    winLocation.search = qIdx >= 0 ? nextUrl.slice(qIdx) : "";
+                },
+            },
+        },
+        sessionStorage: {
+            getItem(k) { return sharedSessionStorage.has(k) ? sharedSessionStorage.get(k) : null; },
+            setItem(k, v) { sharedSessionStorage.set(k, String(v)); },
+            removeItem(k) { sharedSessionStorage.delete(k); },
+        },
+        localStorage: {
+            getItem(k) { return sharedLocalStorage.has(k) ? sharedLocalStorage.get(k) : null; },
+            setItem(k, v) { sharedLocalStorage.set(k, String(v)); },
+            removeItem(k) { sharedLocalStorage.delete(k); },
+        },
+        document: {
+            getElementById(id) { return elements.get(id) || null; },
+            createElement(tag) { return makeDomNode("", tag, null); },
+            querySelectorAll() { return []; },
+        },
+        fetch: fetchImpl,
+    };
+    vm.createContext(sandbox);
+    const savedOdeslat = elements.get("odeslat");
+    elements.delete("odeslat");
+    vm.runInContext(code, sandbox);
+    elements.set("odeslat", savedOdeslat);
+    return { sandbox, elements, replacedUrls, winLocation };
+}
+
+(async () => {
+    const productsPayload = {
+        products: [
+            {
+                id: "p1",
+                title: "Školení osob poučených v elektrotechnice",
+                description: "Osoba poučená",
+                metadata: { course_shortname: "AKAD-POUCENA" },
+                variants: [{ id: "var_poucena", sku: "AKAD-POUCENA", calculated_price: { calculated_amount: 1490, currency_code: "czk" } }],
+            },
+            {
+                id: "p2",
+                title: "Příprava a přezkoušení: Elektrotechnik (E2A)",
+                description: "Elektrotechnik E2A",
+                metadata: { course_shortname: "AKAD-E2A-ELEKTRO" },
+                variants: [{ id: "var_e2a", sku: "AKAD-E2A-ELEKTRO", calculated_price: { calculated_amount: 3900, currency_code: "czk" } }],
+            },
+            {
+                id: "p3",
+                title: "Příprava a přezkoušení: Vedoucí elektrotechnik (E2A)",
+                description: "Vedoucí E2A",
+                metadata: { course_shortname: "AKAD-E2A-VEDOUCI" },
+                variants: [{ id: "var_vedouci", sku: "AKAD-E2A-VEDOUCI", calculated_price: { calculated_amount: 4900, currency_code: "czk" } }],
+            },
+            {
+                id: "p4",
+                title: "Online trenažér ke zkoušce revizního technika (TIČR)",
+                description: "Trenažér RT",
+                metadata: { course_shortname: "AKAD-TRENAZER-RT" },
+                variants: [{ id: "var_rt", sku: "AKAD-TRENAZER-RT", calculated_price: { calculated_amount: 2490, currency_code: "czk" } }],
+            },
+        ],
+    };
+
+    let cartCreateCount = 0;
+    let lineAddCount = 0;
+    let cartQty = 1;
+    let savedBuyerEmail = null;
+    const sessionStore = new Map();
+    const localStore = new Map();
+
+    const makeFetch = () => async (url, opts) => {
+        const method = (opts && opts.method) || "GET";
+        const body = opts && opts.body ? JSON.parse(opts.body) : null;
+        if (url === "./katalog.json") {
+            return { ok: true, status: 200, json: async () => ({ publishable: "pk_test", region_id: "reg_cz" }) };
+        }
+        if (url.startsWith("/store/products?")) {
+            return { ok: true, status: 200, json: async () => productsPayload };
+        }
+        if (url === "/store/carts" && method === "POST") {
+            cartCreateCount += 1;
+            assert.strictEqual(body.items[0].variant_id, "var_e2a");
+            assert.strictEqual(body.email, undefined);
+            return { ok: true, status: 200, json: async () => ({ cart: { id: "cart_e2a_1" } }) };
+        }
+        if (url === "/store/carts/cart_e2a_1/line-items" && method === "POST") {
+            lineAddCount += 1;
+            cartQty += 1;
+            return { ok: true, status: 200, json: async () => ({ cart: { id: "cart_e2a_1" } }) };
+        }
+        if (url.startsWith("/store/carts/cart_e2a_1?")) {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                    cart: {
+                        id: "cart_e2a_1",
+                        email: savedBuyerEmail,
+                        currency_code: "czk",
+                        total: 3900 * cartQty,
+                        subtotal: 3900 * cartQty,
+                        shipping_total: 0,
+                        items: [{
+                            id: "li_e2a",
+                            variant_id: "var_e2a",
+                            variant_sku: "AKAD-E2A-ELEKTRO",
+                            quantity: cartQty,
+                            title: "Příprava a přezkoušení: Elektrotechnik (E2A)",
+                            unit_price: 3900,
+                            requires_shipping: false,
+                        }],
+                    },
+                }),
+            };
+        }
+        if (url === "/store/carts/cart_e2a_1" && method === "POST") {
+            savedBuyerEmail = body.email;
+            return { ok: true, status: 200, json: async () => ({ cart: { id: "cart_e2a_1" } }) };
+        }
+        if (url === "/store/payment-collections") {
+            return { ok: true, status: 200, json: async () => ({ payment_collection: { id: "pc_e2a", payment_sessions: [] } }) };
+        }
+        if (url === "/store/payment-collections/pc_e2a/payment-sessions") {
+            return { ok: true, status: 200, json: async () => ({}) };
+        }
+        if (url === "/store/carts/cart_e2a_1/complete") {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({ type: "order", order: { display_id: 90042, total: 3900, currency_code: "czk" } }),
+            };
+        }
+        throw new Error("Unexpected fetch: " + method + " " + url);
+    };
+
+    // 1. Příchod s ?kurz=AKAD-E2A-ELEKTRO&pridat=1 zvýrazní kartu, vloží právě 1 ks a zaměří pole e-mailu
+    const h1 = createWaveDHarness("?kurz=AKAD-E2A-ELEKTRO&pridat=1", localStore, sessionStore, makeFetch());
+    await h1.sandbox.load();
+    assert.strictEqual(cartCreateCount, 1, "Kurz E2A se musí automaticky vložit do nového košíku.");
+    assert.strictEqual(lineAddCount, 0, "Nesmí přidat položku podruhé.");
+    assert.strictEqual(h1.elements.get("zakaznik-email").focused, true, "Pole e-mailu účastníka musí získat focus.");
+    assert.strictEqual(h1.elements.get("kosik-vice-mist").hidden, true, "Pro 1 ks zůstává nápověda pro více míst skrytá.");
+
+    // Ověř veřejné odkazy Detail kurzu na všech 4 kartách (ne Moodle přihlášení!)
+    const allCardLinks = findLinks(h1.elements.get("katalog-seznam"));
+    assert.strictEqual(allCardLinks.length, 4);
+    assert.deepStrictEqual(
+        allCardLinks.map((a) => a.href),
+        [
+            "https://www.polarita.cz/akademie/poucena/",
+            "https://www.polarita.cz/akademie/elektrotechnik-e2a/",
+            "https://www.polarita.cz/akademie/vedouci-elektrotechnik/",
+            "https://www.polarita.cz/akademie/trenazer-rt/",
+        ]
+    );
+    assert.ok(allCardLinks.every((a) => a.textContent === "Detail kurzu"));
+
+    // 2. Opakované načtení (reload) se stejným ?kurz=AKAD-E2A-ELEKTRO&pridat=1 musí být idempotentní (stále 1 ks)
+    const hReload = createWaveDHarness("?kurz=AKAD-E2A-ELEKTRO&pridat=1", localStore, sessionStore, makeFetch());
+    await hReload.sandbox.load();
+    assert.strictEqual(cartCreateCount, 1, "Reload nesmí založit nový košík.");
+    assert.strictEqual(lineAddCount, 0, "Reload s pridat=1 nesmí přidat duplicitní místo.");
+
+    // 3. Více míst (quantity > 1) zobrazí český návod pro přiřazení účastníků / firemní nákup (info@polarita.cz)
+    cartQty = 2;
+    await hReload.sandbox.syncCart();
+    assert.strictEqual(hReload.elements.get("kosik-vice-mist").hidden, false);
+    assert.ok(hReload.elements.get("kosik-vice-mist").textContent.includes("info@polarita.cz"));
+    cartQty = 1;
+    await hReload.sandbox.syncCart();
+    assert.strictEqual(hReload.elements.get("kosik-vice-mist").hidden, true);
+
+    // 4. Jednotný souhrn účastníka a 4stavové potvrzení po dokončení objednávky
+    hReload.elements.get("zakaznik-jmeno").value = "Karel Elektrikář";
+    hReload.elements.get("zakaznik-email").value = "karel.e2a@priklad.cz";
+    hReload.sandbox.updateParticipantSummary();
+    const summaryText = collectText(hReload.elements.get("kosik-souhrn"));
+    assert.ok(summaryText.includes("AKAD-E2A-ELEKTRO"));
+    assert.ok(summaryText.includes("Karel Elektrikář"));
+    assert.ok(summaryText.includes("karel.e2a@priklad.cz"));
+
+    await hReload.sandbox.checkout();
+    assert.strictEqual(hReload.elements.get("potvrzeno").hidden, false);
+    const payBanner = hReload.elements.get("potvrzeno-stav-platby").textContent;
+    assert.ok(payBanner.includes("Objednávka je přijata. Zbývá zaplatit"), "Nezaplacená objednávka musí uvést 'Zbývá zaplatit': " + payBanner);
+    assert.ok(payBanner.includes("3\u00a0900") || payBanner.includes("3 900"), "Musí obsahovat částku 3 900 Kč.");
+
+    // #doklad musí zůstat 100 % kompatibilní s prohlizec_obchodu.py
+    const dokladText = hReload.elements.get("doklad").textContent;
+    assert.ok(/^Číslo objednávky #90042 · Celkem 3[\s\u00a0\u202f]?900[\s\u00a0\u202f]*Kč · Přístupové údaje k vybraným kurzům Akademie Polarita zašleme na uvedený e-mail po úhradě\.$/.test(dokladText), dokladText);
+
+    // 4stavový sledovač
+    const stepsEl = hReload.elements.get("potvrzeno-kroky");
+    assert.strictEqual(stepsEl.children.length, 4, "Musí zobrazit přesně 4 stavy objednávky.");
+    const stepsText = collectText(stepsEl);
+    assert.ok(stepsText.includes("1. Objednávka přijata"));
+    assert.ok(stepsText.includes("2. Úhrada potvrzena"));
+    assert.ok(stepsText.includes("3. Kurz zpřístupněn v Akademii"));
+    assert.ok(stepsText.includes("4. E-mail nedorazil?"));
+
+    // Platební pokyny s variabilním symbolem = #display_id
+    const payInstructions = collectText(hReload.elements.get("potvrzeno-platba"));
+    assert.ok(payInstructions.includes("variabilní symbol 90042"));
+
+    // 5. Po zavření prohlížeče (prázdná sessionStorage, zachovaná localStorage) funguje dohledání a Poslat přístup znovu bez nové objednávky
+    const emptySessionAfterRestart = new Map();
+    const hRestart = createWaveDHarness("", localStore, emptySessionAfterRestart, makeFetch());
+    await hRestart.sandbox.load();
+    assert.strictEqual(hRestart.elements.get("posledni-objednavka-box").hidden, false, "Po restartu prohlížeče musí být dostupná uložená objednávka.");
+    assert.ok(collectText(hRestart.elements.get("posledni-objednavka-box")).includes("#90042"));
+
+    hRestart.elements.get("dohledat-cislo").value = "90042";
+    hRestart.elements.get("dohledat-email").value = "karel.e2a@priklad.cz";
+    hRestart.sandbox.handleOrderLookup();
+    const lookupPanel = hRestart.elements.get("dohledat-vysledek");
+    assert.strictEqual(lookupPanel.hidden, false);
+    const lookupText = collectText(lookupPanel);
+    assert.ok(lookupText.includes("#90042"));
+    assert.ok(lookupText.includes("karel.e2a@priklad.cz"));
+    assert.ok(lookupText.includes("AKAD-E2A-ELEKTRO"));
+    const mailtoLinks = findLinks(lookupPanel).filter((a) => a.href.startsWith("mailto:info@polarita.cz"));
+    assert.strictEqual(mailtoLinks.length, 1, "Podpora/Poslat přístup znovu musí nabídnout předvyplněný mailto odkaz.");
+    assert.ok(mailtoLinks[0].href.includes("90042"));
 })().catch((err) => {
     console.error(err);
     process.exit(1);

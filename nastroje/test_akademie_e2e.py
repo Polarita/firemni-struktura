@@ -26,6 +26,7 @@ PROD_DIR = ROOT / "nasazeni" / "produkce"
 KERNEL_DIR = ROOT / "nasazeni" / "test" / "metadata-schema-kernel"
 
 DATA_JSON_PATH = PROD_DIR / "akademie-kurzy-data.json"
+MOODLE_PROVISION_PHP_PATH = PROD_DIR / "akademie-napln-kurzy.php"
 DOKLADY_PATH = PROD_DIR / "akademie_doklady.py"
 ZAPIS_PATH = PROD_DIR / "akademie_zapis.py"
 BRIDGE_PATH = PROD_DIR / "polarita-akademie-bridge.py"
@@ -876,6 +877,408 @@ class TestCertificateExpiryBoundaryN33(unittest.TestCase):
         self.assertEqual(by_spis["POL-2026-00312"]["semafor"], "t7")
         self.assertEqual(by_spis["POL-2026-00313"]["zbyva_dnu"], -1)
         self.assertEqual(by_spis["POL-2026-00313"]["semafor"], "expirovano")
+
+
+class TestWaveDMoodleCertificateGateAndStudyFlow(unittest.TestCase):
+    """Wave D: dvoustupňová brána dokladu E2A/Vedoucí, lekce před testem, průvodce studiem a návod na loginu."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.php_source = MOODLE_PROVISION_PHP_PATH.read_text(encoding="utf-8")
+        cls.data = json.loads(DATA_JSON_PATH.read_text(encoding="utf-8"))
+        cls.courses_by_code = {c["code"]: c for c in cls.data["courses"]}
+
+    def test_varianta_a_titles_prices_and_two_stage_metadata(self) -> None:
+        expected = {
+            "AKAD-POUCENA": ("Školení osob poučených v elektrotechnice", 1490, False),
+            "AKAD-E2A-ELEKTRO": (
+                "Elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+                3900,
+                True,
+            ),
+            "AKAD-E2A-VEDOUCI": (
+                "Vedoucí elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+                4900,
+                True,
+            ),
+            "AKAD-TRENAZER-RT": ("Zkušební trenažér revizního technika (TIČR)", 2490, False),
+        }
+        for code, (name, price, req_in_person) in expected.items():
+            course = self.courses_by_code[code]
+            self.assertEqual(course["name"], name)
+            self.assertEqual(course["price_czk"], price)
+            self.assertIs(course["requires_in_person_exam"], req_in_person)
+            if req_in_person:
+                self.assertEqual(
+                    course["online_prep_confirmation_title"],
+                    "Potvrzení o absolvování online přípravy a výběr termínu prezenční zkoušky",
+                )
+                self.assertIsNotNone(course["offline_quiz"])
+                self.assertEqual(course["offline_quiz"]["passing_grade_pct"], 80)
+            if code in akademie_bridge.COURSE_CONFIG:
+                self.assertEqual(akademie_bridge.COURSE_CONFIG[code]["kurz"], name)
+                self.assertIs(akademie_bridge.COURSE_CONFIG[code]["requires_in_person_exam"], req_in_person)
+
+    def test_php_lesson_before_quiz_availability_gate(self) -> None:
+        src = self.php_source
+        self.assertTrue(src.startswith("<?php"))
+        # Lekce musí vracet pole cm objektů a předávat se do polarita_ensure_quiz.
+        self.assertIn("$lessonCms = polarita_ensure_lessons($course, $shortname, $courseData['modules'] ?? []);", src)
+        self.assertIn("$quiz = polarita_ensure_quiz($course, $courseData, $qResult['by_category'], $lessonCms);", src)
+
+        m_quiz_fn = re.search(
+            r"function polarita_ensure_quiz\(.*?\n\}\n",
+            src,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m_quiz_fn)
+        quiz_fn = m_quiz_fn.group(0)
+        self.assertIn("!$isTrenazer && !empty($lessonCms)", quiz_fn)
+        self.assertIn("'type' => 'completion'", quiz_fn)
+        self.assertIn("'cm' => (int)$lessonCm->id", quiz_fn)
+        self.assertIn("'e' => 1", quiz_fn)
+        self.assertIn("$quizOptions['availabilityconditionsjson'] = json_encode($quizAvailability, JSON_THROW_ON_ERROR);", quiz_fn)
+        self.assertIn("json_decode($cm->availability ?? 'null', true) != $quizAvailability", quiz_fn)
+
+    def test_php_two_stage_certificate_gate_blocks_online_only_unlock(self) -> None:
+        src = self.php_source
+        # Prezenční offlinequiz se musí zajistit dříve než výsledný certifikát.
+        pos_offline = src.index("polarita_ensure_offlinequiz($course, $shortname")
+        pos_prep = src.index("polarita_ensure_online_prep_confirmation($course, $courseData, $quiz)")
+        pos_cert = src.index("polarita_ensure_certificate($course, $courseData, $quiz, $offlineQuiz)")
+        self.assertLess(pos_offline, pos_prep)
+        self.assertLess(pos_prep, pos_cert)
+
+        # Mezistupeň po online testu (>= 80 %): potvrzení online přípravy + výběr termínu.
+        m_prep_fn = re.search(
+            r"function polarita_ensure_online_prep_confirmation\(.*?\n\}\n",
+            src,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m_prep_fn)
+        prep_fn = m_prep_fn.group(0)
+        self.assertIn("Potvrzení o absolvování online přípravy a výběr termínu prezenční zkoušky", prep_fn)
+        self.assertIn('"{$shortname}-ONLINE-PREP"', prep_fn)
+        self.assertIn("'type' => 'grade', 'id' => $quizGradeItemId, 'min' => $passingPct", prep_fn)
+        self.assertIn("+420 217 217 314", prep_fn)
+        self.assertIn("info@polarita.cz", prep_fn)
+        self.assertIn("nenahrazuje konečný doklad o složení zkoušky", prep_fn)
+
+        # Konečný doklad pro E2A/Vedoucí vyžaduje složenou AND podmínku: online test >= 80 % A prezenční test >= 80 % + completion.
+        m_cert_fn = re.search(
+            r"function polarita_ensure_certificate\(.*?\n\}\n",
+            src,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(m_cert_fn)
+        cert_fn = m_cert_fn.group(0)
+        self.assertIn("if ($requiresInPerson)", cert_fn)
+        self.assertIn("'op' => '&'", cert_fn)
+        self.assertIn("['type' => 'grade', 'id' => $quizGradeItemId, 'min' => $passingPct]", cert_fn)
+        self.assertIn("['type' => 'grade', 'id' => $offlineGradeItemId, 'min' => $offlinePassingPct]", cert_fn)
+        self.assertIn("['type' => 'completion', 'cm' => (int)$offlineQuiz->cmid, 'e' => 1]", cert_fn)
+        self.assertIn("'showc' => [true, true, true]", cert_fn)
+        # Automatické vydání i e-mailování studentům zůstávají vypnuté.
+        self.assertIn("'emailstudents' => 0", cert_fn)
+        self.assertIn("'issueautomatically' => 0", cert_fn)
+
+    def test_php_student_study_guidance_and_login_auth_instructions(self) -> None:
+        src = self.php_source
+        # Přihlašovací stránka Moodle (auth_instructions) pro nové návštěvníky + poznámka k OIDC pro zaměstnance.
+        self.assertIn("set_config('auth_instructions', $authInstructions);", src)
+        self.assertIn('href="https://www.polarita.cz/akademie/">Ještě nemám kurz – vybrat kurz</a>', src)
+        self.assertIn("Ředitelství Polarity", src)
+        self.assertIn("výhradně pro zaměstnance", src)
+
+        # Průvodce kurzem: osnova, "Začít první lekci", "Pokračovat".
+        self.assertIn("Osnova kurzu", src)
+        self.assertIn("Začít první lekci", src)
+        self.assertIn("Pokračovat", src)
+
+        # Zadání online testu: rozsah, limit, hranice, 2 pokusy, opravný 2. pokus, kontakt podpory po vyčerpání pokusů.
+        self.assertIn("časový limit {$timeLimit} minut", src)
+        self.assertIn("hranice úspěchu {$passingPct} %", src)
+        self.assertIn("maximálně {$attempts} pokusy", src)
+        self.assertIn("opravný 2. pokus", src)
+        self.assertIn("Po vyčerpání obou pokusů", src)
+        self.assertIn("+420 217 217 314", src)
+        self.assertIn("info@polarita.cz", src)
+
+        # Ověření E2A parametrů z akademie-kurzy-data.json: 25 otázek, 45 minut, 80 %, 2 pokusy.
+        e2a_quiz = self.courses_by_code["AKAD-E2A-ELEKTRO"]["quiz"]
+        self.assertEqual(e2a_quiz["question_count"], 25)
+        self.assertEqual(e2a_quiz["time_limit_minutes"], 45)
+        self.assertEqual(e2a_quiz["passing_grade_pct"], 80)
+        self.assertEqual(e2a_quiz["attempts_allowed"], 2)
+
+    def test_bridge_require_in_person_blocks_online_only_pass(self) -> None:
+        enrolled = [
+            {"id": 201, "fullname": "Online Jen", "email": "online.jen@priklad.cz", "roles": ["student"]},
+            {"id": 202, "fullname": "Komplet Prosel", "email": "komplet@priklad.cz", "roles": ["student"]},
+            {"id": 203, "fullname": "Neprosel Prezencni", "email": "neprosel@priklad.cz", "roles": ["student"]},
+        ]
+        grades = {
+            "usergrades": [
+                {
+                    "userid": 201,
+                    "gradeitems": [
+                        {"itemtype": "mod", "itemmodule": "quiz", "graderaw": 96.0, "grademin": 0.0, "grademax": 100.0},
+                    ],
+                },
+                {
+                    "userid": 202,
+                    "gradeitems": [
+                        {"itemtype": "mod", "itemmodule": "quiz", "graderaw": 84.0, "grademin": 0.0, "grademax": 100.0},
+                        {"itemtype": "mod", "itemmodule": "offlinequiz", "graderaw": 88.0, "grademin": 0.0, "grademax": 100.0},
+                    ],
+                },
+                {
+                    "userid": 203,
+                    "gradeitems": [
+                        {"itemtype": "mod", "itemmodule": "quiz", "graderaw": 92.0, "grademin": 0.0, "grademax": 100.0},
+                        {"itemtype": "mod", "itemmodule": "offlinequiz", "graderaw": 75.0, "grademin": 0.0, "grademax": 100.0},
+                    ],
+                },
+            ]
+        }
+        passing = akademie_bridge.filter_passing_moodle_users(enrolled, grades, require_in_person=True)
+        self.assertEqual([u["user_id"] for u in passing], [202])
+        self.assertEqual(passing[0]["online_score_pct"], 84.0)
+        self.assertEqual(passing[0]["offline_score_pct"], 88.0)
+
+
+class TestWaveDIdempotentEnrolmentAndResendAccess(unittest.TestCase):
+    """Wave D: idempotentní zápis při opakovaném potvrzení platby, přímá URL kurzu a --resend-access."""
+
+    def test_repeated_payment_confirmation_is_strictly_idempotent_and_returns_direct_course_url(self) -> None:
+        users_by_email: dict[str, dict[str, object]] = {}
+        enrolments: set[tuple[int, str]] = set()
+        next_uid = 500
+        course_ids = {"AKAD-E2A-ELEKTRO": 4}
+
+        def fake_moodle_executor(_container: str, payload: dict[str, object]) -> dict[str, object]:
+            nonlocal next_uid
+            self.assertEqual(payload["action"], "enroll")
+            email = str(payload["email"]).lower()
+            course = str(payload["course"])
+            cid = course_ids[course]
+            created_user = False
+            if email not in users_by_email:
+                next_uid += 1
+                users_by_email[email] = {"user_id": next_uid, "username": email, "email": email}
+                created_user = True
+            user = users_by_email[email]
+            uid = int(user["user_id"])
+            key = (uid, course)
+            already_enrolled = key in enrolments
+            created_enrolment = False
+            if not already_enrolled:
+                enrolments.add(key)
+                created_enrolment = True
+            return {
+                "user_id": uid,
+                "username": user["username"],
+                "email": email,
+                "course_id": cid,
+                "course_shortname": course,
+                "course_url": f"{payload['base_url']}/course/view.php?id={cid}",
+                "created_user": created_user,
+                "created_enrolment": created_enrolment,
+                "already_enrolled": already_enrolled,
+                "idempotent_replay": (not created_user and already_enrolled),
+                "enrolled": True,
+                "enrolment_count": sum(1 for item in enrolments if item == key),
+                "order_ref": payload["order_ref"],
+            }
+
+        first = akademie_zapis.enroll_participant_idempotent(
+            email="elektrikar.e2a@priklad.cz",
+            firstname="Karel",
+            lastname="Dvořák",
+            course="AKAD-E2A-ELEKTRO",
+            order_ref="ORD-90042",
+            payment_status="captured",
+            executor=fake_moodle_executor,
+        )
+        second = akademie_zapis.enroll_participant_idempotent(
+            email="elektrikar.e2a@priklad.cz",
+            firstname="Karel",
+            lastname="Dvořák",
+            course="AKAD-E2A-ELEKTRO",
+            order_ref="ORD-90042",
+            payment_status="captured",
+            executor=fake_moodle_executor,
+        )
+
+        self.assertTrue(first["created_user"])
+        self.assertTrue(first["created_enrolment"])
+        self.assertFalse(first["idempotent_replay"])
+        self.assertEqual(first["course_url"], "https://akademie.polarita.cz/course/view.php?id=4")
+
+        # Opakované potvrzení platby nesmí vytvořit duplicitního uživatele ani duplicitní zápis.
+        self.assertFalse(second["created_user"])
+        self.assertFalse(second["created_enrolment"])
+        self.assertTrue(second["already_enrolled"])
+        self.assertTrue(second["idempotent_replay"])
+        self.assertEqual(second["user_id"], first["user_id"])
+        self.assertEqual(second["enrolment_count"], 1)
+        self.assertEqual(second["course_url"], "https://akademie.polarita.cz/course/view.php?id=4")
+        self.assertEqual(len(users_by_email), 1)
+        self.assertEqual(len(enrolments), 1)
+
+        # Neuhrazená objednávka nesmí zapsat účastníka.
+        with self.assertRaises(akademie_zapis.InputValidationError):
+            akademie_zapis.enroll_participant_idempotent(
+                email="elektrikar.e2a@priklad.cz",
+                firstname="Karel",
+                lastname="Dvořák",
+                course="AKAD-E2A-ELEKTRO",
+                order_ref="ORD-90043",
+                payment_status="awaiting",
+                executor=fake_moodle_executor,
+            )
+
+    def test_resend_access_distinguishes_unpaid_missing_failed_and_resent(self) -> None:
+        sent_emails: list[dict[str, object]] = []
+        lookup_calls: list[tuple[str, str]] = []
+
+        def fake_sender(mail_payload: dict[str, object]) -> dict[str, object]:
+            sent_emails.append(dict(mail_payload))
+            return {"message_id": "<resend-90042@polarita.cz>"}
+
+        # (a) Neuhrazená objednávka -> nesmí volat Moodle ani odeslat e-mail.
+        def should_not_lookup(email: str, course: str) -> dict[str, object]:
+            lookup_calls.append((email, course))
+            raise AssertionError("U neuhrazené objednávky se nesmí ověřovat zápis v Moodle.")
+
+        res_unpaid = akademie_zapis.resend_access_for_order(
+            order_ref="ORD-90051",
+            email="ucastnik@priklad.cz",
+            course="AKAD-E2A-ELEKTRO",
+            payment_status="awaiting",
+            enrolment_lookup=should_not_lookup,
+            email_sender=fake_sender,
+        )
+        self.assertFalse(res_unpaid["ok"])
+        self.assertEqual(res_unpaid["status"], "unpaid_order")
+        self.assertFalse(res_unpaid["resend_performed"])
+        self.assertFalse(res_unpaid["creates_new_order"])
+        self.assertFalse(res_unpaid["creates_duplicate_enrolment"])
+        self.assertEqual(lookup_calls, [])
+        self.assertEqual(sent_emails, [])
+
+        # (b1) Uhrazeno, ale zápis v Moodle chybí -> enrolment_missing, bez odeslání e-mailu.
+        res_missing = akademie_zapis.resend_access_for_order(
+            order_ref="ORD-90052",
+            email="ucastnik@priklad.cz",
+            course="AKAD-E2A-ELEKTRO",
+            payment_status="paid",
+            enrolment_lookup=lambda _e, _c: {"user_found": False, "enrolled": False, "enrolment_count": 0},
+            email_sender=fake_sender,
+        )
+        self.assertFalse(res_missing["ok"])
+        self.assertEqual(res_missing["status"], "enrolment_missing")
+        self.assertFalse(res_missing["enrolment_verified"])
+        self.assertFalse(res_missing["resend_performed"])
+        self.assertFalse(res_missing["creates_new_order"])
+        self.assertEqual(sent_emails, [])
+
+        # (b2) Uhrazeno, ale dotaz do Moodle selže -> enrolment_failed, bez odeslání e-mailu.
+        def failing_lookup(_email: str, _course: str) -> dict[str, object]:
+            raise akademie_zapis.BridgeExecutionError("Moodle helper dočasně nedostupný.")
+
+        res_failed = akademie_zapis.resend_access_for_order(
+            order_ref="ORD-90053",
+            email="ucastnik@priklad.cz",
+            course="AKAD-E2A-ELEKTRO",
+            payment_status="captured",
+            enrolment_lookup=failing_lookup,
+            email_sender=fake_sender,
+        )
+        self.assertFalse(res_failed["ok"])
+        self.assertEqual(res_failed["status"], "enrolment_failed")
+        self.assertFalse(res_failed["enrolment_verified"])
+        self.assertFalse(res_failed["resend_performed"])
+        self.assertEqual(sent_emails, [])
+
+        # (c) Uhrazeno + aktivní zápis v Moodle -> access_resent s přímou URL kurzu.
+        res_ok = akademie_zapis.resend_access_for_order(
+            order_ref="ORD-90054",
+            email="ucastnik@priklad.cz",
+            course="AKAD-E2A-ELEKTRO",
+            payment_status="captured",
+            enrolment_lookup=lambda _e, _c: {
+                "user_found": True,
+                "user_id": 77,
+                "username": "ucastnik@priklad.cz",
+                "suspended": False,
+                "course_id": 4,
+                "course_shortname": "AKAD-E2A-ELEKTRO",
+                "course_fullname": "Elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+                "course_url": "https://akademie.polarita.cz/course/view.php?id=4",
+                "enrolled": True,
+                "enrolment_count": 1,
+            },
+            email_sender=fake_sender,
+        )
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["status"], "access_resent")
+        self.assertTrue(res_ok["resend_performed"])
+        self.assertTrue(res_ok["enrolment_verified"])
+        self.assertEqual(res_ok["enrolment_count"], 1)
+        self.assertFalse(res_ok["creates_new_order"])
+        self.assertFalse(res_ok["creates_duplicate_enrolment"])
+        self.assertEqual(res_ok["course_url"], "https://akademie.polarita.cz/course/view.php?id=4")
+        self.assertEqual(len(sent_emails), 1)
+        self.assertEqual(sent_emails[0]["to"], "ucastnik@priklad.cz")
+        self.assertIn("https://akademie.polarita.cz/course/view.php?id=4", str(sent_emails[0]["body"]))
+        self.assertIn("ORD-90054", str(sent_emails[0]["body"]))
+
+    def test_cli_resend_access_flag_and_php_helper_check_enrolment(self) -> None:
+        # PHP_HELPER musí obsahovat read-only akci check-enrolment i idempotentní hlášení duplicit.
+        self.assertIn("if ($action === 'check-enrolment')", akademie_zapis.PHP_HELPER)
+        self.assertIn("'idempotent_replay' => (!$createdUser && $alreadyEnrolled)", akademie_zapis.PHP_HELPER)
+
+        # CLI přepínač --resend-access musí fungovat bez vytváření nové objednávky.
+        parsed = akademie_zapis.build_parser().parse_args(
+            [
+                "--resend-access",
+                "--order-ref",
+                "ORD-90099",
+                "--email",
+                "ucastnik@priklad.cz",
+                "--course",
+                "AKAD-E2A-ELEKTRO",
+                "--payment-status",
+                "not_paid",
+            ]
+        )
+        self.assertEqual(parsed.command, "resend-access")
+        self.assertEqual(parsed.order_ref, "ORD-90099")
+        self.assertEqual(parsed.payment_status, "not_paid")
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ZAPIS_PATH),
+                "--resend-access",
+                "--order-ref",
+                "ORD-90099",
+                "--email",
+                "ucastnik@priklad.cz",
+                "--course",
+                "AKAD-E2A-ELEKTRO",
+                "--payment-status",
+                "not_paid",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 1)
+        cli_out = json.loads(proc.stdout)
+        self.assertEqual(cli_out["status"], "unpaid_order")
+        self.assertFalse(cli_out["creates_new_order"])
 
 
 if __name__ == "__main__":

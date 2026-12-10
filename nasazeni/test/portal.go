@@ -298,7 +298,7 @@ func archiveURL() string {
 
 const webRoot = "/usr/local/share/polarita-web/current"
 
-// Úplný manifest 26 ověřených souborů sestavení Astro (14 HTML stránek + 12 statických souborů; shodný s web/over.py, nález X08).
+// Úplný manifest 30 ověřených souborů sestavení Astro (18 HTML stránek + 12 statických souborů; shodný s web/over.py, nález X08).
 var webPreviewPages = map[string]string{
 	"":                               "index.html",
 	"sluzby":                         "sluzby/index.html",
@@ -306,6 +306,10 @@ var webPreviewPages = map[string]string{
 	"rozvadece":                      "rozvadece/index.html",
 	"elektromobilita-dlm":            "elektromobilita-dlm/index.html",
 	"akademie":                       "akademie/index.html",
+	"akademie/poucena":               "akademie/poucena/index.html",
+	"akademie/elektrotechnik-e2a":    "akademie/elektrotechnik-e2a/index.html",
+	"akademie/vedouci-elektrotechnik": "akademie/vedouci-elektrotechnik/index.html",
+	"akademie/trenazer-rt":           "akademie/trenazer-rt/index.html",
 	"o-nas":                          "o-nas/index.html",
 	"faq":                            "faq/index.html",
 	"clanky":                         "clanky/index.html",

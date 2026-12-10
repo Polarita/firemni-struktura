@@ -1986,8 +1986,9 @@
     {
       "code": "AKAD-POUCENA",
       "name": "Školení osob poučených v elektrotechnice",
-      "summary": "Vstupní i periodické online školení pro osoby poučené: působení proudu, sítě nn, barvy vodičů, třídy ochrany spotřebičů, rozsah dovolených činností, první pomoc a hašení pod napětím.",
+      "summary": "100 % online vstupní i periodické školení a přezkoušení osob poučených v elektrotechnice: působení proudu, sítě nn, barvy vodičů, třídy ochrany spotřebičů, rozsah dovolených činností, první pomoc a hašení pod napětím. Po splnění online testu (min. 80 %) získáte doklad o poučení.",
       "qualification_type": "pouceni",
+      "requires_in_person_exam": false,
       "passing_grade_pct": 80,
       "price_czk": 1490,
       "enrol_key": "POLARITA-POUCENA-2026",
@@ -2030,9 +2031,10 @@
     },
     {
       "code": "AKAD-E2A-ELEKTRO",
-      "name": "Příprava a přezkoušení: Elektrotechnik (E2A)",
-      "summary": "Komplexní příprava na zkoušku elektrotechnika pro zařízení do 1000 V AC / 1500 V DC (E2A): sítě TN/TT/IT, 5 zlatých pravidel práce bez napětí, jištění a rozváděče nn, základní měření a první pomoc.",
+      "name": "Elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+      "summary": "Komplexní online příprava a prezenční komisionální přezkoušení elektrotechnika pro zařízení do 1000 V AC / 1500 V DC (E2A) v ceně 3 900 Kč. Online test (min. 80 %) odemkne potvrzení o online přípravě a výběr termínu prezenční zkoušky; konečný doklad o složení zkoušky se zpřístupní výhradně až po vyhovující prezenční komisionální zkoušce.",
       "qualification_type": "elektrotechnik",
+      "requires_in_person_exam": true,
       "passing_grade_pct": 80,
       "price_czk": 3900,
       "enrol_key": "POLARITA-E2A-2026",
@@ -2078,22 +2080,25 @@
         "passing_grade_pct": 80
       },
       "offline_quiz": {
-        "name": "Prezenční test (arch A/B) — Elektrotechnik E2A",
+        "name": "Prezenční komisionální test (arch A/B) — Elektrotechnik (E2A)",
         "categories": [
           "BEZP",
           "PRACE_EZ",
           "ROZVADECE",
           "REVIZE_MERENI"
         ],
-        "question_count": 20
+        "question_count": 20,
+        "passing_grade_pct": 80
       },
+      "online_prep_confirmation_title": "Potvrzení o absolvování online přípravy a výběr termínu prezenční zkoušky",
       "certificate_title": "Doklad o složení zkoušky — Elektrotechnik (E2A)"
     },
     {
       "code": "AKAD-E2A-VEDOUCI",
-      "name": "Příprava a přezkoušení: Vedoucí elektrotechnik (E2A)",
-      "summary": "Odborná příprava ke zkoušce vedoucího elektrotechnika (E2A): řízení činnosti pracovní čety, dohled a dozor, příkaz B, odpovědnost za provoz, MPBP, dokumentace, rozváděče nn, revize a krizová připravenost.",
+      "name": "Vedoucí elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+      "summary": "Odborná online příprava a prezenční komisionální přezkoušení vedoucího elektrotechnika (E2A) v ceně 4 900 Kč: řízení pracovní čety, dohled a dozor, příkaz B, MPBP, dokumentace, rozváděče nn a revize. Online test (min. 80 %) odemkne potvrzení o online přípravě a výběr termínu prezenční zkoušky; konečný doklad se zpřístupní výhradně až po vyhovující prezenční komisionální zkoušce.",
       "qualification_type": "vedouci",
+      "requires_in_person_exam": true,
       "passing_grade_pct": 80,
       "price_czk": 4900,
       "enrol_key": "POLARITA-VEDOUCI-2026",
@@ -2145,7 +2150,7 @@
         "passing_grade_pct": 80
       },
       "offline_quiz": {
-        "name": "Prezenční test (arch A/B) — Vedoucí elektrotechnik E2A",
+        "name": "Prezenční komisionální test (arch A/B) — Vedoucí elektrotechnik (E2A)",
         "categories": [
           "BEZP",
           "PRACE_EZ",
@@ -2153,15 +2158,18 @@
           "REVIZE_MERENI",
           "VEDENI_PROVOZ"
         ],
-        "question_count": 25
+        "question_count": 25,
+        "passing_grade_pct": 80
       },
+      "online_prep_confirmation_title": "Potvrzení o absolvování online přípravy a výběr termínu prezenční zkoušky",
       "certificate_title": "Doklad o složení zkoušky — Vedoucí elektrotechnik (E2A)"
     },
     {
       "code": "AKAD-TRENAZER-RT",
-      "name": "Online trenažér ke zkoušce revizního technika (TIČR)",
-      "summary": "Intenzivní opakovací kurz a neomezený zkušební trenažér pro uchazeče o osvědčení revizního technika: metodika výchozích, pravidelných a mimořádných revizí, výpočty impedance smyčky Zs, testování RCD, měření izolace a provozní legislativa.",
+      "name": "Zkušební trenažér revizního technika (TIČR)",
+      "summary": "100 % online příprava a neomezený zkušební trenažér pro uchazeče o zkoušku revizního technika u TIČR: metodika výchozích, pravidelných a mimořádných revizí, výpočty impedance smyčky Zs, testování RCD, měření izolace a provozní legislativa. Nenahrazuje úřední zkoušku u TIČR.",
       "qualification_type": "trenazer",
+      "requires_in_person_exam": false,
       "passing_grade_pct": 80,
       "price_czk": 2490,
       "enrol_key": "POLARITA-RT-2026",

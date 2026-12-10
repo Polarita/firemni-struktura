@@ -54,18 +54,21 @@ BRIDGE_AGENT_PID = "3404"
 BRIDGE_OFFICE = "14"
 PASSING_SCORE_PCT = 80.0
 
-COURSE_CONFIG: dict[str, dict[str, str]] = {
+COURSE_CONFIG: dict[str, dict[str, Any]] = {
     "AKAD-POUCENA": {
         "druh": "pouceni",
-        "kurz": "Elektro Akademie Polarita — Osoba poučená",
+        "kurz": "Školení osob poučených v elektrotechnice",
+        "requires_in_person_exam": False,
     },
     "AKAD-E2A-ELEKTRO": {
         "druh": "elektrotechnik",
-        "kurz": "Elektro Akademie Polarita — Elektrotechnik (E2A)",
+        "kurz": "Elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+        "requires_in_person_exam": True,
     },
     "AKAD-E2A-VEDOUCI": {
         "druh": "vedouci",
-        "kurz": "Elektro Akademie Polarita — Vedoucí elektrotechnik (E2A)",
+        "kurz": "Vedoucí elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+        "requires_in_person_exam": True,
     },
 }
 
@@ -1415,31 +1418,32 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _extract_item_pct(item: Mapping[str, Any]) -> float | None:
+    raw = item.get("graderaw")
+    gmin = item.get("grademin", 0.0)
+    gmax = item.get("grademax", 100.0)
+    if raw is not None and gmax is not None and gmin is not None:
+        try:
+            span = float(gmax) - float(gmin)
+            if span > 0:
+                return round(((float(raw) - float(gmin)) / span) * 100.0, 2)
+        except (TypeError, ValueError):
+            pass
+    formatted = str(item.get("percentageformatted") or "").strip()
+    m = re.search(r"([0-9]+(?:[.,][0-9]+)?)\s*%", formatted)
+    if m:
+        return round(float(m.group(1).replace(",", ".")), 2)
+    return None
+
+
 def _extract_user_score_pct(usergrade: Mapping[str, Any]) -> float | None:
     items = usergrade.get("gradeitems") or []
     if not isinstance(items, list):
         return None
 
-    def item_pct(item: Mapping[str, Any]) -> float | None:
-        raw = item.get("graderaw")
-        gmin = item.get("grademin", 0.0)
-        gmax = item.get("grademax", 100.0)
-        if raw is not None and gmax is not None and gmin is not None:
-            try:
-                span = float(gmax) - float(gmin)
-                if span > 0:
-                    return round(((float(raw) - float(gmin)) / span) * 100.0, 2)
-            except (TypeError, ValueError):
-                pass
-        formatted = str(item.get("percentageformatted") or "").strip()
-        m = re.search(r"([0-9]+(?:[.,][0-9]+)?)\s*%", formatted)
-        if m:
-            return round(float(m.group(1).replace(",", ".")), 2)
-        return None
-
     for item in items:
         if isinstance(item, Mapping) and item.get("itemtype") == "course":
-            pct = item_pct(item)
+            pct = _extract_item_pct(item)
             if pct is not None:
                 return pct
 
@@ -1447,9 +1451,23 @@ def _extract_user_score_pct(usergrade: Mapping[str, Any]) -> float | None:
         pct
         for item in items
         if isinstance(item, Mapping)
-        and (pct := item_pct(item)) is not None
+        and (pct := _extract_item_pct(item)) is not None
     ]
     return max(quiz_scores) if quiz_scores else None
+
+
+def _extract_module_score_pct(usergrade: Mapping[str, Any], itemmodule: str) -> float | None:
+    items = usergrade.get("gradeitems") or []
+    if not isinstance(items, list):
+        return None
+    scores = [
+        pct
+        for item in items
+        if isinstance(item, Mapping)
+        and str(item.get("itemmodule") or "").strip().lower() == itemmodule
+        and (pct := _extract_item_pct(item)) is not None
+    ]
+    return max(scores) if scores else None
 
 
 def filter_passing_moodle_users(
@@ -1457,6 +1475,7 @@ def filter_passing_moodle_users(
     grades_payload: Mapping[str, Any],
     *,
     min_score_pct: float = PASSING_SCORE_PCT,
+    require_in_person: bool = False,
 ) -> list[dict[str, Any]]:
     users_by_id: dict[int, Mapping[str, Any]] = {}
     for u in enrolled_users:
@@ -1472,23 +1491,34 @@ def filter_passing_moodle_users(
         if not isinstance(ug, Mapping) or ug.get("userid") is None:
             continue
         uid = int(ug["userid"])
-        score = _extract_user_score_pct(ug)
-        if score is None or score < min_score_pct:
-            continue
+        online_score = _extract_module_score_pct(ug, "quiz")
+        offline_score = _extract_module_score_pct(ug, "offlinequiz")
+        if require_in_person:
+            if online_score is None or online_score < min_score_pct:
+                continue
+            if offline_score is None or offline_score < min_score_pct:
+                continue
+            score = offline_score
+        else:
+            score = _extract_user_score_pct(ug)
+            if score is None or score < min_score_pct:
+                continue
         user_meta = users_by_id.get(uid, {})
         roles = [str(r) for r in (user_meta.get("roles") or [])]
         if roles and "student" not in roles and any(r in {"editingteacher", "teacher", "manager"} for r in roles):
             continue
-        passing.append(
-            {
-                "user_id": uid,
-                "fullname": user_meta.get("fullname") or ug.get("userfullname") or "",
-                "email": user_meta.get("email") or "",
-                "score_pct": score,
-                "roles": roles,
-                "lastaccess": user_meta.get("lastaccess"),
-            }
-        )
+        entry: dict[str, Any] = {
+            "user_id": uid,
+            "fullname": user_meta.get("fullname") or ug.get("userfullname") or "",
+            "email": user_meta.get("email") or "",
+            "score_pct": score,
+            "roles": roles,
+            "lastaccess": user_meta.get("lastaccess"),
+        }
+        if require_in_person:
+            entry["online_score_pct"] = online_score
+            entry["offline_score_pct"] = offline_score
+        passing.append(entry)
     passing.sort(key=lambda r: (-float(r["score_pct"]), str(r["fullname"]), int(r["user_id"])))
     return passing
 
@@ -1513,6 +1543,7 @@ def handle_list_passing_moodle(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(f"Kurz '{target_shortname}' nebyl v Moodle nalezen.")
 
     course_id = int(matched["id"])
+    requires_in_person = bool((COURSE_CONFIG.get(target_shortname.upper()) or {}).get("requires_in_person_exam", False))
     enrolled = call_brana(
         "moodle",
         "list_enrolled_users",
@@ -1531,6 +1562,7 @@ def handle_list_passing_moodle(args: argparse.Namespace) -> dict[str, Any]:
         enrolled if isinstance(enrolled, list) else [],
         grades if isinstance(grades, Mapping) else {},
         min_score_pct=float(args.min_score),
+        require_in_person=requires_in_person,
     )
     return {
         "command": "list-passing-moodle",
@@ -1539,6 +1571,8 @@ def handle_list_passing_moodle(args: argparse.Namespace) -> dict[str, Any]:
             "id": course_id,
             "shortname": matched.get("shortname"),
             "fullname": matched.get("fullname"),
+            "course_url": f"https://akademie.polarita.cz/course/view.php?id={course_id}",
+            "requires_in_person_exam": requires_in_person,
         },
         "min_score_pct": float(args.min_score),
         "enrolled_count": len(enrolled) if isinstance(enrolled, list) else 0,

@@ -97,12 +97,15 @@ def load_courses(data_file: Path) -> list[dict[str, Any]]:
         if isinstance(price_raw, bool) or not isinstance(price_raw, (int, float)) or int(price_raw) <= 0:
             raise MedusaSyncError(f"Kurz {shortname} má neplatnou cenu price_czk: {price_raw!r}")
 
+        requires_in_person_exam = bool(item.get("requires_in_person_exam", bool(item.get("offline_quiz"))))
+
         courses.append(
             {
                 "shortname": shortname,
                 "fullname": fullname,
                 "summary": summary,
                 "qualification_type": qualification_type,
+                "requires_in_person_exam": requires_in_person_exam,
                 "price_czk": int(price_raw),
                 "handle": course_handle(shortname),
             }
@@ -343,6 +346,7 @@ def build_product_create_payload(
         "metadata": {
             "course_shortname": course["shortname"],
             "qualification_type": course["qualification_type"],
+            "requires_in_person_exam": bool(course.get("requires_in_person_exam", False)),
             "enrol_key_hint": ENROL_KEY_HINT,
         },
     }
@@ -484,6 +488,7 @@ def sync_course_product(
     expected_metadata = {
         "course_shortname": course["shortname"],
         "qualification_type": course["qualification_type"],
+        "requires_in_person_exam": bool(course.get("requires_in_person_exam", False)),
         "enrol_key_hint": ENROL_KEY_HINT,
     }
 
@@ -599,6 +604,9 @@ def sync_course_product(
                 "variant_id": variant_id,
             }
             changes.append("variant_price_czk")
+        if variant.get("title") != course["fullname"]:
+            variant_update_body["title"] = course["fullname"]
+            changes.append("variant_title")
         if variant.get("sku") != course["shortname"]:
             variant_update_body["sku"] = course["shortname"]
             changes.append("variant_sku")

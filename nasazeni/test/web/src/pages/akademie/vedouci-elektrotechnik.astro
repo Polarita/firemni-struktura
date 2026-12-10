@@ -1,0 +1,153 @@
+---
+import Web from "../../layouts/Web.astro";
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
+
+const schema = [
+  {
+    "@type": "Course",
+    "name": "Vedoucí elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+    "courseCode": "AKAD-E2A-VEDOUCI",
+    "description": "Online příprava (6 lekcí a cvičný test) + 1 termín prezenčního komisionálního přezkoušení pro vedoucího elektrotechnika (E2A): řízení prací, organizace provozu, projektování a příprava k revizní praxi.",
+    "provider": { "@id": "https://www.polarita.cz/#firma" },
+    "offers": {
+      "@type": "Offer",
+      "priceCurrency": "CZK",
+      "price": 4900,
+      "url": "https://www.polarita.cz/obchod/?kurz=AKAD-E2A-VEDOUCI&pridat=1"
+    }
+  }
+];
+---
+<Web
+  title="Vedoucí elektrotechnik (E2A) — online příprava + prezenční přezkoušení (4 900 Kč) | Akademie Polarita"
+  description="Detail kurzu Vedoucí elektrotechnik (E2A, AKAD-E2A-VEDOUCI) za 4 900 Kč: řízení prací a provozu, vstupní předpoklady, 6 online lekcí, cvičný test 30 otázek / 60 min / 2 pokusy (≥ 80 %), 1 termín prezenční komisionální zkoušky a podmínky vydání dokladu."
+  canonicalPath="/akademie/vedouci-elektrotechnik/"
+  schema={schema}
+>
+  <nav class="breadcrumbs" aria-label="Drobečková navigace">
+    <a href={base}>Úvod</a> / <a href={base + "akademie/"}>Akademie Polarita</a> / <span>Vedoucí elektrotechnik (E2A)</span>
+  </nav>
+
+  <section class="page-hero">
+    <p class="eyebrow eyebrow-light">AKAD-E2A-VEDOUCI · Vyšší stupeň pro řízení činností, provozu a projektanty</p>
+    <h1>Vedoucí elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení</h1>
+    <p>Zřetelně odlišený vyšší stupeň odborné způsobilosti oproti samostatnému elektrotechnikovi. Určeno pro vedoucí pracovníky, organizaci pracoviště a pracovní čety, osoby odpovědné za provoz elektrických zařízení, projektanty a uchazeče připravující se k revizní praxi v rozsahu E2A (do 1000 V AC / 1500 V DC bez nebezpečí výbuchu).</p>
+    <div class="cta-row">
+      <a class="cta" href={base + "obchod/?kurz=AKAD-E2A-VEDOUCI&pridat=1"}>Objednat Vedoucí elektrotechnik (E2A)</a>
+      <a class="btn-secondary" href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer">Pokračovat ve studiu</a>
+      <a class="btn-secondary" href={base + "akademie/"}>Zpět na přehled kurzů</a>
+    </div>
+    <div class="badge-row">
+      <span class="badge">Cena: 4 900 Kč (včetně 1 termínu komisionální zkoušky)</span>
+      <span class="badge">6 online lekcí + cvičný test 30 otázek / 60 min / 2 pokusy</span>
+      <span class="badge">Finální doklad až po vyhovující prezenční zkoušce</span>
+    </div>
+  </section>
+
+  <div class="callout callout-amber">
+    <p><strong>Dvoustupňová podmínka pro vydání dokladu:</strong> Úspěšné splnění cvičného online testu (≥ 80 %) odemkne <strong>pouze Potvrzení o absolvování online přípravy a výběr termínu prezenční zkoušky</strong>. Finální <strong>Doklad o složení zkoušky — Vedoucí elektrotechnik (E2A)</strong> (platnost 3 roky) vznikne a odemkne se <strong>až po úspěšném složení a schválení prezenční komisionální zkoušky</strong> před tříčlennou komisí.</p>
+  </div>
+
+  <section aria-labelledby="rozdil-vedouci-e2a">
+    <p class="eyebrow">Jasné odlišení od základního E2A</p>
+    <h2 id="rozdil-vedouci-e2a">Čím se Vedoucí elektrotechnik (E2A) liší od kurzu Elektrotechnik (E2A)</h2>
+    <div class="grid-2">
+      <article class="card" style="border:2px solid var(--navy-900)">
+        <div>
+          <span class="tariff-tag" style="background:#e8eef7;color:var(--navy-900)">Tento kurz · AKAD-E2A-VEDOUCI · 4 900 Kč</span>
+          <h3>Vedoucí elektrotechnik (E2A)</h3>
+          <ul>
+            <li>Řízení činnosti pracovní čety, přidělování práce pod dohledem a dozorem, vydávání pokynů a práce na příkaz B.</li>
+            <li>Odpovědnost za bezpečný provoz vyhrazených elektrických zařízení, zpracování místních provozních bezpečnostních předpisů (MPBP) a kontrolu dokumentace skutečného provedení.</li>
+            <li>Projektování vyhrazených elektrických zařízení a nezbytný kvalifikační předstupeň pro budoucí revizní techniky.</li>
+            <li>Rozšířená příprava: 6 online lekcí + cvičný test 30 otázek / 60 min + prezenční test 25 otázek a ústní zkouška.</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="card">
+        <div>
+          <span class="tariff-tag">Základní samostatná činnost · AKAD-E2A-ELEKTRO · 3 900 Kč</span>
+          <h3>Elektrotechnik (E2A)</h3>
+          <ul>
+            <li>Určeno pro samostatnou montáž, opravy a údržbu bez řízení jiných pracovníků a bez projektování.</li>
+            <li>Nižší požadavky na délku předchozí odborné praxe než u vedoucího elektrotechnika.</li>
+            <li>5 online lekcí + cvičný test 25 otázek / 45 min + prezenční test 20 otázek a ústní zkouška.</li>
+          </ul>
+        </div>
+        <a class="card-link" href={base + "akademie/elektrotechnik-e2a/"}>Potřebuji spíše Elektrotechnik (E2A) za 3 900 Kč →</a>
+      </article>
+    </div>
+  </section>
+
+  <section aria-labelledby="podrobnosti-vedouci">
+    <h2 id="podrobnosti-vedouci">Podrobnosti kurzu před vložením do košíku</h2>
+    <div class="grid-2">
+      <article class="card">
+        <div>
+          <p class="card-num">1 · Vstupní předpoklady</p>
+          <h3>Elektrotechnické vzdělání, delší odborná praxe a zdravotní způsobilost</h3>
+          <ul>
+            <li><strong>Odborné vzdělání:</strong> Ukončené elektrotechnické vzdělání (výuční list, maturita, VOŠ nebo VŠ v oboru elektro dle platných předpisů o odborné způsobilosti v elektrotechnice).</li>
+            <li><strong>Odborná praxe:</strong> Doložitelná odborná praxe na elektrických zařízeních příslušného druhu a napěťové hladiny v délce vyžadované pro vedoucího elektrotechnika (delší než u samostatného elektrotechnika, odstupňovaná podle stupně vzdělání).</li>
+            <li><strong>Zdravotní způsobilost:</strong> Platný lékařský posudek o zdravotní způsobilosti k činnosti na elektrických zařízeních předložený nejpozději u prezenční zkoušky.</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">2 · Co přesně zahrnuje cena 4 900 Kč</p>
+          <h3>Rozšířená online příprava + 1 termín prezenční komisionální zkoušky</h3>
+          <ul>
+            <li>Přístup do <strong>6 odborných online lekcí</strong> (právní odpovědnost a řízení čety, dohled/dozor a příkaz B, technická bezpečnost a vnější vlivy, posuzování rozváděčů nn a SPD, provozní předpisy MPBP a revizní agenda, havarijní připravenost a první pomoc).</li>
+            <li><strong>Cvičný online test</strong> (2 pokusy v ceně) a elektronické <strong>Potvrzení o absolvování online přípravy</strong>.</li>
+            <li><strong>1 řádný termín prezenčního komisionálního přezkoušení</strong> před tříčlennou zkušební komisí.</li>
+            <li>Vystavení finálního <strong>Dokladu o složení zkoušky — Vedoucí elektrotechnik (E2A)</strong> a zápis výsledku do evidence po úspěšném složení prezenční zkoušky.</li>
+            <li><em>Samostatně mimo cenu:</em> pouze případný opravný nebo náhradní prezenční termín (řeší se individuálně přes <a href="mailto:info@polarita.cz">info@polarita.cz</a>).</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">3 · Jak probíhá online část</p>
+          <h3>6 lekcí a cvičný test (30 otázek / 60 min / 2 pokusy / ≥ 80 %)</h3>
+          <ul>
+            <li><strong>Studijní rozsah:</strong> 6 strukturovaných online lekcí zaměřených na vedení prací, řízení provozu a kontrolu technické dokumentace.</li>
+            <li><strong>Parametry online testu:</strong> <strong>30 otázek</strong>, časový limit <strong>60 minut</strong>, maximálně <strong>2 pokusy</strong>, hranice úspěchu <strong>80 %</strong>.</li>
+            <li><strong>Postup při neúspěchu:</strong> Po 1. neúspěšném pokusu můžete využít 2. pokus po zopakování problematických okruhů. Po vyčerpání obou pokusů se obraťte na <a href="mailto:info@polarita.cz">info@polarita.cz</a> pro instrukce k náhradnímu postupu.</li>
+          </ul>
+        </div>
+      </article>
+
+      <article class="card">
+        <div>
+          <p class="card-num">4 · Osobní prezenční zkouška, termín a doklad</p>
+          <h3>Výběr termínu po splnění online testu</h3>
+          <ul>
+            <li><strong>Volba termínu:</strong> Po dosažení ≥ 80 % v online testu se přímo v kurzu v Akademii Polarita odemkne potvrzení o online přípravě a výběr termínu prezenční zkoušky (případně domluva přes <a href="mailto:info@polarita.cz">info@polarita.cz</a>).</li>
+            <li><strong>Průběh komisionální zkoušky:</strong> Písemný prezenční test (25 otázek, arch A/B) a ústní obhajoba před tříčlennou komisí včetně ověření dokladů o vzdělání, praxi a zdravotní způsobilosti.</li>
+            <li><strong>Vydání dokladu:</strong> Finální <strong>Doklad o složení zkoušky — Vedoucí elektrotechnik (E2A)</strong> (platnost 3 roky) se odemkne výhradně po zaznamenání vyhovujícího výsledku prezenční zkoušky.</li>
+          </ul>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section>
+    <div class="feature-banner">
+      <div>
+        <p class="eyebrow">Přímý přenos zvoleného kurzu do košíku</p>
+        <h2>Objednat Vedoucí elektrotechnik (E2A) — 4 900 Kč</h2>
+        <p>Jedním kliknutím přenesete <code>AKAD-E2A-VEDOUCI</code> přímo do košíku bez hledání v katalogu. Potřebujete místo toho pouze samostatnou činnost elektrotechnika? Zvolte <a href={base + "akademie/elektrotechnik-e2a/"}>Elektrotechnik (E2A) za 3 900 Kč</a>.</p>
+      </div>
+      <div class="cta-row" style="margin-top:0">
+        <a class="btn-primary" href={base + "obchod/?kurz=AKAD-E2A-VEDOUCI&pridat=1"}>Objednat Vedoucí elektrotechnik (E2A)</a>
+        <a class="btn-ghost" href={base + "akademie/elektrotechnik-e2a/"}>Srovnat s E2A (3 900 Kč)</a>
+      </div>
+    </div>
+  </section>
+</Web>

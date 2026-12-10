@@ -4,13 +4,13 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>E-shop Akademie Polarita | Polarita s.r.o.</title>
-  <meta name="description" content="Online kurzy a trenažéry Akademie Polarita v elektrotechnice — školení osob poučených, příprava ke zkoušce E2A elektrotechnik a vedoucí elektrotechnik i trenažér revizního technika TIČR." />
+  <meta name="description" content="Kurzy odborné způsobilosti v elektrotechnice a zkušební trenažér revizního technika TIČR — Školení osob poučených (1 490 Kč), Elektrotechnik E2A (3 900 Kč), Vedoucí elektrotechnik E2A (4 900 Kč) a Trenažér RT (2 490 Kč)." />
   <meta name="robots" content="index,follow" />
   <link rel="icon" type="image/jpeg" href="/brand/polarita-logo.jpg" />
   <meta property="og:title" content="E-shop Akademie Polarita | Polarita s.r.o." />
-  <meta property="og:description" content="Online kurzy a trenažéry Akademie Polarita v elektrotechnice — okamžitá objednávka s online přístupem." />
+  <meta property="og:description" content="Kurzy odborné způsobilosti v elektrotechnice a trenažér revizního technika TIČR — přehledný výběr, přímá objednávka a jasné platební pokyny." />
   <meta property="og:image" content="https://www.polarita.eu/brand/polarita-logo-stinovane.jpg" />
-  <script is:inline src="./nakup.js?v=20261209" defer></script>
+  <script is:inline src="./nakup.js?v=20261210" defer></script>
 </head>
 <body>
   <header>
@@ -22,7 +22,9 @@
       <nav aria-label="Hlavní navigace">
         <a href="https://www.polarita.cz/">Web</a>
         <a href="#katalog">Kurzy</a>
-        <a href="https://akademie.polarita.cz/" target="_blank" rel="noopener noreferrer">Akademie Polarita</a>
+        <a href="https://www.polarita.cz/akademie/">Přehled Akademie</a>
+        <a href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer">Pokračovat ve studiu</a>
+        <a href="#dohledani-objednavky">Dohledat objednávku</a>
         <a href="#kontakt-24-7">Kontakt 24/7</a>
       </nav>
     </div>
@@ -31,7 +33,12 @@
     <div class="hero">
       <p class="eyebrow">Akademie Polarita · živý katalog kurzů</p>
       <h1>E-shop Polarita</h1>
-      <p class="lead">Online školení odborné způsobilosti v elektrotechnice a zkušební trenažér revizního technika (TIČR). Okamžitá objednávka s online přístupem do <a href="https://akademie.polarita.cz/" target="_blank" rel="noopener noreferrer">Akademie Polarita</a>.</p>
+      <p class="lead">Školení odborné způsobilosti v elektrotechnice (osoba poučená 100 % online, elektrotechnik E2A a vedoucí elektrotechnik E2A včetně 1 termínu prezenčního komisionálního přezkoušení) a online zkušební trenažér revizního technika (TIČR).</p>
+      <div class="hero-vstupy">
+        <a class="btn-hero-primarni" href="#katalog">Vybrat kurz</a>
+        <a class="btn-sekundarni" href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer">Pokračovat ve studiu</a>
+        <a class="btn-sekundarni" href="#dohledani-objednavky">Poslat přístup znovu</a>
+      </div>
     </div>
 
     <p id="stav" role="status" aria-live="polite">Načítám katalog kurzů…</p>
@@ -48,6 +55,7 @@
     <section id="kosik" aria-labelledby="kosik-nadpis" hidden>
       <h2 id="kosik-nadpis">Košík</h2>
       <div id="kosik-polozky" class="kosik-seznam"></div>
+      <div id="kosik-vice-mist" class="upozorneni-box" hidden></div>
       <p id="doprava" class="kosik-doprava"></p>
       <p class="kosik-celkem">Celkem: <strong id="celkem"></strong></p>
       <div class="objednavka-udaje">
@@ -60,6 +68,7 @@
           <input id="zakaznik-email" type="email" autocomplete="email" required placeholder="jmeno@firma.cz" />
         </label>
       </div>
+      <div id="kosik-souhrn" class="souhrn-box" aria-live="polite"></div>
       <div class="objednavka-akce">
         <button id="odeslat" type="button">Dokončit objednávku</button>
         <p id="odeslat-stav" class="objednavka-stav" role="status" aria-live="polite" hidden></p>
@@ -69,11 +78,40 @@
 
     <section id="potvrzeno" aria-labelledby="potvrzeno-nadpis" hidden>
       <h2 id="potvrzeno-nadpis">Objednávka přijata</h2>
+      <div id="potvrzeno-stav-platby" class="platba-vyzva" role="status" aria-live="polite"></div>
       <p id="doklad"></p>
-      <div class="potvrzeno-akce">
-        <a class="btn-sekundarni" href="https://akademie.polarita.cz/" target="_blank" rel="noopener noreferrer">Přejít do Akademie Polarita</a>
-        <button id="novy" type="button">Začít nový nákup</button>
+      <div id="potvrzeno-detail" class="souhrn-box"></div>
+      <div id="potvrzeno-platba" class="platba-pokyny"></div>
+      <div class="stav-sledovac">
+        <h3>Co bude následovat (4 stavy objednávky)</h3>
+        <ol id="potvrzeno-kroky" class="stav-kroky"></ol>
       </div>
+      <div class="potvrzeno-akce">
+        <button id="znovu-poslat-pristup" type="button">Poslat přístup znovu / Podpora</button>
+        <a id="otevrit-kurz-odkaz" class="btn-sekundarni" href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer">Pokračovat ve studiu v Akademii</a>
+        <button id="novy" type="button" class="btn-sekundarni">Začít nový nákup</button>
+      </div>
+      <div id="znovu-poslat-panel" class="podpora-panel" hidden></div>
+    </section>
+
+    <section id="dohledani-objednavky" aria-labelledby="dohledani-nadpis">
+      <h2 id="dohledani-nadpis">Dohledat objednávku / E-mail nedorazil?</h2>
+      <p class="dohledani-uvod">Pokud jste již objednávku dokončili a nedorazil e-mail s přístupem nebo potřebujete ověřit stav úhrady, vyhledejte ji níže. Opětovné doručení přístupu nevytváří novou objednávku ani další platbu.</p>
+      <div id="posledni-objednavka-box" class="souhrn-box" hidden></div>
+      <div class="objednavka-udaje">
+        <label>
+          <span>Číslo objednávky (bez #)</span>
+          <input id="dohledat-cislo" type="text" inputmode="numeric" placeholder="např. 90017" />
+        </label>
+        <label>
+          <span>E-mail uvedený v objednávce</span>
+          <input id="dohledat-email" type="email" autocomplete="email" placeholder="jmeno@firma.cz" />
+        </label>
+      </div>
+      <div class="objednavka-akce">
+        <button id="dohledat-btn" type="button" class="btn-sekundarni">Poslat přístup znovu / Dohledat přes podporu</button>
+      </div>
+      <div id="dohledat-vysledek" class="podpora-panel" hidden></div>
     </section>
 
     <!--email_off-->
@@ -97,7 +135,7 @@
   <footer>
     <div class="footer-inner">
       <img src="/brand/polarita-logo.jpg" alt="Polarita s.r.o." class="footer-logo" width="132" height="40" />
-      <span>Polarita s.r.o. · <a href="tel:+420217217314">+420 217 217 314</a> · <a href="tel:+420217217315">+420 217 217 315</a> · <a href="mailto:info@polarita.cz">info@polarita.cz</a> · <a href="mailto:servis@polarita.cz">servis@polarita.cz</a> · <a href="https://akademie.polarita.cz/" target="_blank" rel="noopener noreferrer">akademie.polarita.cz</a></span>
+      <span>Polarita s.r.o. · <a href="tel:+420217217314">+420 217 217 314</a> · <a href="tel:+420217217315">+420 217 217 315</a> · <a href="mailto:info@polarita.cz">info@polarita.cz</a> · <a href="mailto:servis@polarita.cz">servis@polarita.cz</a> · <a href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer">akademie.polarita.cz</a></span>
     </div>
   </footer>
   <!--/email_off-->
@@ -111,6 +149,9 @@
     .brand-logo{height:44px;width:auto;background:#fff;padding:3px 9px;border-radius:8px;object-fit:contain;display:block}
     .footer-inner{display:flex;flex-wrap:wrap;align-items:center;gap:.85rem 1.15rem}
     .footer-logo{height:40px;width:auto;background:#fff;padding:3px 8px;border-radius:8px;object-fit:contain;display:block;border:1px solid #d4ded6}
+    .hero-vstupy{display:flex;flex-wrap:wrap;gap:.65rem;margin-top:1rem}
+    .btn-hero-primarni{background:#175d4d;color:#fff;border:1px solid #175d4d;font:inherit;font-weight:600;padding:.65rem 1rem;border-radius:.25rem;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}
+    .btn-hero-primarni:hover{background:#12493c}
     .objednavka-akce{display:flex;flex-wrap:wrap;align-items:center;gap:.85rem}
     .objednavka-stav{margin:0;font-size:.92rem;font-weight:600;color:#163a38}
     .objednavka-chyba{margin:.75rem 0 0;padding:.7rem .95rem;background:#fef2f2;border:1px solid #fecaca;border-left:4px solid #b91c1c;border-radius:.3rem;color:#991b1b;font-weight:600;font-size:.92rem}
@@ -121,20 +162,23 @@
     main{max-width:64rem;margin:2rem auto;padding:0 1.3rem}
     .hero{margin-bottom:1.4rem}
     .eyebrow{margin:0 0 .35rem;font-size:.82rem;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:#175d4d}
-    h1,h2{line-height:1.18;color:#122b29}
+    h1,h2,h3{line-height:1.18;color:#122b29}
     h1{margin:0 0 .6rem;font-size:clamp(2rem,5vw,3rem)}
     h2{margin-top:0}
-    .lead{max-width:48rem;margin:0;color:#2c4047;font-size:1.05rem}
+    h3{margin:0 0 .5rem;font-size:1.05rem}
+    .lead{max-width:52rem;margin:0;color:#2c4047;font-size:1.05rem}
     .lead a{color:#163a38;font-weight:600}
     section{background:#fff;border:1px solid #d4ded6;border-radius:.35rem;padding:1.4rem;margin:1.1rem 0}
     .sekce-hlavicka{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.6rem;margin-bottom:1rem}
     .sekce-hlavicka h2{margin:0}
     .badge-zive{font-size:.82rem;font-weight:600;color:#163a38;background:#e6f0eb;padding:.25rem .65rem;border-radius:999px}
     .katalog-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,25rem),1fr));gap:1rem}
-    .kurz-karta{display:flex;flex-direction:column;justify-content:space-between;border:1px solid #d4ded6;border-radius:.35rem;padding:1.2rem;background:#fbfcfa}
-    .kurz-meta{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem;margin-bottom:.55rem;font-size:.8rem}
+    .kurz-karta{display:flex;flex-direction:column;justify-content:space-between;border:1px solid #d4ded6;border-radius:.35rem;padding:1.2rem;background:#fbfcfa;transition:border-color .15s ease,box-shadow .15s ease}
+    .kurz-karta-vybrany{border:2px solid #175d4d;background:#f2f9f6;box-shadow:0 0 0 3px rgba(23,93,77,.14)}
+    .kurz-meta{display:flex;flex-wrap:wrap;align-items:center;gap:.45rem;margin-bottom:.55rem;font-size:.8rem}
     .kurz-sku{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;color:#163a38;background:#e6f0eb;padding:.15rem .45rem;border-radius:.2rem}
-    .kurz-typ{color:#4a5e63;font-weight:500}
+    .kurz-vybrany-stitek{font-weight:700;color:#fff;background:#175d4d;padding:.15rem .5rem;border-radius:.2rem}
+    .kurz-typ{color:#4a5e63;font-weight:600}
     .kurz-nazev{margin:.1rem 0 .5rem;font-size:1.22rem;line-height:1.25}
     .kurz-popis{margin:0 0 1rem;color:#31464d;font-size:.95rem;flex-grow:1}
     .kurz-cena-radek{display:flex;flex-direction:column;gap:.2rem;margin-bottom:.95rem;padding-top:.7rem;border-top:1px solid #e3eae5}
@@ -146,8 +190,8 @@
     button:hover:not(:disabled){background:#12493c}
     button:disabled{opacity:.55;cursor:wait}
     button:focus-visible,a:focus-visible,input:focus-visible{outline:3px solid #9c6100;outline-offset:2px}
-    .btn-sekundarni{background:#fff;color:#163a38;border:1px solid #163a38}
-    .btn-sekundarni:hover{background:#eef3ee}
+    .btn-sekundarni,button.btn-sekundarni{background:#fff;color:#163a38;border:1px solid #163a38}
+    .btn-sekundarni:hover,button.btn-sekundarni:hover:not(:disabled){background:#eef3ee;color:#122b29}
     .kosik-seznam{display:flex;flex-direction:column;gap:.75rem;margin-bottom:1rem}
     .kosik-radek{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.75rem;padding:.75rem;background:#f7f9f7;border:1px solid #dce5de;border-radius:.25rem}
     .kosik-podtitul{font-size:.86rem;color:#4a5e63}
@@ -161,6 +205,22 @@
     .objednavka-udaje{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:.85rem;margin:0 0 1rem}
     .objednavka-udaje label{display:flex;flex-direction:column;gap:.3rem;font-size:.9rem;font-weight:600;color:#243b34}
     .objednavka-udaje input{font:inherit;padding:.55rem .7rem;border:1px solid #9eb0a5;border-radius:.25rem;background:#fff}
+    .souhrn-box{padding:.85rem 1rem;margin:0 0 1rem;background:#f5f8f6;border:1px solid #d4ded6;border-left:4px solid #175d4d;border-radius:.25rem;font-size:.93rem;color:#223731}
+    .souhrn-box p{margin:.25rem 0}
+    .upozorneni-box{padding:.8rem 1rem;margin:0 0 .9rem;background:#fffbeb;border:1px solid #fde68a;border-left:4px solid #b45309;border-radius:.25rem;font-size:.92rem;color:#78350f}
+    .platba-vyzva{padding:.85rem 1rem;margin:0 0 .85rem;background:#fffbeb;border:1px solid #f59e0b;border-left:5px solid #b45309;border-radius:.25rem;font-size:1.05rem;font-weight:700;color:#78350f}
+    .platba-pokyny{padding:.85rem 1rem;margin:0 0 1rem;background:#f7f9f7;border:1px solid #d4ded6;border-radius:.25rem;font-size:.93rem;color:#223731}
+    .platba-pokyny p{margin:.3rem 0}
+    .stav-sledovac{margin:1rem 0 1.1rem}
+    .stav-kroky{list-style:none;padding:0;margin:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));gap:.75rem}
+    .stav-krok{padding:.8rem .9rem;border:1px solid #d4ded6;border-radius:.3rem;background:#fbfcfa;font-size:.88rem;color:#31464d}
+    .stav-krok strong{display:block;color:#122b29;margin-bottom:.25rem}
+    .stav-krok-aktivni{border:2px solid #b45309;background:#fffbeb}
+    .stav-krok-pomoc{border-style:dashed;border-color:#7ea095}
+    .podpora-panel{margin-top:.9rem;padding:.9rem 1rem;background:#eef5f2;border:1px solid #bdd3ca;border-left:4px solid #163a38;border-radius:.25rem;font-size:.92rem;color:#1c2d35}
+    .podpora-panel p{margin:.3rem 0}
+    .podpora-panel a{color:#163a38;font-weight:700}
+    .dohledani-uvod{margin:0 0 .9rem;color:#31464d;font-size:.94rem}
     #stav{margin:.6rem 0;font-weight:600;color:#163a38}
     #stav:empty{display:none}
     .kontakt-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:.9rem;margin-bottom:.9rem}

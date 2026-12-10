@@ -52,6 +52,10 @@ def over(root, ceny):
         "rozvadece/index.html",
         "elektromobilita-dlm/index.html",
         "akademie/index.html",
+        "akademie/poucena/index.html",
+        "akademie/elektrotechnik-e2a/index.html",
+        "akademie/vedouci-elektrotechnik/index.html",
+        "akademie/trenazer-rt/index.html",
         "o-nas/index.html",
         "faq/index.html",
         "clanky/index.html",
@@ -89,12 +93,29 @@ def over(root, ceny):
     faq_page.feed((root / "faq/index.html").read_text())
     article_dlm.feed((root / "clanky/wallboxy-svj-dlm/index.html").read_text())
     article_rev.feed((root / "clanky/revize-svj-odpovednost/index.html").read_text())
+    academy_pages = {}
+    for slug in (
+        "akademie/index.html",
+        "akademie/poucena/index.html",
+        "akademie/elektrotechnik-e2a/index.html",
+        "akademie/vedouci-elektrotechnik/index.html",
+        "akademie/trenazer-rt/index.html",
+    ):
+        page = Stranka()
+        page.feed((root / slug).read_text())
+        academy_pages[slug] = page
     assert home.cmp == transfer.cmp == calculator.cmp == faq_page.cmp == 1
+    for slug, page in academy_pages.items():
+        assert page.cmp == 1, slug
     assert home.robots == "index,follow"
     base = "/web-test/" if home.cmp_src == "/web-test/souhlas.js" else "/"
     assert "Model roční úspory" in calculator.text
-    for link in (f"{base}kalkulacka-svj/", "/konfigurator", f"{base}prevzeti-sanonu/", f"{base}sluzby/", f"{base}faq/", f"{base}clanky/"):
+    for link in (f"{base}kalkulacka-svj/", "/konfigurator", f"{base}prevzeti-sanonu/", f"{base}sluzby/", f"{base}faq/", f"{base}clanky/", f"{base}akademie/"):
         assert link in home.links, link
+    assert f"{base}obchod/?kurz=AKAD-E2A-ELEKTRO&pridat=1" in academy_pages["akademie/elektrotechnik-e2a/index.html"].links
+    assert f"{base}obchod/?kurz=AKAD-E2A-VEDOUCI&pridat=1" in academy_pages["akademie/vedouci-elektrotechnik/index.html"].links
+    assert f"{base}obchod/?kurz=AKAD-POUCENA&pridat=1" in academy_pages["akademie/poucena/index.html"].links
+    assert f"{base}obchod/?kurz=AKAD-TRENAZER-RT&pridat=1" in academy_pages["akademie/trenazer-rt/index.html"].links
     assert "/lhutnik-test/spisy" in transfer.links or "https://firma.polarita.cz/spisy" in transfer.links
     assert "/prevzeti-sanonu/" in (root / "llms.txt").read_text()
     assert "14180324" in (root / "llms-full.txt").read_text()

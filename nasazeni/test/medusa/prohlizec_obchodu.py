@@ -126,6 +126,7 @@ def load_expected_courses(data_file: Path | str | None = None) -> list[dict[str,
                 "title": title,
                 "price_czk": price_czk,
                 "qualification_type": qualification_type,
+                "requires_in_person_exam": bool(item.get("requires_in_person_exam", bool(item.get("offline_quiz")))),
                 "handle": EXPECTED_HANDLES.get(sku, f"kurz-{re.sub(r'[^a-z0-9]+', '-', sku.lower()).strip('-')}"),
             }
         )
@@ -498,6 +499,11 @@ def verify_participant_enrolment(
                 raise ValueError(
                     f"Cena v zápisu účastníka ({rec['price_czk']} Kč) neodpovídá katalogu ({expected_price_czk} Kč)."
                 )
+        rec_course_url = str(rec.get("course_url") or "").strip()
+        if rec_course_url and "/course/view.php" not in rec_course_url:
+            raise ValueError(
+                f"Odkaz na kurz v zápisu účastníka musí směřovat přímo na kurz (/course/view.php): {rec_course_url!r}"
+            )
         matches.append(rec)
 
     if len(matches) == 0:

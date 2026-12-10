@@ -128,7 +128,7 @@ func TestPersonalPortalUsesAssignedSubject(t *testing.T) {
 }
 
 func TestWebPreviewManifestAndLogout(t *testing.T) {
-	// X08: Všech 14 stránek Astro + statické soubory musí vrátit HTTP 200 jak pod /web-test/, tak pod čistými odkazy /sluzby/, /akademie/ apod., a odhlášení musí relaci ukončit.
+	// X08: Všech 18 stránek Astro + statické soubory musí vrátit HTTP 200 jak pod /web-test/, tak pod čistými odkazy /sluzby/, /akademie/ apod., a odhlášení musí relaci ukončit.
 	tmpDir := t.TempDir()
 	allManifestFiles := []string{
 		"index.html",
@@ -137,6 +137,10 @@ func TestWebPreviewManifestAndLogout(t *testing.T) {
 		"rozvadece/index.html",
 		"elektromobilita-dlm/index.html",
 		"akademie/index.html",
+		"akademie/poucena/index.html",
+		"akademie/elektrotechnik-e2a/index.html",
+		"akademie/vedouci-elektrotechnik/index.html",
+		"akademie/trenazer-rt/index.html",
 		"o-nas/index.html",
 		"faq/index.html",
 		"clanky/index.html",
@@ -189,7 +193,7 @@ func TestWebPreviewManifestAndLogout(t *testing.T) {
 	}
 
 	// 1. Nepřihlášený požadavek na náhled musí přesměrovat na přihlášení (303 -> /).
-	for _, unauthPath := range []string{"/web-test/", "/web-test/sluzby/", "/sluzby/", "/akademie/"} {
+	for _, unauthPath := range []string{"/web-test/", "/web-test/sluzby/", "/sluzby/", "/akademie/", "/akademie/elektrotechnik-e2a/"} {
 		rec := reqWithCookie(http.MethodGet, unauthPath, "", nil)
 		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" {
 			t.Fatalf("Unauthenticated %s expected 303 -> /, got %d (%q)", unauthPath, rec.Code, rec.Header().Get("Location"))
@@ -211,7 +215,7 @@ func TestWebPreviewManifestAndLogout(t *testing.T) {
 		t.Fatal("Missing session cookie after login")
 	}
 
-	// 3. Všech 14 stránek Astro (úvod + 13 podstránek, s lomítkem i bez lomítka, pod /web-test/ i z kořene).
+	// 3. Všech 18 stránek Astro (úvod + 17 podstránek, s lomítkem i bez lomítka, pod /web-test/ i z kořene).
 	pageCases := []struct {
 		path   string
 		marker string
@@ -225,6 +229,10 @@ func TestWebPreviewManifestAndLogout(t *testing.T) {
 		"rozvadece",
 		"elektromobilita-dlm",
 		"akademie",
+		"akademie/poucena",
+		"akademie/elektrotechnik-e2a",
+		"akademie/vedouci-elektrotechnik",
+		"akademie/trenazer-rt",
 		"o-nas",
 		"faq",
 		"clanky",
@@ -282,7 +290,7 @@ func TestWebPreviewManifestAndLogout(t *testing.T) {
 	if logoutRec.Code != http.StatusSeeOther || logoutRec.Header().Get("Location") != "/" {
 		t.Fatalf("Logout expected 303 -> /, got %d", logoutRec.Code)
 	}
-	for _, afterPath := range []string{"/prehled", "/web-test/", "/web-test/sluzby/", "/sluzby/", "/akademie/"} {
+	for _, afterPath := range []string{"/prehled", "/web-test/", "/web-test/sluzby/", "/sluzby/", "/akademie/", "/akademie/elektrotechnik-e2a/"} {
 		rec := reqWithCookie(http.MethodGet, afterPath, "", sessionCookie)
 		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" {
 			t.Fatalf("Post-logout %s expected 303 -> /, got %d", afterPath, rec.Code)

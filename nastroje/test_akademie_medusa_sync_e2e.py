@@ -175,6 +175,8 @@ class _FakeMedusaAdminServer:
                             if v.get("id") == vid:
                                 if "prices" in body:
                                     v["prices"] = copy.deepcopy(body["prices"])
+                                if "title" in body:
+                                    v["title"] = body["title"]
                                 if "sku" in body:
                                     v["sku"] = body["sku"]
                                 if "manage_inventory" in body:
@@ -262,6 +264,7 @@ class _FakeMedusaAdminServer:
                 "metadata": {
                     "course_shortname": sku,
                     "qualification_type": course["qualification_type"],
+                    "requires_in_person_exam": bool(course.get("requires_in_person_exam", False)),
                     "enrol_key_hint": medusa_sync.ENROL_KEY_HINT,
                 },
                 "variants": [
@@ -534,6 +537,29 @@ class TestN34ProhlizecObchoduAlignment(unittest.TestCase):
             )
             self.assertEqual(browser_item["handle"], sync_item["handle"])
             self.assertEqual(browser_item["price_czk"], sync_item["price_czk"])
+            self.assertEqual(browser_item["requires_in_person_exam"], sync_item["requires_in_person_exam"])
+
+        # Wave D Varianta A: jednotné názvy, ceny a režim zkoušky napříč katalogem, Medusou a prohlížečem.
+        expected_varianta_a = {
+            "AKAD-POUCENA": ("Školení osob poučených v elektrotechnice", 1490, False),
+            "AKAD-E2A-ELEKTRO": (
+                "Elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+                3900,
+                True,
+            ),
+            "AKAD-E2A-VEDOUCI": (
+                "Vedoucí elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+                4900,
+                True,
+            ),
+            "AKAD-TRENAZER-RT": ("Zkušební trenažér revizního technika (TIČR)", 2490, False),
+        }
+        for browser_item in browser_courses:
+            sku = browser_item["sku"]
+            self.assertEqual(
+                (browser_item["title"], browser_item["price_czk"], browser_item["requires_in_person_exam"]),
+                expected_varianta_a[sku],
+            )
 
     def test_n34_selectors_storage_and_n09_rules_match_nakup_js_and_obchod_astro(self) -> None:
         nakup_js = NAKUP_JS_PATH.read_text(encoding="utf-8")

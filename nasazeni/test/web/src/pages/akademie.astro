@@ -14,8 +14,8 @@ const schema = [
 ];
 ---
 <Web
-  title="Akademie Polarita — online kurzy odborné způsobilosti a trenažér TIČR"
-  description="Vzdělávací portál Akademie Polarita: online školení osob poučených, příprava ke zkoušce elektrotechnika a vedoucího elektrotechnika E2A i zkušební trenažér revizního technika TIČR."
+  title="Akademie Polarita — kurzy odborné způsobilosti v elektrotechnice a trenažér TIČR"
+  description="Přehled 4 kurzů Akademie Polarita: Školení osob poučených (1 490 Kč), Elektrotechnik E2A (3 900 Kč), Vedoucí elektrotechnik E2A (4 900 Kč) a Zkušební trenažér revizního technika TIČR (2 490 Kč)."
   canonicalPath="/akademie/"
   schema={schema}
 >
@@ -25,58 +25,130 @@ const schema = [
 
   <section class="page-hero">
     <p class="eyebrow eyebrow-light">Pilíř 05 · Odborné vzdělávání v elektrotechnice</p>
-    <h1>Akademie Polarita: praktická příprava bez zbytečné teorie</h1>
-    <p>Online kurzy pro jednotlivce i firemní týmy postavené na reálné revizní a montážní praxi. Objednejte kurz v našem e-shopu a získejte přístup do portálu akademie.polarita.cz.</p>
+    <h1>Akademie Polarita: od výběru kurzu po platný doklad</h1>
+    <p>Před vložením do košíku přesně víte, co je 100 % online, kde následuje osobní komisionální přezkoušení a kdy se odemkne výsledný doklad. První návštěvníci vybírají kurz níže; již zapsaní studenti pokračují přímo ve studiu.</p>
     <div class="cta-row">
-      <a class="cta" href={base + "obchod/"}>Objednat kurz v e-shopu</a>
-      <a class="btn-secondary" href="https://akademie.polarita.cz/" target="_blank" rel="noopener noreferrer">Vstoupit do akademie.polarita.cz</a>
+      <a class="cta" href="#nabidka-kurzu">Vybrat kurz</a>
+      <a class="btn-secondary" href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer">Pokračovat ve studiu</a>
+      <a class="btn-secondary" href={base + "obchod/"}>Přejít do e-shopu</a>
+    </div>
+    <div class="badge-row">
+      <span class="badge">Jasný detail kurzu bez přihlášení</span>
+      <span class="badge">Zvolený kurz přeneseme přímo do objednávky</span>
+      <span class="badge">Tříčlenná zkušební komise pro E2A</span>
     </div>
   </section>
 
-  <section>
-    <h2>Nabídka 4 klíčových kurzů a trenažérů</h2>
+  <section aria-labelledby="jak-vybrat-nadpis">
+    <p class="eyebrow">Rychlá orientace před nákupem</p>
+    <h2 id="jak-vybrat-nadpis">Jak vybrat správný kurz — zejména rozdíl mezi E2A a Vedoucím elektrotechnikem</h2>
+    <p>Nejčastější otázka zájemců zní, zda potřebují <strong>Elektrotechnika (E2A)</strong> nebo <strong>Vedoucího elektrotechnika (E2A)</strong>. Přehled níže srovnává všechny 4 programy včetně formy zkoušky a výsledného dokladu.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Kurz a kód (SKU)</th>
+            <th>Pro koho je určen</th>
+            <th>Forma kurzu a zkoušky</th>
+            <th>Výsledný doklad</th>
+            <th>Cena</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Školení osob poučených</strong><br /><code>AKAD-POUCENA</code></td>
+            <td>Neelektrikáři, správci budov, obsluha zařízení, údržba</td>
+            <td>100 % online (4 lekce + test 15 otázek / 30 min / 3 pokusy, ≥ 80 %)</td>
+            <td>Zápis o poučení / osvědčení osoby poučené po složení online testu</td>
+            <td><strong>1 490 Kč</strong></td>
+          </tr>
+          <tr>
+            <td><strong>Elektrotechnik (E2A)</strong><br /><code>AKAD-E2A-ELEKTRO</code></td>
+            <td>Samostatná montáž, opravy a údržba elektroinstalací do 1000 V AC / 1500 V DC bez nebezpečí výbuchu</td>
+            <td>5 online lekcí + cvičný test (25 otázek / 45 min / 2 pokusy, ≥ 80 %) + <strong>1 termín prezenční komisionální zkoušky</strong></td>
+            <td>Online test odemkne potvrzení online přípravy a výběr termínu; <strong>finální doklad o složení zkoušky</strong> až po vyhovující prezenční zkoušce</td>
+            <td><strong>3 900 Kč</strong></td>
+          </tr>
+          <tr>
+            <td><strong>Vedoucí elektrotechnik (E2A)</strong><br /><code>AKAD-E2A-VEDOUCI</code></td>
+            <td>Řízení prací a provozu, vedení pracovní čety, projektanti a příprava k revizní praxi</td>
+            <td>6 online lekcí + cvičný test (30 otázek / 60 min / 2 pokusy, ≥ 80 %) + <strong>1 termín prezenční komisionální zkoušky</strong></td>
+            <td>Online test odemkne potvrzení online přípravy a výběr termínu; <strong>finální doklad vedoucího elektrotechnika</strong> až po vyhovující prezenční zkoušce</td>
+            <td><strong>4 900 Kč</strong></td>
+          </tr>
+          <tr>
+            <td><strong>Zkušební trenažér RT (TIČR)</strong><br /><code>AKAD-TRENAZER-RT</code></td>
+            <td>Uchazeči o úřední zkoušku revizního technika a stávající revizní technici</td>
+            <td>100 % online trenažér (4 opakovací lekce + neomezené pokusy testu po 30 otázkách / 45 min)</td>
+            <td>Potvrzení o absolvování trenažéru (<strong>nenahrazuje úřední zkoušku u TIČR</strong>)</td>
+            <td><strong>2 490 Kč</strong></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="nabidka-kurzu" aria-labelledby="nabidka-kurzu-nadpis">
+    <p class="eyebrow">Veřejné detaily kurzů</p>
+    <h2 id="nabidka-kurzu-nadpis">Nabídka 4 kurzů a trenažérů Akademie Polarita</h2>
     <div class="grid-2">
       <article class="card">
         <div>
-          <p class="card-num">Pro firmy, správce a neelektrikáře</p>
+          <span class="tariff-tag">100 % online · AKAD-POUCENA</span>
           <h3>Školení osob poučených v elektrotechnice</h3>
-          <p>Online proškolení pro pracovníky obsluhující elektrická zařízení, správce budov a členy údržby podle platných předpisů o odborné způsobilosti v elektrotechnice.</p>
+          <p class="cena">1 490 Kč</p>
+          <p>Kompletně online proškolení pro pracovníky obsluhující elektrická zařízení, správce budov a údržbu podle platných předpisů o odborné způsobilosti v elektrotechnice. V ceně jsou 4 lekce, online test i zápis o poučení.</p>
         </div>
-        <a class="card-link" href={base + "obchod/"}>Zobrazit cenu a objednat v e-shopu →</a>
+        <div class="cta-row" style="margin-top:1rem">
+          <a class="btn-primary" href={base + "obchod/?kurz=AKAD-POUCENA&pridat=1"}>Objednat osobu poučenou</a>
+          <a class="btn-ghost" href={base + "akademie/poucena/"}>Detail kurzu →</a>
+        </div>
+      </article>
+
+      <article class="card" style="border:2px solid var(--teal-700)">
+        <div>
+          <span class="tariff-tag">Online příprava + prezenční zkouška · AKAD-E2A-ELEKTRO</span>
+          <h3>Elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení</h3>
+          <p class="cena">3 900 Kč</p>
+          <p>Pro elektrotechniky vykonávající samostatnou činnost do 1000 V AC / 1500 V DC bez nebezpečí výbuchu. Cena zahrnuje 5 online lekcí, cvičný test (≥ 80 %) a <strong>1 termín prezenčního komisionálního přezkoušení</strong>. Finální osvědčení se odemkne až po vyhovující prezenční zkoušce.</p>
+        </div>
+        <div class="cta-row" style="margin-top:1rem">
+          <a class="btn-primary" href={base + "obchod/?kurz=AKAD-E2A-ELEKTRO&pridat=1"}>Objednat Elektrotechnik (E2A)</a>
+          <a class="btn-ghost" href={base + "akademie/elektrotechnik-e2a/"}>Detail kurzu →</a>
+        </div>
+      </article>
+
+      <article class="card" style="border:2px solid var(--navy-900)">
+        <div>
+          <span class="tariff-tag" style="background:#e8eef7;color:var(--navy-900)">Řízení činností a provozu · AKAD-E2A-VEDOUCI</span>
+          <h3>Vedoucí elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení</h3>
+          <p class="cena">4 900 Kč</p>
+          <p>Vyšší stupeň kvalifikace pro vedoucí pracovníky, organizaci pracoviště, projektanty a přípravu k revizní činnosti. Cena zahrnuje 6 online lekcí, cvičný test (≥ 80 %) a <strong>1 termín prezenčního komisionálního přezkoušení</strong>. Finální osvědčení vznikne až po vyhovující prezenční zkoušce.</p>
+        </div>
+        <div class="cta-row" style="margin-top:1rem">
+          <a class="btn-primary" href={base + "obchod/?kurz=AKAD-E2A-VEDOUCI&pridat=1"}>Objednat Vedoucí elektrotechnik (E2A)</a>
+          <a class="btn-ghost" href={base + "akademie/vedouci-elektrotechnik/"}>Detail kurzu →</a>
+        </div>
       </article>
 
       <article class="card">
         <div>
-          <p class="card-num">Elektrotechnik pro samostatnou činnost</p>
-          <h3>Příprava ke zkoušce elektrotechnika (E2A)</h3>
-          <p>Strukturovaný kurz pro samostatné elektrotechniky včetně cvičných testů, rozboru ochrany před úrazem elektrickým proudem a praktických příkladů ze staveb a provozů.</p>
+          <span class="tariff-tag badge-amber">100 % online trenažér · AKAD-TRENAZER-RT</span>
+          <h3>Zkušební trenažér revizního technika (TIČR)</h3>
+          <p class="cena">2 490 Kč</p>
+          <p>Interaktivní online zkušební trenažér s neomezeným počtem pokusů a 4 opakovacími lekcemi k přípravě na úřední zkoušku u TIČR. Zaměřený na postupy měření, výpočty impedance smyčky a vyhodnocení závad. Nenahrazuje úřední zkoušku u TIČR.</p>
         </div>
-        <a class="card-link" href={base + "obchod/"}>Zobrazit cenu a objednat v e-shopu →</a>
-      </article>
-
-      <article class="card">
-        <div>
-          <p class="card-num">Řízení činností a provozu</p>
-          <h3>Příprava ke zkoušce vedoucího elektrotechnika</h3>
-          <p>Rozšířená příprava zaměřená na řízení prací na elektrických zařízeních, zajištění pracoviště, odpovědnost osoby pověřené správou vyhrazeného zařízení a přípravu před zkušební komisí.</p>
+        <div class="cta-row" style="margin-top:1rem">
+          <a class="btn-primary" href={base + "obchod/?kurz=AKAD-TRENAZER-RT&pridat=1"}>Objednat trenažér RT (TIČR)</a>
+          <a class="btn-ghost" href={base + "akademie/trenazer-rt/"}>Detail kurzu →</a>
         </div>
-        <a class="card-link" href={base + "obchod/"}>Zobrazit cenu a objednat v e-shopu →</a>
-      </article>
-
-      <article class="card">
-        <div>
-          <p class="card-num">Pro budoucí i stávající revizní techniky</p>
-          <h3>Zkušební trenažér revizního technika TIČR</h3>
-          <p>Interaktivní testovací prostředí s průběžným hodnocením slabých míst, zaměřené na postupy měření, vyhodnocení závad a legislativní rámec revizní činnosti.</p>
-        </div>
-        <a class="card-link" href={base + "obchod/"}>Zobrazit cenu a objednat v e-shopu →</a>
       </article>
     </div>
   </section>
 
   <section>
     <div class="callout">
-      <p><strong>Firemní školení a hromadné přístupy:</strong> Pro elektro firmy, údržby průmyslových areálů i správcovské společnosti připravíme hromadnou fakturaci a hlídání platnosti odborné způsobilosti v Centrálním Lhůtníku. Kontaktujte nás přes <a href="#kontakt-24-7">Kontakt 24/7</a>.</p>
+      <p><strong>Již jste zapsaní v Akademii Polarita?</strong> Pokračujte rovnou do svého rozpracovaného kurzu na <a href="https://akademie.polarita.cz/my/" target="_blank" rel="noopener noreferrer">akademie.polarita.cz/my/</a>. Pro firemní školení, přiřazení více zakoupených míst konkrétním účastníkům nebo hromadnou fakturaci nám napište na <a href="mailto:info@polarita.cz">info@polarita.cz</a> nebo použijte <a href="#kontakt-24-7">Kontakt 24/7</a>.</p>
     </div>
   </section>
 </Web>
