@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Školicí středisko, Moodle učebny, ConfBridge porady a Waitlist kurzů (krok M-22, Polarita-4.6).
+"""Školicí středisko, Moodle učebny, ConfBridge porady a Waitlist kurzů (krok M-22, Polarita-4.7).
 
 Čistý Python 3.10+ (pouze standardní knihovna, bez externích závislostí).
 Implementuje kompletní orchestraci a lokální ověření kroku M-22:
@@ -43,7 +43,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 VERSION = "3.35"
-RELEASE_TAG = "Polarita-4.6"
+RELEASE_TAG = "Polarita-4.7"
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 
 CONFBRIDGE_ROOM = "8000"

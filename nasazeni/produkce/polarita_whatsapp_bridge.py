@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Bezpečnostní WhatsApp Business Cloud API (Coexistence) bridge pro Polarita s.r.o. (Polarita-4.6).
+"""Bezpečnostní WhatsApp Business Cloud API (Coexistence) bridge pro Polarita s.r.o. (Polarita-4.7).
 
 Čistý Python 3.10+ (pouze standardní knihovna, bez externích balíčků).
 Běží na hostiteli `polarita-hq` (`10.239.31.1:18214`) za úzkým Caddy allowlistem
@@ -58,7 +58,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-RELEASE_TAG = "Polarita-4.6"
+RELEASE_TAG = "Polarita-4.7"
 DEFAULT_BIND_HOST = "10.239.31.1"
 DEFAULT_BIND_PORT = 18214
 DEFAULT_ENV_FILE = Path("/etc/polarita-whatsapp/whatsapp.env")

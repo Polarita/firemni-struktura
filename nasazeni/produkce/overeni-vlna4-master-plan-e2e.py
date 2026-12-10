@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministický finální audit Master plánu, DR zkouška a brána S7 (krok M-24, Polarita-4.6).
+"""Deterministický finální audit Master plánu, DR zkouška a brána S7 (krok M-24, Polarita-4.7).
 
 Spustitelný lokálně i na `polarita-hq` čistě v Pythonu 3.10+ (pouze standardní knihovna,
 0 mutací produkčních databází). Provede kompletní revizi celého Master plánu (`M-00` až `M-24`):
@@ -1397,13 +1397,13 @@ class Wave4MasterPlanRunner:
                         and mock_sub.call_count == 1
                     )
 
-        # Podklady pro Strategickou bránu S7 (Blok 19): G1..G5 v předprodukční Verzi 4.6 vyžadují ostrý provoz -> DRAFT NO-GO pro 1001
+        # Podklady pro Strategickou bránu S7 (Blok 19): G1..G5 v předprodukční Verzi 4.7 vyžadují ostrý provoz -> DRAFT NO-GO pro 1001
         criteria = [
             {
                 "id": "G1",
                 "name": "Bezchybný interní provoz na polarita-hq",
                 "threshold": "12-18 měsíců od Go-Live Gate",
-                "measured": "0 měsíců ostrého provozu (ověřeno v TEST / pilotu Verze 4.6)",
+                "measured": "0 měsíců ostrého provozu (ověřeno v TEST / pilotu Verze 4.7)",
                 "source": "Vault 07-IT-a-Architektura + Checkmk Raw",
                 "prepare_agent": "3703",
                 "judge_agent": "3704",
@@ -1472,7 +1472,7 @@ class Wave4MasterPlanRunner:
             "milestone": "M-24",
             "package": "S7",
             "block": "Blok 19",
-            "release": "Polarita-4.6",
+            "release": "Polarita-4.7",
             "draft_state": "DRAFT",
             "recommended_verdict": "NO-GO",
             "mutation_confirm": True,
@@ -1493,7 +1493,7 @@ class Wave4MasterPlanRunner:
             "target": "decisions",
             "operation": "MASTER_PLAN_FINAL_CLOSURE",
             "milestone": "M-24",
-            "release": "Polarita-4.6",
+            "release": "Polarita-4.7",
             "mutation_confirm": True,
             "status": "pending",
             "direct_db_mutation": False,
@@ -1595,7 +1595,7 @@ class Wave4MasterPlanRunner:
 
         return {
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "release_tag": "Polarita-4.6",
+            "release_tag": "Polarita-4.7",
             "wave": "Vlna 4",
             "milestone": "M-24",
             "vault_dossier_path": VAULT_DOSSIER_REL,
@@ -1630,7 +1630,7 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
     service_list = ", ".join(f"`{s}`" for s in dr["service_databases"])
 
     lines = [
-        "# Celková revize Master plánu, DR zkouška a Strategická brána S7 (`Polarita-4.6`, krok `M-24`)",
+        "# Celková revize Master plánu, DR zkouška a Strategická brána S7 (`Polarita-4.7`, krok `M-24`)",
         "",
         f"- **Cílové umístění ve Vaultu:** `{report['vault_dossier_path']}`",
         f"- **Datum a čas revize:** `{report['timestamp']}`",
@@ -1725,7 +1725,7 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Deterministická celková revize Master plánu, DR ověření a brána S7 (M-24, Polarita-4.6)."
+        description="Deterministická celková revize Master plánu, DR ověření a brána S7 (M-24, Polarita-4.7)."
     )
     parser.add_argument("--json", action="store_true", help="Vypíše čistý JSON výsledek na stdout.")
     parser.add_argument("--write-dossier", default=None, help="Volitelná cesta pro uložení Markdown dossieru.")

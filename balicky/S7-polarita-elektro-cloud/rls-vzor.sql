@@ -1,5 +1,5 @@
 -- =====================================================================================
--- rls-vzor.sql — Polarita Elektro Cloud · Blok 19 (S7) · Verze 4.6 (Polarita-4.6)
+-- rls-vzor.sql — Polarita Elektro Cloud · Blok 19 (S7) · Verze 4.7 (Polarita-4.7)
 --
 -- EN: This design pattern passed its assertions on disposable PostgreSQL 18.7.
 -- CZ: Tento návrhový vzor prošel kontrolami na dočasné instanci PostgreSQL 18.7.
