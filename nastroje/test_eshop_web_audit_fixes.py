@@ -857,7 +857,9 @@ function makeDomNode(id, tag, registry) {
     const node = {
         id: id || "",
         tagName: (tag || "div").toUpperCase(),
-        textContent: "",
+        _textContent: "",
+        get textContent() { return this._textContent; },
+        set textContent(v) { this._textContent = v == null ? "" : String(v); this.children = []; },
         value: "",
         placeholder: "",
         href: "",
