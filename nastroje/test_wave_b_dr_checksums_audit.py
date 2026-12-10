@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regresní testy pro Wave B (Polarita-4.9): N25 (reálné DR důkazy), N29 (e2e/ sada S6), N30 (SHA-256 binárky) a N23 (npm audit).
+"""Regresní testy pro Wave B (Polarita-5.0): N25 (reálné DR důkazy), N29 (e2e/ sada S6), N30 (SHA-256 binárky) a N23 (npm audit).
 
 Spuštění:
   /tmp/ci-venv/bin/python3 -m unittest -v nastroje/test_wave_b_dr_checksums_audit.py

@@ -80,7 +80,7 @@ class TestVlna1RegreseDataset(unittest.TestCase):
         doc = json.loads(REGRESSION_JSON.read_text(encoding="utf-8"))
         meta = doc["meta"]
         self.assertEqual(meta["name"], "vlna1_regrese")
-        self.assertEqual(meta["release_tag"], "Polarita-4.9")
+        self.assertEqual(meta["release_tag"], "Polarita-5.0")
         self.assertEqual(meta["pass_threshold_pct"], 100)
         self.assertEqual(meta["scenario_count"], 8)
 

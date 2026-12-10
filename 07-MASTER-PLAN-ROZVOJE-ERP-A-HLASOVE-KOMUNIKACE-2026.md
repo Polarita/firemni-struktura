@@ -1,4 +1,4 @@
-# Master plán rozvoje ERP, informačního systému a hlasové komunikace (`Verze 4.9`) · Polarita s.r.o.
+# Master plán rozvoje ERP, informačního systému a hlasové komunikace (`Verze 5.0`) · Polarita s.r.o.
 
 > **Účel dokumentu:** Jednotný realizační plán rozvoje **Polarita s.r.o.** (`IČO 14180324`, `DIČ CZ14180324`, centrála `CZ-101`, sklad `MAIN-101`, `ISDS w9bbdva`), který spojuje dva ucelené technické výzkumy z prosince 2026 do **jednoho postupného harmonogramu krok za krokem (`M-00` až `M-24`)**:
 >
@@ -71,7 +71,7 @@
 
 ### 1.3 Přímá mapa přínosu pro 8 klíčových provozních otázek
 
-| Provozní oblast | Stav na začátku (`Verze 4.9`) | Cílový stav po realizaci Master plánu (`M-00` až `M-24`) | Které kroky to dodají |
+| Provozní oblast | Stav na začátku (`Verze 5.0`) | Cílový stav po realizaci Master plánu (`M-00` až `M-24`) | Které kroky to dodají |
 | :--- | :--- | :--- | :--- |
 | **Živá řeč v telefonní ústředně** | Klapky `3101–3801` jsou jen záznamníky (`VoiceMail`). | Noční 24/7 recepční `3602` (`Anna Sedláčková`) přes `Asterisk AudioSocket` + `Vertex ai EU` `gemini-4-live` + tlumočení `CZ ↔ EN/DE/PL/UK`. | `M-00`, `M-10`, `M-11` |
 | **Noční havárie a pohotovost** | Bez veřejného SIP Trunku; linka `9900` jen v tabulce. | Deterministický dispečink `P1` (`112/150` při ohrožení života + `attended_transfer` s DTMF `1`/`2` na pohotovostního RT; ostatní na `07:00` pro `3405`). | `M-10`, `M-11`, `M-12` |

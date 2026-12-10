@@ -1,4 +1,4 @@
--- Idempotentní migrace db_paperclip a polarita_finops do ostrého 4místného produkčního provozu (Verze 4.9)
+-- Idempotentní migrace db_paperclip a polarita_finops do ostrého 4místného produkčního provozu (Verze 5.0)
 -- 1. Odstraňuje štítek "Testovací" z popisu firmy v Paperclipu.
 -- 2. Převádí polarita_finops.kvoty, hlasovani, rezervuj() a uvolni() na 4místná ID (3101..3801, eval 3705) a rezim='PROD'.
 

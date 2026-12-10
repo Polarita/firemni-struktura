@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Tests of the pricing kernel of package S3 (Version 4.9).
-Testy cenového jádra balíčku S3 (Verze 4.9).
+Tests of the pricing kernel of package S3 (Version 5.0).
+Testy cenového jádra balíčku S3 (Verze 5.0).
 
 Usage / Použití:  python -m unittest -v test_pricing
 

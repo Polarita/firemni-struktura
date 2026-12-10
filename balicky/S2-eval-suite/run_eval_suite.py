@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Deterministic evaluator of the Polarita Eval Suite 100+ (package S2, Version 4.9).
-Deterministický hodnotitel sady Eval Suite 100+ Polarita (balíček S2, Verze 4.9).
+Deterministic evaluator of the Polarita Eval Suite 100+ (package S2, Version 5.0).
+Deterministický hodnotitel sady Eval Suite 100+ Polarita (balíček S2, Verze 5.0).
 
 EN: Runs every scenario of eval_suite_polarita_extended.json either against the built-in
     reference policy (dry-run, no network, no paid services) or against a live gateway

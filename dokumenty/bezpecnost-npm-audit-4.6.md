@@ -1,6 +1,6 @@
-# Bezpečnostní audit uzamčených npm závislostí (`N23`, `Polarita-4.9`, aktualizace Vlny C)
+# Bezpečnostní audit uzamčených npm závislostí (`N23`, `Polarita-5.0`, aktualizace Vlny C)
 
-- **Datum aktualizace a ověření:** `2026-12-10` (navazuje na nález `N23` z auditu `Polarita-4.9`, str. 5 a str. 10).
+- **Datum aktualizace a ověření:** `2026-12-10` (navazuje na nález `N23` z auditu `Polarita-5.0`, str. 5 a str. 10).
 - **Rozsah:** tři uzamčené stromy JavaScriptu v repozitáři (`nasazeni/test/web`, `nasazeni/test/paperclip`, `nasazeni/test/medusa`), ověření proti oficiálnímu registru npm (`npm audit`), izolované sestavení webu a read-only ověření provozních hranic běžících instancí v `polarita-hq`.
 - **Klíčová zásada oddělení (přejímka `N23`):** Tento dokument přísně odděluje **(1) skutečně odstraněné zranitelnosti (remediace v lockfile)** od **(2) formální akceptace zbytkového rizika u upstream-pinned závislostí**, které v lockfile zůstávají přítomny a jsou kryty ověřitelnými provozními hranicemi do řízeného stagingového povýšení. Akceptace rizika se nikdy nevydává za odstranění závislosti.
 - **Provozní pravidlo:** žádný běžící kontejner (`paperclip-test`, `medusa-test`, `reditelstvi-test`) nebyl během auditu ani nápravy restartován ani upravován za běhu.
@@ -11,7 +11,7 @@
 
 ### 1.1 Veřejný web (`nasazeni/test/web/package.json` a `package-lock.json`) — **ODSTRANĚNO**
 
-- **Výchozí stav v auditu `Polarita-4.9` (str. 5):** `0 critical / 0 high / 4 moderate / 0 low` (`astro@7.4.13` -> `svgo` -> `css-select@<=6.0.0` -> `css-what@<=8.0.0`; oznámení `GHSA-4x64-245j-54h4`, `GHSA-2xp8-p559-r942`, `GHSA-9j36-46c5-8qff`).
+- **Výchozí stav v auditu `Polarita-5.0` (str. 5):** `0 critical / 0 high / 4 moderate / 0 low` (`astro@7.4.13` -> `svgo` -> `css-select@<=6.0.0` -> `css-what@<=8.0.0`; oznámení `GHSA-4x64-245j-54h4`, `GHSA-2xp8-p559-r942`, `GHSA-9j36-46c5-8qff`).
 - **Provedená náprava (Vlna C, `2026-12-10`):**
   - Povýšení `astro` z `7.4.13` na `7.4.14` v `nasazeni/test/web/package.json`.
   - Přidání deterministických `overrides` na opravené verze `"css-select": "7.0.0"` a `"css-what": "8.1.0"` a čistá regenerace `nasazeni/test/web/package-lock.json`.
@@ -34,13 +34,13 @@
 
 | Aplikace | Kontejner | Lockfile v repozitáři | Nasazený lockfile | SHA-256 | Shoda | Režim uzavření |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| Veřejný web | `reditelstvi-test` (statický build) | `nasazeni/test/web/package-lock.json` | cílový build Vlny C (`Polarita-4.9`) | `da8a36f8a48f9eae8abbde2ed74688645bd2281aca0ce281aa1e2d8874ff1d38` | připraveno | **Odstraněno (`0/0/0/0`)** |
+| Veřejný web | `reditelstvi-test` (statický build) | `nasazeni/test/web/package-lock.json` | cílový build Vlny C (`Polarita-5.0`) | `da8a36f8a48f9eae8abbde2ed74688645bd2281aca0ce281aa1e2d8874ff1d38` | připraveno | **Odstraněno (`0/0/0/0`)** |
 | Paperclip | `paperclip-test` | `nasazeni/test/paperclip/package-lock.json` | `/opt/paperclip/current/package-lock.json` | `e68f0f68beaa9eb29ae22be8c02f328ba954dae03298603431f88c3d0a3aa1c6` | **100 %** | **Formální akceptace rizika** |
 | MedusaJS | `medusa-test` | `nasazeni/test/medusa/package-lock.json` | `/opt/medusa/current/package-lock.json` | `cfb8528528f2a8a47621d4305a554b4f629ee6dbd05de51494490eb4e316a604` | **100 %** | **Formální akceptace rizika** |
 
 ### 2.2 Paperclip (`@paperclipai/server@2026.1117.0`, Linux `x86_64`, Node.js `v24.22.3`)
 
-- **Aktuální stav lockfile (neodstraněno):** `2 critical`, `5 high`, `2 moderate`, `1 low` (audit `Polarita-4.9`, str. 5; reference `nasazeni/test/paperclip/package-lock.json` ř. `4281–4286` pro `better-auth@1.7.2`). Více položek náleží témuž řetězci závislostí.
+- **Aktuální stav lockfile (neodstraněno):** `2 critical`, `5 high`, `2 moderate`, `1 low` (audit `Polarita-5.0`, str. 5; reference `nasazeni/test/paperclip/package-lock.json` ř. `4281–4286` pro `better-auth@1.7.2`). Více položek náleží témuž řetězci závislostí.
 
 | Balíček | Uzamčená verze | Závažnost / GHSA | Opraveno od | Řetězec závislostí | Ověřená provozní hranice (read-only `2026-12-10`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -53,7 +53,7 @@
 
 ### 2.3 MedusaJS (`@medusajs/medusa@2.23.0`, Linux `x86_64`)
 
-- **Aktuální stav lockfile (neodstraněno):** `0 critical`, `1 high`, `65 moderate`, `1 low` (audit `Polarita-4.9`, str. 5; reference `nasazeni/test/medusa/package-lock.json` ř. `8445–8450` pro `dompurify@3.4.17`).
+- **Aktuální stav lockfile (neodstraněno):** `0 critical`, `1 high`, `65 moderate`, `1 low` (audit `Polarita-5.0`, str. 5; reference `nasazeni/test/medusa/package-lock.json` ř. `8445–8450` pro `dompurify@3.4.17`).
 
 | Balíček | Uzamčená verze | Závažnost / GHSA | Opraveno od | Řetězec závislostí | Ověřená provozní hranice (read-only `2026-12-10`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -90,7 +90,7 @@ curl -sk -o /dev/null -w '/app -> %{http_code}\n' https://www.polarita.cz/app
 
 ---
 
-## 4. Souhrnná matice stavu (`Polarita-4.9` · Vlna C)
+## 4. Souhrnná matice stavu (`Polarita-5.0` · Vlna C)
 
 | Komponenta | Stav `npm audit` (`Crit / High / Mod / Low`) | Klasifikace řešení | Zásah do živých kontejnerů |
 | :--- | :---: | :--- | :---: |

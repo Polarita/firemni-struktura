@@ -219,7 +219,7 @@ class TestM18Vlna3PilotAndClosure(unittest.TestCase):
             self.assertEqual(cli_report["vault_dossier_path"], "07-IT-a-Architektura/m18-uzaverka-vlny-3-pilot-a-acl-audit.md")
 
             dossier_text = dossier_path.read_text(encoding="utf-8")
-            self.assertIn("Polarita-4.9", dossier_text)
+            self.assertIn("Polarita-5.0", dossier_text)
             self.assertIn("M-18", dossier_text)
             self.assertIn("OBJ-A", dossier_text)
             self.assertIn("OBJ-C", dossier_text)

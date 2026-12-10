@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministický pilotní E2E a uzávěrkový skript pro Vlnu 3 (krok M-18, Polarita-4.9).
+"""Deterministický pilotní E2E a uzávěrkový skript pro Vlnu 3 (krok M-18, Polarita-5.0).
 
 Spustitelný lokálně i na `polarita-hq` čistě v Pythonu 3.10+ (pouze standardní knihovna,
 0 mutací produkčních databází). Provede živý pilotní end-to-end řetězec na 2 reálných
@@ -1330,7 +1330,7 @@ class Wave3ClosureRunner:
             "target": "decisions",
             "operation": "WAVE3_CLOSURE",
             "milestone": "M-18",
-            "release": "Polarita-4.9",
+            "release": "Polarita-5.0",
             "mutation_confirm": True,
             "status": "pending",
             "direct_db_mutation": False,
@@ -1392,7 +1392,7 @@ class Wave3ClosureRunner:
 
         return {
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "release_tag": "Polarita-4.9",
+            "release_tag": "Polarita-5.0",
             "wave": "Vlna 3",
             "milestone": "M-18",
             "vault_dossier_path": VAULT_DOSSIER_REL,
@@ -1421,7 +1421,7 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
     status_text = "SCHVÁLENO / PŘIPRAVENO K UZAVŘENÍ V DECISIONS (100 % PASS)" if report["overall_ok"] else "BLOKOVÁNO (CHYBY)"
 
     lines = [
-        "# Uzávěrkový dossier Vlny 3 (`Polarita-4.9`, krok `M-18`)",
+        "# Uzávěrkový dossier Vlny 3 (`Polarita-5.0`, krok `M-18`)",
         "",
         f"- **Cílové umístění ve Vaultu:** `{report['vault_dossier_path']}`",
         f"- **Datum a čas pilotního ověření:** `{report['timestamp']}`",
@@ -1475,7 +1475,7 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Deterministický pilotní E2E audit a uzávěrka Vlny 3 (M-13 až M-18, Polarita-4.9)."
+        description="Deterministický pilotní E2E audit a uzávěrka Vlny 3 (M-13 až M-18, Polarita-5.0)."
     )
     parser.add_argument("--json", action="store_true", help="Vypíše čistý JSON výsledek na stdout.")
     parser.add_argument("--write-dossier", default=None, help="Volitelná cesta pro uložení Markdown dossieru.")

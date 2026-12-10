@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Jednotkové testy (unittest, stdlib) pro `polarita-mail-ocr-ingest.py` (úkol B4, Polarita-4.9).
+"""Jednotkové testy (unittest, stdlib) pro `polarita-mail-ocr-ingest.py` (úkol B4, Polarita-5.0).
 
 Ověřuje živý řetězec:
   Stalwart Mail (IMAP / JMAP / spool / .eml / .pdf / .isdoc)

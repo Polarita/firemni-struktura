@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""1-klik potvrzení termínu revize bez loginu a vícepásmové webové nabídky (krok M-16, Polarita-4.9).
+"""1-klik potvrzení termínu revize bez loginu a vícepásmové webové nabídky (krok M-16, Polarita-5.0).
 
 Čistý Python 3.10+ (pouze standardní knihovna + cenové jádro S3 z `balicky/S3-konfigurator-a-tarify/pricing.py`).
 Implementuje:
@@ -54,7 +54,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 VERSION = "3.35"
-RELEASE_TAG = "Polarita-4.9"
+RELEASE_TAG = "Polarita-5.0"
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 
 COMPANY_NAME = "Polarita s.r.o."

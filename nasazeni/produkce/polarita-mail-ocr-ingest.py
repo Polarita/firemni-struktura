@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Příjem a `ai` OCR zpracování faktur ze schránky `fakturace@polarita.cz` (Stalwart Mail → `/ocr-faktur`, Polarita-4.9).
+"""Příjem a `ai` OCR zpracování faktur ze schránky `fakturace@polarita.cz` (Stalwart Mail → `/ocr-faktur`, Polarita-5.0).
 
 Čistý Python 3.10+ (pouze standardní knihovna, bez externích balíčků).
 Zajišťuje živý E2E průchod přijaté faktury:
@@ -59,7 +59,7 @@ if str(_HERE) not in sys.path:
 
 import polarita_ocr_faktur as m19  # noqa: E402
 
-RELEASE_TAG = "Polarita-4.9"
+RELEASE_TAG = "Polarita-5.0"
 DEFAULT_RECIPIENT = "fakturace@polarita.cz"
 DEFAULT_PG_VM = "postgres-test"
 DEFAULT_PG_DATABASE = "db_erp_lhutnik"
