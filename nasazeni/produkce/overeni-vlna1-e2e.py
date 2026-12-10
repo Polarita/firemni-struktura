@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opakovatelný živý E2E kontrolní skript pro uzavírku Vlny 1 (krok M-06, Polarita-4.8).
+"""Opakovatelný živý E2E kontrolní skript pro uzavírku Vlny 1 (krok M-06, Polarita-4.9).
 
 Spustitelný na `polarita-hq` čistě v Pythonu 3 (pouze standardní knihovna, 0 mutací DB).
 Prověří všech 6 oblastí Vlny 1 a vypíše čistý JSON souhrn:
@@ -819,7 +819,7 @@ class E2ERunner:
         return {
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "host": socket.gethostname(),
-            "release_tag": "Polarita-4.8",
+            "release_tag": "Polarita-4.9",
             "milestone": "M-06",
             "overall_ok": failed == 0 and len(self.security_findings) == 0,
             "passed": passed,

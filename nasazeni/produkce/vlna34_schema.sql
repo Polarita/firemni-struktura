@@ -1,4 +1,4 @@
--- Polarita s.r.o. (Polarita-4.8) — Vlna 3 + Vlna 4 produkční PostgreSQL schéma (db_erp_lhutnik)
+-- Polarita s.r.o. (Polarita-4.9) — Vlna 3 + Vlna 4 produkční PostgreSQL schéma (db_erp_lhutnik)
 -- Idempotentní DDL + seedovací data pro živý webový portál (`polarita_vlna34_portal.py`).
 
 CREATE SCHEMA IF NOT EXISTS polarita_vlna34;

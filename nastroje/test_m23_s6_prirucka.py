@@ -62,10 +62,10 @@ def _make_ui_request(**overrides) -> dict:
 
 
 class TestM23S6Prirucka(unittest.TestCase):
-    """Komplexní sada testů pro M-23 · Balíček S6 / Blok 18 (Polarita-4.8)."""
+    """Komplexní sada testů pro M-23 · Balíček S6 / Blok 18 (Polarita-4.9)."""
 
     def test_01_script_executable_kanon_and_aigis_allow(self) -> None:
-        """Skript je spustitelný (+x), splňuje kanon.json (malé `ai`, verze 4.8) a projde branou AigisCode."""
+        """Skript je spustitelný (+x), splňuje kanon.json (malé `ai`, verze 4.9) a projde branou AigisCode."""
         self.assertTrue(os.access(SCRIPT_PATH, os.X_OK), "polarita_manual_builder_s6.py musí mít +x")
         src = SCRIPT_PATH.read_text(encoding="utf-8")
         canon = json.loads((NASTROJE_DIR / "kanon.json").read_text(encoding="utf-8"))

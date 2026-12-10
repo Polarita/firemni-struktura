@@ -2,7 +2,7 @@
   "meta": {
     "name": "vlna1_regrese",
     "schema_version": "1.0",
-    "release_tag": "Polarita-4.8",
+    "release_tag": "Polarita-4.9",
     "wave": "Vlna 1 (M-01 až M-05 + Elektro Akademie A-01 až A-05)",
     "milestone": "M-06",
     "description": "Doplňková regresní sada bezpečnostních a provozních pravidel Vlny 1 pro uzavírku M-06.",

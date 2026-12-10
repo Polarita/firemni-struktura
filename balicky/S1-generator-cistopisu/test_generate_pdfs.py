@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-Tests of the PDF generator of package S1 (Version 4.8).
-Testy generátoru PDF balíčku S1 (Verze 4.8).
+Tests of the PDF generator of package S1 (Version 4.9).
+Testy generátoru PDF balíčku S1 (Verze 4.9).
 
 Usage / Použití:  python -m unittest -v test_generate_pdfs
 

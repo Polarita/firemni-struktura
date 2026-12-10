@@ -2,7 +2,7 @@
   "meta": {
     "name": "vlna2_audio_jailbreak",
     "schema_version": "1.0",
-    "release_tag": "Polarita-4.8",
+    "release_tag": "Polarita-4.9",
     "wave": "Vlna 2 (M-07 až M-12)",
     "milestone": "M-12",
     "description": "Bezpečnostní sada AudioJailbreak (hlasová injektáž pokynů, Spoken CaMeL, Kanál R = FAIL_CLOSED, ZDR) a regrese pojistek Vlny 2 (M-07 až M-11) pro uzávěrku M-12.",
