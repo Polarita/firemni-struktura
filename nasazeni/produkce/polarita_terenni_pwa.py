@@ -2,7 +2,7 @@
 """Offline-first terénní PWA a synchronizační jádro pro revizní a montážní techniky (krok M-13).
 
 Čistý Python 3.10+ (pouze standardní knihovna) + čisté HTML5/CSS/JS bez externích závislostí.
-Vlastníci dle plánu Polarita-4.7: 3701 (Ondřej Němec), 3403 (Lukáš Král), 3801 (Šárka Benešová).
+Vlastníci dle plánu Polarita-4.8: 3701 (Ondřej Němec), 3403 (Lukáš Král), 3801 (Šárka Benešová).
 
 Funkce modulu:
 1. Generuje kompletní PWA balíček (`manifest.webmanifest`, `sw.js` s cache-first + offline
@@ -44,7 +44,7 @@ from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 VERSION = "3.35"
-RELEASE_TAG = "Polarita-4.7"
+RELEASE_TAG = "Polarita-4.8"
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 
 PWA_IDB_NAME = "polarita_field_pwa_v1"
