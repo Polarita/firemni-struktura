@@ -2066,22 +2066,39 @@ def _discover_running_containers() -> list[str]:
         return []
 
 
+def _container_has_polarita_timers(cname: str) -> bool:
+    """Rychlý lokální filtr: kontroluje, zda má kontejner v rootfs definované polarita-*.timer nebo cron."""
+    rootfs = Path(f"/var/lib/incus/storage-pools/default/containers/{cname}/rootfs")
+    if not rootfs.is_dir():
+        return True
+    try:
+        sys_dir = rootfs / "etc" / "systemd" / "system"
+        if sys_dir.is_dir() and any(sys_dir.glob("polarita-*.timer")):
+            return True
+        cron_dir = rootfs / "etc" / "cron.d"
+        if cron_dir.is_dir() and any(cron_dir.glob("*polarita*")):
+            return True
+        return False
+    except Exception:
+        return True
+
+
 def _collect_container_timers(cname: str) -> list[dict[str, str]]:
-    """Načte aktivní polarita-* časovače uvnitř jednoho běžícího kontejneru (rychle, bez čekání na CT bez systemd)."""
+    """Načte aktivní polarita-* časovače uvnitř kontejneru (jen pro CT, které mají polarita-*.timer)."""
+    if not _container_has_polarita_timers(cname):
+        return []
     found: list[dict[str, str]] = []
     try:
         cout = subprocess.check_output(
             [
                 "incus", "exec", "-T", cname, "--",
-                "sh", "-c",
-                "test -d /run/systemd/system && systemctl list-timers --all --no-pager --no-legend || true",
+                "systemctl", "list-timers", "--all", "--no-pager", "--no-legend",
             ],
             text=True,
-            timeout=5,
+            timeout=12,
             stderr=subprocess.DEVNULL,
         )
         crows = _parse_systemd_timers_output(cout, source_host=cname)
-        # Uvnitř kontejnerů nás zajímají především firemní polarita-* časovače (ne systémový dpkg-db-backup v každém CT)
         crows = [r for r in crows if r["unit"].startswith("polarita-")]
         if crows:
             units = [r["unit"] for r in crows]
@@ -2094,7 +2111,7 @@ def _collect_container_timers(cname: str) -> list[dict[str, str]]:
                         *units,
                     ],
                     text=True,
-                    timeout=5,
+                    timeout=12,
                     stderr=subprocess.DEVNULL,
                 )
                 meta_by_id: dict[str, dict[str, str]] = {}
@@ -2309,9 +2326,10 @@ def get_scheduled_tasks_snapshot(*, force: bool = False) -> dict[str, Any]:
 
     # Dynamické paralelní zjištění všech pravidelných úloh napříč VŠEMI běžícími kontejnery
     containers = _discover_running_containers()
-    if containers:
-        with ThreadPoolExecutor(max_workers=min(16, len(containers))) as pool:
-            for crows in pool.map(_collect_container_timers, containers):
+    timer_containers = [c for c in containers if _container_has_polarita_timers(c)]
+    if timer_containers:
+        with ThreadPoolExecutor(max_workers=min(4, len(timer_containers))) as pool:
+            for crows in pool.map(_collect_container_timers, timer_containers):
                 container_timers.extend(crows)
     container_timers.sort(key=lambda r: (r["host"], r["unit"]))
 
