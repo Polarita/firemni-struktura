@@ -8,13 +8,19 @@ trap 'rm -r -- "$tmp"' EXIT
 for phase in sber obnova hovory; do
     cmd=sber.py
     timeout_line="TimeoutStartSec=50min"
-    io_prio_line="IOSchedulingPriority=7"
+    nice_line="Nice=5"
+    io_prio_line="IOSchedulingPriority=2"
     if [[ $phase == obnova ]]; then
         cmd=obnov.py
         timeout_line="TimeoutStartSec=120min"
+        nice_line="Nice=0"
         io_prio_line="IOSchedulingPriority=4"
     fi
-    if [[ $phase == hovory ]]; then cmd=hovory_sber.py; fi
+    if [[ $phase == hovory ]]; then
+        cmd=hovory_sber.py
+        nice_line="Nice=10"
+        io_prio_line="IOSchedulingPriority=5"
+    fi
     unit=polarita-restic-$phase
     cat >"$tmp/$unit.service" <<UNIT
 [Unit]
@@ -25,7 +31,7 @@ RequiresMountsFor=/srv/polarita/backups/restic-test /srv/polarita/infra/restic-t
 Type=oneshot
 ExecStart=/usr/bin/python3 $src/$cmd
 $timeout_line
-Nice=10
+$nice_line
 IOSchedulingClass=best-effort
 $io_prio_line
 UMask=0077

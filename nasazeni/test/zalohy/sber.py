@@ -34,11 +34,11 @@ BACKUPS = Path("/srv/polarita/backups")
 def rest_env(repo=REPO):
     return {**os.environ,"RESTIC_REPOSITORY":repo,"RESTIC_REST_USERNAME":"polarita-test",
             "RESTIC_REST_PASSWORD":credential("restic-http"),"RESTIC_PASSWORD":credential("restic-repozitar"),
-            "GOMAXPROCS":"2","GOMEMLIMIT":"180MiB"}
+            "GOMAXPROCS":"4","GOMEMLIMIT":"384MiB"}
 
 
 def rest(env,*args,check=True,**kwargs):
-    return subprocess.run(["restic","--cacert",CA,"--no-cache","-o","rest.connections=2",*args],
+    return subprocess.run(["restic","--cacert",CA,"--no-cache","-o","rest.connections=4",*args],
                           env=env,check=check,**kwargs)
 
 
@@ -123,28 +123,82 @@ def collect_muj_profil(root, source_dir=None):
     }
 
 
+def select_pgbackrest_paths(pgbackrest_root, stanza="polarita"):
+    """Vybere minimální konzistentní řetězec pgBackRest (latest + rodičovská full záloha + WAL od startu)."""
+    root = Path(pgbackrest_root)
+    backup_dir = root / "backup" / stanza
+    archive_dir = root / "archive" / stanza
+    latest_link = backup_dir / "latest"
+    info_path = backup_dir / "backup.info"
+    if not latest_link.is_symlink() or not info_path.is_file():
+        return ["."]
+    latest_label = os.readlink(latest_link).strip("/")
+    if not latest_label or "/" in latest_label:
+        return ["."]
+
+    in_current = False
+    latest_meta = None
+    for raw_line in info_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if line.startswith("[") and line.endswith("]"):
+            in_current = (line == "[backup:current]")
+            continue
+        if in_current and line.startswith(latest_label + "="):
+            _, raw_json = line.split("=", 1)
+            latest_meta = json.loads(raw_json)
+            break
+    if not isinstance(latest_meta, dict):
+        return ["."]
+
+    needed_labels = []
+    for ref in (latest_meta.get("backup-reference") or []):
+        ref_str = str(ref).strip()
+        if ref_str and ref_str not in needed_labels:
+            needed_labels.append(ref_str)
+    if latest_label not in needed_labels:
+        needed_labels.append(latest_label)
+
+    selected = []
+    for rel_name in ("backup.info", "backup.info.copy", "latest"):
+        candidate = backup_dir / rel_name
+        if candidate.exists() or candidate.is_symlink():
+            selected.append(f"backup/{stanza}/{rel_name}")
+    for label in needed_labels:
+        if not (backup_dir / label).is_dir():
+            return ["."]
+        selected.append(f"backup/{stanza}/{label}")
+
+    wal_start = str(latest_meta.get("backup-archive-start") or "").strip().upper()
+    if archive_dir.is_dir():
+        for rel_name in ("archive.info", "archive.info.copy"):
+            if (archive_dir / rel_name).is_file():
+                selected.append(f"archive/{stanza}/{rel_name}")
+        wal_prefix_min = wal_start[:16] if len(wal_start) == 24 else ""
+        for entry in sorted(archive_dir.iterdir()):
+            if not entry.is_dir():
+                continue
+            for sub in sorted(entry.iterdir()):
+                sub_rel = sub.relative_to(root).as_posix()
+                if not sub.is_dir():
+                    selected.append(sub_rel)
+                    continue
+                if wal_prefix_min and len(sub.name) == 16 and sub.name.upper() < wal_prefix_min:
+                    continue
+                if not wal_start or len(wal_start) != 24 or len(sub.name) != 16 or sub.name.upper() > wal_prefix_min:
+                    selected.append(sub_rel)
+                    continue
+                for wal_file in sorted(sub.iterdir()):
+                    seg = wal_file.name[:24].upper()
+                    if len(seg) < 24 or not re.fullmatch(r"[0-9A-F]{24}", seg) or seg >= wal_start:
+                        selected.append(wal_file.relative_to(root).as_posix())
+    return selected or ["."]
+
+
 def collect(root):
+    # Nejprve posbíráme všechny nedatabázové zdroje, aby PITR bod a export PostgreSQL
+    # proběhly těsně před Restic snapshotem (minimalizace RPO odstupu transakce od snímku).
     with snapshot("polarita_zfs/data/incus/pool/containers/postgres-test") as src:
         inzenyring.sber(src/"rootfs",root/"inzenyring")
-    original = pg.proof(pg.DB,"postgres").hex()
-    with subprocess.Popen(["incus","exec","-T",pg.DB,"--","runuser","-u","postgres","--",
-                           pg.PG+"pg_dumpall","--no-tablespaces"],stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as dump:
-        with dump.stdout, gzip.open(root/"cluster.sql.gz","wb",compresslevel=3) as out:
-            shutil.copyfileobj(dump.stdout,out)
-        if dump.wait():
-            raise RuntimeError("Export databází selhal")
-    if pg.proof(pg.DB,"postgres").hex()!=original:
-        raise RuntimeError("Během sběru se změnila struktura databází")
-    (root/"postgres.sha256").write_text(original+"\n")
-    point = subprocess.run(["incus","exec","-T",pg.DB,"--","bash","-se"],
-                           input=(TEST/"zalohy/wal-sber.sh").read_bytes(),stdout=subprocess.PIPE,
-                           check=True,timeout=1800).stdout.decode().splitlines()[-1]
-    if not re.fullmatch(r"polarita_[0-9a-f]{32} [0-9A-F]+/[0-9A-F]+ [0-9A-F]+/[0-9A-F]+", point):
-        raise RuntimeError("Chybí cílový bod obnovy v potvrzeném WAL segmentu")
-    (root/"pitr-cil.txt").write_text(point+"\n")
-    with snapshot("polarita_zfs/data/postgres") as src:
-        subprocess.run(["tar","-cf",str(root/"pgbackrest.tar"),"-C",str(src/"test/pgbackrest"),"."],check=True)
     with snapshot("polarita_zfs/vault") as src:
         target=root/"znalosti"
         target.mkdir()
@@ -210,7 +264,32 @@ def collect(root):
             shutil.copyfile(source / "finops.json", target / "finops.json")
         copytree(source / "test", target / "data")
     infrastruktura.collect(root, snapshot)
+    # Předběžné zahashování nedatabázových souborů ještě před vytvořením PITR bodu PostgreSQL.
     sums={str(f.relative_to(root)):hashfile(f) for f in root.rglob("*") if not f.is_symlink() and f.is_file()}
+    # PostgreSQL logický export + čerstvý PITR WAL bod + minimální pgBackRest řetězec až na konci sběru.
+    original = pg.proof(pg.DB,"postgres").hex()
+    with subprocess.Popen(["incus","exec","-T",pg.DB,"--","runuser","-u","postgres","--",
+                           pg.PG+"pg_dumpall","--no-tablespaces"],stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as dump:
+        with dump.stdout, gzip.open(root/"cluster.sql.gz","wb",compresslevel=1) as out:
+            shutil.copyfileobj(dump.stdout,out)
+        if dump.wait():
+            raise RuntimeError("Export databází selhal")
+    if pg.proof(pg.DB,"postgres").hex()!=original:
+        raise RuntimeError("Během sběru se změnila struktura databází")
+    (root/"postgres.sha256").write_text(original+"\n")
+    point = subprocess.run(["incus","exec","-T",pg.DB,"--","bash","-se"],
+                           input=(TEST/"zalohy/wal-sber.sh").read_bytes(),stdout=subprocess.PIPE,
+                           check=True,timeout=1800).stdout.decode().splitlines()[-1]
+    if not re.fullmatch(r"polarita_[0-9a-f]{32} [0-9A-F]+/[0-9A-F]+ [0-9A-F]+/[0-9A-F]+", point):
+        raise RuntimeError("Chybí cílový bod obnovy v potvrzeném WAL segmentu")
+    (root/"pitr-cil.txt").write_text(point+"\n")
+    with snapshot("polarita_zfs/data/postgres") as src:
+        backrest_src = src / "test/pgbackrest"
+        rel_paths = select_pgbackrest_paths(backrest_src)
+        subprocess.run(["tar","-cf",str(root/"pgbackrest.tar"),"-C",str(backrest_src),*rel_paths],check=True)
+    for rel_name in ("cluster.sql.gz", "postgres.sha256", "pitr-cil.txt", "pgbackrest.tar"):
+        sums[rel_name] = hashfile(root / rel_name)
     (root/"soubory.sha256.json").write_text(json.dumps(sums,sort_keys=True))
     return len(sums)
 

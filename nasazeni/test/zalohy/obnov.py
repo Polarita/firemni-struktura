@@ -18,6 +18,25 @@ import sys
 from sber import CA,WORK,TEST,pg,provoz,rest,rest_env
 
 _SNAP_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+RTO_TARGET_SECONDS = 3600
+RPO_TARGET_SECONDS = 900
+
+
+def evaluate_dr_slos(rto_s, rpo_s, *, rto_target_s=RTO_TARGET_SECONDS, rpo_target_s=RPO_TARGET_SECONDS):
+    """Vyhodnotí odděleně RTO a RPO vůči projektovým limitům (<= 60 min / <= 15 min)."""
+    rto_val = round(float(rto_s), 3)
+    rpo_val = round(float(rpo_s), 3)
+    rto_ok = 0.0 <= rto_val <= float(rto_target_s)
+    rpo_ok = 0.0 <= rpo_val <= float(rpo_target_s)
+    return {
+        "rto_s": rto_val,
+        "rto_cil_s": int(rto_target_s),
+        "rto_ok": rto_ok,
+        "rpo_s": rpo_val,
+        "rpo_cil_s": int(rpo_target_s),
+        "rpo_ok": rpo_ok,
+        "rto_rpo_ok": rto_ok and rpo_ok,
+    }
 
 _IN_CONTAINER_MUJ_PROFIL_VERIFY = r"""
 import json, sqlite3, sys
@@ -273,6 +292,8 @@ def main():
         capacity = stack.enter_context(Path("/run/polarita-test-zatez.lock").open("a"))
         fcntl.flock(capacity, fcntl.LOCK_EX)
         started = time.monotonic()
+        phases = {}
+        phase_t0 = started
         records = json.loads(rest(rest_env(),"snapshots","--json","--no-lock",snap,capture_output=True).stdout)
         if len(records)!=1 or records[0]["id"]!=snap:
             raise RuntimeError("Nejednoznačný snímek pro zkoušku")
@@ -280,18 +301,29 @@ def main():
         if snap_dt is None:
             raise RuntimeError("Snímek neobsahuje platnou časovou značku")
         age = (datetime.now(timezone.utc) - snap_dt).total_seconds()
-        pg.run("incus","init",prepared,name,"-p","default","-p","sandbox_airgap","-c","limits.memory=768MiB")
+        pg.run("incus","init",prepared,name,"-p","default","-p","sandbox_airgap","-c","limits.memory=1536MiB")
         stack.callback(pg.run,"incus","delete","--force",name)
         pg.run("incus","start",name)
         pg.start_restore_cluster(name)
+        # Dočasný ověřovací cluster v izolované instanci může vypnout fsync a navýšit paměť pro rychlý import.
+        pg.inside(name,"runuser","-u","postgres","--","psql","-Xq","-v","ON_ERROR_STOP=1","-U","obnova_test","-d","postgres","-c",
+                  "ALTER SYSTEM SET fsync = 'off'; ALTER SYSTEM SET full_page_writes = 'off'; "
+                  "ALTER SYSTEM SET synchronous_commit = 'off'; ALTER SYSTEM SET maintenance_work_mem = '64MB'; "
+                  "ALTER SYSTEM SET checkpoint_timeout = '30min';")
+        pg.inside(name,"runuser","-u","postgres","--",pg.PG+"pg_ctl","-D","/var/lib/postgresql/obnova",
+                  "-l","/var/lib/postgresql/obnova/restore.log","-m","fast","-w","restart")
         pg.inside(name,"install","-d","-m","0700","/var/tmp/obnova-polarita")
-        with subprocess.Popen(["restic","--cacert",CA,"--no-cache","dump",snap,"/"],env=rest_env(),
+        phases["incus_init_s"] = round(time.monotonic() - phase_t0, 2)
+        phase_t0 = time.monotonic()
+        with subprocess.Popen(["restic","--cacert",CA,"--no-cache","-o","rest.connections=4","dump",snap,"/"],env=rest_env(),
                               stdin=subprocess.DEVNULL,stdout=subprocess.PIPE) as dump:
             with dump.stdout:
                 subprocess.run(["incus","exec","-T",name,"--","tar","-xf","-","--no-same-owner",
                                 "-C","/var/tmp/obnova-polarita"],stdin=dump.stdout,check=True)
             if dump.wait():
                 raise RuntimeError("Restic nedokončil čtení snapshotu")
+        phases["restic_dump_s"] = round(time.monotonic() - phase_t0, 2)
+        phase_t0 = time.monotonic()
         subprocess.run(["incus","file","push","--mode=0755","/srv/polarita/infra/openbao-test/bin/bao",name+"/var/tmp/bao"],check=True)
         subprocess.run(["incus","file","push","--mode=0644",str(TEST/"zalohy/over_soubory.py"),name+"/var/tmp/over_soubory.py"],check=True)
         for filename in ("inzenyring.py","over_infrastrukturu.py","identita_vpn.py","over_zulip.py","over_paperclip.py","over_rozhodnuti.py"):
@@ -303,11 +335,15 @@ def main():
             timeout=60,
         ).strip()
         profil_info = json.loads(profil_raw)
+        phases["over_soubory_s"] = round(time.monotonic() - phase_t0, 2)
+        phase_t0 = time.monotonic()
         subprocess.run(["incus","file","push","--mode=0400",str(TEST/"zalohy/obnov_raft.py"),name+"/run/obnov_raft.py"],check=True)
         seal = pg.run("systemd-creds","decrypt","--name=bao-pecet",str(provoz.p.VAULT/"pecet.cred"),"-")
         payload = {"seal":base64.b64encode(seal).decode(),"manager":provoz.p.recover("bao-sprava")}
         subprocess.run(["incus","exec","-T",name,"--","python3","/run/obnov_raft.py"],
                        input=json.dumps(payload).encode(), check=True, timeout=180)
+        phases["openbao_s"] = round(time.monotonic() - phase_t0, 2)
+        phase_t0 = time.monotonic()
         # Import zapisuje do dočasného izolovaného clusteru. Po jeho dokončení vynutíme zápis celého WAL.
         pg.run("incus","exec","-T",name,"--","bash","-ec", """
 set -euo pipefail
@@ -320,22 +356,36 @@ gzip -dc /var/tmp/obnova-polarita/cluster.sql.gz |
         if pg.proof(name,"obnova_test").hex()!=saved:
             raise RuntimeError("Schémata databází, účty nebo identita po obnově nesouhlasí")
         cluster_max_tx_utc = _query_cluster_max_tx_utc(name)
+        phases["postgres_logical_s"] = round(time.monotonic() - phase_t0, 2)
+        phase_t0 = time.monotonic()
         subprocess.run(["incus","exec","-T",name,"--","python3","/var/tmp/over_zulip.py"],check=True)
         subprocess.run(["incus","exec","-T",name,"--","python3","/var/tmp/over_paperclip.py"],check=True)
         subprocess.run(["incus","exec","-T",name,"--","python3","/var/tmp/over_rozhodnuti.py"],check=True)
+        phases["app_verify_s"] = round(time.monotonic() - phase_t0, 2)
+        phase_t0 = time.monotonic()
+        # Před PITR obnovou zastavíme první dočasný PostgreSQL cluster a uvolníme paměť i disk.
+        pg.inside(name,"bash","-ec",
+                  "runuser -u postgres -- /usr/lib/postgresql/18/bin/pg_ctl -D /var/lib/postgresql/obnova -m fast -w stop >/dev/null 2>&1 || true; "
+                  "rm -rf /var/lib/postgresql/obnova /var/tmp/obnova-polarita/cluster.sql.gz")
         pitr_meta = None
         if subprocess.run(["incus","exec","-T",name,"--","test","-f","/var/tmp/obnova-polarita/pitr-cil.txt"]).returncode == 0:
             subprocess.run(["incus","exec","-T",name,"--","bash","-se"],input=(TEST/"zalohy/wal-obnov.sh").read_bytes(),check=True)
             if subprocess.run(["incus","exec","-T",name,"--","test","-f","/var/tmp/obnova-polarita/pitr-meta.json"]).returncode == 0:
                 pitr_meta = json.loads(pg.inside(name,"cat","/var/tmp/obnova-polarita/pitr-meta.json").decode())
+        phases["pitr_wal_s"] = round(time.monotonic() - phase_t0, 2)
         tx_info = select_last_recovered_tx(snap_dt, pitr_meta=pitr_meta, cluster_max_tx_utc=cluster_max_tx_utc)
         remote_link = resolve_remote_snapshot_linkage(snap, WORK / "posledni-offsite-zaloha.json")
+        rto_elapsed = round(time.monotonic() - started)
+        slo_eval = evaluate_dr_slos(rto_elapsed, tx_info["rpo_transakce_s"])
         evidence = {
             "restic_snapshot": snap,
             "snimek_cas_utc": tx_info["snimek_cas_utc"],
             "posledni_transakce_utc": tx_info["posledni_transakce_utc"],
             "posledni_transakce_zdroj": tx_info["posledni_transakce_zdroj"],
             "rpo_transakce_s": tx_info["rpo_transakce_s"],
+            "rpo_s": slo_eval["rpo_s"],
+            "rpo_cil_s": slo_eval["rpo_cil_s"],
+            "rpo_ok": slo_eval["rpo_ok"],
             "pitr_replay_lsn": tx_info["pitr_replay_lsn"],
             "vzdaleny_snimek_id": remote_link["vzdaleny_snimek_id"],
             "vzdaleny_zdroj_id": remote_link["vzdaleny_zdroj_id"],
@@ -344,13 +394,22 @@ gzip -dc /var/tmp/obnova-polarita/cluster.sql.gz |
             "muj_profil_audit_zaznamu": profil_info.get("muj_profil_audit_zaznamu", 0),
             "muj_profil_tabulky": profil_info.get("muj_profil_tabulky", {}),
             "vek_zalohy_s": round(age),
-            "obnova_s": round(time.monotonic()-started),
+            "obnova_s": rto_elapsed,
+            "rto_s": slo_eval["rto_s"],
+            "rto_cil_s": slo_eval["rto_cil_s"],
+            "rto_ok": slo_eval["rto_ok"],
+            "rto_rpo_ok": slo_eval["rto_rpo_ok"],
+            "faze_s": phases,
             "dokonceno_utc": datetime.now(timezone.utc).isoformat(),
         }
         mark = WORK/".overena-obnova-next"
         mark.write_text(json.dumps(evidence, ensure_ascii=False)+"\n")
         mark.replace(WORK/"posledni-overena-obnova.json")
-        print("Z testovacího Restic snapshotu "+snap+" bylo v izolované instanci obnoveno všech 15 databází.")
+        print(
+            f"Z testovacího Restic snapshotu {snap} bylo v izolované instanci obnoveno všech 15 databází "
+            f"(RTO={slo_eval['rto_s']} s/{slo_eval['rto_cil_s']} s [{'OK' if slo_eval['rto_ok'] else 'FAIL'}], "
+            f"RPO={slo_eval['rpo_s']} s/{slo_eval['rpo_cil_s']} s [{'OK' if slo_eval['rpo_ok'] else 'FAIL'}])."
+        )
 
 
 if __name__=="__main__":

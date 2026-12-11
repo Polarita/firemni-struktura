@@ -67,6 +67,7 @@ DEFAULT_VERIFY_BASE_URL = "https://akademie.polarita.cz/overeni"
 CROCKFORD_B32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 VERDICT_VALUES = {"PROSPĚL", "NEPROSPĚL"}
 PASSING_SCORE_PCT = 80.0
+SCORE_PCT_TOLERANCE = 0.05
 _ORAL_NEGATIVE_RE = re.compile(
     r"\b(?:neprospel\w*|nevyhovel\w*|nesplnil\w*|nezpusobil\w*|nedostatecn\w*|nedokonc\w*|fail\w*|ne)\b"
 )
@@ -238,16 +239,150 @@ def _parse_bool_flag(value: Any, field_name: str) -> bool:
     raise DocumentValidationError(f"Předpoklad '{field_name}' musí být zadán jako ANO/NE nebo bool.")
 
 
-def _parse_score_pct(value: Any) -> float | int:
+def _parse_score_pct(value: Any, field_name: str = "skore_pct") -> float | int:
     if isinstance(value, bool) or value is None:
-        raise DocumentValidationError("Chybí platný výsledek testu 'skore_pct'.")
+        raise DocumentValidationError(f"Chybí platný výsledek testu '{field_name}'.")
     try:
         score = float(value)
     except (TypeError, ValueError) as err:
-        raise DocumentValidationError(f"Neplatná hodnota 'skore_pct': {value!r}.") from err
+        raise DocumentValidationError(f"Neplatná hodnota '{field_name}': {value!r}.") from err
     if score < 0 or score > 100:
-        raise DocumentValidationError(f"Hodnota 'skore_pct' musí být v rozsahu 0 až 100 (zjištěno {score}).")
+        raise DocumentValidationError(f"Hodnota '{field_name}' musí být v rozsahu 0 až 100 (zjištěno {score}).")
     return int(score) if score.is_integer() else round(score, 2)
+
+
+def _normalize_number(value: float) -> int | float:
+    rounded = round(value, 2)
+    return int(round(rounded)) if abs(rounded - round(rounded)) < 1e-9 else rounded
+
+
+def _parse_non_negative_float(value: Any, field_name: str, *, allow_zero: bool = True) -> int | float:
+    if isinstance(value, bool) or value is None:
+        raise DocumentValidationError(f"Neplatná číselná hodnota v poli '{field_name}': {value!r}.")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as err:
+        raise DocumentValidationError(f"Neplatná číselná hodnota v poli '{field_name}': {value!r}.") from err
+    if (allow_zero and parsed < 0) or (not allow_zero and parsed <= 0):
+        op = ">= 0" if allow_zero else "> 0"
+        raise DocumentValidationError(f"Pole '{field_name}' musí být {op} (zjištěno {parsed}).")
+    return _normalize_number(parsed)
+
+
+def _parse_non_negative_int(value: Any, field_name: str, *, allow_zero: bool = True) -> int:
+    if isinstance(value, bool) or value is None:
+        raise DocumentValidationError(f"Neplatné celé číslo v poli '{field_name}': {value!r}.")
+    try:
+        parsed_float = float(value)
+    except (TypeError, ValueError) as err:
+        raise DocumentValidationError(f"Neplatné celé číslo v poli '{field_name}': {value!r}.") from err
+    if not parsed_float.is_integer():
+        raise DocumentValidationError(f"Pole '{field_name}' musí být celé číslo (zjištěno {value!r}).")
+    parsed = int(parsed_float)
+    if (allow_zero and parsed < 0) or (not allow_zero and parsed <= 0):
+        op = ">= 0" if allow_zero else "> 0"
+        raise DocumentValidationError(f"Pole '{field_name}' musí být {op} (zjištěno {parsed}).")
+    return parsed
+
+
+def _resolve_written_score(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Vypočte a ověří konzistenci procentního výsledku písemného testu z bodů / správných odpovědí."""
+    raw_achieved = payload.get("pisemna_body_dosazene")
+    if raw_achieved is None and "body_dosazene" in payload:
+        raw_achieved = payload.get("body_dosazene")
+    raw_max = payload.get("pisemna_body_max")
+    if raw_max is None and "body_max" in payload:
+        raw_max = payload.get("body_max")
+
+    raw_correct = payload.get("spravne_odpovedi")
+    if raw_correct is None and "spravne" in payload:
+        raw_correct = payload.get("spravne")
+    raw_total = payload.get("celkem_otazek")
+    if raw_total is None and "celkem" in payload:
+        raw_total = payload.get("celkem")
+
+    if (raw_achieved is None) != (raw_max is None):
+        raise DocumentValidationError(
+            "Pole 'pisemna_body_dosazene' a 'pisemna_body_max' musí být zadána společně."
+        )
+    if (raw_correct is None) != (raw_total is None):
+        raise DocumentValidationError(
+            "Pole 'spravne_odpovedi' a 'celkem_otazek' musí být zadána společně."
+        )
+
+    points_achieved: int | float | None = None
+    points_max: int | float | None = None
+    if raw_achieved is not None and raw_max is not None:
+        points_achieved = _parse_non_negative_float(raw_achieved, "pisemna_body_dosazene", allow_zero=True)
+        points_max = _parse_non_negative_float(raw_max, "pisemna_body_max", allow_zero=False)
+        if float(points_achieved) > float(points_max):
+            raise DocumentValidationError(
+                f"Dosažené body ({points_achieved}) nesmí překročit maximum bodů ({points_max})."
+            )
+
+    correct_count: int | None = None
+    total_count: int | None = None
+    if raw_correct is not None and raw_total is not None:
+        correct_count = _parse_non_negative_int(raw_correct, "spravne_odpovedi", allow_zero=True)
+        total_count = _parse_non_negative_int(raw_total, "celkem_otazek", allow_zero=False)
+        if correct_count > total_count:
+            raise DocumentValidationError(
+                f"Počet správných odpovědí ({correct_count}) nesmí překročit celkový počet otázek ({total_count})."
+            )
+
+    manual_scores: list[tuple[str, float | int]] = []
+    if payload.get("skore_pct") is not None:
+        manual_scores.append(("skore_pct", _parse_score_pct(payload.get("skore_pct"), "skore_pct")))
+    if payload.get("pisemna_skore_pct") is not None:
+        manual_scores.append(
+            ("pisemna_skore_pct", _parse_score_pct(payload.get("pisemna_skore_pct"), "pisemna_skore_pct"))
+        )
+    if len(manual_scores) == 2 and abs(float(manual_scores[0][1]) - float(manual_scores[1][1])) > SCORE_PCT_TOLERANCE:
+        raise DocumentValidationError(
+            f"Rozporná procentní pole 'skore_pct' ({manual_scores[0][1]} %) a "
+            f"'pisemna_skore_pct' ({manual_scores[1][1]} %)."
+        )
+
+    computed_pct: float | None = None
+    basis_label = ""
+    if points_achieved is not None and points_max is not None:
+        computed_pct = (float(points_achieved) / float(points_max)) * 100.0
+        basis_label = f"{points_achieved}/{points_max} bodů"
+    elif correct_count is not None and total_count is not None:
+        computed_pct = (correct_count / total_count) * 100.0
+        points_achieved = correct_count
+        points_max = total_count
+        basis_label = f"{correct_count}/{total_count} správných odpovědí"
+
+    if computed_pct is not None:
+        normalized_pct = _normalize_number(computed_pct)
+        for field_name, manual_val in manual_scores:
+            if abs(float(manual_val) - computed_pct) > SCORE_PCT_TOLERANCE:
+                raise DocumentValidationError(
+                    f"Rozporný výsledek písemného testu: zadané '{field_name}' ({manual_val} %) "
+                    f"neodpovídá vypočtenému výsledku {normalized_pct} % ({basis_label}). "
+                    "Vydání dokladu je zablokováno."
+                )
+        effective_pct: int | float = normalized_pct
+    elif manual_scores:
+        effective_pct = manual_scores[0][1]
+    else:
+        raise DocumentValidationError(
+            "Chybí platný výsledek testu ('pisemna_body_dosazene'/'pisemna_body_max', "
+            "'spravne_odpovedi'/'celkem_otazek' nebo 'skore_pct')."
+        )
+
+    resolved: dict[str, Any] = {
+        "skore_pct": effective_pct,
+        "pisemna_skore_pct": effective_pct,
+    }
+    if points_achieved is not None and points_max is not None:
+        resolved["pisemna_body_dosazene"] = points_achieved
+        resolved["pisemna_body_max"] = points_max
+    if correct_count is not None and total_count is not None:
+        resolved["spravne_odpovedi"] = correct_count
+        resolved["celkem_otazek"] = total_count
+    return resolved
 
 
 # --- Čistý QR kodér v Pythonu 3 stdlib (GF(256), úroveň M, verze 1..10) -----------------------
@@ -636,7 +771,8 @@ def build_document_context(
     provedeno_iso = exam_date.isoformat()
     expected_expiry = add_three_years(exam_date)
 
-    skore_pct = _parse_score_pct(payload.get("skore_pct"))
+    score_info = _resolve_written_score(payload)
+    skore_pct = score_info["skore_pct"]
     druh_cfg = DRUH_CONFIG[druh]
     druh_nazev = _optional_str(payload, "druh_nazev") or druh_cfg["nazev"]
     rozsah_napeti = _optional_str(payload, "rozsah_napeti") or druh_cfg["vychozi_rozsah"]
@@ -651,8 +787,12 @@ def build_document_context(
         "ucastnik_kod": ucastnik_kod,
         "provedeno": provedeno_iso,
         "skore_pct": skore_pct,
+        "pisemna_skore_pct": score_info["pisemna_skore_pct"],
         "misto_zkousky": _optional_str(payload, "misto_zkousky") or "Praha · Elektro Akademie Polarita",
     }
+    for score_key in ("pisemna_body_dosazene", "pisemna_body_max", "spravne_odpovedi", "celkem_otazek"):
+        if score_key in score_info:
+            ctx[score_key] = score_info[score_key]
     for opt_key in (
         "titul_pred",
         "titul_za",
@@ -669,9 +809,6 @@ def build_document_context(
             ctx[opt_key] = opt_val
     if "datum_narozeni" in ctx:
         ctx["datum_narozeni"] = parse_iso_date(ctx["datum_narozeni"], "datum_narozeni").isoformat()
-    for count_key in ("spravne_odpovedi", "celkem_otazek"):
-        if payload.get(count_key) is not None:
-            ctx[count_key] = int(payload[count_key])
 
     primary_doc_no: str
     overil_komisar = _optional_str(payload, "overil_komisar")

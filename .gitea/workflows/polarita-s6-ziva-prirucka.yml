@@ -1,4 +1,4 @@
-# Gitea Actions pipeline pro Blok 18 / Balíček S6 — Samo-dokumentující E2E testy a živá příručka (Polarita-5.0).
+# Gitea Actions pipeline pro Blok 18 / Balíček S6 — Samo-dokumentující E2E testy a živá příručka (Polarita-5.1).
 # Běží v režimu host v kontejneru polarita-incus bez Dockeru, bez akcí z tržiště a bez přístupu k produkčním tajemstvím.
 name: polarita-s6-ziva-prirucka
 

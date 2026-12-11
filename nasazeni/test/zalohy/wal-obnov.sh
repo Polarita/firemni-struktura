@@ -9,6 +9,7 @@ work=/var/lib/postgresql/obnova-pitr
 pg=(runuser -u postgres --)
 install -d -m 0700 -o postgres -g postgres "$work" "$work/db" "$work/repo" "$work/socket"
 "${pg[@]}" tar --no-same-owner -xf - -C "$work/repo" <"$source_dir/pgbackrest.tar"
+rm -f "$source_dir/pgbackrest.tar"
 cat >"$work/pgbackrest.conf" <<CONF
 [global]
 repo1-path=$work/repo
@@ -19,7 +20,14 @@ log-level-file=off
 pg1-path=$work/db
 CONF
 chmod 0644 "$work/pgbackrest.conf"
-"${pg[@]}" pgbackrest --config="$work/pgbackrest.conf" --stanza=polarita --type=name --target="$target" --target-action=pause restore
+restore_set=()
+if [[ -L "$work/repo/backup/polarita/latest" ]]; then
+    latest_label=$(readlink "$work/repo/backup/polarita/latest")
+    if [[ -n "$latest_label" && "$latest_label" != */* ]]; then
+        restore_set=(--set="$latest_label")
+    fi
+fi
+"${pg[@]}" pgbackrest --config="$work/pgbackrest.conf" --stanza=polarita "${restore_set[@]}" --type=name --target="$target" --target-action=pause restore
 cat >"$work/postgresql.conf" <<CONF
 listen_addresses = ''
 port = 55432
@@ -27,8 +35,11 @@ unix_socket_directories = '$work/socket'
 hba_file = '$work/pg_hba.conf'
 ident_file = '$work/pg_ident.conf'
 ssl = off
-shared_buffers = '16MB'
+shared_buffers = '64MB'
 max_connections = 128
+fsync = off
+full_page_writes = off
+synchronous_commit = off
 archive_mode = off
 hot_standby = on
 CONF

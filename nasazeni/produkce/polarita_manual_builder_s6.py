@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M-23 · Samo-dokumentující E2E testy a živá příručka (Balíček S6 / Blok 18, Polarita-5.0).
+"""M-23 · Samo-dokumentující E2E testy a živá příručka (Balíček S6 / Blok 18, Polarita-5.1).
 
 Čistý Python 3.10+ stdlib bez externích závislostí.
 
@@ -45,7 +45,7 @@ import uuid
 import zlib
 
 VERSION = "3.35"
-RELEASE_TAG = "Polarita-5.0"
+RELEASE_TAG = "Polarita-5.1"
 DEFAULT_VAULT_DIR = Path("/srv/polarita/vault/07-IT-a-Architektura")
 
 DEFAULT_TIMEBOX_MINUTES = 30.0
@@ -235,7 +235,7 @@ def create_synthetic_svg_bytes(title: str, subtitle: str = "TESTOVACÍ PROSTŘED
         '  <rect x="0" y="0" width="800" height="48" fill="#0f172a"/>\n'
         f'  <text x="24" y="30" fill="#f8fafc" font-family="sans-serif" font-size="16">{esc(subtitle)}</text>\n'
         f'  <text x="24" y="110" fill="#0f172a" font-family="sans-serif" font-size="22">{esc(title)}</text>\n'
-        '  <text x="24" y="150" fill="#334155" font-family="sans-serif" font-size="14">Polarita-5.0 · S6 E2E</text>\n'
+        '  <text x="24" y="150" fill="#334155" font-family="sans-serif" font-size="14">Polarita-5.1 · S6 E2E</text>\n'
         "</svg>\n"
     )
     return svg.encode("utf-8")
@@ -1696,7 +1696,7 @@ def run_demo_dod() -> dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="M-23 · S6 Manual Builder a řízená 30min smyčka (Polarita-5.0).")
+    parser = argparse.ArgumentParser(description="M-23 · S6 Manual Builder a řízená 30min smyčka (Polarita-5.1).")
     parser.add_argument("--demo-dod", action="store_true", help="Spustí syntetické ověření DoD Bloku 18.")
     parser.add_argument("--build-manual", metavar="DIR", help="Sestaví příručku z manifestů a snímků v DIR.")
     parser.add_argument("--output-dir", default=str(DEFAULT_VAULT_DIR), help="Výstupní adresář Vaultu.")

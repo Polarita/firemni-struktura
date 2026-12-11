@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Čtení a schvalované odesílání e-mailů pro ostrou schránku `info@polarita.cz` (Polarita-5.0).
+"""Čtení a schvalované odesílání e-mailů pro ostrou schránku `info@polarita.cz` (Polarita-5.1).
 
 Čistý Python 3.10+ stdlib (bez externích závislostí):
 - Přísně read-only IMAP synchronizace proti Forpsi (`imap.forpsi.com:993`, TLS):
@@ -40,6 +40,7 @@ import smtplib
 import ssl
 import subprocess
 import sys
+import time
 from typing import Any
 
 _HERE = Path(__file__).resolve().parent
@@ -48,7 +49,7 @@ if str(_HERE) not in sys.path:
 
 import polarita_ocr_faktur as m19  # noqa: E402
 
-RELEASE_TAG = "Polarita-5.0"
+RELEASE_TAG = "Polarita-5.1"
 DEFAULT_ENV_FILE = Path("/etc/polarita-mail-ocr/forpsi-info.env")
 DEFAULT_OCR_STATE_FILE = Path("/var/lib/polarita-mail-ocr/info-posta-ocr-state.json")
 DEFAULT_PG_VM = "postgres-test"
@@ -1199,6 +1200,37 @@ def _extract_uid_and_date_from_meta(meta_bytes: bytes) -> tuple[int | None, str]
     return uid_val, dt_val
 
 
+def _connect_imap_with_retry(
+    config: ForpsiMailConfig,
+    ssl_ctx: ssl.SSLContext,
+    *,
+    imap_factory: Callable[..., Any] | None = None,
+    attempts: int = 3,
+    backoff_base_s: float = 2.0,
+    timeout_s: int = 45,
+) -> Any:
+    """Připojí se k Forpsi IMAP s opakovaným pokusem při přechodném timeoutu sítě."""
+    if imap_factory is not None:
+        return imap_factory(config.imap_host, config.imap_port, ssl_context=ssl_ctx)
+    last_exc: Exception | None = None
+    max_attempts = max(1, int(attempts))
+    for idx in range(max_attempts):
+        try:
+            return imaplib.IMAP4_SSL(
+                config.imap_host,
+                config.imap_port,
+                ssl_context=ssl_ctx,
+                timeout=timeout_s,
+            )
+        except (TimeoutError, OSError) as exc:
+            last_exc = exc
+            if idx + 1 >= max_attempts:
+                break
+            time.sleep(backoff_base_s * (idx + 1))
+    assert last_exc is not None
+    raise last_exc
+
+
 def fetch_forpsi_messages_since(
     config: ForpsiMailConfig,
     *,
@@ -1217,11 +1249,7 @@ def fetch_forpsi_messages_since(
 
     known = {int(u) for u in existing_uids}
     ssl_ctx = ssl.create_default_context()
-    client = (
-        imap_factory(config.imap_host, config.imap_port, ssl_context=ssl_ctx)
-        if imap_factory is not None
-        else imaplib.IMAP4_SSL(config.imap_host, config.imap_port, ssl_context=ssl_ctx, timeout=45)
-    )
+    client = _connect_imap_with_retry(config, ssl_ctx, imap_factory=imap_factory)
 
     messages: list[ParsedEmailMessage] = []
     fetch_errors: list[str] = []

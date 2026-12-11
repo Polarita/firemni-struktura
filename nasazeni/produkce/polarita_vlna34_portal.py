@@ -25,6 +25,7 @@ import sys
 import threading
 from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qs, quote
+from zoneinfo import ZoneInfo
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -43,7 +44,7 @@ import polarita_terenni_pwa as m13
 import polarita_van_wms as m14a
 import polarita_verejny_asistent as m17
 
-RELEASE_TAG = "Polarita-5.0"
+RELEASE_TAG = "Polarita-5.1"
 DEFAULT_PG_VM = "postgres-test"
 DEFAULT_PG_DB = "db_erp_lhutnik"
 DEFAULT_TERENNI_STORAGE_DIR = "/srv/polarita/data/terenni-protokoly"
@@ -127,6 +128,7 @@ _GET_ROUTES: frozenset[str] = frozenset({
     "/bom/pas-ce.pdf",
     "/skoleni",
     "/skoleni/titulky.vtt",
+    "/skoleni/terminy.json",
     "/prirucka",
     "/prirucka/manual.pdf",
     "/hovory",
@@ -152,6 +154,7 @@ _POST_ROUTES: frozenset[str] = frozenset({
     "/cashflow/osa",
     "/bom/revize",
     "/skoleni/waitlist",
+    "/skoleni/termin",
     "/hovory/kontakt",
     "/posta/koncept",
     "/posta/odeslat",
@@ -308,6 +311,333 @@ def _sql_json(val: Any) -> str:
     raw = json.dumps(val, ensure_ascii=False).encode("utf-8")
     b64 = base64.b64encode(raw).decode("ascii")
     return f"convert_from(decode({_sql_lit(b64)}, 'base64'), 'UTF8')::jsonb"
+
+
+# =============================================================================
+# Autoritativní evidence prezenčních termínů zkoušek 2027 (oddělení kurzu od data a místnosti)
+# =============================================================================
+
+EXAM_COURSE_CATALOG: dict[str, dict[str, Any]] = {
+    "AKAD-E2A-ELEKTRO": {
+        "course_code": "AKAD-E2A-ELEKTRO",
+        "prefix": "E2A",
+        "course_name": "Elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+        "default_capacity": 12,
+        "duration_minutes": 180,
+    },
+    "AKAD-E2A-VEDOUCI": {
+        "course_code": "AKAD-E2A-VEDOUCI",
+        "prefix": "VED",
+        "course_name": "Vedoucí elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+        "default_capacity": 12,
+        "duration_minutes": 180,
+    },
+}
+DEFAULT_EXAM_ROOM = "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
+DEFAULT_EXAM_TZ = "Europe/Prague"
+DEFAULT_2027_EXAM_DATES: tuple[str, ...] = (
+    "2027-01-14",
+    "2027-01-28",
+    "2027-02-11",
+    "2027-02-25",
+)
+_AMBIGUOUS_DATE_TERM_RE = re.compile(r"^TERM-\d{4}-\d{2}-\d{2}$", re.IGNORECASE)
+_TIME_FLEX_RE = re.compile(r"^(\d{1,2})[:.](\d{2})(?::\d{2})?$")
+_COURSE_PREFIX_MAP: dict[str, str] = {
+    "E2A": "AKAD-E2A-ELEKTRO",
+    "ELEKTRO": "AKAD-E2A-ELEKTRO",
+    "AKAD-E2A-ELEKTRO": "AKAD-E2A-ELEKTRO",
+    "VED": "AKAD-E2A-VEDOUCI",
+    "VEDOUCI": "AKAD-E2A-VEDOUCI",
+    "AKAD-E2A-VEDOUCI": "AKAD-E2A-VEDOUCI",
+}
+
+
+def normalize_exam_start_time(raw: str) -> str:
+    """Normalizuje začátek zkoušky na tvar HH:MM (z HH:MM, H.MM nebo ISO časového razítka)."""
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("Čas začátku zkoušky nesmí být prázdný.")
+    if "T" in text:
+        dt = datetime.fromisoformat(text)
+        return f"{dt.hour:02d}:{dt.minute:02d}"
+    m = _TIME_FLEX_RE.match(text)
+    if not m:
+        raise ValueError(f"Neplatný čas začátku zkoušky (očekáváno HH:MM nebo H.MM): {raw!r}")
+    hour = int(m.group(1))
+    minute = int(m.group(2))
+    if hour < 0 or hour > 23 or minute < 0 or minute > 59:
+        raise ValueError(f"Čas začátku zkoušky je mimo rozsah 00:00–23:59: {raw!r}")
+    return f"{hour:02d}:{minute:02d}"
+
+
+def format_exam_time_cz(start_time: str) -> str:
+    """Dynamicky naformátuje čas pro český text (např. '09:00' -> '9.00', '13:00' -> '13.00')."""
+    hhmm = normalize_exam_start_time(start_time)
+    hour_s, min_s = hhmm.split(":", 1)
+    return f"{int(hour_s)}.{min_s}"
+
+
+def build_exam_start_iso(exam_date: str, start_time: str, tz_name: str = DEFAULT_EXAM_TZ) -> str:
+    """Sestaví přesné ISO-8601 datum a čas zkoušky v lokální časové zóně (CET/CEST)."""
+    clean_date = str(exam_date or "").strip()
+    if not _DATE_RE.match(clean_date):
+        raise ValueError(f"Neplatné datum zkoušky (očekáváno YYYY-MM-DD): {exam_date!r}")
+    parsed_date = date.fromisoformat(clean_date)
+    hhmm = normalize_exam_start_time(start_time)
+    hour_i, min_i = (int(p) for p in hhmm.split(":", 1))
+    tz = ZoneInfo(tz_name or DEFAULT_EXAM_TZ)
+    dt = datetime(parsed_date.year, parsed_date.month, parsed_date.day, hour_i, min_i, 0, tzinfo=tz)
+    return dt.isoformat()
+
+
+def normalize_exam_course_code(raw: str) -> str:
+    """Normalizuje kód zkouškového kurzu (E2A / AKAD-E2A-ELEKTRO vs VED / AKAD-E2A-VEDOUCI)."""
+    key = str(raw or "").strip().upper()
+    if not key:
+        return ""
+    if key in _COURSE_PREFIX_MAP:
+        return _COURSE_PREFIX_MAP[key]
+    return key
+
+
+def exam_course_prefix(course_code: str) -> str:
+    norm = normalize_exam_course_code(course_code)
+    meta = EXAM_COURSE_CATALOG.get(norm)
+    if meta:
+        return str(meta["prefix"])
+    cleaned = re.sub(r"[^A-Z0-9]+", "", norm.upper())
+    return cleaned[:8] or "KURZ"
+
+
+def canonical_exam_term_id(course_code: str, exam_date: str) -> str:
+    """Stabilní autoritativní ID termínu (nezávislé na změně času ani místnosti)."""
+    clean_date = str(exam_date or "").strip()
+    date.fromisoformat(clean_date)
+    prefix = exam_course_prefix(course_code)
+    return f"EXAM-{prefix}-{clean_date}"
+
+
+def canonical_exam_external_uid(term_id: str) -> str:
+    """Stabilní UID pro párování kalendářových událostí (nikdy podle timestart!)."""
+    return f"polarita-exam:{str(term_id).strip()}"
+
+
+def canonical_exam_term_code(course_code: str, exam_date: str, start_time: str = "09:00") -> str:
+    """Kurzově rozlišený rezervační kód termínu, např. E2A-2027-01-14-0900 vs VED-2027-01-14-0900."""
+    clean_date = str(exam_date or "").strip()
+    date.fromisoformat(clean_date)
+    hhmm = normalize_exam_start_time(start_time).replace(":", "")
+    prefix = exam_course_prefix(course_code)
+    return f"{prefix}-{clean_date}-{hhmm}"
+
+
+def _infer_course_code(course_code: str = "", course_name: str = "", term_code: str = "") -> str:
+    """Odvozuje jednoznačný kód zkouškového kurzu z poskytnutých údajů."""
+    norm_cc = normalize_exam_course_code(course_code)
+    if norm_cc in EXAM_COURSE_CATALOG:
+        return norm_cc
+    tc_upper = str(term_code or "").strip().upper()
+    if (
+        tc_upper.startswith("VED-")
+        or tc_upper.startswith("EXAM-VED-")
+        or "-VED-" in tc_upper
+        or "E2A-VED" in tc_upper
+        or "AKAD-E2A-VEDOUCI" in tc_upper
+    ):
+        return "AKAD-E2A-VEDOUCI"
+    if (
+        tc_upper.startswith("E2A-")
+        or tc_upper.startswith("EXAM-E2A-")
+        or "-E2A-EL-" in tc_upper
+        or "AKAD-E2A-ELEKTRO" in tc_upper
+    ):
+        return "AKAD-E2A-ELEKTRO"
+    cn_lower = str(course_name or "").strip().lower()
+    if "vedoucí" in cn_lower or "vedouci" in cn_lower:
+        return "AKAD-E2A-VEDOUCI"
+    if "elektrotechnik" in cn_lower and "vedoucí" not in cn_lower and "vedouci" not in cn_lower:
+        return "AKAD-E2A-ELEKTRO"
+    return norm_cc
+
+
+def _is_ambiguous_date_only_term_code(term_code: str) -> bool:
+    return bool(_AMBIGUOUS_DATE_TERM_RE.match(str(term_code or "").strip()))
+
+
+def load_canonical_exam_terms_2027(courses_json_path: Path | str | None = None) -> list[dict[str, Any]]:
+    """Načte kanonické termíny prezenčních zkoušek 2027 z jednotného zdroje bez kolize kódů."""
+    path = Path(courses_json_path) if courses_json_path is not None else (_HERE / "akademie-kurzy-data.json")
+    terms: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    if path.is_file():
+        try:
+            raw_doc = json.loads(path.read_text(encoding="utf-8"))
+            courses = raw_doc.get("courses") if isinstance(raw_doc, Mapping) else None
+            if isinstance(courses, list):
+                for course in courses:
+                    if not isinstance(course, Mapping) or not course.get("requires_in_person_exam"):
+                        continue
+                    c_code = normalize_exam_course_code(str(course.get("code") or ""))
+                    if not c_code:
+                        continue
+                    cat = EXAM_COURSE_CATALOG.get(c_code, {})
+                    c_name = str(course.get("name") or cat.get("course_name") or c_code).strip()
+                    slots = course.get("exam_dates") if isinstance(course.get("exam_dates"), list) else []
+                    for slot in slots:
+                        if not isinstance(slot, Mapping):
+                            continue
+                        exam_date = str(slot.get("date") or "").strip()
+                        if not _DATE_RE.match(exam_date):
+                            continue
+                        raw_start = str(slot.get("start_time") or slot.get("start_iso") or "09:00").strip()
+                        start_time = normalize_exam_start_time(raw_start)
+                        start_iso = build_exam_start_iso(exam_date, start_time)
+                        t_id = str(slot.get("term_id") or "").strip() or canonical_exam_term_id(c_code, exam_date)
+                        raw_code = str(slot.get("code") or "").strip()
+                        prefix = exam_course_prefix(c_code)
+                        if (
+                            not raw_code
+                            or _is_ambiguous_date_only_term_code(raw_code)
+                            or not raw_code.upper().startswith(prefix + "-")
+                        ):
+                            t_code = canonical_exam_term_code(c_code, exam_date, start_time)
+                        else:
+                            t_code = raw_code.upper()
+                        if t_id in seen_ids:
+                            continue
+                        seen_ids.add(t_id)
+                        terms.append({
+                            "term_id": t_id,
+                            "external_uid": canonical_exam_external_uid(t_id),
+                            "term_code": t_code,
+                            "published_code": raw_code.upper() if raw_code and not _is_ambiguous_date_only_term_code(raw_code) else t_code,
+                            "course_code": c_code,
+                            "course_name": c_name,
+                            "exam_date": exam_date,
+                            "start_time": start_time,
+                            "timezone_name": DEFAULT_EXAM_TZ,
+                            "start_iso": start_iso,
+                            "duration_minutes": max(60, int(slot.get("duration_minutes") or cat.get("duration_minutes") or 180)),
+                            "capacity": max(1, int(slot.get("capacity") or cat.get("default_capacity") or 12)),
+                            "room": str(slot.get("room") or slot.get("location") or DEFAULT_EXAM_ROOM).strip(),
+                            "status": str(slot.get("status") or "ACTIVE").strip().upper() or "ACTIVE",
+                            "cancel_reason": str(slot.get("cancel_reason") or "").strip(),
+                            "updated_at": "2026-12-11T00:00:00+00:00",
+                        })
+        except Exception:
+            terms = []
+            seen_ids.clear()
+
+    if not terms:
+        for c_code, meta in EXAM_COURSE_CATALOG.items():
+            for exam_date in DEFAULT_2027_EXAM_DATES:
+                t_id = canonical_exam_term_id(c_code, exam_date)
+                terms.append({
+                    "term_id": t_id,
+                    "external_uid": canonical_exam_external_uid(t_id),
+                    "term_code": canonical_exam_term_code(c_code, exam_date, "09:00"),
+                    "course_code": c_code,
+                    "course_name": str(meta["course_name"]),
+                    "exam_date": exam_date,
+                    "start_time": "09:00",
+                    "timezone_name": DEFAULT_EXAM_TZ,
+                    "start_iso": build_exam_start_iso(exam_date, "09:00"),
+                    "duration_minutes": int(meta["duration_minutes"]),
+                    "capacity": int(meta["default_capacity"]),
+                    "room": DEFAULT_EXAM_ROOM,
+                    "status": "ACTIVE",
+                    "cancel_reason": "",
+                    "updated_at": "2026-12-11T00:00:00+00:00",
+                })
+
+    terms.sort(key=lambda t: (str(t["exam_date"]), str(t["start_time"]), str(t["course_code"]), str(t["term_id"])))
+    return terms
+
+
+def _validate_term_booking_identity(
+    *,
+    term_code: str,
+    requested_course_code: str = "",
+    requested_course_name: str = "",
+    authoritative_term: Mapping[str, Any] | None = None,
+    existing_term_rows: Sequence[Mapping[str, Any]] = (),
+) -> tuple[str, str, int, str]:
+    """Fail-closed ověření identity zkouškového termínu proti kolizi kurzů ve stejný den.
+
+    Vrací (resolved_course_code, resolved_course_name, resolved_capacity, resolved_term_id).
+    """
+    clean_code = str(term_code or "").strip()
+    if not clean_code:
+        raise ValueError("Kód termínu je povinný.")
+
+    if _is_ambiguous_date_only_term_code(clean_code):
+        raise ValueError(
+            f"Nejednoznačný kód termínu '{clean_code}' bez rozlišení kurzu. "
+            f"Použijte kurzově rozlišený kód (např. E2A-{clean_code[5:]}-0900 nebo VED-{clean_code[5:]}-0900)."
+        )
+
+    norm_req_cc = normalize_exam_course_code(requested_course_code)
+    inferred_req_name_cc = _infer_course_code(course_name=requested_course_name)
+    inferred_term_cc = _infer_course_code(term_code=clean_code)
+
+    if authoritative_term is not None:
+        term_cc = normalize_exam_course_code(str(authoritative_term.get("course_code") or ""))
+        term_cname = str(authoritative_term.get("course_name") or "").strip()
+        term_cap = max(1, int(authoritative_term.get("capacity") or 12))
+        term_id = str(authoritative_term.get("term_id") or "").strip()
+        term_status = str(authoritative_term.get("status") or "ACTIVE").strip().upper()
+        if term_status != "ACTIVE":
+            raise ValueError(
+                f"Termín '{clean_code}' ({term_id}) je ve stavu {term_status} a nelze se na něj přihlásit."
+            )
+        if norm_req_cc and term_cc and norm_req_cc != term_cc:
+            raise ValueError(
+                f"Nesoulad kurzu a termínu: termín '{clean_code}' patří ke kurzu {term_cc}, "
+                f"nikoli k požadovanému kurzu {norm_req_cc}."
+            )
+        if inferred_req_name_cc and term_cc and inferred_req_name_cc != term_cc:
+            raise ValueError(
+                f"Nesoulad názvu kurzu a termínu: termín '{clean_code}' patří ke kurzu {term_cc}, "
+                f"nikoli k '{requested_course_name}'."
+            )
+        return term_cc, term_cname, term_cap, term_id
+
+    if inferred_term_cc:
+        if norm_req_cc and norm_req_cc != inferred_term_cc:
+            raise ValueError(
+                f"Nesoulad kurzu a kódu termínu '{clean_code}': očekáván kurz {inferred_term_cc}, předán {norm_req_cc}."
+            )
+        if inferred_req_name_cc and inferred_req_name_cc != inferred_term_cc:
+            raise ValueError(
+                f"Nesoulad názvu kurzu '{requested_course_name}' s kódem termínu '{clean_code}' ({inferred_term_cc})."
+            )
+
+    if existing_term_rows:
+        first = existing_term_rows[0]
+        exist_cc = normalize_exam_course_code(str(first.get("course_code") or "")) or _infer_course_code(
+            course_name=str(first.get("course_name") or ""),
+            term_code=clean_code,
+        )
+        exist_cname = str(first.get("course_name") or "").strip()
+        exist_cap = max(1, int(first.get("capacity") or 12))
+        exist_tid = str(first.get("term_id") or "").strip()
+        if norm_req_cc and exist_cc and norm_req_cc != exist_cc:
+            raise ValueError(
+                f"Termín '{clean_code}' je již přiřazen ke kurzu {exist_cc}, nikoli ke kurzu {norm_req_cc}."
+            )
+        if inferred_req_name_cc and exist_cc and inferred_req_name_cc != exist_cc:
+            raise ValueError(
+                f"Termín '{clean_code}' je již přiřazen ke kurzu '{exist_cname}', nikoli k '{requested_course_name}'."
+            )
+        return exist_cc, exist_cname, exist_cap, exist_tid
+
+    resolved_cc = norm_req_cc or inferred_term_cc or inferred_req_name_cc
+    cat = EXAM_COURSE_CATALOG.get(resolved_cc, {})
+    resolved_cname = str(requested_course_name or "").strip() or str(cat.get("course_name") or "")
+    resolved_cap = int(cat.get("default_capacity") or 12)
+    return resolved_cc, resolved_cname, resolved_cap, ""
 
 
 # =============================================================================
@@ -892,6 +1222,7 @@ def _default_seed_state() -> dict[str, Any]:
                 "created_at": "2026-12-08T15:30:00+00:00",
             },
         ],
+        "skoleni_terminy": load_canonical_exam_terms_2027(),
         "skoleni_waitlist": [
             {
                 "id": 1,
@@ -949,6 +1280,7 @@ class InMemoryVlna34Backend:
         self.state.setdefault("ocr_rozhodnuti", [])
         self.state.setdefault("ucetni_zustatek", [])
         self.state.setdefault("vydana_faktura", [])
+        self.state.setdefault("skoleni_terminy", load_canonical_exam_terms_2027())
         self._lock = threading.RLock()
         self._dilna_ver_seq = 1000
         self._info_posta = info_posta.InMemoryInfoPostaBackend()
@@ -1629,12 +1961,223 @@ class InMemoryVlna34Backend:
         rec.setdefault("created_at", datetime.now(timezone.utc).isoformat())
         self.state["bom_verze"].append(rec)
 
-    def list_waitlist(self, term_code: str | None = None) -> list[dict[str, Any]]:
-        rows = [
-            deepcopy(r)
-            for r in self.state["skoleni_waitlist"]
-            if term_code is None or r["term_code"] == term_code
-        ]
+    def list_exam_terms(
+        self,
+        course_code: str | None = None,
+        *,
+        active_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        norm_cc = normalize_exam_course_code(course_code or "") if course_code else ""
+        with self._lock:
+            rows = []
+            for raw in self.state.get("skoleni_terminy", []):
+                status = str(raw.get("status") or "ACTIVE").upper()
+                if active_only and status != "ACTIVE":
+                    continue
+                if norm_cc and normalize_exam_course_code(str(raw.get("course_code") or "")) != norm_cc:
+                    continue
+                item = deepcopy(raw)
+                t_code = str(item.get("term_code") or "")
+                t_id = str(item.get("term_id") or "")
+                wl_rows = [
+                    w for w in self.state.get("skoleni_waitlist", [])
+                    if (t_id and str(w.get("term_id") or "") == t_id) or str(w.get("term_code") or "") == t_code
+                ]
+                confirmed_cnt = sum(1 for w in wl_rows if w.get("status") in {"CONFIRMED", "OFFERED"})
+                waitlisted_cnt = sum(1 for w in wl_rows if w.get("status") == "WAITLISTED")
+                item["confirmed_count"] = confirmed_cnt
+                item["waitlisted_count"] = waitlisted_cnt
+                item["available_seats"] = max(0, int(item.get("capacity") or 12) - confirmed_cnt)
+                rows.append(item)
+        rows.sort(key=lambda r: (str(r.get("exam_date") or ""), str(r.get("start_time") or ""), str(r.get("course_code") or ""), str(r.get("term_id") or "")))
+        return rows
+
+    def get_exam_term(self, term_ref: str) -> dict[str, Any] | None:
+        key = str(term_ref or "").strip()
+        if not key:
+            return None
+        key_up = key.upper()
+        with self._lock:
+            for raw in self.state.get("skoleni_terminy", []):
+                if (
+                    str(raw.get("term_id") or "").upper() == key_up
+                    or str(raw.get("term_code") or "").upper() == key_up
+                    or str(raw.get("published_code") or "").upper() == key_up
+                    or str(raw.get("external_uid") or "").upper() == key_up
+                ):
+                    return deepcopy(raw)
+        # Fallback: rozpoznání kurzově rozlišeného Moodle kódu TERM-E2A-EL-YYYY-MM-DD / TERM-E2A-VED-YYYY-MM-DD
+        m_pub = re.match(r"^TERM-(E2A-EL|E2A-VED)-(\d{4}-\d{2}-\d{2})$", key_up)
+        if m_pub:
+            cc = "AKAD-E2A-VEDOUCI" if m_pub.group(1) == "E2A-VED" else "AKAD-E2A-ELEKTRO"
+            return self.get_exam_term(canonical_exam_term_id(cc, m_pub.group(2)))
+        return None
+
+    def upsert_exam_term(self, term: Mapping[str, Any]) -> dict[str, Any]:
+        c_code = normalize_exam_course_code(str(term.get("course_code") or ""))
+        if not c_code:
+            raise ValueError("course_code je povinný pro vytvoření zkouškového termínu.")
+        exam_date = str(term.get("exam_date") or term.get("date") or "").strip()
+        date.fromisoformat(exam_date)
+        start_time = normalize_exam_start_time(str(term.get("start_time") or term.get("start_iso") or "09:00"))
+        tz_name = str(term.get("timezone_name") or DEFAULT_EXAM_TZ).strip() or DEFAULT_EXAM_TZ
+        start_iso = build_exam_start_iso(exam_date, start_time, tz_name)
+        term_id = str(term.get("term_id") or "").strip() or canonical_exam_term_id(c_code, exam_date)
+        ext_uid = str(term.get("external_uid") or "").strip() or canonical_exam_external_uid(term_id)
+        raw_code = str(term.get("term_code") or term.get("code") or "").strip()
+        prefix = exam_course_prefix(c_code)
+        if not raw_code or _is_ambiguous_date_only_term_code(raw_code) or not raw_code.upper().startswith(prefix + "-"):
+            term_code = canonical_exam_term_code(c_code, exam_date, start_time)
+        else:
+            term_code = raw_code.upper()
+        cat = EXAM_COURSE_CATALOG.get(c_code, {})
+        rec = {
+            "term_id": term_id,
+            "external_uid": ext_uid,
+            "term_code": term_code,
+            "course_code": c_code,
+            "course_name": str(term.get("course_name") or cat.get("course_name") or c_code).strip(),
+            "exam_date": exam_date,
+            "start_time": start_time,
+            "timezone_name": tz_name,
+            "start_iso": start_iso,
+            "duration_minutes": max(60, int(term.get("duration_minutes") or cat.get("duration_minutes") or 180)),
+            "capacity": max(1, int(term.get("capacity") or cat.get("default_capacity") or 12)),
+            "room": str(term.get("room") or term.get("location") or DEFAULT_EXAM_ROOM).strip(),
+            "status": str(term.get("status") or "ACTIVE").strip().upper() or "ACTIVE",
+            "cancel_reason": str(term.get("cancel_reason") or "").strip(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        with self._lock:
+            terms = self.state.setdefault("skoleni_terminy", [])
+            for idx, existing in enumerate(terms):
+                if str(existing.get("term_id")) == term_id:
+                    old_code = str(existing.get("term_code") or "")
+                    terms[idx] = rec
+                    if old_code and old_code != term_code:
+                        for wl in self.state.get("skoleni_waitlist", []):
+                            if str(wl.get("term_id") or "") == term_id or str(wl.get("term_code") or "") == old_code:
+                                wl["term_id"] = term_id
+                                wl["term_code"] = term_code
+                                wl["course_code"] = c_code
+                                wl["exam_date"] = exam_date
+                                wl["start_time"] = start_time
+                                wl["room"] = rec["room"]
+                    return deepcopy(rec)
+            terms.append(rec)
+            return deepcopy(rec)
+
+    def reschedule_exam_term(
+        self,
+        term_ref: str,
+        *,
+        new_date: str | None = None,
+        new_start_time: str | None = None,
+        new_room: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            target = None
+            key_up = str(term_ref or "").strip().upper()
+            for raw in self.state.get("skoleni_terminy", []):
+                if (
+                    str(raw.get("term_id") or "").upper() == key_up
+                    or str(raw.get("term_code") or "").upper() == key_up
+                    or str(raw.get("external_uid") or "").upper() == key_up
+                ):
+                    target = raw
+                    break
+            if target is None:
+                raise ValueError(f"Termín '{term_ref}' nebyl nalezen.")
+            if str(target.get("status") or "ACTIVE").upper() != "ACTIVE":
+                raise ValueError(f"Zrušený termín '{term_ref}' nelze přesunout.")
+
+            eff_date = str(new_date).strip() if new_date else str(target["exam_date"])
+            date.fromisoformat(eff_date)
+            eff_time = normalize_exam_start_time(new_start_time) if new_start_time else str(target["start_time"])
+            eff_room = str(new_room).strip() if new_room else str(target.get("room") or DEFAULT_EXAM_ROOM)
+            c_code = str(target["course_code"])
+            term_id = str(target["term_id"])
+
+            for other in self.state.get("skoleni_terminy", []):
+                if str(other.get("term_id")) == term_id:
+                    continue
+                if str(other.get("status") or "ACTIVE").upper() != "ACTIVE":
+                    continue
+                if (
+                    str(other.get("course_code")) == c_code
+                    and str(other.get("exam_date")) == eff_date
+                    and str(other.get("start_time")) == eff_time
+                ):
+                    raise ValueError(
+                        f"Kurz {c_code} již má aktivní termín {eff_date} {eff_time} ({other.get('term_code')})."
+                    )
+
+            old_code = str(target["term_code"])
+            new_code = canonical_exam_term_code(c_code, eff_date, eff_time)
+            tz_name = str(target.get("timezone_name") or DEFAULT_EXAM_TZ)
+            target["exam_date"] = eff_date
+            target["start_time"] = eff_time
+            target["start_iso"] = build_exam_start_iso(eff_date, eff_time, tz_name)
+            target["room"] = eff_room
+            target["term_code"] = new_code
+            target["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+            for wl in self.state.get("skoleni_waitlist", []):
+                if str(wl.get("term_id") or "") == term_id or str(wl.get("term_code") or "") == old_code:
+                    wl["term_id"] = term_id
+                    wl["term_code"] = new_code
+                    wl["course_code"] = c_code
+                    wl["exam_date"] = eff_date
+                    wl["start_time"] = eff_time
+                    wl["room"] = eff_room
+
+            return deepcopy(target)
+
+    def cancel_exam_term(self, term_ref: str, *, reason: str = "") -> dict[str, Any]:
+        with self._lock:
+            key_up = str(term_ref or "").strip().upper()
+            for raw in self.state.get("skoleni_terminy", []):
+                if (
+                    str(raw.get("term_id") or "").upper() == key_up
+                    or str(raw.get("term_code") or "").upper() == key_up
+                    or str(raw.get("external_uid") or "").upper() == key_up
+                ):
+                    raw["status"] = "CANCELLED"
+                    raw["cancel_reason"] = str(reason or "").strip()
+                    raw["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    return deepcopy(raw)
+        raise ValueError(f"Termín '{term_ref}' nebyl nalezen.")
+
+    def list_waitlist(
+        self,
+        term_code: str | None = None,
+        *,
+        course_code: str | None = None,
+    ) -> list[dict[str, Any]]:
+        norm_cc = normalize_exam_course_code(course_code or "") if course_code else ""
+        with self._lock:
+            terms_by_id = {str(t["term_id"]): t for t in self.state.get("skoleni_terminy", [])}
+            terms_by_code = {str(t["term_code"]).upper(): t for t in self.state.get("skoleni_terminy", [])}
+            rows: list[dict[str, Any]] = []
+            for r in self.state["skoleni_waitlist"]:
+                if term_code is not None and r["term_code"] != term_code and str(r.get("term_id") or "") != term_code:
+                    continue
+                rec = deepcopy(r)
+                linked = terms_by_id.get(str(rec.get("term_id") or "")) or terms_by_code.get(str(rec.get("term_code") or "").upper())
+                if linked is not None:
+                    rec["term_id"] = linked["term_id"]
+                    rec["external_uid"] = linked["external_uid"]
+                    rec["term_code"] = linked["term_code"]
+                    rec["course_code"] = linked["course_code"]
+                    rec["course_name"] = linked["course_name"]
+                    rec["exam_date"] = linked["exam_date"]
+                    rec["start_time"] = linked["start_time"]
+                    rec["start_iso"] = linked["start_iso"]
+                    rec["room"] = linked["room"]
+                    rec["term_status"] = linked["status"]
+                if norm_cc and normalize_exam_course_code(str(rec.get("course_code") or "")) != norm_cc:
+                    continue
+                rows.append(rec)
         rows.sort(key=lambda r: int(r["id"]))
         return rows
 
@@ -1642,19 +2185,36 @@ class InMemoryVlna34Backend:
         self,
         *,
         term_code: str,
-        course_name: str,
-        capacity: int,
+        course_name: str = "",
+        capacity: int = 12,
         participant_email: str,
         participant_name: str,
+        course_code: str = "",
     ) -> dict[str, Any]:
         norm_email = participant_email.strip().lower()
+        clean_term_code = str(term_code or "").strip()
         with self._lock:
-            term_rows = [r for r in self.state["skoleni_waitlist"] if r["term_code"] == term_code]
-            eff_cap = int(term_rows[0]["capacity"]) if term_rows else int(capacity)
-            eff_course = term_rows[0]["course_name"] if term_rows else course_name
+            auth_term = self.get_exam_term(clean_term_code)
+            effective_code = str(auth_term["term_code"]) if auth_term is not None else clean_term_code
+            term_rows = [r for r in self.state["skoleni_waitlist"] if r["term_code"] == effective_code]
+            resolved_cc, resolved_cname, resolved_cap, resolved_tid = _validate_term_booking_identity(
+                term_code=clean_term_code,
+                requested_course_code=course_code,
+                requested_course_name=course_name,
+                authoritative_term=auth_term,
+                existing_term_rows=term_rows,
+            )
+            eff_cap = int(auth_term["capacity"]) if auth_term is not None else (
+                int(term_rows[0]["capacity"]) if term_rows else int(capacity or resolved_cap)
+            )
+            eff_course = resolved_cname or (term_rows[0]["course_name"] if term_rows else course_name) or effective_code
             existing = next((r for r in term_rows if r["participant_email"].lower() == norm_email), None)
             if existing is not None:
                 existing["participant_name"] = participant_name
+                if resolved_tid:
+                    existing["term_id"] = resolved_tid
+                if resolved_cc:
+                    existing["course_code"] = resolved_cc
                 if existing["status"] in {"CONFIRMED", "OFFERED"}:
                     return {**deepcopy(existing), "already_confirmed": True}
                 confirmed_cnt = sum(1 for r in term_rows if r["status"] in {"CONFIRMED", "OFFERED"})
@@ -1663,9 +2223,11 @@ class InMemoryVlna34Backend:
             confirmed_cnt = sum(1 for r in term_rows if r["status"] in {"CONFIRMED", "OFFERED"})
             status = "CONFIRMED" if confirmed_cnt < eff_cap else "WAITLISTED"
             next_id = max((int(r["id"]) for r in self.state["skoleni_waitlist"]), default=0) + 1
-            rec = {
+            rec: dict[str, Any] = {
                 "id": next_id,
-                "term_code": term_code,
+                "term_id": resolved_tid,
+                "term_code": effective_code,
+                "course_code": resolved_cc,
                 "course_name": eff_course,
                 "capacity": eff_cap,
                 "participant_email": norm_email,
@@ -1673,6 +2235,12 @@ class InMemoryVlna34Backend:
                 "status": status,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
+            if auth_term is not None:
+                rec["exam_date"] = auth_term["exam_date"]
+                rec["start_time"] = auth_term["start_time"]
+                rec["start_iso"] = auth_term["start_iso"]
+                rec["room"] = auth_term["room"]
+                rec["external_uid"] = auth_term["external_uid"]
             self.state["skoleni_waitlist"].append(rec)
             return {**deepcopy(rec), "already_confirmed": False}
 
@@ -1762,6 +2330,7 @@ class PgLhutnikBackend:
         self.vm = vm
         self.database = database
         self.timeout = timeout
+        self._skoleni_terminy_ready = False
 
     def _run_psql(self, sql: str) -> str:
         cmd = [
@@ -2682,63 +3251,295 @@ class PgLhutnikBackend:
         )
         self.run_sql(sql)
 
-    # --- M-22 Školení waitlist ---
-    def list_waitlist(self, term_code: str | None = None) -> list[dict[str, Any]]:
-        where = (" WHERE term_code = " + _sql_id(term_code)) if term_code else ""
+    # --- M-22 Školení termíny 2027 & waitlist ---
+    def _ensure_skoleni_terminy_schema(self) -> None:
+        if self._skoleni_terminy_ready:
+            return
+        seed_terms = load_canonical_exam_terms_2027()
+        seed_values = ",\n".join(
+            "("
+            + ", ".join([
+                _sql_lit(t["term_id"]),
+                _sql_lit(t["external_uid"]),
+                _sql_lit(t["term_code"]),
+                _sql_lit(t["course_code"]),
+                _sql_lit(t["course_name"]),
+                _sql_lit(t["exam_date"]),
+                _sql_lit(t["start_time"]),
+                _sql_lit(t["timezone_name"]),
+                _sql_lit(t["start_iso"]),
+                _sql_int(t["duration_minutes"]),
+                _sql_int(t["capacity"]),
+                _sql_lit(t["room"]),
+                _sql_lit(t["status"]),
+                _sql_lit(t.get("cancel_reason") or ""),
+            ])
+            + ")"
+            for t in seed_terms
+        )
+        ddl = (
+            "CREATE TABLE IF NOT EXISTS polarita_vlna34.skoleni_terminy (\n"
+            "  term_id TEXT PRIMARY KEY,\n"
+            "  external_uid TEXT NOT NULL UNIQUE,\n"
+            "  term_code TEXT NOT NULL UNIQUE,\n"
+            "  course_code TEXT NOT NULL,\n"
+            "  course_name TEXT NOT NULL,\n"
+            "  exam_date TEXT NOT NULL,\n"
+            "  start_time TEXT NOT NULL,\n"
+            "  timezone_name TEXT NOT NULL DEFAULT 'Europe/Prague',\n"
+            "  start_iso TEXT NOT NULL,\n"
+            "  duration_minutes INTEGER NOT NULL DEFAULT 180,\n"
+            "  capacity INTEGER NOT NULL DEFAULT 12,\n"
+            "  room TEXT NOT NULL,\n"
+            "  status TEXT NOT NULL DEFAULT 'ACTIVE',\n"
+            "  cancel_reason TEXT NOT NULL DEFAULT '',\n"
+            "  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n"
+            ");\n"
+            "CREATE UNIQUE INDEX IF NOT EXISTS skoleni_terminy_active_course_slot_uidx "
+            "ON polarita_vlna34.skoleni_terminy (course_code, exam_date, start_time) "
+            "WHERE status = 'ACTIVE';\n"
+            "ALTER TABLE polarita_vlna34.skoleni_waitlist ADD COLUMN IF NOT EXISTS term_id TEXT NOT NULL DEFAULT '';\n"
+            "ALTER TABLE polarita_vlna34.skoleni_waitlist ADD COLUMN IF NOT EXISTS course_code TEXT NOT NULL DEFAULT '';\n"
+        )
+        if seed_values:
+            ddl += (
+                "INSERT INTO polarita_vlna34.skoleni_terminy (\n"
+                "  term_id, external_uid, term_code, course_code, course_name, exam_date, start_time,\n"
+                "  timezone_name, start_iso, duration_minutes, capacity, room, status, cancel_reason\n"
+                ") VALUES\n"
+                + seed_values
+                + "\nON CONFLICT (term_id) DO NOTHING;\n"
+            )
+        self.run_sql(ddl)
+        self._skoleni_terminy_ready = True
+
+    def list_exam_terms(
+        self,
+        course_code: str | None = None,
+        *,
+        active_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        self._ensure_skoleni_terminy_schema()
+        clauses: list[str] = []
+        if active_only:
+            clauses.append("t.status = 'ACTIVE'")
+        if course_code:
+            norm_cc = normalize_exam_course_code(course_code)
+            clauses.append("t.course_code = " + _sql_lit(norm_cc))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return self.query_json(
-            "SELECT id, term_code, course_name, capacity, participant_email, participant_name, status, created_at "
-            "FROM polarita_vlna34.skoleni_waitlist" + where + " ORDER BY id ASC"
+            "SELECT t.term_id, t.external_uid, t.term_code, t.course_code, t.course_name, "
+            "t.exam_date, t.start_time, t.timezone_name, t.start_iso, t.duration_minutes, "
+            "t.capacity, t.room, t.status, t.cancel_reason, t.updated_at, "
+            "coalesce((SELECT count(*) FROM polarita_vlna34.skoleni_waitlist w "
+            "  WHERE (w.term_id = t.term_id OR w.term_code = t.term_code) AND w.status IN ('CONFIRMED','OFFERED')), 0)::int AS confirmed_count, "
+            "coalesce((SELECT count(*) FROM polarita_vlna34.skoleni_waitlist w "
+            "  WHERE (w.term_id = t.term_id OR w.term_code = t.term_code) AND w.status = 'WAITLISTED'), 0)::int AS waitlisted_count, "
+            "GREATEST(0, t.capacity - coalesce((SELECT count(*) FROM polarita_vlna34.skoleni_waitlist w "
+            "  WHERE (w.term_id = t.term_id OR w.term_code = t.term_code) AND w.status IN ('CONFIRMED','OFFERED')), 0))::int AS available_seats "
+            "FROM polarita_vlna34.skoleni_terminy t"
+            + where
+            + " ORDER BY t.exam_date ASC, t.start_time ASC, t.course_code ASC, t.term_id ASC"
+        )
+
+    def get_exam_term(self, term_ref: str) -> dict[str, Any] | None:
+        key = str(term_ref or "").strip()
+        if not key:
+            return None
+        self._ensure_skoleni_terminy_schema()
+        key_up = key.upper()
+        m_pub = re.match(r"^TERM-(E2A-EL|E2A-VED)-(\d{4}-\d{2}-\d{2})$", key_up)
+        if m_pub:
+            cc = "AKAD-E2A-VEDOUCI" if m_pub.group(1) == "E2A-VED" else "AKAD-E2A-ELEKTRO"
+            key_up = canonical_exam_term_id(cc, m_pub.group(2)).upper()
+        k_up = _sql_lit(key_up)
+        rows = self.query_json(
+            "SELECT term_id, external_uid, term_code, course_code, course_name, exam_date, start_time, "
+            "timezone_name, start_iso, duration_minutes, capacity, room, status, cancel_reason, updated_at "
+            "FROM polarita_vlna34.skoleni_terminy "
+            f"WHERE upper(term_id) = {k_up} OR upper(term_code) = {k_up} OR upper(external_uid) = {k_up} "
+            "LIMIT 1"
+        )
+        return rows[0] if rows else None
+
+    def reschedule_exam_term(
+        self,
+        term_ref: str,
+        *,
+        new_date: str | None = None,
+        new_start_time: str | None = None,
+        new_room: str | None = None,
+    ) -> dict[str, Any]:
+        target = self.get_exam_term(term_ref)
+        if target is None:
+            raise ValueError(f"Termín '{term_ref}' nebyl nalezen.")
+        if str(target.get("status") or "ACTIVE").upper() != "ACTIVE":
+            raise ValueError(f"Zrušený termín '{term_ref}' nelze přesunout.")
+        eff_date = str(new_date).strip() if new_date else str(target["exam_date"])
+        date.fromisoformat(eff_date)
+        eff_time = normalize_exam_start_time(new_start_time) if new_start_time else str(target["start_time"])
+        eff_room = str(new_room).strip() if new_room else str(target.get("room") or DEFAULT_EXAM_ROOM)
+        c_code = str(target["course_code"])
+        term_id = str(target["term_id"])
+        old_code = str(target["term_code"])
+        new_code = canonical_exam_term_code(c_code, eff_date, eff_time)
+        tz_name = str(target.get("timezone_name") or DEFAULT_EXAM_TZ)
+        new_iso = build_exam_start_iso(eff_date, eff_time, tz_name)
+        sql = (
+            "BEGIN;\n"
+            "UPDATE polarita_vlna34.skoleni_terminy SET "
+            f"exam_date = {_sql_lit(eff_date)}, "
+            f"start_time = {_sql_lit(eff_time)}, "
+            f"start_iso = {_sql_lit(new_iso)}, "
+            f"room = {_sql_lit(eff_room)}, "
+            f"term_code = {_sql_lit(new_code)}, "
+            "updated_at = NOW() "
+            f"WHERE term_id = {_sql_lit(term_id)};\n"
+            "UPDATE polarita_vlna34.skoleni_waitlist SET "
+            f"term_code = {_sql_lit(new_code)}, "
+            f"term_id = {_sql_lit(term_id)}, "
+            f"course_code = {_sql_lit(c_code)} "
+            f"WHERE term_id = {_sql_lit(term_id)} OR term_code = {_sql_lit(old_code)};\n"
+            "COMMIT;\n"
+        )
+        self.run_sql(sql)
+        updated = self.get_exam_term(term_id)
+        if updated is None:
+            raise RuntimeError(f"Přesunutý termín '{term_id}' nebyl nalezen po aktualizaci.")
+        return updated
+
+    def cancel_exam_term(self, term_ref: str, *, reason: str = "") -> dict[str, Any]:
+        target = self.get_exam_term(term_ref)
+        if target is None:
+            raise ValueError(f"Termín '{term_ref}' nebyl nalezen.")
+        term_id = str(target["term_id"])
+        sql = (
+            "UPDATE polarita_vlna34.skoleni_terminy SET "
+            "status = 'CANCELLED', "
+            f"cancel_reason = {_sql_lit(str(reason or '').strip())}, "
+            "updated_at = NOW() "
+            f"WHERE term_id = {_sql_lit(term_id)};"
+        )
+        self.run_sql(sql)
+        updated = self.get_exam_term(term_id)
+        if updated is None:
+            raise RuntimeError(f"Zrušený termín '{term_id}' nebyl nalezen.")
+        return updated
+
+    def list_waitlist(
+        self,
+        term_code: str | None = None,
+        *,
+        course_code: str | None = None,
+    ) -> list[dict[str, Any]]:
+        self._ensure_skoleni_terminy_schema()
+        clauses: list[str] = []
+        if term_code:
+            t_sql = _sql_id(term_code)
+            clauses.append(f"(w.term_code = {t_sql} OR w.term_id = {t_sql})")
+        if course_code:
+            clauses.append("coalesce(t.course_code, w.course_code) = " + _sql_lit(normalize_exam_course_code(course_code)))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        return self.query_json(
+            "SELECT w.id, coalesce(t.term_id, w.term_id, '') AS term_id, "
+            "coalesce(t.term_code, w.term_code) AS term_code, "
+            "coalesce(t.course_code, w.course_code, '') AS course_code, "
+            "coalesce(t.course_name, w.course_name) AS course_name, "
+            "coalesce(t.capacity, w.capacity) AS capacity, "
+            "coalesce(t.exam_date, '') AS exam_date, "
+            "coalesce(t.start_time, '') AS start_time, "
+            "coalesce(t.start_iso, '') AS start_iso, "
+            "coalesce(t.room, '') AS room, "
+            "coalesce(t.status, 'ACTIVE') AS term_status, "
+            "w.participant_email, w.participant_name, w.status, w.created_at "
+            "FROM polarita_vlna34.skoleni_waitlist w "
+            "LEFT JOIN polarita_vlna34.skoleni_terminy t "
+            "  ON (w.term_id <> '' AND t.term_id = w.term_id) OR t.term_code = w.term_code"
+            + where
+            + " ORDER BY w.id ASC"
         )
 
     def enroll_waitlist_atomic(
         self,
         *,
         term_code: str,
-        course_name: str,
-        capacity: int,
+        course_name: str = "",
+        capacity: int = 12,
         participant_email: str,
         participant_name: str,
+        course_code: str = "",
     ) -> dict[str, Any]:
         norm_email = participant_email.strip().lower()
+        clean_term_code = str(term_code or "").strip()
+        if _is_ambiguous_date_only_term_code(clean_term_code):
+            raise ValueError(
+                f"Nejednoznačný kód termínu '{clean_term_code}' bez rozlišení kurzu. "
+                f"Použijte kurzově rozlišený kód (např. E2A-{clean_term_code[5:]}-0900 nebo VED-{clean_term_code[5:]}-0900)."
+            )
+        auth_term = self.get_exam_term(clean_term_code)
+        effective_code = str(auth_term["term_code"]) if auth_term is not None else clean_term_code
+        existing_rows = self.query_json(
+            "SELECT id, term_id, term_code, course_code, course_name, capacity "
+            "FROM polarita_vlna34.skoleni_waitlist WHERE term_code = " + _sql_id(effective_code) + " ORDER BY id ASC LIMIT 1"
+        )
+        resolved_cc, resolved_cname, resolved_cap, resolved_tid = _validate_term_booking_identity(
+            term_code=clean_term_code,
+            requested_course_code=course_code,
+            requested_course_name=course_name,
+            authoritative_term=auth_term,
+            existing_term_rows=existing_rows,
+        )
+        eff_cap = int(auth_term["capacity"]) if auth_term is not None else int(capacity or resolved_cap)
+        eff_course = resolved_cname or course_name or effective_code
         sql = (
             "BEGIN;\n"
-            "SELECT pg_advisory_xact_lock(hashtext(" + _sql_lit("skoleni_waitlist:" + term_code) + "));\n"
+            "SELECT pg_advisory_xact_lock(hashtext(" + _sql_lit("skoleni_waitlist:" + effective_code) + "));\n"
             "SELECT id FROM polarita_vlna34.skoleni_waitlist WHERE term_code = "
-            + _sql_id(term_code)
+            + _sql_id(effective_code)
             + " FOR UPDATE;\n"
             "WITH existing AS ("
             "  SELECT id, status, capacity, course_name "
             "  FROM polarita_vlna34.skoleni_waitlist "
-            "  WHERE term_code = " + _sql_id(term_code) + " AND lower(participant_email) = " + _sql_lit(norm_email) + " "
+            "  WHERE term_code = " + _sql_id(effective_code) + " AND lower(participant_email) = " + _sql_lit(norm_email) + " "
             "  LIMIT 1"
             "), meta AS ("
             "  SELECT "
-            "    coalesce((SELECT capacity FROM polarita_vlna34.skoleni_waitlist WHERE term_code = " + _sql_id(term_code) + " ORDER BY id ASC LIMIT 1), " + _sql_int(capacity) + ") AS eff_cap, "
-            "    coalesce((SELECT course_name FROM polarita_vlna34.skoleni_waitlist WHERE term_code = " + _sql_id(term_code) + " ORDER BY id ASC LIMIT 1), " + _sql_lit(course_name) + ") AS eff_course, "
-            "    (SELECT count(*) FROM polarita_vlna34.skoleni_waitlist WHERE term_code = " + _sql_id(term_code) + " AND status IN ('CONFIRMED', 'OFFERED')) AS confirmed_cnt"
+            "    coalesce((SELECT capacity FROM polarita_vlna34.skoleni_waitlist WHERE term_code = " + _sql_id(effective_code) + " ORDER BY id ASC LIMIT 1), " + _sql_int(eff_cap) + ") AS eff_cap, "
+            "    coalesce((SELECT course_name FROM polarita_vlna34.skoleni_waitlist WHERE term_code = " + _sql_id(effective_code) + " ORDER BY id ASC LIMIT 1), " + _sql_lit(eff_course) + ") AS eff_course, "
+            "    (SELECT count(*) FROM polarita_vlna34.skoleni_waitlist WHERE term_code = " + _sql_id(effective_code) + " AND status IN ('CONFIRMED', 'OFFERED')) AS confirmed_cnt"
             "), ins AS ("
             "  INSERT INTO polarita_vlna34.skoleni_waitlist ("
-            "    term_code, course_name, capacity, participant_email, participant_name, status"
+            "    term_id, term_code, course_code, course_name, capacity, participant_email, participant_name, status"
             "  ) "
             "  SELECT "
-            + _sql_id(term_code) + ", meta.eff_course, meta.eff_cap, "
+            + _sql_lit(resolved_tid) + ", " + _sql_id(effective_code) + ", " + _sql_lit(resolved_cc) + ", "
+            "    meta.eff_course, meta.eff_cap, "
             + _sql_lit(norm_email) + ", " + _sql_lit(participant_name) + ", "
             "    CASE WHEN meta.confirmed_cnt < meta.eff_cap THEN 'CONFIRMED' ELSE 'WAITLISTED' END "
             "  FROM meta "
             "  ON CONFLICT (term_code, participant_email) DO UPDATE SET "
             "    participant_name = EXCLUDED.participant_name, "
+            "    term_id = CASE WHEN EXCLUDED.term_id <> '' THEN EXCLUDED.term_id ELSE polarita_vlna34.skoleni_waitlist.term_id END, "
+            "    course_code = CASE WHEN EXCLUDED.course_code <> '' THEN EXCLUDED.course_code ELSE polarita_vlna34.skoleni_waitlist.course_code END, "
             "    status = CASE "
             "      WHEN polarita_vlna34.skoleni_waitlist.status IN ('CONFIRMED', 'OFFERED') THEN polarita_vlna34.skoleni_waitlist.status "
             "      ELSE EXCLUDED.status "
             "    END "
-            "  RETURNING id, term_code, course_name, capacity, participant_email, participant_name, status, created_at"
+            "  RETURNING id, term_id, term_code, course_code, course_name, capacity, participant_email, participant_name, status, created_at"
             ") SELECT coalesce(json_agg(ins), '[]'::json)::text FROM ins;\n"
             "COMMIT;\n"
         )
         out = self.run_sql(sql)
         json_line = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip().startswith("[")), "[]")
         rows = json.loads(json_line) if json_line else []
-        return rows[0] if rows else {}
+        res = rows[0] if rows else {}
+        if res and auth_term is not None:
+            res["exam_date"] = auth_term["exam_date"]
+            res["start_time"] = auth_term["start_time"]
+            res["start_iso"] = auth_term["start_iso"]
+            res["room"] = auth_term["room"]
+            res["external_uid"] = auth_term["external_uid"]
+        return res
 
     def cancel_waitlist_atomic(self, *, term_code: str, participant_email: str) -> dict[str, Any]:
         norm_email = participant_email.strip().lower()
@@ -6370,16 +7171,158 @@ _SAMPLE_TRANSCRIPT_SEGMENTS: tuple[dict[str, Any], ...] = (
 )
 
 
+def build_exam_schedule_snapshot(
+    backend: Any,
+    *,
+    course_code: str | None = None,
+) -> dict[str, Any]:
+    """Jednotný autoritativní pohled termínů pro účastníka, komisi, kalendář i čekací listinu."""
+    active_terms = backend.list_exam_terms(course_code=course_code, active_only=True)
+    all_terms = backend.list_exam_terms(course_code=course_code, active_only=False)
+    waitlist_rows = backend.list_waitlist(course_code=course_code)
+
+    participant_view: list[dict[str, Any]] = []
+    commission_view: list[dict[str, Any]] = []
+    calendar_events: list[dict[str, Any]] = []
+
+    for t in active_terms:
+        start_time = normalize_exam_start_time(str(t.get("start_time") or t.get("start_iso") or "09:00"))
+        start_time_cz = format_exam_time_cz(start_time)
+        start_iso = str(t.get("start_iso") or build_exam_start_iso(str(t["exam_date"]), start_time))
+        timestart = int(datetime.fromisoformat(start_iso).timestamp())
+        tz_abbr = datetime.fromisoformat(start_iso).tzname() or "CET"
+        term_id = str(t["term_id"])
+        ext_uid = str(t.get("external_uid") or canonical_exam_external_uid(term_id))
+        t_code = str(t["term_code"])
+        c_code = str(t["course_code"])
+        c_name = str(t["course_name"])
+        exam_date = str(t["exam_date"])
+        room = str(t.get("room") or DEFAULT_EXAM_ROOM)
+        cap = int(t.get("capacity") or 12)
+        confirmed = int(t.get("confirmed_count") or 0)
+        waitlisted = int(t.get("waitlisted_count") or 0)
+        avail = max(0, cap - confirmed)
+        duration_min = int(t.get("duration_minutes") or 180)
+
+        participant_view.append({
+            "term_id": term_id,
+            "external_uid": ext_uid,
+            "term_code": t_code,
+            "course_code": c_code,
+            "course_name": c_name,
+            "exam_date": exam_date,
+            "start_time": start_time,
+            "start_time_cz": start_time_cz,
+            "start_iso": start_iso,
+            "tz_abbr": tz_abbr,
+            "room": room,
+            "capacity": cap,
+            "confirmed_count": confirmed,
+            "waitlisted_count": waitlisted,
+            "available_seats": avail,
+            "status": "ACTIVE",
+        })
+        commission_view.append({
+            "term_id": term_id,
+            "external_uid": ext_uid,
+            "term_code": t_code,
+            "course_code": c_code,
+            "course_name": c_name,
+            "exam_date": exam_date,
+            "start_time": start_time,
+            "start_time_cz": start_time_cz,
+            "start_iso": start_iso,
+            "room": room,
+            "capacity": cap,
+            "confirmed_count": confirmed,
+            "waitlisted_count": waitlisted,
+            "status": "ACTIVE",
+        })
+        calendar_events.append({
+            "term_id": term_id,
+            "external_uid": ext_uid,
+            "term_code": t_code,
+            "course_code": c_code,
+            "exam_date": exam_date,
+            "start_time": start_time,
+            "start_time_cz": start_time_cz,
+            "start_iso": start_iso,
+            "timestart": timestart,
+            "timeduration": duration_min * 60,
+            "location": room,
+            "name": f"Prezenční komisionální zkouška — {c_code} ({exam_date}, {start_time} {tz_abbr})",
+            "summary_time_label": f"{exam_date}, {start_time} {tz_abbr} ({start_time_cz})",
+            "status": "ACTIVE",
+        })
+
+    return {
+        "authoritative_source": "polarita_vlna34.skoleni_terminy",
+        "active_count": len(active_terms),
+        "total_count": len(all_terms),
+        "terms": active_terms,
+        "all_terms": all_terms,
+        "participant_view": participant_view,
+        "commission_view": commission_view,
+        "calendar_events": calendar_events,
+        "waitlist": waitlist_rows,
+    }
+
+
 def _render_skoleni_page(
     backend: Any, profile: Mapping[str, Any], prefix: str, *, flash: str = "", flash_kind: str = "ok"
 ) -> str:
     p = prefix.rstrip("/")
+    active_terms = backend.list_exam_terms(active_only=True)
+    all_terms = backend.list_exam_terms(active_only=False)
     entries = backend.list_waitlist()
     dialplan = m22.render_confbridge_dialplan(room="8000")
+
+    term_options = "".join(
+        f"<option value='{_esc(t['term_code'])}'>"
+        f"{_esc(t['term_code'])} — {_esc(t['course_code'])} · {_esc(t['exam_date'])} {_esc(t['start_time'])} "
+        f"({int(t.get('confirmed_count') or 0)}/{int(t.get('capacity') or 12)} obsazeno, místnost: {_esc(t.get('room') or DEFAULT_EXAM_ROOM)})"
+        f"</option>"
+        for t in active_terms
+    )
+    if not term_options:
+        term_options = "<option value=''>Žádné aktivní termíny 2027</option>"
+
+    manage_options = "".join(
+        f"<option value='{_esc(t['term_id'])}'>"
+        f"{_esc(t['term_id'])} ({_esc(t['term_code'])}) · {_esc(t['exam_date'])} {_esc(t['start_time'])} [{_esc(t['status'])}]"
+        f"</option>"
+        for t in all_terms
+    )
+
+    course_options = (
+        "<option value=''>Automaticky dle zvoleného kódu termínu</option>"
+        + "".join(
+            f"<option value='{_esc(cc)}'>{_esc(cc)} — {_esc(meta['course_name'])}</option>"
+            for cc, meta in EXAM_COURSE_CATALOG.items()
+        )
+    )
+
+    term_rows = "".join(
+        f"<tr>"
+        f"<td><code>{_esc(t['term_id'])}</code></td>"
+        f"<td><code>{_esc(t['term_code'])}</code></td>"
+        f"<td><code>{_esc(t['course_code'])}</code></td>"
+        f"<td>{_esc(t['exam_date'])} <strong>{_esc(t['start_time'])}</strong> ({_esc(format_exam_time_cz(str(t['start_time'])))})</td>"
+        f"<td>{_esc(t.get('room') or DEFAULT_EXAM_ROOM)}</td>"
+        f"<td>{int(t.get('confirmed_count') or 0)} / {int(t.get('capacity') or 12)} (waitlist: {int(t.get('waitlisted_count') or 0)})</td>"
+        f"<td><span class='badge {'badge-ok' if t.get('status') == 'ACTIVE' else 'badge-err'}'>{_esc(t.get('status') or 'ACTIVE')}</span></td>"
+        f"</tr>"
+        for t in all_terms
+    )
+
     rows = "".join(
         f"<tr><td>{_esc(e['id'])}</td>"
-        f"<td><code>{_esc(e['term_code'])}</code></td>"
-        f"<td>{_esc(e['course_name'])}</td>"
+        f"<td><code>{_esc(e['term_code'])}</code>"
+        + (f"<br><small>{_esc(e.get('exam_date'))} {_esc(e.get('start_time'))}</small>" if e.get("exam_date") else "")
+        + "</td>"
+        f"<td>{_esc(e['course_name'])}"
+        + (f"<br><small><code>{_esc(e.get('course_code'))}</code></small>" if e.get("course_code") else "")
+        + "</td>"
         f"<td>{_esc(e['participant_name'])} &lt;{_esc(e['participant_email'])}&gt;</td>"
         f"<td><span class='badge {'badge-ok' if e['status'] == 'CONFIRMED' else 'badge-warn'}'>{_esc(e['status'])}</span></td></tr>"
         for e in entries
@@ -6387,16 +7330,47 @@ def _render_skoleni_page(
     body = f"""
     <div class="split">
       <div class="card">
-        <h2>Waitlist FIFO &amp; zápis na termín (M-22)</h2>
+        <h2>Waitlist FIFO &amp; zápis na termín zkoušky 2027 (M-22)</h2>
         <form method="post" action="{_esc(p)}/skoleni/waitlist">
           <div class="fgrid">
-            <div><label>Termín</label><select name="term_code"><option value="TERM-2026-01">TERM-2026-01 (kapacita 2)</option><option value="TERM-2026-02">TERM-2026-02 (kapacita 6)</option></select></div>
+            <div><label>Termín zkoušky (2027)</label><select name="term_code">{term_options}</select></div>
+            <div><label>Ověření kurzu (volitelné)</label><select name="course_code">{course_options}</select></div>
             <div><label>Akce</label><select name="action"><option value="enroll">Zapsat účastníka (FIFO)</option><option value="cancel">Odhlásit a povýšit čekajícího</option></select></div>
             <div><label>Jméno účastníka</label><input name="participant_name" value="Lucie Veselá" required></div>
             <div><label>E-mail účastníka</label><input name="participant_email" value="lucie.vesela@partner.example" required></div>
           </div>
           <button class="btn" type="submit">Provést akci na waitlistu</button>
         </form>
+      </div>
+      <div class="card">
+        <h2>Správa autoritativního rozpisu 2027</h2>
+        <p>Přesun času nebo zrušení termínu se propíše podle stabilního <code>term_id</code> do portálu, komise, kalendáře i waitlistu.</p>
+        <form method="post" action="{_esc(p)}/skoleni/termin">
+          <div class="fgrid">
+            <div><label>Autoritativní termín</label><select name="term_ref">{manage_options}</select></div>
+            <div><label>Operace</label><select name="action"><option value="reschedule">Přesunout datum/čas</option><option value="cancel_term">Zrušit termín</option></select></div>
+            <div><label>Nové datum (YYYY-MM-DD)</label><input name="new_date" placeholder="2027-01-28"></div>
+            <div><label>Nový čas (HH:MM)</label><input name="new_start_time" placeholder="13:00"></div>
+          </div>
+          <button class="btn" type="submit">Aktualizovat termín</button>
+          <a class="btn" href="{_esc(p)}/skoleni/terminy.json">Export JSON rozpisu</a>
+        </form>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Autoritativní rozpis prezenčních zkoušek 2027 (účastník · komise · kalendář · waitlist)</h2>
+      <table>
+        <thead><tr><th>Stabilní ID</th><th>Rezervační kód</th><th>Kurz</th><th>Datum a čas</th><th>Místnost</th><th>Obsazenost</th><th>Stav</th></tr></thead>
+        <tbody>{term_rows or '<tr><td colspan="7">Žádné vypsané termíny</td></tr>'}</tbody>
+      </table>
+    </div>
+    <div class="split">
+      <div class="card">
+        <h2>Přihlášení účastníci a FIFO fronta</h2>
+        <table>
+          <thead><tr><th>Pořadí</th><th>Termín</th><th>Kurz</th><th>Účastník</th><th>Stav</th></tr></thead>
+          <tbody>{rows or '<tr><td colspan="5">Prázdný waitlist</td></tr>'}</tbody>
+        </table>
       </div>
       <div class="card">
         <h2>Air-gap Scriberr přepis &amp; ConfBridge 8000</h2>
@@ -6407,33 +7381,37 @@ def _render_skoleni_page(
         <pre>{_esc(dialplan[:600])}</pre>
       </div>
     </div>
-    <div class="card">
-      <h2>Přihlášení účastníci a FIFO fronta</h2>
-      <table>
-        <thead><tr><th>Pořadí</th><th>Termín</th><th>Kurz</th><th>Účastník</th><th>Stav</th></tr></thead>
-        <tbody>{rows or '<tr><td colspan="5">Prázdný waitlist</td></tr>'}</tbody>
-      </table>
-    </div>
     """
-    return _render_page("M-22 Školení & Scriberr", "ConfBridge 8000, air-gap titulky a FIFO waitlist", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
+    return _render_page("M-22 Školení & Scriberr", "ConfBridge 8000, air-gap titulky, rozpis 2027 a FIFO waitlist", body, prefix=prefix, profile=profile, flash=flash, flash_kind=flash_kind)
 
 
 def _handle_skoleni_waitlist(
     raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
 ) -> tuple[int, str, bytes]:
     form, _ = _parse_post_payload(raw_body, content_type)
-    term_code = (form.get("term_code") or "TERM-2026-01").strip()
+    term_code = (form.get("term_code") or "").strip()
+    if not term_code:
+        active = backend.list_exam_terms(active_only=True)
+        term_code = str(active[0]["term_code"]) if active else "E2A-2027-01-14-0900"
     action = (form.get("action") or "enroll").strip()
     email = (form.get("participant_email") or "").strip().lower()
     full_name = (form.get("participant_name") or email or "Účastník").strip()
+    requested_course_code = (form.get("course_code") or "").strip()
+    requested_course_name = (form.get("course_name") or "").strip()
     if not email:
         return _html_resp(400, _render_skoleni_page(backend, profile, prefix, flash="E-mail účastníka je povinný.", flash_kind="err"))
 
-    default_cap = 2 if term_code == "TERM-2026-01" else 6
-    default_course = "Revize elektrických instalací a měření v praxi"
+    auth_term = backend.get_exam_term(term_code)
+    if auth_term is not None:
+        default_cap = int(auth_term.get("capacity") or 12)
+        default_course = requested_course_name or str(auth_term.get("course_name") or "")
+    else:
+        default_cap = 2 if term_code == "TERM-2026-01" else (6 if term_code == "TERM-2026-02" else 12)
+        default_course = requested_course_name or ""
 
     if action == "cancel":
-        cancel_res = backend.cancel_waitlist_atomic(term_code=term_code, participant_email=email)
+        effective_cancel_code = str(auth_term["term_code"]) if auth_term is not None else term_code
+        cancel_res = backend.cancel_waitlist_atomic(term_code=effective_cancel_code, participant_email=email)
         if not cancel_res.get("found"):
             if cancel_res.get("already_cancelled"):
                 return _html_resp(
@@ -6442,24 +7420,62 @@ def _handle_skoleni_waitlist(
                         backend,
                         profile,
                         prefix,
-                        flash=f"Účastník {email} je již z termínu {term_code} odhlášen (opakované odhlášení nezměnilo čekací listinu).",
+                        flash=f"Účastník {email} je již z termínu {effective_cancel_code} odhlášen (opakované odhlášení nezměnilo čekací listinu).",
                     ),
                 )
-            return _html_resp(404, _render_skoleni_page(backend, profile, prefix, flash=f"Účastník {email} není v termínu {term_code}.", flash_kind="err"))
+            return _html_resp(404, _render_skoleni_page(backend, profile, prefix, flash=f"Účastník {email} není v termínu {effective_cancel_code}.", flash_kind="err"))
         msg = f"Účastník {email} odhlášen."
         if cancel_res.get("promoted_email"):
             msg += f" FIFO povýšení: {cancel_res['promoted_email']} → CONFIRMED."
         return _html_resp(200, _render_skoleni_page(backend, profile, prefix, flash=msg))
 
-    res = backend.enroll_waitlist_atomic(
-        term_code=term_code,
-        course_name=default_course,
-        capacity=default_cap,
-        participant_email=email,
-        participant_name=full_name,
-    )
+    try:
+        res = backend.enroll_waitlist_atomic(
+            term_code=term_code,
+            course_code=requested_course_code,
+            course_name=default_course,
+            capacity=default_cap,
+            participant_email=email,
+            participant_name=full_name,
+        )
+    except ValueError as exc:
+        return _html_resp(400, _render_skoleni_page(backend, profile, prefix, flash=str(exc), flash_kind="err"))
+
     status = str(res.get("status") or "WAITLISTED")
-    return _html_resp(200, _render_skoleni_page(backend, profile, prefix, flash=f"Účastník {email} zapsán se stavem {status}."))
+    eff_code = str(res.get("term_code") or term_code)
+    return _html_resp(200, _render_skoleni_page(backend, profile, prefix, flash=f"Účastník {email} zapsán na termín {eff_code} se stavem {status}."))
+
+
+def _handle_skoleni_termin(
+    raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
+) -> tuple[int, str, bytes]:
+    form, _ = _parse_post_payload(raw_body, content_type)
+    term_ref = (form.get("term_ref") or form.get("term_id") or form.get("term_code") or "").strip()
+    action = (form.get("action") or "reschedule").strip().lower()
+    if not term_ref:
+        return _html_resp(400, _render_skoleni_page(backend, profile, prefix, flash="Chybí identifikátor termínu.", flash_kind="err"))
+    try:
+        if action in {"cancel", "cancel_term", "delete"}:
+            reason = (form.get("reason") or "Zrušeno z interního portálu").strip()
+            updated = backend.cancel_exam_term(term_ref, reason=reason)
+            msg = f"Termín {updated['term_id']} ({updated['term_code']}) byl zrušen."
+        else:
+            new_date = (form.get("new_date") or "").strip() or None
+            new_start_time = (form.get("new_start_time") or "").strip() or None
+            new_room = (form.get("new_room") or "").strip() or None
+            updated = backend.reschedule_exam_term(
+                term_ref,
+                new_date=new_date,
+                new_start_time=new_start_time,
+                new_room=new_room,
+            )
+            msg = (
+                f"Termín {updated['term_id']} byl přesunut na {updated['exam_date']} "
+                f"{updated['start_time']} (nový kód {updated['term_code']})."
+            )
+    except ValueError as exc:
+        return _html_resp(400, _render_skoleni_page(backend, profile, prefix, flash=str(exc), flash_kind="err"))
+    return _html_resp(200, _render_skoleni_page(backend, profile, prefix, flash=msg))
 
 
 # =============================================================================
@@ -6610,6 +7626,10 @@ def dispatch_get(
     if norm == "/skoleni/titulky.vtt":
         vtt = m22.generate_webvtt(_SAMPLE_TRANSCRIPT_SEGMENTS)
         return (200, "text/vtt; charset=utf-8", vtt.encode("utf-8"))
+    if norm == "/skoleni/terminy.json":
+        course_filter = (query.get("course_code") or [""])[0].strip() or None
+        snap = build_exam_schedule_snapshot(backend, course_code=course_filter)
+        return _json_resp(200, snap)
 
     if norm == "/prirucka":
         return _html_resp(200, _render_prirucka_page(profile, prefix))
@@ -6680,6 +7700,8 @@ def dispatch_post(
         return _handle_bom_revize(raw_body, content_type, backend, profile, prefix)
     if norm == "/skoleni/waitlist":
         return _handle_skoleni_waitlist(raw_body, content_type, backend, profile, prefix)
+    if norm == "/skoleni/termin":
+        return _handle_skoleni_termin(raw_body, content_type, backend, profile, prefix)
     if norm == "/hovory/kontakt":
         return _handle_hovory_save_contact(raw_body, content_type, backend, profile, prefix)
     if norm == "/posta/koncept":

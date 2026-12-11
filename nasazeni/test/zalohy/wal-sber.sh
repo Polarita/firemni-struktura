@@ -15,6 +15,8 @@ fi
 target="polarita_$(tr -d - </proc/sys/kernel/random/uuid)"
 [[ $target =~ ^polarita_[a-f0-9]{32}$ ]]
 # Dva pojmenované body jsou součástí WAL. Nepotřebují zápis do firemních tabulek.
+# Alokace XID v prázdné transakci zapíše čerstvý commit čas do WAL (RPO měření přes pg_last_xact_replay_timestamp).
+"${sql[@]}" -c "BEGIN; SELECT pg_current_xact_id(); COMMIT;" >/dev/null
 before=$("${sql[@]}" -c "SELECT pg_create_restore_point('$target')")
 after=$("${sql[@]}" -c "SELECT pg_create_restore_point('${target}_po')")
 wal=$("${sql[@]}" -c "SELECT pg_walfile_name('$after')")

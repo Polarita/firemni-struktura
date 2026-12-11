@@ -4,15 +4,24 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
+import urllib.parse
+import wave
 
 from sber import BACKUPS, REPO, ensure_repo, provoz, rest, rest_env
+
+DEFAULT_LOCAL_CA = "/srv/polarita/infra/restic-test/server.crt"
+DEFAULT_RESTIC_WORK = Path("/srv/polarita/infra/restic-test")
 
 # Aktivní úložiště zarovnaná 1:1 s jednotkou polarita-voice-retention.service
 DEFAULT_VOICE_SPOOL_DIR = Path(
@@ -27,6 +36,8 @@ DEFAULT_VOICE_LEGAL_ARCHIVE_DIR = Path(
 VOICE_ARCHIVE_MANIFEST_NAME = "voice-archive-manifest.json"
 VOICE_ARCHIVE_SHA256SUMS_NAME = "SHA256SUMS"
 VOICE_ARCHIVE_REPO_DEFAULT = "hovory-archiv"
+VOICE_REMOTE_RESTORE_PROOF_PATH = DEFAULT_RESTIC_WORK / "posledni-overena-obnova-hlasu.json"
+OFFSITE_CONFIG_PATH = Path("/etc/polarita/restic-offsite/config.json")
 
 _AUDIO_SUFFIXES = frozenset({".wav", ".flac", ".ogg", ".mp3", ".opus", ".gsm", ".pcm"})
 _TRANSCRIPT_SUFFIXES = frozenset({".json", ".txt", ".srt", ".vtt", ".md"})
@@ -379,10 +390,330 @@ def collect(s3, now, prefix="hovory-", only_keys=None):
     return snapshots
 
 
+def derive_remote_voice_repo(remote_firma_repo, repo_name=VOICE_ARCHIVE_REPO_DEFAULT):
+    """Odvodí URL vzdáleného hlasového Restic repozitáře z URL hlavního off-site repozitáře."""
+    clean = str(repo_name or "").strip().strip("/")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", clean):
+        raise ValueError(f"Neplatný název hlasového repozitáře: {repo_name!r}")
+    base = str(remote_firma_repo or "").strip()
+    if "/firma/" in base:
+        return base.replace("/firma/", f"/{clean}/", 1)
+    if base.endswith("/firma"):
+        return base[: -len("/firma")] + f"/{clean}/"
+    return base.rstrip("/") + f"/{clean}/"
+
+
+def _build_synthetic_wav_bytes(sample_rate=8000, frames=800):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
+        wav.writeframes(b"\x10\x00\xf0\xff" * (frames // 2))
+    return buf.getvalue()
+
+
+def evaluate_voice_retention_lifecycle(meta, *, now_utc, retention_days=90):
+    """Ověří retenční politiku (aktivní uchování vs. výmaz po 90 dnech bez legal_hold)."""
+    if not isinstance(meta, dict) or not isinstance(meta.get("legal_hold"), bool):
+        return {"action": "hold_metadata_error", "deletable": False}
+    if meta["legal_hold"]:
+        return {"action": "archive_legal_hold", "deletable": False}
+    raw_ts = str(meta.get("created_at") or meta.get("porizeno") or "").strip()
+    if raw_ts.endswith("Z"):
+        raw_ts = raw_ts[:-1] + "+00:00"
+    created_dt = datetime.fromisoformat(raw_ts)
+    if created_dt.tzinfo is None:
+        created_dt = created_dt.replace(tzinfo=timezone.utc)
+    age_days = (now_utc.astimezone(timezone.utc) - created_dt.astimezone(timezone.utc)).total_seconds() / 86400.0
+    if age_days > float(retention_days):
+        return {"action": "delete_expired", "deletable": True, "age_days": round(age_days, 2)}
+    return {"action": "keep_active", "deletable": False, "age_days": round(age_days, 2)}
+
+
+def run_synthetic_remote_voice_drill(
+    *,
+    local_env,
+    remote_env,
+    copy_env,
+    combined_ca,
+    repo_name=VOICE_ARCHIVE_REPO_DEFAULT,
+    proof_path=VOICE_REMOTE_RESTORE_PROOF_PATH,
+    work_dir=None,
+    now=None,
+    restic_runner=None,
+):
+    """Provede syntetickou zkoušku zálohy hovoru + pozdějšího přepisu, vzdálené obnovy a ověření retence/výmazu."""
+    eff_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    later_ts = eff_now + timedelta(minutes=3)
+    run_token = secrets.token_hex(8)
+    call_id = f"synth-drill-{eff_now.strftime('%Y%m%d')}-{run_token}"
+
+    def _default_runner(ca_file, env, args, cwd=None, check=True):
+        cmd = ["restic", "--cacert", str(ca_file), "--no-cache", "-o", "rest.connections=2", *args]
+        return subprocess.run(cmd, env=env, cwd=cwd, text=True, capture_output=True, check=check)
+
+    runner = restic_runner or _default_runner
+
+    def _ensure_restic(env, init_env=None, copy_chunker=False):
+        probe = runner(combined_ca, env, ["snapshots", "--no-lock", "--json"], check=False)
+        if probe.returncode == 10:
+            init_args = ["init", "--repository-version", "2"]
+            if copy_chunker:
+                init_args.append("--copy-chunker-params")
+            res = runner(combined_ca, init_env or env, init_args, check=False)
+            if res.returncode != 0:
+                raise RuntimeError(f"Inicializace hlasového repozitáře selhala ({res.returncode}): {res.stderr.strip()}")
+        elif probe.returncode != 0:
+            raise RuntimeError(f"Kontrola hlasového repozitáře selhala ({probe.returncode}): {probe.stderr.strip()}")
+
+    def _backup_stage(stage_dir, tag_suffix):
+        res = runner(
+            combined_ca,
+            local_env,
+            ["backup", "--host", "polarita-hq", "--tag", repo_name, "--tag", tag_suffix, "--json", "."],
+            cwd=stage_dir,
+            check=True,
+        )
+        return next(
+            item["snapshot_id"]
+            for item in map(json.loads, res.stdout.splitlines())
+            if item.get("message_type") == "summary"
+        )
+
+    _ensure_restic(local_env)
+    _ensure_restic(remote_env, init_env=copy_env, copy_chunker=True)
+
+    base_tmp = Path(work_dir) if work_dir is not None else BACKUPS
+    with TemporaryDirectory(dir=base_tmp) as tmp_str:
+        tmp_root = Path(tmp_str)
+        spool_dir = tmp_root / "synth-spool"
+        transcripts_dir = tmp_root / "synth-transcripts"
+        legal_dir = tmp_root / "synth-legal"
+        for d in (spool_dir, transcripts_dir, legal_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        # Fáze 1: syntetický hovor (audio + metadata, bez legal_hold -> retence 90 dnů)
+        audio_path = spool_dir / f"{call_id}.wav"
+        meta_path = spool_dir / f"{call_id}.meta.json"
+        audio_bytes = _build_synthetic_wav_bytes()
+        audio_path.write_bytes(audio_bytes)
+        call_meta = {
+            "call_id": call_id,
+            "synthetic": True,
+            "created_at": eff_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "legal_hold": False,
+            "retention_days": 90,
+            "category": "synteticka_zkouska_obnovy",
+        }
+        meta_path.write_text(json.dumps(call_meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        stage1 = tmp_root / "stage-call"
+        manifest1 = stage_voice_archive(
+            stage1,
+            legal_archive_dir=legal_dir,
+            transcripts_dir=transcripts_dir,
+            spool_dir=spool_dir,
+            now=eff_now,
+        )
+        snap_call_local = _backup_stage(stage1, "synth-call")
+
+        # Fáze 2: pozdější doplnění přepisu k témuž syntetickému hovoru
+        transcript_path = transcripts_dir / f"{call_id}.transcript.json"
+        transcript_payload = {
+            "call_id": call_id,
+            "synthetic": True,
+            "generated_at": later_ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "legal_hold": False,
+            "retention_days": 90,
+            "text": f"Syntetický ověřovací přepis hovoru {call_id} pro zkoušku vzdálené obnovy.",
+        }
+        transcript_path.write_text(
+            json.dumps(transcript_payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        stage2 = tmp_root / "stage-call-transcript"
+        manifest2 = stage_voice_archive(
+            stage2,
+            legal_archive_dir=legal_dir,
+            transcripts_dir=transcripts_dir,
+            spool_dir=spool_dir,
+            now=later_ts,
+        )
+        snap_full_local = _backup_stage(stage2, "synth-call-transcript")
+
+        # Replikace do vzdáleného off-site hlasového repozitáře
+        copy_res = runner(combined_ca, copy_env, ["copy", snap_call_local, snap_full_local], check=False)
+        if copy_res.returncode != 0:
+            raise RuntimeError(f"Replikace hlasového repozitáře selhala ({copy_res.returncode}): {copy_res.stderr.strip()}")
+
+        remote_snaps_res = runner(combined_ca, remote_env, ["snapshots", "--no-lock", "--json"], check=True)
+        remote_snaps = json.loads(remote_snaps_res.stdout or "[]")
+        matched_remote = next(
+            (
+                row
+                for row in reversed(remote_snaps)
+                if str(row.get("original") or "").strip() == snap_full_local
+                or str(row.get("id") or "").strip() == snap_full_local
+            ),
+            None,
+        )
+        if matched_remote is None:
+            raise RuntimeError(
+                f"Replikovaný hlasový snímek {snap_full_local} nebyl nalezen ve vzdáleném repozitáři {repo_name}"
+            )
+        remote_snap_id = str(matched_remote["id"])
+
+        # Skutečná obnova PŘÍMO ZE VZDÁLENÉHO hlasového repozitáře do čistého cíle
+        restore_dir = tmp_root / "restored-from-remote"
+        restore_dir.mkdir(parents=True, exist_ok=True)
+        runner(
+            combined_ca,
+            remote_env,
+            ["restore", "--no-lock", remote_snap_id, "--target", str(restore_dir)],
+            check=True,
+        )
+
+        req_audio = f"voice-spool/{call_id}.wav"
+        req_meta = f"voice-spool/{call_id}.meta.json"
+        req_transcript = f"voice-transcripts/{call_id}.transcript.json"
+        verify_res = verify_voice_archive_restore(
+            restore_dir,
+            expected_manifest=manifest2,
+            required_paths=[req_audio, req_meta, req_transcript],
+        )
+
+        # Ověření uchování (aktivní lhůta) a výmazu (po 90 dnech bez legal_hold)
+        restored_meta = json.loads((restore_dir / req_meta).read_text(encoding="utf-8"))
+        active_eval = evaluate_voice_retention_lifecycle(restored_meta, now_utc=later_ts, retention_days=90)
+        expired_eval = evaluate_voice_retention_lifecycle(
+            restored_meta,
+            now_utc=eff_now + timedelta(days=91),
+            retention_days=90,
+        )
+        if active_eval["action"] != "keep_active" or expired_eval["action"] != "delete_expired":
+            raise RuntimeError(f"Retenční ověření syntetického hovoru selhalo: {active_eval!r} / {expired_eval!r}")
+
+        # Řízený výmaz všech syntetických souborů z dočasných pracovních složek
+        deleted_paths = []
+        for path in (audio_path, meta_path, transcript_path):
+            if path.is_file():
+                path.unlink()
+                deleted_paths.append(path.name)
+        shutil.rmtree(restore_dir)
+        remaining_synth = (
+            list(spool_dir.rglob(f"*{call_id}*"))
+            + list(transcripts_dir.rglob(f"*{call_id}*"))
+            + list(legal_dir.rglob(f"*{call_id}*"))
+        )
+        if remaining_synth or restore_dir.exists():
+            raise RuntimeError("Syntetické testovací soubory nebyly zcela odstraněny")
+
+    proof = {
+        "ok": True,
+        "schema": "polarita.voice-remote-restore-proof.v1",
+        "cas_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "repo_name": repo_name,
+        "zdroj_obnovy": "remote-offsite-restic",
+        "synteticky_call_id": call_id,
+        "lokalni_snimek_hovor_id": snap_call_local,
+        "lokalni_snimek_s_prepisem_id": snap_full_local,
+        "vzdaleny_snimek_id": remote_snap_id,
+        "vzdaleny_snimek_original": str(matched_remote.get("original") or snap_full_local),
+        "manifest_faze1_sha256": manifest1["manifest_sha256"],
+        "manifest_faze2_sha256": verify_res["manifest_sha256"],
+        "audio_count": verify_res["audio_count"],
+        "transcript_count": verify_res["transcript_count"],
+        "overene_soubory": {
+            "audio": {"cesta": req_audio, "sha256": verify_res["verified_files"][req_audio]},
+            "metadata": {"cesta": req_meta, "sha256": verify_res["verified_files"][req_meta]},
+            "prepis": {"cesta": req_transcript, "sha256": verify_res["verified_files"][req_transcript]},
+        },
+        "retence_overeno": True,
+        "retence_limit_dnu": 90,
+        "retence_aktivni_akce": active_eval["action"],
+        "retence_po_lhute_akce": expired_eval["action"],
+        "vymaz_syntetickych_dat_overen": True,
+        "smazane_synteticke_soubory": deleted_paths,
+        "zbyvajici_synteticke_soubory": len(remaining_synth),
+    }
+
+    if proof_path is not None:
+        dest = Path(proof_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_mark = dest.parent / f".{dest.name}.next"
+        tmp_mark.write_text(json.dumps(proof, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp_mark, 0o600)
+        tmp_mark.replace(dest)
+    return proof
+
+
+def _decrypt_offsite_cred(name, path):
+    return subprocess.check_output(
+        ["systemd-creds", "decrypt", f"--name={name}", str(path), "-"],
+        text=True,
+    ).strip()
+
+
+def run_live_remote_voice_drill(repo_name=VOICE_ARCHIVE_REPO_DEFAULT, proof_path=VOICE_REMOTE_RESTORE_PROOF_PATH):
+    """Načte živou konfiguraci lokálního + vzdáleného Resticu na polarita-hq a provede vzdálenou obnovu hlasu."""
+    if os.geteuid() or socket.gethostname().split(".")[0] != "polarita-hq":
+        raise SystemExit("Zkouška vzdálené obnovy hlasu patří do firemní VM polarita-hq")
+    cfg = json.loads(OFFSITE_CONFIG_PATH.read_text(encoding="utf-8"))
+    remote_http = _decrypt_offsite_cred("offsite-http", Path(cfg["http_cred"]))
+    remote_pass = _decrypt_offsite_cred("offsite-repo", Path(cfg["repo_cred"]))
+    local_env = rest_env(REPO.replace("/firma/", f"/{repo_name}/"))
+    remote_repo = derive_remote_voice_repo(cfg["repo_url"], repo_name)
+    remote_env = {
+        **os.environ,
+        "RESTIC_REPOSITORY": remote_repo,
+        "RESTIC_REST_USERNAME": cfg["username"],
+        "RESTIC_REST_PASSWORD": remote_http,
+        "RESTIC_PASSWORD": remote_pass,
+        "GOMAXPROCS": "2",
+        "GOMEMLIMIT": "256MiB",
+    }
+    local_user = local_env["RESTIC_REST_USERNAME"]
+    local_http = local_env["RESTIC_REST_PASSWORD"]
+    copy_env = {
+        **remote_env,
+        "RESTIC_FROM_REPOSITORY": local_env["RESTIC_REPOSITORY"].replace(
+            "https://",
+            f"https://{urllib.parse.quote(local_user, safe='')}:{urllib.parse.quote(local_http, safe='')}@",
+            1,
+        ),
+        "RESTIC_FROM_PASSWORD": local_env["RESTIC_PASSWORD"],
+    }
+    combined_ca = Path("/run/polarita-voice-drill-combined-ca.crt")
+    combined_ca.write_text(
+        Path(DEFAULT_LOCAL_CA).read_text(encoding="utf-8").strip()
+        + "\n"
+        + Path(cfg["ca_file"]).read_text(encoding="utf-8").strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(combined_ca, 0o600)
+    try:
+        return run_synthetic_remote_voice_drill(
+            local_env=local_env,
+            remote_env=remote_env,
+            copy_env=copy_env,
+            combined_ca=combined_ca,
+            repo_name=repo_name,
+            proof_path=proof_path,
+        )
+    finally:
+        if combined_ca.exists():
+            combined_ca.unlink()
+
+
 def main():
     if os.geteuid() or socket.gethostname().split(".")[0] != "polarita-hq":
         raise SystemExit("Sběr hovorů patří do firemní VM")
     os.umask(0o077)
+    if "--overit-vzdalenou-obnovu" in sys.argv[1:]:
+        proof = run_live_remote_voice_drill()
+        print(json.dumps(proof, ensure_ascii=False, indent=2))
+        return
     now = datetime.now(timezone.utc)
     with Path("/run/polarita-hovory-retence.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Auditní a finální E2E testy (unittest, čistý Python 3.10+ stdlib) pro krok M-24.
 
-Ověřuje kompletní revizi Master plánu (`M-00` až `M-24`, `Polarita-5.0`):
+Ověřuje kompletní revizi Master plánu (`M-00` až `M-24`, `Polarita-5.1`):
   - všech 5 modulů Vlny 4 (`M-19`–`M-23`),
   - matici `24/24` kroků (`M-00`–`M-23`) napříč Fází 0 a Vlnami 1–4,
   - deterministickou DR zkoušku obnovy (`6 doménových` + `9 servisních` DB, `Restic`, `Vault`,
@@ -389,7 +389,7 @@ class TestM24MasterPlanFinalAuditAndDr(unittest.TestCase):
         self.assertTrue(self.report["overall_ok"])
         self.assertEqual(self.report["failed"], 0)
         self.assertEqual(self.report["security_findings"], 0)
-        self.assertEqual(self.report["release_tag"], "Polarita-5.0")
+        self.assertEqual(self.report["release_tag"], "Polarita-5.1")
         self.assertEqual(self.report["milestone"], "M-24")
 
     def test_14_cli_json_and_write_dossier_markdown(self) -> None:
@@ -427,7 +427,7 @@ class TestM24MasterPlanFinalAuditAndDr(unittest.TestCase):
             self.assertIs(cli_rep["s7_strategic_gate"]["s7_requires_1001_signature"], True)
 
             dossier_text = dossier_path.read_text(encoding="utf-8")
-            self.assertIn("Polarita-5.0", dossier_text)
+            self.assertIn("Polarita-5.1", dossier_text)
             self.assertIn("M-24", dossier_text)
             self.assertIn("24/24", dossier_text)
             self.assertIn("s7_saas_launched = False", dossier_text)

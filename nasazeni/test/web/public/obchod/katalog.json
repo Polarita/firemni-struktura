@@ -1,0 +1,45 @@
+{
+  "academy_url": "https://akademie.polarita.cz/",
+  "publishable": "pk_4361d066eb26197a6de1a30e38c67ad68b3e0c954f61ab92c002c3dc7deced6c",
+  "region_id": "reg_01M89AHXN2PJDGHBZ8WD3CR0AN",
+  "shipping_option_id": "so_01M89AMAXC0M46NNNJNJA3DJW4",
+  "courses": [
+    {
+      "sku": "AKAD-POUCENA",
+      "handle": "kurz-akad-poucena",
+      "title": "Školení osob poučených v elektrotechnice",
+      "price_czk": 1490,
+      "currency_code": "czk",
+      "requires_in_person_exam": false,
+      "detail_url": "https://www.polarita.cz/akademie/poucena/"
+    },
+    {
+      "sku": "AKAD-E2A-ELEKTRO",
+      "handle": "kurz-akad-e2a-elektro",
+      "title": "Elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+      "price_czk": 3900,
+      "currency_code": "czk",
+      "requires_in_person_exam": true,
+      "detail_url": "https://www.polarita.cz/akademie/elektrotechnik-e2a/"
+    },
+    {
+      "sku": "AKAD-E2A-VEDOUCI",
+      "handle": "kurz-akad-e2a-vedouci",
+      "title": "Vedoucí elektrotechnik (E2A) — online příprava + prezenční komisionální přezkoušení",
+      "price_czk": 4900,
+      "currency_code": "czk",
+      "requires_in_person_exam": true,
+      "scope_note": "Zahrnuje řízení prací a provozu i projektování vyhrazených elektrických zařízení, které nepodléhá autorizaci podle jiného právního předpisu.",
+      "detail_url": "https://www.polarita.cz/akademie/vedouci-elektrotechnik/"
+    },
+    {
+      "sku": "AKAD-TRENAZER-RT",
+      "handle": "kurz-akad-trenazer-rt",
+      "title": "Online zkušební trenažér revizního technika (TIČR)",
+      "price_czk": 2490,
+      "currency_code": "czk",
+      "requires_in_person_exam": false,
+      "detail_url": "https://www.polarita.cz/akademie/trenazer-rt/"
+    }
+  ]
+}

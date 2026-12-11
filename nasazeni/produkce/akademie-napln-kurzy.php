@@ -56,6 +56,9 @@ function polarita_configure_site(): void {
     set_config('enablecompletion', 1);
     set_config('enableavailability', 1);
     set_config('forcelogin', 0);
+    // Verejne overeni pravosti dokladu pres QR kod bez presmerovani anonymniho ctenare na prihlaseni.
+    set_config('verifyallcertificates', 1, 'customcert');
+    set_config('verifyany', 1, 'customcert');
 
     $enrolEnabled = array_values(array_filter(
         array_map('trim', explode(',', (string)($CFG->enrol_plugins_enabled ?? '')))
@@ -158,6 +161,13 @@ function polarita_ensure_course(array $courseData): stdClass {
         if ($sec && (string)$sec->name !== $secTitle) {
             course_update_section($course, $sec, ['name' => $secTitle]);
         }
+    }
+
+    // Zobrazuj studentum procentni vysledky vedle bodu v prehledu znamek kurzu.
+    if (function_exists('grade_set_setting')) {
+        $displayRealPct = defined('GRADE_DISPLAY_TYPE_REAL_PERCENTAGE') ? GRADE_DISPLAY_TYPE_REAL_PERCENTAGE : 13;
+        grade_set_setting((int)$course->id, 'displaytype', $displayRealPct);
+        grade_set_setting((int)$course->id, 'report_user_showpercentage', 1);
     }
 
     return $course;
@@ -479,10 +489,27 @@ function polarita_import_questions(stdClass $bankCm, array $categoryCodes, array
             }
 
             $total++;
+            $qVersionNum = (int)($DB->get_field('question_versions', 'version', ['questionid' => $qid]) ?: 1);
+            $answerKeyHash = hash(
+                'sha256',
+                json_encode(
+                    [
+                        'code' => $qCode,
+                        'name' => trim($expectedName),
+                        'text' => trim($expectedQuestionHtml),
+                        'answers' => $expectedAnswersSig,
+                    ],
+                    JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
+                )
+            );
             $byCategory[$catCode][] = [
                 'entryid' => $entryId,
                 'questionid' => $qid,
                 'code' => $qCode,
+                'moodle_version' => $qVersionNum,
+                'verze' => (string)($q['verze'] ?? '2027-01-r2'),
+                'ucinnost_od' => (string)($q['ucinnost_od'] ?? '2027-01-01'),
+                'answer_key_hash' => $answerKeyHash,
             ];
         }
     }
@@ -495,6 +522,165 @@ function polarita_import_questions(stdClass $bankCm, array $categoryCodes, array
         'category_ids' => $categoryIds,
         'bank_context_id' => (int)$bankContext->id,
     ];
+}
+
+/**
+ * Deterministicky vybere dve odlisne (disjunktni pri dostatecnem fondu) sady otazek pro arch A a arch B.
+ *
+ * @return array{variant_a: list<array<string, mixed>>, variant_b: list<array<string, mixed>>, overlap_count: int}
+ */
+function polarita_select_offline_variants(
+    string $shortname,
+    array $categoryCodes,
+    array $byCategory,
+    int $targetCount,
+    string $catalogVersion = '2027-01-r2'
+): array {
+    $orderedQueues = [];
+    foreach ($categoryCodes as $catCode) {
+        $items = array_values($byCategory[$catCode] ?? []);
+        usort($items, static function (array $a, array $b) use ($shortname, $catalogVersion, $catCode): int {
+            $ha = hash('sha256', "{$shortname}|{$catalogVersion}|{$catCode}|{$a['code']}");
+            $hb = hash('sha256', "{$shortname}|{$catalogVersion}|{$catCode}|{$b['code']}");
+            return strcmp($ha, $hb);
+        });
+        $orderedQueues[$catCode] = $items;
+    }
+
+    $pickRoundRobin = static function (array &$queues, int $needed, array $excludeEntries = []): array {
+        $picked = [];
+        $seen = [];
+        $cursors = [];
+        foreach (array_keys($queues) as $code) {
+            $cursors[$code] = 0;
+        }
+        while (count($picked) < $needed) {
+            $added = false;
+            foreach ($queues as $code => $list) {
+                while ($cursors[$code] < count($list)) {
+                    $candidate = $list[$cursors[$code]];
+                    $cursors[$code]++;
+                    $eid = (int)$candidate['entryid'];
+                    if (isset($excludeEntries[$eid]) || isset($seen[$eid])) {
+                        continue;
+                    }
+                    $picked[] = $candidate;
+                    $seen[$eid] = true;
+                    $added = true;
+                    if (count($picked) >= $needed) {
+                        break 2;
+                    }
+                    break;
+                }
+            }
+            if (!$added) {
+                break;
+            }
+        }
+        return $picked;
+    };
+
+    $variantA = $pickRoundRobin($orderedQueues, $targetCount);
+    if (count($variantA) < $targetCount) {
+        throw new RuntimeException(
+            'Nedostatek otazek pro variantu A v kategoriich (' . implode(',', $categoryCodes) . '): pozadovano ' . $targetCount . ', nalezeno ' . count($variantA)
+        );
+    }
+
+    $usedByA = [];
+    foreach ($variantA as $item) {
+        $usedByA[(int)$item['entryid']] = true;
+    }
+
+    // Varianta B vybira primarne z dosud nepouzitych otazek (0 % prekryv kdyz je fond >= 2 * targetCount).
+    $variantB = $pickRoundRobin($orderedQueues, $targetCount, $usedByA);
+    if (count($variantB) < $targetCount) {
+        $usedByB = [];
+        foreach ($variantB as $item) {
+            $usedByB[(int)$item['entryid']] = true;
+        }
+        $fallbackPool = array_reverse($variantA);
+        foreach ($fallbackPool as $item) {
+            if (count($variantB) >= $targetCount) {
+                break;
+            }
+            if (!isset($usedByB[(int)$item['entryid']])) {
+                $variantB[] = $item;
+                $usedByB[(int)$item['entryid']] = true;
+            }
+        }
+    }
+
+    if (count($variantB) < $targetCount) {
+        throw new RuntimeException(
+            'Nedostatek otazek pro variantu B v kategoriich (' . implode(',', $categoryCodes) . '): pozadovano ' . $targetCount . ', nalezeno ' . count($variantB)
+        );
+    }
+
+    $aIds = array_map(static fn(array $item): int => (int)$item['questionid'], $variantA);
+    $bIds = array_map(static fn(array $item): int => (int)$item['questionid'], $variantB);
+    $overlapCount = count(array_intersect($aIds, $bIds));
+    if ($aIds === $bIds || $overlapCount >= $targetCount) {
+        throw new RuntimeException("Prezenční varianty A a B pro {$shortname} nesmí obsahovat totožnou sadu otázek.");
+    }
+
+    return [
+        'variant_a' => $variantA,
+        'variant_b' => $variantB,
+        'overlap_count' => $overlapCount,
+    ];
+}
+
+/**
+ * Sestavi podpisovy manifest obou prezencnich variant A/B pro kontrolu garanta ke zkouskovemu terminu.
+ *
+ * @return array<string, mixed>
+ */
+function polarita_build_offline_sheet_manifest(
+    string $shortname,
+    int $offlineQuizId,
+    array $variantAItems,
+    array $variantBItems,
+    int $overlapCount,
+    array $catalogGovernance
+): array {
+    $mapItems = static function (array $items): array {
+        $rows = [];
+        foreach (array_values($items) as $idx => $item) {
+            $rows[] = [
+                'slot' => $idx + 1,
+                'code' => (string)$item['code'],
+                'questionid' => (int)$item['questionid'],
+                'entryid' => (int)$item['entryid'],
+                'moodle_version' => (int)($item['moodle_version'] ?? 1),
+                'verze' => (string)($item['verze'] ?? '2027-01-r2'),
+                'ucinnost_od' => (string)($item['ucinnost_od'] ?? '2027-01-01'),
+                'answer_key_hash' => (string)($item['answer_key_hash'] ?? ''),
+            ];
+        }
+        return $rows;
+    };
+
+    $rowsA = $mapItems($variantAItems);
+    $rowsB = $mapItems($variantBItems);
+    $hashA = hash('sha256', json_encode($rowsA, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+    $hashB = hash('sha256', json_encode($rowsB, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+
+    $manifest = [
+        'course_code' => $shortname,
+        'offlinequiz_id' => $offlineQuizId,
+        'catalog_version' => (string)($catalogGovernance['verze'] ?? '2027-01-r2'),
+        'ucinnost_od' => (string)($catalogGovernance['ucinnost_od'] ?? '2027-01-01'),
+        'schvalil_garant' => (string)($catalogGovernance['schvalil_garant'] ?? ''),
+        'posledni_kontrola_ticr' => (string)($catalogGovernance['posledni_kontrola_ticr'] ?? ''),
+        'overlap_count' => $overlapCount,
+        'variant_a_hash' => $hashA,
+        'variant_b_hash' => $hashB,
+        'variant_a' => $rowsA,
+        'variant_b' => $rowsB,
+    ];
+    $manifest['manifest_sha256'] = hash('sha256', json_encode($manifest, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+    return $manifest;
 }
 
 /**
@@ -894,9 +1080,10 @@ function polarita_ensure_quiz(stdClass $course, array $courseData, array $byCate
         'completion' => 2,
         'completionusegrade' => 1,
         'completionpassgrade' => 1,
-        // Review options pro quiz_process_options().
+        // Review options pro quiz_process_options() (Moodle 4.3+/5.x vyzaduje reviewmaxmarks i reviewmarks pro zobrazeni % v prehledu).
         'attemptduring' => $isTrenazer ? 1 : 0,
         'correctnessduring' => $isTrenazer ? 1 : 0,
+        'maxmarksduring' => 1,
         'marksduring' => $isTrenazer ? 1 : 0,
         'specificfeedbackduring' => $isTrenazer ? 1 : 0,
         'generalfeedbackduring' => $isTrenazer ? 1 : 0,
@@ -904,6 +1091,7 @@ function polarita_ensure_quiz(stdClass $course, array $courseData, array $byCate
         'overallfeedbackduring' => 0,
         'attemptimmediately' => 1,
         'correctnessimmediately' => 1,
+        'maxmarksimmediately' => 1,
         'marksimmediately' => 1,
         'specificfeedbackimmediately' => 1,
         'generalfeedbackimmediately' => 1,
@@ -911,6 +1099,7 @@ function polarita_ensure_quiz(stdClass $course, array $courseData, array $byCate
         'overallfeedbackimmediately' => 1,
         'attemptopen' => 1,
         'correctnessopen' => 1,
+        'maxmarksopen' => 1,
         'marksopen' => 1,
         'specificfeedbackopen' => 1,
         'generalfeedbackopen' => 1,
@@ -918,6 +1107,7 @@ function polarita_ensure_quiz(stdClass $course, array $courseData, array $byCate
         'overallfeedbackopen' => 1,
         'attemptclosed' => 1,
         'correctnessclosed' => 1,
+        'maxmarksclosed' => 1,
         'marksclosed' => 1,
         'specificfeedbackclosed' => 1,
         'generalfeedbackclosed' => 1,
@@ -934,6 +1124,18 @@ function polarita_ensure_quiz(stdClass $course, array $courseData, array $byCate
     }
     $quiz = $DB->get_record('quiz', ['id' => $cm->instance], '*', MUST_EXIST);
     $quiz->cmid = $cm->id;
+
+    // Tvrdá pojistka Moodle 5.x review bitmasky, aby student v prehledu pokusu vzdy videl sve body i procenta.
+    $minMarksMask = 0x1110; // IMMEDIATELY_AFTER | LATER_WHILE_OPEN | AFTER_CLOSE
+    if ((((int)$quiz->reviewmaxmarks) & $minMarksMask) !== $minMarksMask
+            || (((int)$quiz->reviewmarks) & $minMarksMask) !== $minMarksMask
+            || (((int)$quiz->reviewoverallfeedback) & $minMarksMask) !== $minMarksMask) {
+        $DB->set_field('quiz', 'reviewmaxmarks', ((int)$quiz->reviewmaxmarks) | 0x11110, ['id' => $quiz->id]);
+        $DB->set_field('quiz', 'reviewmarks', ((int)$quiz->reviewmarks) | $minMarksMask, ['id' => $quiz->id]);
+        $DB->set_field('quiz', 'reviewoverallfeedback', ((int)$quiz->reviewoverallfeedback) | $minMarksMask, ['id' => $quiz->id]);
+        $quiz = $DB->get_record('quiz', ['id' => $quiz->id], '*', MUST_EXIST);
+        $quiz->cmid = $cm->id;
+    }
 
     // Zkontroluj existujici sloty: rozlis pevne (question_references) vs nahodne losovane (question_set_references).
     $existingSlots = $DB->get_records_sql(
@@ -1074,18 +1276,200 @@ function polarita_ensure_quiz(stdClass $course, array $courseData, array $byCate
 }
 
 /**
- * Idempotentne vytvori nebo aktualizuje mod_offlinequiz (2 skupiny A/B, PDF archy, grade_item a completion).
+ * Idempotentne vytvori oddeleny nehodnoceny cvicny test (neomezene procvicovani s okamzitym vysvetlenim)
+ * pro kurzy s omezenym poctem pokusu, aniž by narusil hodnoceni ci podminky odemceni dokladu.
  */
-function polarita_ensure_offlinequiz(stdClass $course, string $shortname, array $offlineData, array $byCategory, float $passingPct = 80.0): stdClass {
+function polarita_ensure_practice_quiz(stdClass $course, array $courseData, array $byCategory): ?stdClass {
+    global $DB;
+
+    $isTrenazer = (($courseData['qualification_type'] ?? '') === 'trenazer');
+    if ($isTrenazer) {
+        return null;
+    }
+
+    $shortname = (string)$courseData['code'];
+    $quizData = $courseData['quiz'];
+    $practiceCount = min(12, max(8, (int)$quizData['question_count']));
+    $practiceIntro = <<<HTML
+<div class="polarita-cvicny-test-pokyny">
+  <p><strong>Neomezené procvičování s okamžitým vysvětlením (nehodnocené):</strong> Tento cvičný test slouží výhradně k přípravě na hodnocený online test. Po každé otázce ihned uvidíte správnost odpovědi, bodové hodnocení v procentech a odborné vysvětlení.</p>
+  <p><small>Výsledek cvičného procvičování se nezapočítává do hodnocení kurzu a neovlivňuje zbývající pokusy v hodnoceném testu ani podmínky zpřístupnění dokladů.</small></p>
+</div>
+HTML;
+
+    $practiceOptions = [
+        'section' => 2,
+        'visible' => 1,
+        'introeditor' => ['text' => $practiceIntro, 'format' => FORMAT_HTML, 'itemid' => 0],
+        'showdescription' => 1,
+        'timeopen' => 0,
+        'timeclose' => 0,
+        'timelimit' => 0,
+        'overduehandling' => 'autosubmit',
+        'graceperiod' => 0,
+        'attempts' => 0,
+        'grademethod' => QUIZ_GRADEHIGHEST,
+        'decimalpoints' => 2,
+        'questiondecimalpoints' => -1,
+        'questionsperpage' => 1,
+        'navmethod' => 'free',
+        'shuffleanswers' => 1,
+        'preferredbehaviour' => 'immediatefeedback',
+        'grade' => 0.0,
+        'gradepass' => 0.0,
+        'quizpassword' => '',
+        'subnet' => '',
+        'browsersecurity' => '-',
+        'completion' => 0,
+        'attemptduring' => 1,
+        'correctnessduring' => 1,
+        'maxmarksduring' => 1,
+        'marksduring' => 1,
+        'specificfeedbackduring' => 1,
+        'generalfeedbackduring' => 1,
+        'rightanswerduring' => 1,
+        'overallfeedbackduring' => 0,
+        'attemptimmediately' => 1,
+        'correctnessimmediately' => 1,
+        'maxmarksimmediately' => 1,
+        'marksimmediately' => 1,
+        'specificfeedbackimmediately' => 1,
+        'generalfeedbackimmediately' => 1,
+        'rightanswerimmediately' => 1,
+        'overallfeedbackimmediately' => 1,
+        'attemptopen' => 1,
+        'correctnessopen' => 1,
+        'maxmarksopen' => 1,
+        'marksopen' => 1,
+        'specificfeedbackopen' => 1,
+        'generalfeedbackopen' => 1,
+        'rightansweropen' => 1,
+        'overallfeedbackopen' => 1,
+        'attemptclosed' => 1,
+        'correctnessclosed' => 1,
+        'maxmarksclosed' => 1,
+        'marksclosed' => 1,
+        'specificfeedbackclosed' => 1,
+        'generalfeedbackclosed' => 1,
+        'rightanswerclosed' => 1,
+        'overallfeedbackclosed' => 1,
+    ];
+
+    $cm = polarita_upsert_module(
+        $course,
+        'quiz',
+        "{$shortname}-PRACTICE",
+        'Cvičný test (neomezené procvičování s vysvětlením)',
+        $practiceOptions
+    );
+    $practice = $DB->get_record('quiz', ['id' => $cm->instance], '*', MUST_EXIST);
+    $practice->cmid = (int)$cm->id;
+
+    $existingSlots = $DB->get_records('quiz_slots', ['quizid' => $practice->id], 'slot ASC');
+    $hasAttempts = $DB->record_exists('quiz_attempts', ['quiz' => $practice->id, 'preview' => 0]);
+    if (count($existingSlots) !== $practiceCount && !$hasAttempts) {
+        $quizObjForEdit = \mod_quiz\quiz_settings::create((int)$practice->id);
+        $structure = $quizObjForEdit->get_structure();
+        foreach (array_reverse(array_values($existingSlots)) as $slotRow) {
+            $structure->remove_slot((int)$slotRow->slot);
+        }
+        $planByCategory = polarita_plan_random_counts_by_category($quizData['categories'], $byCategory, $practiceCount);
+        foreach ($planByCategory as $catCode => $drawCount) {
+            if ($drawCount <= 0) {
+                continue;
+            }
+            $firstItem = $byCategory[$catCode][0] ?? null;
+            if (!$firstItem || empty($firstItem['entryid'])) {
+                continue;
+            }
+            $catRow = $DB->get_record_sql(
+                "SELECT qc.id, qc.contextid
+                   FROM {question_categories} qc
+                   JOIN {question_bank_entries} qbe ON qbe.questioncategoryid = qc.id
+                  WHERE qbe.id = :entryid",
+                ['entryid' => (int)$firstItem['entryid']],
+                MUST_EXIST
+            );
+            $quizObjStep = \mod_quiz\quiz_settings::create((int)$practice->id);
+            polarita_add_random_slots_for_category(
+                $quizObjStep,
+                $practice,
+                (int)$catRow->id,
+                (int)$catRow->contextid,
+                $drawCount
+            );
+        }
+        if (function_exists('quiz_repaginate_questions')) {
+            quiz_repaginate_questions((int)$practice->id, 1);
+        }
+        quiz_delete_previews($practice);
+    }
+
+    foreach ($DB->get_records('quiz_sections', ['quizid' => $practice->id]) as $sectionRow) {
+        if ((int)$sectionRow->shufflequestions !== 1) {
+            $DB->set_field('quiz_sections', 'shufflequestions', 1, ['id' => $sectionRow->id]);
+        }
+    }
+
+    $quizObj = \mod_quiz\quiz_settings::create((int)$practice->id);
+    $calculator = $quizObj->get_grade_calculator();
+    $calculator->recompute_quiz_sumgrades();
+    $calculator->update_quiz_maximum_grade(0.0);
+
+    // Ujisti se, ze cvicny test zustava nehodnoceny (GRADE_TYPE_NONE) a neovlivni branu dokladu.
+    $practiceGradeItem = grade_item::fetch([
+        'courseid' => $course->id,
+        'itemtype' => 'mod',
+        'itemmodule' => 'quiz',
+        'iteminstance' => $practice->id,
+        'itemnumber' => 0,
+    ]);
+    if ($practiceGradeItem && (int)$practiceGradeItem->gradetype !== GRADE_TYPE_NONE) {
+        $practiceGradeItem->gradetype = GRADE_TYPE_NONE;
+        $practiceGradeItem->grademax = 0.0;
+        $practiceGradeItem->update();
+    }
+
+    return $DB->get_record('quiz', ['id' => $practice->id], '*', MUST_EXIST);
+}
+
+/**
+ * Idempotentne vytvori nebo aktualizuje mod_offlinequiz (2 odlisne skupiny A/B, PDF archy, manifest pro garanta, grade_item a completion).
+ */
+function polarita_ensure_offlinequiz(
+    stdClass $course,
+    string $shortname,
+    array $offlineData,
+    array $byCategory,
+    float $passingPct = 80.0,
+    array $catalogGovernance = []
+): stdClass {
     global $DB;
 
     $cmIdnumber = "{$shortname}-OFFLINE";
     $existingCm = $DB->get_record('course_modules', ['course' => $course->id, 'idnumber' => $cmIdnumber]);
     $passingInt = (int)round($passingPct);
+    $catalogVersion = (string)($catalogGovernance['verze'] ?? '2027-01-r2');
+
+    $targetCount = (int)$offlineData['question_count'];
+    $selection = polarita_select_offline_variants(
+        $shortname,
+        $offlineData['categories'],
+        $byCategory,
+        $targetCount,
+        $catalogVersion
+    );
+    $variantAItems = $selection['variant_a'];
+    $variantBItems = $selection['variant_b'];
+    $overlapCount = (int)$selection['overlap_count'];
+    $variantA = array_map(static fn(array $item): int => (int)$item['questionid'], $variantAItems);
+    $variantB = array_map(static fn(array $item): int => (int)$item['questionid'], $variantBItems);
+
     $offlineIntroHtml = <<<HTML
 <div class="polarita-prezencni-pokyny">
-  <p><strong>Prezenční komisionální zkouška:</strong> Součástí programu je prezenční písemný test (arch A/B) a ústní přezkoušení před 3člennou zkušební komisí Polarita s.r.o.</p>
+  <p><strong>Prezenční komisionální zkouška:</strong> Součástí programu je prezenční písemný test (odlišné varianty arch A a arch B) a ústní přezkoušení před 3člennou zkušební komisí Polarita s.r.o.</p>
   <p>Podmínkou splnění prezenční části je dosažení alespoň <strong>{$passingInt} %</strong> a vyhovující výsledek komisionální zkoušky. Výsledek do Moodle zaznamenává pověřený člen zkušební komise.</p>
+  <p><small>Verze sady otázek pro kontrolu garanta: <code>{$catalogVersion}</code> (odlišné sady A/B, společných otázek: {$overlapCount}).</small></p>
 </div>
 HTML;
 
@@ -1164,16 +1548,48 @@ HTML;
     $quiz->cmid = (int)$cm->id;
     $modulecontext = context_module::instance($cm->id);
 
-    $targetCount = (int)$offlineData['question_count'];
-    $selected = polarita_select_questions_balanced($offlineData['categories'], $byCategory, $targetCount);
-    $variantA = array_map(static fn(array $item): int => $item['questionid'], $selected);
-    $variantB = array_reverse($variantA);
+    $manifest = polarita_build_offline_sheet_manifest(
+        $shortname,
+        (int)$quiz->id,
+        $variantAItems,
+        $variantBItems,
+        $overlapCount,
+        $catalogGovernance
+    );
+    $manifestHash = (string)$manifest['manifest_sha256'];
+    $storedManifestHash = (string)(get_config('polarita_akademie', "offline_manifest_sha256_{$shortname}") ?: '');
 
-    foreach ([1 => $variantA, 2 => $variantB] as $variant => $questions) {
-        $group = offlinequiz_get_group($quiz, $variant);
-        $quiz->groupid = $group->id;
-        $existingIds = array_map('intval', offlinequiz_get_group_question_ids($quiz, $group->id));
-        if (!$existingIds && !$quiz->docscreated) {
+    $groupA = offlinequiz_get_group($quiz, 1);
+    $groupB = offlinequiz_get_group($quiz, 2);
+    $existingA = array_map('intval', offlinequiz_get_group_question_ids($quiz, $groupA->id));
+    $existingB = array_map('intval', offlinequiz_get_group_question_ids($quiz, $groupB->id));
+    $hasResults = $DB->record_exists('offlinequiz_results', ['offlinequizid' => $quiz->id]);
+
+    $needsSheetRebuild = (
+        $existingA !== $variantA
+        || $existingB !== $variantB
+        || $storedManifestHash !== $manifestHash
+        || !$quiz->docscreated
+    );
+
+    if ($needsSheetRebuild && !$hasResults) {
+        // Bezpecne obnov obe varianty A/B na aktualni verze otazek a vygeneruj ciste PDF archy.
+        get_file_storage()->delete_area_files($modulecontext->id, 'mod_offlinequiz', 'pdfs');
+        $DB->delete_records('offlinequiz_group_questions', ['offlinequizid' => $quiz->id]);
+        foreach ([$groupA, $groupB] as $grp) {
+            $grp->templateusageid = 0;
+            $grp->questionfilename = null;
+            $grp->answerfilename = null;
+            $grp->correctionfilename = null;
+            $grp->sumgrades = 0;
+            $DB->update_record('offlinequiz_groups', $grp);
+        }
+        $DB->set_field('offlinequiz', 'docscreated', 0, ['id' => $quiz->id]);
+        $quiz->docscreated = 0;
+
+        foreach ([1 => $variantA, 2 => $variantB] as $variant => $questions) {
+            $group = offlinequiz_get_group($quiz, $variant);
+            $quiz->groupid = $group->id;
             foreach ($questions as $qid) {
                 if (!offlinequiz_add_offlinequiz_question($qid, $quiz)) {
                     throw new RuntimeException("Otazku {$qid} nelze priradit do offline varianty {$variant}.");
@@ -1206,6 +1622,23 @@ HTML;
             'context' => $modulecontext,
             'other' => ['offlinequizid' => $quiz->id, 'reportname' => 'createpdfs', 'doctype' => 'PDF'],
         ])->trigger();
+    }
+
+    // Post-condition overeni: A a B jsou odlisne a bez zastaralych verzi otazek (pokud jeste neexistuji odevzdane vysledky).
+    if (!$hasResults) {
+        $finalA = array_map('intval', offlinequiz_get_group_question_ids($quiz, offlinequiz_get_group($quiz, 1)->id));
+        $finalB = array_map('intval', offlinequiz_get_group_question_ids($quiz, offlinequiz_get_group($quiz, 2)->id));
+        if ($finalA !== $variantA || $finalB !== $variantB || $finalA === $finalB) {
+            throw new RuntimeException("Prezencni archy A/B pro {$shortname} neodpovidaji aktualni odlisne sade otazek.");
+        }
+    }
+
+    // Uloz podpisovy manifest archu (ID otazek, verze, hash klice) pro revizi garanta ke zkouskovemu terminu.
+    $manifestJson = json_encode($manifest, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
+    set_config("offline_manifest_json_{$shortname}", $manifestJson, 'polarita_akademie');
+    set_config("offline_manifest_sha256_{$shortname}", $manifestHash, 'polarita_akademie');
+    if (is_dir('/var/lib/polarita-vzory') && is_writable('/var/lib/polarita-vzory')) {
+        @file_put_contents("/var/lib/polarita-vzory/offlinequiz-manifest-{$shortname}.json", $manifestJson . "\n");
     }
 
     if ((float)$quiz->grade <= 0.0) {
@@ -1269,7 +1702,32 @@ HTML;
     $resultQuiz = $DB->get_record('offlinequiz', ['id' => $quiz->id], '*', MUST_EXIST);
     $resultQuiz->cmid = (int)$cm->id;
     $resultQuiz->gradeitemid = (int)$gradeItem->id;
+    $resultQuiz->sheet_manifest = [
+        'course_code' => $shortname,
+        'catalog_version' => $catalogVersion,
+        'overlap_count' => $overlapCount,
+        'variant_a_count' => count($variantA),
+        'variant_b_count' => count($variantB),
+        'variant_a_hash' => (string)$manifest['variant_a_hash'],
+        'variant_b_hash' => (string)$manifest['variant_b_hash'],
+        'manifest_sha256' => $manifestHash,
+    ];
     return $resultQuiz;
+}
+
+/**
+ * Formatuje mistni cas terminu zkousky (Europe/Prague) z ISO zacatku (napr. 09:00 CET nebo 13:00 CET).
+ */
+function polarita_format_exam_time_label(string $startIso, string $fallback = '09:00 CET'): string {
+    if (trim($startIso) === '') {
+        return $fallback;
+    }
+    try {
+        $dt = (new DateTimeImmutable($startIso))->setTimezone(new DateTimeZone('Europe/Prague'));
+        return $dt->format('H:i T');
+    } catch (Throwable $e) {
+        return $fallback;
+    }
 }
 
 /**
@@ -1277,10 +1735,15 @@ HTML;
  *
  * @return list<array<string, mixed>>
  */
-function polarita_default_exam_dates_2027(): array {
+function polarita_default_exam_dates_2027(string $shortname = ''): array {
+    $prefix = match ($shortname) {
+        'AKAD-E2A-ELEKTRO' => 'TERM-E2A-EL',
+        'AKAD-E2A-VEDOUCI' => 'TERM-E2A-VED',
+        default => ($shortname !== '' ? ('TERM-' . $shortname) : 'TERM'),
+    };
     return [
         [
-            'code' => 'TERM-2027-01-14',
+            'code' => "{$prefix}-2027-01-14",
             'date' => '2027-01-14',
             'start_iso' => '2027-01-14T09:00:00+01:00',
             'duration_minutes' => 180,
@@ -1289,7 +1752,7 @@ function polarita_default_exam_dates_2027(): array {
             'location' => 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)',
         ],
         [
-            'code' => 'TERM-2027-01-28',
+            'code' => "{$prefix}-2027-01-28",
             'date' => '2027-01-28',
             'start_iso' => '2027-01-28T09:00:00+01:00',
             'duration_minutes' => 180,
@@ -1298,7 +1761,7 @@ function polarita_default_exam_dates_2027(): array {
             'location' => 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)',
         ],
         [
-            'code' => 'TERM-2027-02-11',
+            'code' => "{$prefix}-2027-02-11",
             'date' => '2027-02-11',
             'start_iso' => '2027-02-11T09:00:00+01:00',
             'duration_minutes' => 180,
@@ -1307,7 +1770,7 @@ function polarita_default_exam_dates_2027(): array {
             'location' => 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)',
         ],
         [
-            'code' => 'TERM-2027-02-25',
+            'code' => "{$prefix}-2027-02-25",
             'date' => '2027-02-25',
             'start_iso' => '2027-02-25T09:00:00+01:00',
             'duration_minutes' => 180,
@@ -1320,6 +1783,7 @@ function polarita_default_exam_dates_2027(): array {
 
 /**
  * Idempotentne publikuje konkretni terminy prezencnich zkousek od ledna 2027 do kurzoveho kalendare Moodle.
+ * Vyhledava udalosti podle externiho ID terminu (uuid), pouziva dynamicky cas zacatku a odstranuje zrusene terminy.
  */
 function polarita_ensure_exam_calendar_events(stdClass $course, array $courseData): int {
     global $DB, $USER;
@@ -1328,11 +1792,12 @@ function polarita_ensure_exam_calendar_events(stdClass $course, array $courseDat
     $courseName = (string)$courseData['name'];
     $examDates = !empty($courseData['exam_dates']) && is_array($courseData['exam_dates'])
         ? array_values($courseData['exam_dates'])
-        : polarita_default_exam_dates_2027();
+        : polarita_default_exam_dates_2027($shortname);
 
     $esc = static fn(string $text): string => htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
     $minStartTs = strtotime('2027-01-01T00:00:00+01:00');
     $readyCount = 0;
+    $activeEventIds = [];
 
     foreach ($examDates as $slot) {
         $startIso = (string)($slot['start_iso'] ?? '');
@@ -1344,12 +1809,14 @@ function polarita_ensure_exam_calendar_events(stdClass $course, array $courseDat
         $capacity = max(1, (int)($slot['capacity'] ?? 12));
         $location = (string)($slot['location'] ?? 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)');
         $dateLabel = (string)($slot['date'] ?? date('Y-m-d', $timestart));
-        $termCode = (string)($slot['code'] ?? ('TERM-' . $dateLabel));
+        $timeLabel = polarita_format_exam_time_label($startIso);
+        $termCode = (string)($slot['code'] ?? ("TERM-{$shortname}-{$dateLabel}"));
+        $eventUuid = "polarita-exam:{$shortname}:{$termCode}";
 
-        $eventName = "Prezenční komisionální zkouška — {$shortname} ({$dateLabel}, 09:00 CET)";
+        $eventName = "Prezenční komisionální zkouška — {$shortname} ({$dateLabel}, {$timeLabel})";
         $descHtml = '<div class="polarita-kalendar-termin">'
             . '<p><strong>Program:</strong> ' . $esc($courseName) . ' (<code>' . $esc($shortname) . '</code>)</p>'
-            . '<p><strong>Termín a čas:</strong> ' . $esc($dateLabel) . ', 09:00 CET (trvání ' . $durationMinutes . ' minut — písemný test arch A/B + ústní přezkoušení před 3člennou komisí Polarita s.r.o., kód termínu <code>' . $esc($termCode) . '</code>).</p>'
+            . '<p><strong>Termín a čas:</strong> ' . $esc($dateLabel) . ', ' . $esc($timeLabel) . ' (trvání ' . $durationMinutes . ' minut — písemný test arch A/B + ústní přezkoušení před 3člennou komisí Polarita s.r.o., kód termínu <code>' . $esc($termCode) . '</code>).</p>'
             . '<p><strong>Místo konání:</strong> ' . $esc($location) . '</p>'
             . '<p><strong>Kapacita:</strong> ' . $capacity . ' účastníků. Po naplnění kapacity se uplatňuje seznam <strong>náhradníků (waitlist)</strong> — při uvolnění místa nebo vypsání doplňkového termínu vás studijní oddělení neprodleně kontaktuje.</p>'
             . '<p><strong>Rezervace a potvrzení účasti:</strong> Po složení online testu (&ge; 80 %) potvrďte zvolený termín studijnímu oddělení na <a href="tel:+420217217314">+420 217 217 314</a> nebo <a href="mailto:info@polarita.cz">info@polarita.cz</a> (uveďte číslo objednávky a kód termínu <code>' . $esc($termCode) . '</code>).</p>'
@@ -1370,22 +1837,56 @@ function polarita_ensure_exam_calendar_events(stdClass $course, array $courseDat
             'timeduration' => $durationMinutes * 60,
             'visible' => 1,
             'location' => $location,
+            'uuid' => $eventUuid,
         ];
 
+        // Primarni parovani podle externiho ID terminu (uuid), zalozni migrace starsich udalosti bez uuid.
         $existing = $DB->get_record('event', [
             'courseid' => (int)$course->id,
             'eventtype' => 'course',
             'modulename' => '',
-            'timestart' => $timestart,
+            'uuid' => $eventUuid,
         ]);
+        if (!$existing) {
+            $existing = $DB->get_record('event', [
+                'courseid' => (int)$course->id,
+                'eventtype' => 'course',
+                'modulename' => '',
+                'uuid' => '',
+                'timestart' => $timestart,
+            ]);
+        }
 
         if ($existing) {
             $calEvent = calendar_event::load((int)$existing->id);
             $calEvent->update($eventPayload, false);
+            $DB->set_field('event', 'uuid', $eventUuid, ['id' => (int)$existing->id]);
+            $activeEventIds[(int)$existing->id] = true;
         } else {
-            calendar_event::create($eventPayload, false);
+            $created = calendar_event::create($eventPayload, false);
+            if (!empty($created->id)) {
+                $DB->set_field('event', 'uuid', $eventUuid, ['id' => (int)$created->id]);
+                $activeEventIds[(int)$created->id] = true;
+            }
         }
         $readyCount++;
+    }
+
+    // Odstran zrusene nebo duplicitni Polarita terminy tohoto kurzu, ktere uz nejsou v exam_dates.
+    $managedEvents = $DB->get_records_select(
+        'event',
+        "courseid = :courseid AND eventtype = 'course' AND modulename = '' AND (uuid LIKE :prefix OR description LIKE :marker)",
+        [
+            'courseid' => (int)$course->id,
+            'prefix' => "polarita-exam:{$shortname}:%",
+            'marker' => '%polarita-kalendar-termin%',
+        ]
+    );
+    foreach ($managedEvents as $ev) {
+        if (!isset($activeEventIds[(int)$ev->id])) {
+            $obsolete = calendar_event::load((int)$ev->id);
+            $obsolete->delete(false);
+        }
     }
 
     $verifiedEvents = (int)$DB->count_records_select(
@@ -1393,9 +1894,9 @@ function polarita_ensure_exam_calendar_events(stdClass $course, array $courseDat
         "courseid = :courseid AND eventtype = 'course' AND timestart >= :minstart AND visible = 1",
         ['courseid' => (int)$course->id, 'minstart' => $minStartTs]
     );
-    if ($verifiedEvents < count($examDates)) {
+    if ($verifiedEvents !== count($examDates)) {
         throw new RuntimeException(
-            "Kalendar kurzu {$shortname} nema vsechny publikovane terminy od ledna 2027 (overeno {$verifiedEvents}, pozadovano " . count($examDates) . ")."
+            "Kalendar kurzu {$shortname} nema presny pocet publikovanych terminu od ledna 2027 (overeno {$verifiedEvents}, pozadovano " . count($examDates) . ")."
         );
     }
 
@@ -1435,14 +1936,15 @@ function polarita_ensure_online_prep_confirmation(stdClass $course, array $cours
 
     $examDates = !empty($courseData['exam_dates']) && is_array($courseData['exam_dates'])
         ? array_values($courseData['exam_dates'])
-        : polarita_default_exam_dates_2027();
+        : polarita_default_exam_dates_2027($shortname);
     $dateRowsHtml = '';
     foreach ($examDates as $slot) {
         $dCode = $esc((string)($slot['code'] ?? ''));
         $dDate = $esc((string)($slot['date'] ?? ''));
+        $dTime = $esc(polarita_format_exam_time_label((string)($slot['start_iso'] ?? '')));
         $dCap = (int)($slot['capacity'] ?? 12);
         $dLoc = $esc((string)($slot['location'] ?? 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)'));
-        $dateRowsHtml .= "      <tr><td><code>{$dCode}</code></td><td>{$dDate}, 09:00 CET</td><td>{$dCap} míst (+ náhradníci / waitlist)</td><td>{$dLoc}</td></tr>\n";
+        $dateRowsHtml .= "      <tr><td><code>{$dCode}</code></td><td>{$dDate}, {$dTime}</td><td>{$dCap} míst (+ náhradníci / waitlist)</td><td>{$dLoc}</td></tr>\n";
     }
 
     $html = <<<HTML
@@ -1625,6 +2127,7 @@ function polarita_ensure_certificate(stdClass $course, array $courseData, stdCla
         'emailstudents' => 0,
         'emailteachers' => 0,
         'issueautomatically' => 0,
+        'verifyany' => 1,
     ]);
 
     if (json_decode($cm->availability ?? 'null', true) != $condition) {
@@ -1632,6 +2135,10 @@ function polarita_ensure_certificate(stdClass $course, array $courseData, stdCla
     }
 
     $cert = $DB->get_record('customcert', ['id' => $cm->instance], '*', MUST_EXIST);
+    if ((int)($cert->verifyany ?? 0) !== 1) {
+        $DB->set_field('customcert', 'verifyany', 1, ['id' => $cert->id]);
+        $cert->verifyany = 1;
+    }
     $pages = (new page_repository())->list_by_template((int)$cert->templateid);
     $page = reset($pages);
     if (!$page) {
@@ -1798,13 +2305,17 @@ polarita_configure_site();
 
 $studentRoleId = (int)$DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
 
+$catalogGovernance = is_array($payload['catalog_governance'] ?? null) ? $payload['catalog_governance'] : [];
+
 $summary = [
     'courses_created_or_updated' => 0,
     'lessons_count' => 0,
     'questions_imported' => 0,
     'questions_updated' => 0,
     'quizzes_ready' => 0,
+    'practice_quizzes_ready' => 0,
     'offlinequizzes_ready' => 0,
+    'offline_manifests' => [],
     'online_prep_confirmations_ready' => 0,
     'calendar_events_ready' => 0,
     'certs_ready' => 0,
@@ -1837,6 +2348,11 @@ foreach ($payload['courses'] as $courseData) {
 
     polarita_ensure_course_guidance($course, $courseData, $lessonCms);
 
+    $practiceQuiz = polarita_ensure_practice_quiz($course, $courseData, $qResult['by_category']);
+    if ($practiceQuiz !== null) {
+        $summary['practice_quizzes_ready']++;
+    }
+
     $quiz = polarita_ensure_quiz($course, $courseData, $qResult['by_category'], $lessonCms);
     $summary['quizzes_ready']++;
 
@@ -1846,9 +2362,12 @@ foreach ($payload['courses'] as $courseData) {
     if (!empty($courseData['offline_quiz'])) {
         $offlineTx = $DB->start_delegated_transaction();
         $offlinePassingPct = (float)($courseData['offline_quiz']['passing_grade_pct'] ?? $courseData['passing_grade_pct'] ?? 80.0);
-        $offlineQuiz = polarita_ensure_offlinequiz($course, $shortname, $courseData['offline_quiz'], $qResult['by_category'], $offlinePassingPct);
+        $offlineQuiz = polarita_ensure_offlinequiz($course, $shortname, $courseData['offline_quiz'], $qResult['by_category'], $offlinePassingPct, $catalogGovernance);
         $offlineTx->allow_commit();
         $summary['offlinequizzes_ready']++;
+        if (!empty($offlineQuiz->sheet_manifest)) {
+            $summary['offline_manifests'][$shortname] = $offlineQuiz->sheet_manifest;
+        }
     }
 
     $certTx = $DB->start_delegated_transaction();

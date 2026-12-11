@@ -1,0 +1,10 @@
+[Unit]
+Description=Měsíční kontrola zkušebních sad TIČR (1. den v měsíci v 07:30 Europe/Prague)
+
+[Timer]
+OnCalendar=*-*-01 07:30:00 Europe/Prague
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

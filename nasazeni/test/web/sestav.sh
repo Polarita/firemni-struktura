@@ -17,6 +17,13 @@ case "$phase" in
         cp -r /opt/polarita-web-src/{src,public} .
         cp /opt/polarita-web-src/{astro.config.mjs,tsconfig.json} .
         POLARITA_WEB_BASE="${POLARITA_WEB_BASE:-/}" npm run build
+        mkdir -p dist/obchod
+        if [[ -n "${POLARITA_KATALOG_JSON:-}" && -f "${POLARITA_KATALOG_JSON}" ]]; then
+            install -m 0644 "${POLARITA_KATALOG_JSON}" dist/obchod/katalog.json
+        elif [[ ! -f dist/obchod/katalog.json && -f public/obchod/katalog.json ]]; then
+            install -m 0644 public/obchod/katalog.json dist/obchod/katalog.json
+        fi
+        test -s dist/obchod/katalog.json
         ;;
     *) exit 2 ;;
 esac

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""OCR extraktor přijatých českých faktur, tvrdé pojistky ADIS/odběratele a 4-eyes schvalování (krok M-19, Polarita-5.0).
+"""OCR extraktor přijatých českých faktur, tvrdé pojistky ADIS/odběratele a 4-eyes schvalování (krok M-19, Polarita-5.1).
 
 Čistý Python 3.10+ (pouze standardní knihovna).
 Implementuje požadavky kroku M-19 (`ai` OCR přijatých faktur, kontrola PSČ/IČO a 4-eyes schvalování):
@@ -54,7 +54,7 @@ import zlib
 from zoneinfo import ZoneInfo
 
 VERSION = "3.35"
-RELEASE_TAG = "Polarita-5.0"
+RELEASE_TAG = "Polarita-5.1"
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 
 COMPANY_NAME = "Polarita s.r.o."

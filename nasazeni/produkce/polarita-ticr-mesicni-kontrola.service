@@ -1,0 +1,16 @@
+[Unit]
+Description=Měsíční kontrola zkušebních sad TIČR (EZ) a zápis datovaného protokolu pro garanta 3404
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+StateDirectory=polarita-ticr-kontrola
+StateDirectoryMode=0750
+Environment=POLARITA_TICR_STATE_DIR=/var/lib/polarita-ticr-kontrola
+ProtectSystem=strict
+NoNewPrivileges=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/polarita-ticr-kontrola
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/polarita-portal/ticr_mesicni_kontrola.py --json

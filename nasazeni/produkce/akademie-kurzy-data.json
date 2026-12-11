@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
   "catalog_governance": {
-    "verze": "2027-01-r1",
+    "verze": "2027-01-r2",
     "ucinnost_od": "2027-01-01",
     "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
-    "posledni_kontrola_ticr": "2026-12-10",
+    "posledni_kontrola_ticr": "2026-12-11",
     "zdroj": "Polarita Elektro Akademie — odborné sylaby a sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)"
   },
   "question_categories": [
@@ -569,35 +569,35 @@
         },
         {
           "code": "PRVNI_POMOC-006",
-          "name": "Tísňová volání v České republice",
-          "text": "Které tísňové číslo zajišťuje v ČR nejpřímější spojení se zdravotnickou záchrannou službou a jaké je pravidlo pro ukončení hovoru?",
+          "name": "Tísňová volání a pořadí kroků při bezvědomí v ČR",
+          "text": "Kdy a na jaké tísňové číslo voláte zdravotnickou záchrannou službu, pokud postižený po bezpečném odpojení proudu nereaguje, a jak s operátorem postupujete?",
           "answers": [
             {
-              "text": "Číslo 155 (případně jednotné tísňové číslo 112); volající nikdy nezavěšuje jako první, čeká na ukončení hovoru operátorem.",
+              "text": "Ihned po zjištění, že postižený nereaguje, voláte číslo 155 (případně 112) na hlasitý odposlech, nikdy nezavěšujete jako první a v kontaktu s operátorem kontrolujete dýchání i postup KPR.",
               "fraction": 1.0,
-              "feedback": "Správně. Linka 155 spojí přímo s dispečinkem zdravotnické záchranné služby (112 je jednotná evropská linka). Operátor si může potřebovat ověřit polohu či stav a dát pokyny k telefonicky asistované resuscitaci."
+              "feedback": "Správně. Podle aktuálního laického postupu České resuscitační rady po zajištění bezpečnosti a zjištění bezvědomí okamžitě voláte 155 (nebo 112) na hlasitý odposlech a dýchání kontrolujete již v kontaktu s operátorem (telefonicky asistovaná neodkladná resuscitace — TANR)."
             },
             {
               "text": "Číslo 150; volající po vyslovení adresy hovor okamžitě ukončí, aby šetřil čas pro resuscitaci.",
               "fraction": 0.0,
-              "feedback": "Chybně. Číslo 150 je linka hasičského záchranného sboru a předčasné zavěšení znemožní upřesnění polohy a asistovanou pomoc."
+              "feedback": "Chybně. Číslo 150 je linka hasičského záchranného sboru a předčasné zavěšení znemožní upřesnění polohy a telefonicky asistovanou resuscitaci."
             },
             {
               "text": "Číslo 158; zdravotníci na místo vyjíždějí pouze na základě předchozího souhlasu zaměstnavatele.",
               "fraction": 0.0,
-              "feedback": "Chybně. Číslo 158 je Policie ČR a záchranná služba vyjíždí bezodkladně na jakoukoli tísňovou výzvu."
+              "feedback": "Chybně. Číslo 158 je Policie ČR a záchranná služba vyjíždí bezodkladně na jakoukoli tísňovou výzvu na lince 155 nebo 112."
             },
             {
               "text": "Číslo 112 slouží výhradně pro hlášení poruch elektrické sítě distributorovi.",
               "fraction": 0.0,
-              "feedback": "Chybně. Linka 112 je jednotné evropské číslo tísňového volání pro všechny složky IZS."
+              "feedback": "Chybně. Linka 112 je jednotné evropské číslo tísňového volání pro všechny složky IZS; pro přímé spojení se zdravotnickou záchrannou službou se volá 155."
             }
           ],
-          "verze": "2027-01-r1",
+          "verze": "2027-01-r2",
           "ucinnost_od": "2027-01-01",
-          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou dle postupu České resuscitační rady (kontrola k 1. 1. 2027)",
           "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
-          "posledni_kontrola_ticr": "2026-12-10"
+          "posledni_kontrola_ticr": "2026-12-11"
         },
         {
           "code": "PRVNI_POMOC-007",
@@ -761,35 +761,35 @@
         },
         {
           "code": "PRVNI_POMOC-012",
-          "name": "Vyhodnocení dýchání před zahájením KPR",
-          "text": "Jak správně posoudíte dýchání u bezvědomého po úrazu elektrickým proudem před zahájením nepřímé srdeční masáže?",
+          "name": "Postup při bezvědomí, volání 155 a vyhodnocení dýchání před zahájením KPR",
+          "text": "Jaký je správný postup laického zachránce u člověka, který po bezpečném odpojení elektrického proudu nereaguje na oslovení ani zatřesení?",
           "answers": [
             {
-              "text": "Uvolníte dýchací cesty záklonem hlavy a zvednutím brady a sledujete normální dýchání maximálně 10 sekund; ojedinělé lapavé nádechy (gasping) se hodnotí jako zástava dechu.",
+              "text": "Okamžitě zavoláte tísňovou linku 155 (případně 112) na hlasitý odposlech a v kontaktu s operátorem uvolníte dýchací cesty záklonem hlavy a zvednutím brady a nejvýše 10 sekund sledujete normální dýchání; lapavé nádechy (gasping) se hodnotí jako zástava dechu a ihned se zahajuje stlačování hrudníku.",
               "fraction": 1.0,
-              "feedback": "Správně. Při zástavě oběhu se často vyskytují agónální lapavé dechy, které nesmí zmást zachránce; pokud nedýchá normálně do 10 s, okamžitě se zahajuje KPR."
+              "feedback": "Správně. Podle postupu České resuscitační rady se při bezvědomí volá 155 okamžitě (ještě před posouzením dýchání), na hlasitý odposlech se v kontaktu s operátorem (TANR) zkontroluje normální dýchání do 10 s a při jeho absenci nebo lapavých nádeších se ihned zahajuje stlačování hrudníku."
             },
             {
-              "text": "Hledáte tep na zápěstí po dobu alespoň 60 sekund a dýchání nekontrolujete.",
+              "text": "Hledáte tep na zápěstí po dobu alespoň 60 sekund, teprve pak kontrolujete dýchání a linku 155 voláte až na závěr.",
               "fraction": 0.0,
-              "feedback": "Chybně. Hmatání tepu je u laiků i v terénu nespolehlivé a ztráta 60 sekund zbytečně oddaluje zahájení KPR."
+              "feedback": "Chybně. Hmatání tepu je u laiků nespolehlivé a odkládání volání 155 i zahájení KPR dramaticky snižuje šanci na přežití."
             },
             {
               "text": "Pokud postižený vydává nepravidelné chrčivé lapavé nádechy, KPR se nesmí zahájit, protože dýchá sám.",
               "fraction": 0.0,
-              "feedback": "Chybně. Agónální dýchání (gasping) je projevem srdeční zástavy a vyžaduje okamžitou KPR."
+              "feedback": "Chybně. Agónální dýchání (gasping) je projevem srdeční zástavy a vyžaduje okamžité zahájení stlačování hrudníku ve spolupráci s operátorem 155."
             },
             {
-              "text": "Přiložíte před ústa zrcátko po dobu dvou minut a čekáte, zda se orosí.",
+              "text": "Přiložíte před ústa zrcátko po dobu dvou minut a čekáte, zda se orosí, než zavoláte tísňovou linku.",
               "fraction": 0.0,
-              "feedback": "Chybně. Zrcátko je nespolehlivé a dvouminutové čekání drasticky snižuje šanci na přežití."
+              "feedback": "Chybně. Zrcátko je nespolehlivé a odkládání volání 155 i zahájení KPR je život ohrožující chyba."
             }
           ],
-          "verze": "2027-01-r1",
+          "verze": "2027-01-r2",
           "ucinnost_od": "2027-01-01",
-          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou a požární ochrany EZ (kontrola k 1. 1. 2027)",
+          "zdroj": "Polarita Elektro Akademie — metodika první pomoci při úrazu elektřinou dle postupu České resuscitační rady (kontrola k 1. 1. 2027)",
           "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
-          "posledni_kontrola_ticr": "2026-12-10"
+          "posledni_kontrola_ticr": "2026-12-11"
         }
       ],
       "verze": "2027-01-r1",
@@ -1946,35 +1946,35 @@
         },
         {
           "code": "REVIZE_MERENI-012",
-          "name": "Zkrácené lhůty revizí ve vlhkých a venkovních prostorech",
-          "text": "Jak se mění lhůty pravidelných revizí elektroinstalací v prostředích se zvýšeným nebezpečím (vlhké, mokré, venkovní, prašné prostory nebo staveniště)?",
+          "name": "Základní lhůta pravidelné revize v mokrých prostorech, souběh lhůt a řád preventivní údržby",
+          "text": "Jaká je základní nejdelší lhůta pravidelné revize vyhrazeného elektrického zařízení v mokrých prostorech a jak se postupuje při souběhu více lhůt nebo při zavedení řádu preventivní údržby?",
           "answers": [
             {
-              "text": "Lhůty se výrazně zkracují — pro vlhké, mokré či venkovní provozy obvykle na 1 až 3 roky, pro prozatímní elektrická zařízení stavenišť na 6 měsíců.",
+              "text": "Pro mokré prostory činí základní nejdelší lhůta 1 rok (pro prozatímní zařízení stavenišť 6 měsíců); při souběhu lhůt se vychází vždy z nejkratší a provozovatel ji může při splnění podmínek prodloužit v řádu preventivní údržby nejvýše na dvojnásobek (vedle zvláštní zákonné výjimky).",
               "fraction": 1.0,
-              "feedback": "Správně. Agresivní prostředí, vlhkost, mechanické namáhání a časté změny na staveništích zvyšují riziko poškození izolace a vyžadují častější kontroly."
+              "feedback": "Správně. V mokrých prostorech činí základní nejdelší lhůta pravidelné revize vyhrazeného elektrického zařízení 1 rok (nikoli obecný tříletý údaj). Při souběhu vlivů platí vždy nejkratší lhůta; až dvojnásobné prodloužení je možné pouze při splnění zákonných podmínek v dokumentovaném řádu preventivní údržby (případně v rozsahu zvláštní zákonné výjimky)."
             },
             {
-              "text": "Lhůty se prodlužují na 10 let, protože venkovní kabely jsou lépe chlazené.",
+              "text": "Pro mokré prostory platí paušální základní lhůta 3 až 5 let a při souběhu vlivů si provozovatel vždy vybírá nejdelší z nich.",
               "fraction": 0.0,
-              "feedback": "Chybně. Venkovní prostředí vystavuje instalaci UV záření, mrazu, vodě i mechanickému poškození, takže lhůta se zkracuje, nikoli prodlužuje."
+              "feedback": "Chybně. V mokrých prostorech je základní nejdelší lhůta 1 rok a při souběhu více prostředí nebo vlivů se vychází vždy z nejkratší lhůty."
             },
             {
-              "text": "Na staveništích se revize neprovádějí vůbec, protože jde o dočasné zařízení.",
+              "text": "Na staveništích ani v mokrých prostorech se pravidelné revize neprovádějí, stačí výchozí revize před spuštěním.",
               "fraction": 0.0,
-              "feedback": "Chybně. Právě prozatímní zařízení staveniště patří k nejrizikovějším a mají nejkratší lhůtu pravidelné revize (6 měsíců)."
+              "feedback": "Chybně. Mokré prostory (základní lhůta 1 rok) i prozatímní zařízení stavenišť (6 měsíců) patří mezi nejrizikovější prostředí s povinnými zkrácenými pravidelnými revizemi."
             },
             {
-              "text": "Pro všechna prostředí bez ohledu na vnější vlivy platí jednotná lhůta 8 let.",
+              "text": "Pro všechna prostředí bez ohledu na vnější vlivy platí jednotná lhůta 8 let a provozovatel ji může libovolně prodloužit bez řádu preventivní údržby.",
               "fraction": 0.0,
-              "feedback": "Chybně. Lhůty revizí se vždy stanovují podle druhu prostoru a působících vnějších vlivů."
+              "feedback": "Chybně. Lhůty pravidelných revizí se stanovují podle druhu prostoru a vnějších vlivů a prodloužení nejvýše na dvojnásobek vyžaduje splnění zákonných podmínek v řádu preventivní údržby."
             }
           ],
-          "verze": "2027-01-r1",
+          "verze": "2027-01-r2",
           "ucinnost_od": "2027-01-01",
           "zdroj": "Polarita Elektro Akademie — metodika měření a revizí EZ ve vazbě na sady písemných otázek TIČR (vydání účinné od 1. 1. 2027)",
           "schvalil_garant": "Martin Pokorný (3404); Lukáš Král (3403)",
-          "posledni_kontrola_ticr": "2026-12-10"
+          "posledni_kontrola_ticr": "2026-12-11"
         }
       ],
       "verze": "2027-01-r1",
@@ -2439,7 +2439,7 @@
         {
           "code": "POUCENA-M04",
           "name": "První pomoc při úrazu elektrickým proudem a požární ochrana na EZ",
-          "content_html": "<h3>4. Zásady vyproštění, resuscitace a hašení elektrických zařízení</h3>\n<p>Při úrazu elektrickým proudem rozhodují o záchraně života první desítky sekund. Zachránce však musí v prvé řadě dbát na vlastní bezpečnost, protože zbrklý zásah bez přerušení obvodu vede často ke zranění nebo usmrcení dalších osob.</p>\n\n<h4>Krok 1: Vyproštění postiženého a zamezení dalšímu průchodu proudu</h4>\n<ul>\n  <li><strong>Nízké napětí (do 1000 V):</strong> Okamžitě vypněte hlavní vypínač, jistič nebo vytáhněte vidlici ze zásuvky. Nelze-li zdroj ihned vypnout, postavte se na suchou nevodivou podložku (suchá deska, guma) a odsuňte vodič nebo odtáhněte postiženého za suchý oděv pomocí suchého nevodivého předmětu (dřevěná tyč, plastové lano). Nikdy se nedotýkejte holé kůže zasaženého, dokud je pod napětím!</li>\n  <li><strong>Vysoké napětí (nad 1000 V):</strong> Nikdy se k postiženému ani ke spadlému vodiči nepřibližujte! Hrozí přeskok oblouku a smrtelné krokové napětí v okruhu přibližně 20 m. Zabraňte vstupu dalších osob, ihned volejte tísňovou linku <strong>155</strong> / <strong>112</strong> a provozovatele sítě k vypnutí a uzemnění. Z ohrožené zóny unikejte drobnými šouravými krůčky těsně u sebe nebo poskoky snožmo.</li>\n</ul>\n\n<h4>Krok 2: Kontrola vědomí, dýchání a zahájení KPR</h4>\n<ol>\n  <li>Oslovte postiženého a jemně jím zatřeste za ramena.</li>\n  <li>Reaguje-li, nechte jej v klidu, volejte záchrannou službu a sledujte jeho stav (po každém zásahu el. proudem je nutné lékařské vyšetření kvůli riziku opožděných srdečních arytmií).</li>\n  <li>Nereaguje-li, zakloňte mu hlavu, zvedněte bradu a nejvýše 10 sekund sledujte normální dýchání (ojedinělé lapavé nádechy nejsou normální dýchání!).</li>\n  <li>Volejte linku <strong>155</strong> (nebo <strong>112</strong>) — nikdy nezavěšujte jako první — a ihned zahajte KPR v poměru <strong>30 stlačení hrudníku ku 2 vdechům</strong> (frekvence 100–120/min, hloubka 5–6 cm uprostřed hrudní kosti).</li>\n  <li>Je-li dostupný přístroj <strong>AED</strong>, zapněte jej a řiďte se hlasovými pokyny. Při analýze a podání výboje se nesmí nikdo postiženého dotýkat.</li>\n</ol>\n\n<h4>Požární ochrana na elektrických zařízeních</h4>\n<table>\n  <thead>\n    <tr><th>Hasicí prostředek</th><th>Použití na zařízení pod napětím</th><th>Poznámka z praxe</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Sněhový přístroj (CO2)</td><td><strong>POVOLENO</strong> (dodržet min. odstup dle štítku)</td><td>Nezanechává zbytky; v malých prostorách hrozí udušení, držet jen za izolované držadlo (omrzliny).</td></tr>\n    <tr><td>Práškový přístroj</td><td><strong>POVOLENO</strong> (dodržet min. odstup dle štítku)</td><td>Velmi účinný, ale jemný prášek znečistí a poškodí citlivou elektroniku.</td></tr>\n    <tr><td>Vodní a pěnový přístroj</td><td><strong>PŘÍSNĚ ZAKÁZÁNO</strong></td><td>Voda a pěna vedou elektrický proud a způsobují smrtelný úraz hasící osoby.</td></tr>\n  </tbody>\n</table>"
+          "content_html": "<h3>4. Zásady vyproštění, resuscitace a hašení elektrických zařízení</h3>\n<p>Při úrazu elektrickým proudem rozhodují o záchraně života první desítky sekund. Zachránce však musí v prvé řadě dbát na vlastní bezpečnost, protože zbrklý zásah bez přerušení obvodu vede často ke zranění nebo usmrcení dalších osob.</p>\n\n<h4>Krok 1: Vyproštění postiženého a zamezení dalšímu průchodu proudu</h4>\n<ul>\n  <li><strong>Nízké napětí (do 1000 V):</strong> Okamžitě vypněte hlavní vypínač, jistič nebo vytáhněte vidlici ze zásuvky. Nelze-li zdroj ihned vypnout, postavte se na suchou nevodivou podložku (suchá deska, guma) a odsuňte vodič nebo odtáhněte postiženého za suchý oděv pomocí suchého nevodivého předmětu (dřevěná tyč, plastové lano). Nikdy se nedotýkejte holé kůže zasaženého, dokud je pod napětím!</li>\n  <li><strong>Vysoké napětí (nad 1000 V):</strong> Nikdy se k postiženému ani ke spadlému vodiči nepřibližujte! Hrozí přeskok oblouku a smrtelné krokové napětí v okruhu přibližně 20 m. Zabraňte vstupu dalších osob, ihned volejte tísňovou linku <strong>155</strong> / <strong>112</strong> a provozovatele sítě k vypnutí a uzemnění. Z ohrožené zóny unikejte drobnými šouravými krůčky těsně u sebe nebo poskoky snožmo.</li>\n</ul>\n\n<h4>Krok 2: Kontrola vědomí, okamžité volání 155, kontrola dýchání s operátorem a zahájení KPR</h4>\n<ol>\n  <li><strong>Zajistěte bezpečnost a ověřte vědomí:</strong> Po bezpečném odpojení proudu oslovte postiženého a jemně jím zatřeste za ramena.</li>\n  <li>Reaguje-li, nechte jej v klidu, volejte záchrannou službu a sledujte jeho stav (po každém zásahu el. proudem je nutné lékařské vyšetření kvůli riziku opožděných srdečních arytmií).</li>\n  <li><strong>Nereaguje-li, okamžitě volejte tísňovou linku 155</strong> (případně <strong>112</strong>), zapněte <strong>hlasitý odposlech</strong> a nikdy nezavěšujte jako první.</li>\n  <li><strong>Kontrola dýchání v kontaktu s operátorem 155 (TANR):</strong> V kontaktu s operátorem uvolněte dýchací cesty záklonem hlavy a zvednutím brady a nejvýše 10 sekund sledujte normální dýchání (ojedinělé lapavé nádechy nejsou normální dýchání!). Pokud postižený nedýchá normálně, okamžitě zahajte nepřímou srdeční masáž (stlačování hrudníku frekvencí 100–120/min do hloubky 5–6 cm uprostřed hrudní kosti; školený zachránce KPR v poměru <strong>30 stlačení hrudníku ku 2 vdechům</strong>).</li>\n  <li>Je-li dostupný přístroj <strong>AED</strong>, zapněte jej a řiďte se hlasovými pokyny. Při analýze a podání výboje se nesmí nikdo postiženého dotýkat.</li>\n</ol>\n\n<h4>Požární ochrana na elektrických zařízeních</h4>\n<table>\n  <thead>\n    <tr><th>Hasicí prostředek</th><th>Použití na zařízení pod napětím</th><th>Poznámka z praxe</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Sněhový přístroj (CO2)</td><td><strong>POVOLENO</strong> (dodržet min. odstup dle štítku)</td><td>Nezanechává zbytky; v malých prostorách hrozí udušení, držet jen za izolované držadlo (omrzliny).</td></tr>\n    <tr><td>Práškový přístroj</td><td><strong>POVOLENO</strong> (dodržet min. odstup dle štítku)</td><td>Velmi účinný, ale jemný prášek znečistí a poškodí citlivou elektroniku.</td></tr>\n    <tr><td>Vodní a pěnový přístroj</td><td><strong>PŘÍSNĚ ZAKÁZÁNO</strong></td><td>Voda a pěna vedou elektrický proud a způsobují smrtelný úraz hasící osoby.</td></tr>\n  </tbody>\n</table>"
         }
       ],
       "quiz": {
@@ -2489,7 +2489,7 @@
         {
           "code": "E2A-EL-M05",
           "name": "První pomoc u nn a vn, krokové napětí, KPR, AED a hašení pod napětím",
-          "content_html": "<h3>5. Zásah při úrazu elektrickým proudem a požáru v praxi elektrotechnika</h3>\n<p>Elektrotechnik se v terénu pohybuje nejen u rozváděčů nízkého napětí, ale může se setkat i se spadlým venkovním vedením vysokého napětí nebo s elektrickým obloukem při zkratu. Rychlá a správná reakce zachraňuje životy.</p>\n\n<h4>Zásah podle napěťové hladiny</h4>\n<ul>\n  <li><strong>Nízké napětí (do 1000 V):</strong> Bezodkladně vypněte jistič, hlavní vypínač nebo vytáhněte přívodní vidlici. Pokud nelze vypnout, oddělte postiženého od vodiče suchým nevodivým předmětem při vlastní izolaci od země.</li>\n  <li><strong>Vysoké napětí (nad 1000 V):</strong> Platí přísný zákaz přiblížení k postiženému i ke spadlému vodiči. V okruhu cca 20 m hrozí krokové napětí v půdě. Z této zóny se uniká drobnými šouravými krůčky těsně u sebe nebo poskoky snožmo. Okamžitě volejte <strong>155</strong> (112) a dispečink provozovatele sítě k vypnutí a uzemnění.</li>\n</ul>\n\n<h4>Neodkladná resuscitace, AED a popáleniny</h4>\n<ol>\n  <li><strong>Kontrola vědomí a dýchání:</strong> Oslovení, zatřesení za ramena, záklon hlavy a zvednutí brady — posouzení normálního dýchání maximálně 10 sekund (lapavé nádechy znamenají zástavu dechu).</li>\n  <li><strong>KPR:</strong> Poměr <strong>30 stlačení hrudníku : 2 vdechy</strong>, frekvence 100–120/min, hloubka 5–6 cm uprostřed hrudníku. Volající na tísňovou linku 155 / 112 nikdy nezavěšuje jako první.</li>\n  <li><strong>Defibrilátor AED:</strong> Elektrody na suchou kůži (pod pravou klíční kost a na levý bok pod podpaží). Při analýze a výboji se postiženého nikdo nesmí dotýkat.</li>\n  <li><strong>Elektrické popáleniny:</strong> I drobné vstupní rány skrývají hluboké poškození svalů a cév podél dráhy proudu. Popáleninu po vypnutí proudu chlaďte čistou chladnou vodou, nestrhávejte přiškvařený oděv a sterilně kryjte. Každý zasažený musí absolvovat lékařské vyšetření (EKG) kvůli riziku opožděných arytmií!</li>\n</ol>\n\n<h4>Hašení zařízení pod napětím</h4>\n<p>Přednostně zařízení odpojte od proudu. Nelze-li jej vypnout, použijte výhradně <strong>sněhový hasicí přístroj (CO2)</strong> nebo <strong>práškový hasicí přístroj</strong> z bezpečné vzdálenosti uvedené na štítku (u nn min. 1 m). <strong>Vodní a pěnové přístroje jsou pod napětím přísně zakázány.</strong> V malé uzavřené rozvodně po hašení CO2 okamžitě opusťte prostor a vyvětrejte kvůli vytěsnění kyslíku a držte proudnici pouze za izolovanou rukojeť.</p>"
+          "content_html": "<h3>5. Zásah při úrazu elektrickým proudem a požáru v praxi elektrotechnika</h3>\n<p>Elektrotechnik se v terénu pohybuje nejen u rozváděčů nízkého napětí, ale může se setkat i se spadlým venkovním vedením vysokého napětí nebo s elektrickým obloukem při zkratu. Rychlá a správná reakce zachraňuje životy.</p>\n\n<h4>Zásah podle napěťové hladiny</h4>\n<ul>\n  <li><strong>Nízké napětí (do 1000 V):</strong> Bezodkladně vypněte jistič, hlavní vypínač nebo vytáhněte přívodní vidlici. Pokud nelze vypnout, oddělte postiženého od vodiče suchým nevodivým předmětem při vlastní izolaci od země.</li>\n  <li><strong>Vysoké napětí (nad 1000 V):</strong> Platí přísný zákaz přiblížení k postiženému i ke spadlému vodiči. V okruhu cca 20 m hrozí krokové napětí v půdě. Z této zóny se uniká drobnými šouravými krůčky těsně u sebe nebo poskoky snožmo. Okamžitě volejte <strong>155</strong> (112) a dispečink provozovatele sítě k vypnutí a uzemnění.</li>\n</ul>\n\n<h4>Neodkladná resuscitace (postup České resuscitační rady), AED a popáleniny</h4>\n<ol>\n  <li><strong>Bezpečnost a kontrola vědomí:</strong> Po odpojení proudu a zajištění bezpečnosti zachránce postiženého hlasitě oslovte a jemně jím zatřeste za ramena.</li>\n  <li><strong>Okamžité volání 155 a kontrola dýchání s operátorem (TANR):</strong> Pokud postižený nereaguje, <strong>okamžitě volejte tísňovou linku 155</strong> (případně 112) na <strong>hlasitý odposlech</strong> a nikdy nezavěšujte jako první. Již v kontaktu s operátorem uvolněte dýchací cesty záklonem hlavy a zvednutím brady a posuďte normální dýchání maximálně 10 sekund (lapavé nádechy znamenají zástavu dechu).</li>\n  <li><strong>Zahájení KPR:</strong> Nedýchá-li postižený normálně, okamžitě zahajte stlačování hrudníku uprostřed hrudní kosti (frekvence 100–120/min, hloubka 5–6 cm; školený zachránce v poměru <strong>30 stlačení hrudníku : 2 vdechy</strong>) podle pokynů operátora 155.</li>\n  <li><strong>Defibrilátor AED:</strong> Elektrody na suchou kůži (pod pravou klíční kost a na levý bok pod podpaží). Při analýze a výboji se postiženého nikdo nesmí dotýkat.</li>\n  <li><strong>Elektrické popáleniny:</strong> I drobné vstupní rány skrývají hluboké poškození svalů a cév podél dráhy proudu. Popáleninu po vypnutí proudu chlaďte čistou chladnou vodou, nestrhávejte přiškvařený oděv a sterilně kryjte. Každý zasažený musí absolvovat lékařské vyšetření (EKG) kvůli riziku opožděných arytmií!</li>\n</ol>\n\n<h4>Hašení zařízení pod napětím</h4>\n<p>Přednostně zařízení odpojte od proudu. Nelze-li jej vypnout, použijte výhradně <strong>sněhový hasicí přístroj (CO2)</strong> nebo <strong>práškový hasicí přístroj</strong> z bezpečné vzdálenosti uvedené na štítku (u nn min. 1 m). <strong>Vodní a pěnové přístroje jsou pod napětím přísně zakázány.</strong> V malé uzavřené rozvodně po hašení CO2 okamžitě opusťte prostor a vyvětrejte kvůli vytěsnění kyslíku a držte proudnici pouze za izolovanou rukojeť.</p>"
         }
       ],
       "quiz": {
@@ -2521,7 +2521,7 @@
       "certificate_title": "Doklad o složení zkoušky — Elektrotechnik (E2A)",
       "exam_dates": [
         {
-          "code": "TERM-2027-01-14",
+          "code": "TERM-E2A-EL-2027-01-14",
           "date": "2027-01-14",
           "start_iso": "2027-01-14T09:00:00+01:00",
           "duration_minutes": 180,
@@ -2530,7 +2530,7 @@
           "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
         },
         {
-          "code": "TERM-2027-01-28",
+          "code": "TERM-E2A-EL-2027-01-28",
           "date": "2027-01-28",
           "start_iso": "2027-01-28T09:00:00+01:00",
           "duration_minutes": 180,
@@ -2539,7 +2539,7 @@
           "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
         },
         {
-          "code": "TERM-2027-02-11",
+          "code": "TERM-E2A-EL-2027-02-11",
           "date": "2027-02-11",
           "start_iso": "2027-02-11T09:00:00+01:00",
           "duration_minutes": 180,
@@ -2548,7 +2548,7 @@
           "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
         },
         {
-          "code": "TERM-2027-02-25",
+          "code": "TERM-E2A-EL-2027-02-25",
           "date": "2027-02-25",
           "start_iso": "2027-02-25T09:00:00+01:00",
           "duration_minutes": 180,
@@ -2580,7 +2580,7 @@
         {
           "code": "E2A-VED-M03",
           "name": "Technická bezpečnost sítí, ochranná opatření, SELV/PELV a vnější vlivy",
-          "content_html": "<h3>3. Zajištění technické bezpečnosti instalací a posuzování vnějších vlivů</h3>\n<p>Vedoucí elektrotechnik odpovídá za to, že navrhovaná nebo upravovaná instalace odpovídá působícím vnějším vlivům v daném prostoru a že zvolený způsob ochrany před úrazem elektrickým proudem spolehlivě funguje po celou dobu životnosti.</p>\n\n<h4>Klíčové zásady jednotlivých napěťových sítí</h4>\n<ul>\n  <li><strong>TN-C a rozdělení na TN-C-S:</strong> Vodič PEN (min. 10 mm² Cu) se v hlavním rozváděči připojí nejprve na uzemněnou svorkovnici PE a odtud se propojí na izolovanou svorkovnici N. Za bodem rozdělení je přísně zakázáno PE a N znovu spojovat.</li>\n  <li><strong>TN-S:</strong> Oddělený zelenožlutý ochranný vodič PE a světle modrý střední vodič N umožňují bezproblémové nasazení proudových chráničů. Max. doba odpojení v koncových obvodech 230 V AC je 0,4 s (u distribučních obvodů 5 s).</li>\n  <li><strong>TT:</strong> Neživé části na místním zemniči bez spojení s uzemněním zdroje — pro včasné odpojení do 0,2 s (koncové obvody 230 V) je téměř vždy nutný proudový chránič.</li>\n  <li><strong>IT:</strong> Izolovaná soustava s hlídačem izolačního stavu (IMD) pro provozy nesnášející výpadek při první poruše.</li>\n</ul>\n\n<h4>Protokol o určení vnějších vlivů a krytí zařízení</h4>\n<table>\n  <thead>\n    <tr><th>Prostředí / vnější vliv</th><th>Technický dopad na instalaci</th><th>Doporučená lhůta pravidelné revize</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Normální suchý interiér</td><td>Standardní krytí IP20 uvnitř, horní vodorovné plochy rozváděčů min. IP4X.</td><td>5 let</td></tr>\n    <tr><td>Vlhké, mokré, venkovní kryté prostory</td><td>Krytí minimálně IP44, zvýšené použití RCD 30 mA nebo SELV/PELV.</td><td>1 až 3 roky</td></tr>\n    <tr><td>Prozatímní zařízení stavenišť</td><td>Odolné rozváděče, kabely s těžkou pryžovou izolací, povinné RCD ≤ 30 mA na zásuvkách.</td><td>6 měsíců</td></tr>\n  </tbody>\n</table>\n<p><strong>SELV vs. PELV a třídy ochrany:</strong> Obvod SELV je zcela izolován od země a nesmí se nikdy uzemnit; u PELV je uzemnění jedné strany nebo neživých částí dovoleno při zachování bezpečného oddělení. Spotřebiče třídy II (dvojitá izolace, symbol dvou soustředných čtverců) se nikdy nepřipojují na ochranný vodič PE.</p>"
+          "content_html": "<h3>3. Zajištění technické bezpečnosti instalací a posuzování vnějších vlivů</h3>\n<p>Vedoucí elektrotechnik odpovídá za to, že navrhovaná nebo upravovaná instalace odpovídá působícím vnějším vlivům v daném prostoru a že zvolený způsob ochrany před úrazem elektrickým proudem spolehlivě funguje po celou dobu životnosti.</p>\n\n<h4>Klíčové zásady jednotlivých napěťových sítí</h4>\n<ul>\n  <li><strong>TN-C a rozdělení na TN-C-S:</strong> Vodič PEN (min. 10 mm² Cu) se v hlavním rozváděči připojí nejprve na uzemněnou svorkovnici PE a odtud se propojí na izolovanou svorkovnici N. Za bodem rozdělení je přísně zakázáno PE a N znovu spojovat.</li>\n  <li><strong>TN-S:</strong> Oddělený zelenožlutý ochranný vodič PE a světle modrý střední vodič N umožňují bezproblémové nasazení proudových chráničů. Max. doba odpojení v koncových obvodech 230 V AC je 0,4 s (u distribučních obvodů 5 s).</li>\n  <li><strong>TT:</strong> Neživé části na místním zemniči bez spojení s uzemněním zdroje — pro včasné odpojení do 0,2 s (koncové obvody 230 V) je téměř vždy nutný proudový chránič.</li>\n  <li><strong>IT:</strong> Izolovaná soustava s hlídačem izolačního stavu (IMD) pro provozy nesnášející výpadek při první poruše.</li>\n</ul>\n\n<h4>Protokol o určení vnějších vlivů a krytí zařízení</h4>\n<table>\n  <thead>\n    <tr><th>Prostředí / vnější vliv</th><th>Technický dopad na instalaci</th><th>Základní nejdelší lhůta pravidelné revize</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Normální suchý interiér</td><td>Standardní krytí IP20 uvnitř, horní vodorovné plochy rozváděčů min. IP4X.</td><td><strong>5 let</strong></td></tr>\n    <tr><td>Vlhké, venkovní kryté či prašné prostory (mimo mokré prostory)</td><td>Krytí minimálně IP44, zvýšené použití RCD 30 mA nebo SELV/PELV.</td><td><strong>2 až 3 roky</strong> (dle konkrétních vnějších vlivů)</td></tr>\n    <tr><td>Mokré prostory (vyhrazená elektrická zařízení)</td><td>Zvýšené krytí proti vodě, důsledné doplňkové pospojování a ochrana RCD 30 mA nebo SELV/PELV.</td><td><strong>1 rok</strong> (základní nejdelší lhůta)</td></tr>\n    <tr><td>Prozatímní zařízení stavenišť</td><td>Odolné rozváděče, kabely s těžkou pryžovou izolací, povinné RCD ≤ 30 mA na zásuvkách.</td><td><strong>6 měsíců</strong></td></tr>\n  </tbody>\n</table>\n<p><strong>Pravidla pro souběh lhůt a prodloužení:</strong> Při souběhu více prostředí nebo vnějších vlivů platí vždy <strong>nejkratší</strong> stanovená lhůta. Provozovatel může při splnění zákonných podmínek stanovit v dokumentovaném <strong>řádu preventivní údržby</strong> prodloužení základní lhůty nejvýše na <strong>dvojnásobek</strong> (vedle zvláštní zákonné výjimky pro vybraná zařízení).</p>\n<p><strong>SELV vs. PELV a třídy ochrany:</strong> Obvod SELV je zcela izolován od země a nesmí se nikdy uzemnit; u PELV je uzemnění jedné strany nebo neživých částí dovoleno při zachování bezpečného oddělení. Spotřebiče třídy II (dvojitá izolace, symbol dvou soustředných čtverců) se nikdy nepřipojují na ochranný vodič PE.</p>"
         },
         {
           "code": "E2A-VED-M04",
@@ -2595,7 +2595,7 @@
         {
           "code": "E2A-VED-M06",
           "name": "Řízení mimořádných událostí, první pomoc u nn/vn a požární bezpečnost provozu",
-          "content_html": "<h3>6. Havarijní připravenost, první pomoc a řízení požárních rizik</h3>\n<p>Vedoucí elektrotechnik musí nejen sám perfektně ovládat zásady první pomoci a hašení elektrických zařízení, ale také zajistit, aby na každém pracovišti byla dostupná funkční lékárnička, platné havarijní kontakty a vyhovující hasicí přístroje.</p>\n\n<h4>Havarijní připravenost pracoviště</h4>\n<ul>\n  <li><strong>Vyproštění při úrazu nn vs. vn:</strong> U nízkého napětí okamžité vypnutí hlavního vypínače nebo bezpečné odtažení suchým izolantem při izolaci zachránce od země. U vysokého napětí (nad 1000 V) platí absolutní zákaz přiblížení až do vypnutí a uzemnění provozovatelem sítě; ze zóny krokového napětí (cca 20 m) se uniká drobnými šouravými krůčky nebo poskoky snožmo.</li>\n  <li><strong>KPR a AED:</strong> Po zjištění bezvědomí a absence normálního dýchání do 10 sekund (lapavé dechy jsou zástava!) volejte <strong>155</strong> / <strong>112</strong> (nezavěšovat jako první) a zahajte KPR v poměru <strong>30 : 2</strong> (frekvence 100–120/min, hloubka 5–6 cm). Co nejdříve použijte AED na suchý hrudník bez dotyku při analýze a výboji.</li>\n  <li><strong>Lékařské vyšetření a popáleniny:</strong> I po zdánlivě lehkém zásahu proudem, kdy je pracovník při vědomí a bez obtíží, je povinné lékařské vyšetření (EKG) pro vyloučení opožděných srdečních arytmií. Popáleniny po vypnutí proudu chladit čistou vodou, nestrhávat přiškvařený oděv a sterilně krýt.</li>\n</ul>\n\n<h4>Prevence požárů a zásah při hoření EZ</h4>\n<table>\n  <thead>\n    <tr><th>Oblast</th><th>Požadavek pro vedoucího elektrotechnika</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Rozvodny a rozváděče</td><td>Pravidelná kontrola termokamerou / dotahování spojů, zákaz ukládání hořlavých materiálů před rozváděči.</td></tr>\n    <tr><td>Hasicí přístroje na pracovišti</td><td>Zajistit dostupnost hasicích přístrojů CO2 nebo práškových; jednoznačně zakázat použití vody a pěny pod napětím.</td></tr>\n    <tr><td>Bezpečnost při použití CO2</td><td>Po hašení v uzavřené místnosti okamžitě opustit prostor a vyvětrat (riziko udušení); proudnici držet jen za izolovanou rukojeť.</td></tr>\n  </tbody>\n</table>\n<p><strong>Postup po nehodě:</strong> Po záchraně života a zajištění pracoviště proti dalšímu ohrožení zajistěte místo události v nezměněném stavu pro vyšetření příčin, sepište záznam o úrazu a objednejte mimořádnou revizi dotčeného zařízení před jeho znovuuvedením do provozu.</p>"
+          "content_html": "<h3>6. Havarijní připravenost, první pomoc a řízení požárních rizik</h3>\n<p>Vedoucí elektrotechnik musí nejen sám perfektně ovládat zásady první pomoci a hašení elektrických zařízení, ale také zajistit, aby na každém pracovišti byla dostupná funkční lékárnička, platné havarijní kontakty a vyhovující hasicí přístroje.</p>\n\n<h4>Havarijní připravenost pracoviště</h4>\n<ul>\n  <li><strong>Vyproštění při úrazu nn vs. vn:</strong> U nízkého napětí okamžité vypnutí hlavního vypínače nebo bezpečné odtažení suchým izolantem při izolaci zachránce od země. U vysokého napětí (nad 1000 V) platí absolutní zákaz přiblížení až do vypnutí a uzemnění provozovatelem sítě; ze zóny krokového napětí (cca 20 m) se uniká drobnými šouravými krůčky nebo poskoky snožmo.</li>\n  <li><strong>KPR a AED (postup České resuscitační rady):</strong> Po zajištění bezpečnosti a odpojení proudu ověřte vědomí (oslovení, jemné zatřesení). Pokud postižený nereaguje, <strong>okamžitě volejte 155</strong> (případně <strong>112</strong>) na <strong>hlasitý odposlech</strong> a nikdy nezavěšujte jako první. <strong>V kontaktu s operátorem linky 155</strong> (telefonicky asistovaná neodkladná resuscitace — TANR) uvolněte dýchací cesty a do 10 sekund zkontrolujte normální dýchání (lapavé dechy jsou zástava!); pokud nedýchá normálně, okamžitě zahajte stlačování hrudníku (frekvence 100–120/min, hloubka 5–6 cm; školený zachránce KPR v poměru <strong>30 : 2</strong>) a co nejdříve použijte AED na suchý hrudník bez dotyku při analýze a výboji.</li>\n  <li><strong>Lékařské vyšetření a popáleniny:</strong> I po zdánlivě lehkém zásahu proudem, kdy je pracovník při vědomí a bez obtíží, je povinné lékařské vyšetření (EKG) pro vyloučení opožděných srdečních arytmií. Popáleniny po vypnutí proudu chladit čistou vodou, nestrhávat přiškvařený oděv a sterilně krýt.</li>\n</ul>\n\n<h4>Prevence požárů a zásah při hoření EZ</h4>\n<table>\n  <thead>\n    <tr><th>Oblast</th><th>Požadavek pro vedoucího elektrotechnika</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Rozvodny a rozváděče</td><td>Pravidelná kontrola termokamerou / dotahování spojů, zákaz ukládání hořlavých materiálů před rozváděči.</td></tr>\n    <tr><td>Hasicí přístroje na pracovišti</td><td>Zajistit dostupnost hasicích přístrojů CO2 nebo práškových; jednoznačně zakázat použití vody a pěny pod napětím.</td></tr>\n    <tr><td>Bezpečnost při použití CO2</td><td>Po hašení v uzavřené místnosti okamžitě opustit prostor a vyvětrat (riziko udušení); proudnici držet jen za izolovanou rukojeť.</td></tr>\n  </tbody>\n</table>\n<p><strong>Postup po nehodě:</strong> Po záchraně života a zajištění pracoviště proti dalšímu ohrožení zajistěte místo události v nezměněném stavu pro vyšetření příčin, sepište záznam o úrazu a objednejte mimořádnou revizi dotčeného zařízení před jeho znovuuvedením do provozu.</p>"
         }
       ],
       "quiz": {
@@ -2629,7 +2629,7 @@
       "certificate_title": "Doklad o složení zkoušky — Vedoucí elektrotechnik (E2A)",
       "exam_dates": [
         {
-          "code": "TERM-2027-01-14",
+          "code": "TERM-E2A-VED-2027-01-14",
           "date": "2027-01-14",
           "start_iso": "2027-01-14T09:00:00+01:00",
           "duration_minutes": 180,
@@ -2638,7 +2638,7 @@
           "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
         },
         {
-          "code": "TERM-2027-01-28",
+          "code": "TERM-E2A-VED-2027-01-28",
           "date": "2027-01-28",
           "start_iso": "2027-01-28T09:00:00+01:00",
           "duration_minutes": 180,
@@ -2647,7 +2647,7 @@
           "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
         },
         {
-          "code": "TERM-2027-02-11",
+          "code": "TERM-E2A-VED-2027-02-11",
           "date": "2027-02-11",
           "start_iso": "2027-02-11T09:00:00+01:00",
           "duration_minutes": 180,
@@ -2656,7 +2656,7 @@
           "location": "Školicí středisko Polarita s.r.o. (pobočka CZ-101)"
         },
         {
-          "code": "TERM-2027-02-25",
+          "code": "TERM-E2A-VED-2027-02-25",
           "date": "2027-02-25",
           "start_iso": "2027-02-25T09:00:00+01:00",
           "duration_minutes": 180,
@@ -2693,7 +2693,7 @@
         {
           "code": "RT-M04",
           "name": "Zkoušení proudových chráničů (AC, A, F, B), lhůty revizí a legislativa",
-          "content_html": "<h3>4. Revize proudových chráničů, lhůty revizí a legislativní požadavky</h3>\n<p>Revizní technik musí rozlišovat typy proudových chráničů podle charakteru reziduálního proudu, správně vyhodnotit jejich měřené parametry a stanovit odpovídající lhůtu příští pravidelné revize podle zjištěných vnějších vlivů.</p>\n\n<h4>Kritéria zkoušení proudových chráničů (RCD)</h4>\n<ul>\n  <li><strong>Zkušební tlačítko T:</strong> Slouží pouze pro pravidelnou funkční kontrolu uživatelem; při revizi nikdy nenahrazuje měření přístrojem.</li>\n  <li><strong>Vybavovací proud:</strong> Chránič nesmí vypnout při proudu <strong>0,5 × IΔn</strong> (např. 15 mA u 30mA chrániče) a musí spolehlivě vybavit v rozmezí <strong>0,5 × IΔn až 1,0 × IΔn</strong>.</li>\n  <li><strong>Vybavovací čas (obecný nezpožděný typ):</strong> Při proudu 1 × IΔn nejvýše <strong>300 ms</strong>; při proudu 5 × IΔn nejvýše <strong>40 ms</strong>. U selektivních chráničů typu S je vypnutí záměrně zpožděno (např. 130–500 ms při 1 × IΔn) pro dosažení selektivity s koncovými chrániči.</li>\n  <li><strong>Typy AC, A, F, B:</strong> Typ AC pouze střídavé proudy; typ A střídavé + pulzující DC; typ F navíc jednofázové frekvenční měniče do 1 kHz; typ B navíc hladké DC reziduální proudy (třífázové měniče, wallboxy bez DC 6 mA hlídače).</li>\n</ul>\n\n<h4>Přehled základních lhůt pravidelných revizí</h4>\n<table>\n  <thead>\n    <tr><th>Druh prostoru / zařízení</th><th>Lhůta pravidelné revize</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Normální prostory (obytné a administrativní budovy bez zvláštních vlivů)</td><td><strong>5 let</strong></td></tr>\n    <tr><td>Prostory se zvýšeným nebezpečím (vlhké, mokré, horké, venkovní, prašné)</td><td><strong>1 až 3 roky</strong> (dle intenzity vlivů)</td></tr>\n    <tr><td>Prozatímní elektrická zařízení na staveništích</td><td><strong>6 měsíců</strong></td></tr>\n    <tr><td>Elektrické ruční nářadí a přenosné spotřebiče</td><td>Podle skupiny užívání a třídy ochrany (3 až 24 měsíců)</td></tr>\n  </tbody>\n</table>\n<p><strong>Legislativní souvislosti provozu:</strong> Osoba odpovědná za elektrické zařízení zajišťuje vedení aktuální dokumentace skutečného provedení, vydání MPBP pro složité či rizikové provozy, platnou <strong>3letou platnost</strong> zkoušky osob znalých (elektrotechniků a vedoucích elektrotechniků) před 3člennou komisí, <strong>5letou platnost</strong> úředního osvědčení revizního technika vydávaného pověřenou organizací (TIČR) a neodkladné odstavení zařízení při zjištění nebezpečné závady.</p>"
+          "content_html": "<h3>4. Revize proudových chráničů, lhůty revizí a legislativní požadavky</h3>\n<p>Revizní technik musí rozlišovat typy proudových chráničů podle charakteru reziduálního proudu, správně vyhodnotit jejich měřené parametry a stanovit odpovídající lhůtu příští pravidelné revize podle zjištěných vnějších vlivů.</p>\n\n<h4>Kritéria zkoušení proudových chráničů (RCD)</h4>\n<ul>\n  <li><strong>Zkušební tlačítko T:</strong> Slouží pouze pro pravidelnou funkční kontrolu uživatelem; při revizi nikdy nenahrazuje měření přístrojem.</li>\n  <li><strong>Vybavovací proud:</strong> Chránič nesmí vypnout při proudu <strong>0,5 × IΔn</strong> (např. 15 mA u 30mA chrániče) a musí spolehlivě vybavit v rozmezí <strong>0,5 × IΔn až 1,0 × IΔn</strong>.</li>\n  <li><strong>Vybavovací čas (obecný nezpožděný typ):</strong> Při proudu 1 × IΔn nejvýše <strong>300 ms</strong>; při proudu 5 × IΔn nejvýše <strong>40 ms</strong>. U selektivních chráničů typu S je vypnutí záměrně zpožděno (např. 130–500 ms při 1 × IΔn) pro dosažení selektivity s koncovými chrániči.</li>\n  <li><strong>Typy AC, A, F, B:</strong> Typ AC pouze střídavé proudy; typ A střídavé + pulzující DC; typ F navíc jednofázové frekvenční měniče do 1 kHz; typ B navíc hladké DC reziduální proudy (třífázové měniče, wallboxy bez DC 6 mA hlídače).</li>\n</ul>\n\n<h4>Přehled základních lhůt pravidelných revizí</h4>\n<table>\n  <thead>\n    <tr><th>Druh prostoru / zařízení</th><th>Základní nejdelší lhůta pravidelné revize</th></tr>\n  </thead>\n  <tbody>\n    <tr><td>Normální prostory (obytné a administrativní budovy bez zvláštních vlivů)</td><td><strong>5 let</strong></td></tr>\n    <tr><td>Vybrané prostory se zvýšeným nebezpečím (vlhké, horké, venkovní, prašné — mimo mokré prostory)</td><td><strong>2 až 3 roky</strong> (dle konkrétních vnějších vlivů)</td></tr>\n    <tr><td>Mokré prostory (vyhrazená elektrická zařízení)</td><td><strong>1 rok</strong> (základní nejdelší lhůta)</td></tr>\n    <tr><td>Prozatímní elektrická zařízení na staveništích</td><td><strong>6 měsíců</strong></td></tr>\n    <tr><td>Elektrické ruční nářadí a přenosné spotřebiče</td><td>Podle skupiny užívání a třídy ochrany (3 až 24 měsíců)</td></tr>\n  </tbody>\n</table>\n<p><strong>Souběh lhůt a řád preventivní údržby:</strong> Při souběhu více lhůt či vnějších vlivů se vždy vychází z <strong>nejkratší</strong> lhůty. Provozovatel může při splnění zákonných podmínek stanovit v dokumentovaném <strong>řádu preventivní údržby</strong> prodloužení základní lhůty nejvýše na <strong>dvojnásobek</strong>; zvláštní zákonná výjimka platí jen pro vymezená zařízení za stanovených podmínek.</p>\n<p><strong>Legislativní souvislosti provozu:</strong> Osoba odpovědná za elektrické zařízení zajišťuje vedení aktuální dokumentace skutečného provedení, vydání MPBP pro složité či rizikové provozy, platnou <strong>3letou platnost</strong> zkoušky osob znalých (elektrotechniků a vedoucích elektrotechniků) před 3člennou komisí, <strong>5letou platnost</strong> úředního osvědčení revizního technika vydávaného pověřenou organizací (TIČR) a neodkladné odstavení zařízení při zjištění nebezpečné závady.</p>"
         }
       ],
       "quiz": {

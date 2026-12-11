@@ -15,6 +15,7 @@ import base64
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timezone
 import hashlib
+import html as html_lib
 import http.client
 import json
 import os
@@ -1581,6 +1582,552 @@ def handle_list_passing_moodle(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+DEFAULT_MOODLE_CONTAINER = os.environ.get("POLARITA_MOODLE_CONTAINER", "akademie-test")
+_TIME_FLEX_BRIDGE_RE = re.compile(r"^(\d{1,2})[:.](\d{2})(?::\d{2})?$")
+_TERM_UID_MARKER_RE = re.compile(r'data-polarita-external-uid="([^"]+)"')
+_TERM_ID_MARKER_RE = re.compile(r'data-polarita-term-id="([^"]+)"')
+
+
+def format_dynamic_exam_time(
+    start_iso: str = "",
+    start_time: str = "",
+    exam_date: str = "",
+) -> tuple[str, str, str, int]:
+    """Dynamicky odvodí (HH:MM, H.MM, TZ zkratka, unix timestart) ze záznamu termínu.
+
+    Nikdy nehardcoduje '09:00' ani '9.00'.
+    """
+    iso_raw = str(start_iso or "").strip()
+    dt: datetime | None = None
+    if iso_raw:
+        dt = datetime.fromisoformat(iso_raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=PRAGUE_TZ)
+        else:
+            dt = dt.astimezone(PRAGUE_TZ)
+    else:
+        clean_date = str(exam_date or "").strip()
+        if not clean_date:
+            raise ValueError("Chybí start_iso i exam_date pro výpočet času zkoušky.")
+        parsed_d = date.fromisoformat(clean_date)
+        raw_t = str(start_time or "").strip()
+        m = _TIME_FLEX_BRIDGE_RE.match(raw_t)
+        if not m:
+            raise ValueError(f"Neplatný čas začátku zkoušky: {raw_t!r}")
+        dt = datetime(parsed_d.year, parsed_d.month, parsed_d.day, int(m.group(1)), int(m.group(2)), 0, tzinfo=PRAGUE_TZ)
+
+    hhmm = f"{dt.hour:02d}:{dt.minute:02d}"
+    cz_time = f"{dt.hour}.{dt.minute:02d}"
+    tz_abbr = dt.tzname() or "CET"
+    return hhmm, cz_time, tz_abbr, int(dt.timestamp())
+
+
+def build_calendar_event_payload(term: Mapping[str, Any]) -> dict[str, Any]:
+    """Sestaví autoritativní kalendářovou událost párovanou podle stabilního term_id / external_uid."""
+    term_id = str(term.get("term_id") or "").strip()
+    if not term_id:
+        raise ValueError("Termín musí obsahovat stabilní autoritativní term_id.")
+    ext_uid = str(term.get("external_uid") or f"polarita-exam:{term_id}").strip()
+    course_code = str(term.get("course_code") or "").strip().upper()
+    if not course_code:
+        raise ValueError(f"Termín {term_id} musí obsahovat course_code.")
+    course_name = str(term.get("course_name") or (COURSE_CONFIG.get(course_code) or {}).get("kurz") or course_code).strip()
+    exam_date = str(term.get("exam_date") or term.get("date") or "").strip()
+    term_code = str(term.get("term_code") or term.get("code") or "").strip()
+    if not term_code:
+        raise ValueError(f"Termín {term_id} musí obsahovat kurzově rozlišený term_code.")
+
+    hhmm, cz_time, tz_abbr, timestart = format_dynamic_exam_time(
+        start_iso=str(term.get("start_iso") or ""),
+        start_time=str(term.get("start_time") or ""),
+        exam_date=exam_date,
+    )
+    if not exam_date:
+        exam_date = datetime.fromtimestamp(timestart, tz=PRAGUE_TZ).strftime("%Y-%m-%d")
+    duration_minutes = max(60, int(term.get("duration_minutes") or 180))
+    capacity = max(1, int(term.get("capacity") or 12))
+    location = str(term.get("room") or term.get("location") or "Školicí středisko Polarita s.r.o. (pobočka CZ-101)").strip()
+
+    esc = html_lib.escape
+    event_name = f"Prezenční komisionální zkouška — {course_code} ({exam_date}, {hhmm} {tz_abbr})"
+    desc_html = (
+        f'<div class="polarita-kalendar-termin" '
+        f'data-polarita-term-id="{esc(term_id)}" '
+        f'data-polarita-external-uid="{esc(ext_uid)}" '
+        f'data-polarita-course-code="{esc(course_code)}">'
+        f"<p><strong>Program:</strong> {esc(course_name)} (<code>{esc(course_code)}</code>)</p>"
+        f"<p><strong>Termín a čas:</strong> {esc(exam_date)}, {esc(hhmm)} {esc(tz_abbr)} "
+        f"(začátek v {esc(cz_time)}, trvání {duration_minutes} minut — písemný test arch A/B + "
+        f"ústní přezkoušení před 3člennou komisí Polarita s.r.o., kód termínu <code>{esc(term_code)}</code>, "
+        f"autorita <code>{esc(term_id)}</code>).</p>"
+        f"<p><strong>Místo konání:</strong> {esc(location)}</p>"
+        f"<p><strong>Kapacita:</strong> {capacity} účastníků (+ pořadník náhradníků / waitlist pro kurz <code>{esc(course_code)}</code>).</p>"
+        f'<p><strong>Rezervace:</strong> Uveďte kód kurzu <code>{esc(course_code)}</code>, '
+        f'kód termínu <code>{esc(term_code)}</code> a číslo objednávky na '
+        f'<a href="mailto:info@polarita.cz">info@polarita.cz</a> nebo <a href="tel:+420217217314">+420 217 217 314</a>.</p>'
+        f"</div>"
+    )
+    return {
+        "term_id": term_id,
+        "external_uid": ext_uid,
+        "uuid": ext_uid,
+        "term_code": term_code,
+        "course_code": course_code,
+        "course_name": course_name,
+        "exam_date": exam_date,
+        "start_time": hhmm,
+        "start_time_cz": cz_time,
+        "tz_abbr": tz_abbr,
+        "timestart": timestart,
+        "timeduration": duration_minutes * 60,
+        "capacity": capacity,
+        "location": location,
+        "name": event_name,
+        "description": desc_html,
+        "visible": 1,
+    }
+
+
+def render_student_exam_schedule_html(
+    terms: Sequence[Mapping[str, Any]],
+    *,
+    course_code: str,
+    course_name: str = "",
+) -> str:
+    """Vyrenderuje studentský přehled termínů výhradně z aktivních autoritativních záznamů s dynamickým časem."""
+    norm_cc = str(course_code or "").strip().upper()
+    active = [
+        t for t in terms
+        if str(t.get("course_code") or "").strip().upper() == norm_cc
+        and str(t.get("status") or "ACTIVE").strip().upper() == "ACTIVE"
+    ]
+    active.sort(key=lambda t: (str(t.get("exam_date") or ""), str(t.get("start_time") or ""), str(t.get("term_id") or "")))
+    esc = html_lib.escape
+    c_title = str(course_name or (COURSE_CONFIG.get(norm_cc) or {}).get("kurz") or norm_cc)
+    rows_html: list[str] = []
+    for t in active:
+        hhmm, cz_time, tz_abbr, _ts = format_dynamic_exam_time(
+            start_iso=str(t.get("start_iso") or ""),
+            start_time=str(t.get("start_time") or ""),
+            exam_date=str(t.get("exam_date") or ""),
+        )
+        t_id = str(t.get("term_id") or "")
+        t_code = str(t.get("term_code") or "")
+        exam_date = str(t.get("exam_date") or "")
+        cap = int(t.get("capacity") or 12)
+        loc = str(t.get("room") or t.get("location") or "Školicí středisko Polarita s.r.o. (pobočka CZ-101)")
+        rows_html.append(
+            f'      <tr data-polarita-term-id="{esc(t_id)}">'
+            f"<td><code>{esc(t_code)}</code></td>"
+            f"<td>{esc(exam_date)}, {esc(hhmm)} {esc(tz_abbr)} ({esc(cz_time)})</td>"
+            f"<td>{cap} míst (+ náhradníci / waitlist)</td>"
+            f"<td>{esc(loc)}</td>"
+            f"</tr>"
+        )
+    rows_block = "\n".join(rows_html) if rows_html else '      <tr><td colspan="4">Aktuálně nejsou vypsány žádné aktivní termíny.</td></tr>'
+    return (
+        f'<div class="polarita-online-priprava-terminy" data-polarita-course-code="{esc(norm_cc)}">\n'
+        f"  <h4>Vypsané termíny prezenčních komisionálních zkoušek — {esc(c_title)}</h4>\n"
+        f"  <table>\n"
+        f"    <thead><tr><th>Kód termínu</th><th>Datum a čas</th><th>Kapacita</th><th>Místo konání</th></tr></thead>\n"
+        f"    <tbody>\n{rows_block}\n    </tbody>\n"
+        f"  </table>\n"
+        f"</div>"
+    )
+
+
+def _extract_event_external_uid(event: Mapping[str, Any]) -> str:
+    """Vytáhne stabilní external_uid z kalendářové události (nikdy nepáruje podle timestart!)."""
+    direct = str(event.get("external_uid") or event.get("uuid") or "").strip()
+    if direct:
+        return direct
+    desc = str(event.get("description") or "")
+    m_uid = _TERM_UID_MARKER_RE.search(desc)
+    if m_uid:
+        return m_uid.group(1).strip()
+    m_tid = _TERM_ID_MARKER_RE.search(desc)
+    if m_tid:
+        return f"polarita-exam:{m_tid.group(1).strip()}"
+    tid = str(event.get("term_id") or "").strip()
+    if tid:
+        return f"polarita-exam:{tid}"
+    return ""
+
+
+class InMemoryExamCalendarStore:
+    """Injektovatelný stavový kalendář Moodle + studentský přehled pro deterministické testy syncu."""
+
+    def __init__(self) -> None:
+        self._next_id = 1
+        self.events: dict[int, dict[str, Any]] = {}
+        self.student_pages: dict[str, str] = {}
+
+    def list_course_events(self, course_code: str) -> list[dict[str, Any]]:
+        norm_cc = str(course_code or "").strip().upper()
+        out = [
+            dict(ev)
+            for ev in self.events.values()
+            if str(ev.get("course_code") or "").strip().upper() == norm_cc
+        ]
+        out.sort(key=lambda e: (int(e.get("timestart") or 0), int(e.get("id") or 0)))
+        return out
+
+    def create_event(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        ev_id = self._next_id
+        self._next_id += 1
+        rec = dict(payload)
+        rec["id"] = ev_id
+        self.events[ev_id] = rec
+        return dict(rec)
+
+    def update_event(self, event_id: int, payload: Mapping[str, Any]) -> dict[str, Any]:
+        if event_id not in self.events:
+            raise KeyError(f"Kalendářová událost {event_id} neexistuje.")
+        rec = dict(payload)
+        rec["id"] = int(event_id)
+        self.events[int(event_id)] = rec
+        return dict(rec)
+
+    def delete_event(self, event_id: int) -> bool:
+        return self.events.pop(int(event_id), None) is not None
+
+    def set_student_schedule_html(self, course_code: str, html_content: str) -> None:
+        self.student_pages[str(course_code or "").strip().upper()] = html_content
+
+    def get_student_schedule_html(self, course_code: str) -> str:
+        return self.student_pages.get(str(course_code or "").strip().upper(), "")
+
+
+def sync_exam_calendar_events(
+    authoritative_terms: Sequence[Mapping[str, Any]],
+    calendar_store: Any,
+    *,
+    course_code: str | None = None,
+) -> dict[str, Any]:
+    """Jediný autoritativní sync termínů zkoušek do kalendáře a studentského přehledu.
+
+    - Páruje události výhradně podle stabilního ``external_uid`` / ``term_id`` (NIKDY podle ``timestart``).
+    - Přesunutý termín aktualizuje IN PLACE se skutečným dynamickým časem (např. 13:00 / 13.00).
+    - Zrušený nebo odstraněný termín i sirotčí duplicitní záznamy z kalendáře SMAŽE.
+    - Synchronně aktualizuje studentský přehled termínů ze stejného zdroje.
+    """
+    filter_cc = str(course_code or "").strip().upper() or None
+    courses_in_scope: set[str] = set()
+    if filter_cc:
+        courses_in_scope.add(filter_cc)
+    for t in authoritative_terms:
+        cc = str(t.get("course_code") or "").strip().upper()
+        if cc and (filter_cc is None or cc == filter_cc):
+            courses_in_scope.add(cc)
+
+    created = 0
+    updated = 0
+    deleted = 0
+    per_course: dict[str, dict[str, Any]] = {}
+
+    for cc in sorted(courses_in_scope):
+        course_terms = [
+            t for t in authoritative_terms
+            if str(t.get("course_code") or "").strip().upper() == cc
+        ]
+        active_terms = [
+            t for t in course_terms
+            if str(t.get("status") or "ACTIVE").strip().upper() == "ACTIVE"
+        ]
+        desired_by_uid: dict[str, dict[str, Any]] = {}
+        for t in active_terms:
+            ev_payload = build_calendar_event_payload(t)
+            desired_by_uid[ev_payload["external_uid"]] = ev_payload
+
+        existing_events = list(calendar_store.list_course_events(cc))
+        existing_by_uid: dict[str, list[dict[str, Any]]] = {}
+        orphan_ids: list[int] = []
+        for ev in existing_events:
+            ev_id = int(ev["id"])
+            uid = _extract_event_external_uid(ev)
+            if uid and uid in desired_by_uid:
+                existing_by_uid.setdefault(uid, []).append(ev)
+            else:
+                # Zrušený termín, odstraněný termín nebo starší netagovaná událost -> smazat.
+                orphan_ids.append(ev_id)
+
+        c_created = 0
+        c_updated = 0
+        c_deleted = 0
+
+        for uid, payload in desired_by_uid.items():
+            matches = existing_by_uid.get(uid) or []
+            if matches:
+                # Aktualizovat první shodu IN PLACE (stejné event_id i external_uid).
+                primary_id = int(matches[0]["id"])
+                calendar_store.update_event(primary_id, payload)
+                c_updated += 1
+                # Případné duplicitní záznamy se stejným UID odstranit.
+                for dup in matches[1:]:
+                    if calendar_store.delete_event(int(dup["id"])):
+                        c_deleted += 1
+            else:
+                calendar_store.create_event(payload)
+                c_created += 1
+
+        for oid in orphan_ids:
+            if calendar_store.delete_event(oid):
+                c_deleted += 1
+
+        course_name = next((str(t.get("course_name") or "") for t in course_terms if t.get("course_name")), "")
+        student_html = render_student_exam_schedule_html(course_terms, course_code=cc, course_name=course_name)
+        if hasattr(calendar_store, "set_student_schedule_html"):
+            calendar_store.set_student_schedule_html(cc, student_html)
+
+        after_events = list(calendar_store.list_course_events(cc))
+        created += c_created
+        updated += c_updated
+        deleted += c_deleted
+        per_course[cc] = {
+            "active_terms": len(desired_by_uid),
+            "calendar_events_after": len(after_events),
+            "created": c_created,
+            "updated": c_updated,
+            "deleted": c_deleted,
+            "events": [
+                {
+                    "id": int(e["id"]),
+                    "term_id": e.get("term_id"),
+                    "external_uid": _extract_event_external_uid(e),
+                    "term_code": e.get("term_code"),
+                    "exam_date": e.get("exam_date"),
+                    "start_time": e.get("start_time"),
+                    "start_time_cz": e.get("start_time_cz"),
+                    "timestart": e.get("timestart"),
+                    "name": e.get("name"),
+                }
+                for e in after_events
+            ],
+        }
+
+    return {
+        "status": "ok",
+        "created": created,
+        "updated": updated,
+        "deleted": deleted,
+        "courses": per_course,
+    }
+
+
+MOODLE_SYNC_CALENDAR_PHP = r"""<?php
+define('CLI_SCRIPT', true);
+require_once('/var/www/moodle/config.php');
+require_once($CFG->dirroot . '/calendar/lib.php');
+global $DB, $USER;
+
+$raw = stream_get_contents(STDIN);
+$req = json_decode($raw, true);
+if (!is_array($req) || !isset($req['courses']) || !is_array($req['courses'])) {
+    fwrite(STDERR, "Neplatny vstupni JSON pro sync kalendare.\n");
+    exit(2);
+}
+
+$summary = ['status' => 'ok', 'created' => 0, 'updated' => 0, 'deleted' => 0, 'courses' => []];
+$adminId = (int)($DB->get_field('user', 'id', ['username' => 'admin']) ?: 2);
+
+foreach ($req['courses'] as $shortname => $courseSpec) {
+    $course = $DB->get_record('course', ['shortname' => $shortname]);
+    if (!$course) {
+        $summary['courses'][$shortname] = ['status' => 'course_not_found'];
+        continue;
+    }
+    $desiredEvents = $courseSpec['events'] ?? [];
+    $desiredByUid = [];
+    foreach ($desiredEvents as $ev) {
+        $uid = (string)($ev['external_uid'] ?? '');
+        if ($uid !== '') {
+            $desiredByUid[$uid] = $ev;
+        }
+    }
+
+    $existing = $DB->get_records('event', [
+        'courseid' => (int)$course->id,
+        'eventtype' => 'course',
+        'modulename' => '',
+    ]);
+
+    $matchedByUid = [];
+    $toDelete = [];
+    foreach ($existing as $ex) {
+        $uid = trim((string)($ex->uuid ?? ''));
+        if ($uid === '' && preg_match('/data-polarita-external-uid="([^"]+)"/', (string)$ex->description, $m)) {
+            $uid = trim($m[1]);
+        }
+        $isManaged = ($uid !== '' && str_starts_with($uid, 'polarita-exam:'))
+            || str_contains((string)$ex->description, 'polarita-kalendar-termin')
+            || str_contains((string)$ex->name, 'Prezenční komisionální zkouška');
+        if (!$isManaged) {
+            continue;
+        }
+        if ($uid !== '' && isset($desiredByUid[$uid])) {
+            $matchedByUid[$uid][] = $ex;
+        } else {
+            $toDelete[] = (int)$ex->id;
+        }
+    }
+
+    $cCreated = 0; $cUpdated = 0; $cDeleted = 0;
+    foreach ($desiredByUid as $uid => $ev) {
+        $payload = (object)[
+            'name' => (string)$ev['name'],
+            'description' => (string)$ev['description'],
+            'format' => FORMAT_HTML,
+            'courseid' => (int)$course->id,
+            'groupid' => 0,
+            'userid' => $adminId,
+            'modulename' => '',
+            'instance' => 0,
+            'eventtype' => 'course',
+            'type' => defined('CALENDAR_EVENT_TYPE_STANDARD') ? CALENDAR_EVENT_TYPE_STANDARD : 0,
+            'timestart' => (int)$ev['timestart'],
+            'timeduration' => (int)$ev['timeduration'],
+            'visible' => 1,
+            'location' => (string)$ev['location'],
+            'uuid' => $uid,
+        ];
+        if (!empty($matchedByUid[$uid])) {
+            $primary = array_shift($matchedByUid[$uid]);
+            $calEv = calendar_event::load((int)$primary->id);
+            $calEv->update($payload, false);
+            $DB->set_field('event', 'uuid', $uid, ['id' => (int)$primary->id]);
+            $cUpdated++;
+            foreach ($matchedByUid[$uid] as $dup) {
+                $toDelete[] = (int)$dup->id;
+            }
+        } else {
+            $createdEv = calendar_event::create($payload, false);
+            $DB->set_field('event', 'uuid', $uid, ['id' => (int)$createdEv->id]);
+            $cCreated++;
+        }
+    }
+
+    foreach (array_unique($toDelete) as $delId) {
+        $calEv = calendar_event::load((int)$delId);
+        $calEv->delete(false);
+        $cDeleted++;
+    }
+
+    if (!empty($courseSpec['student_schedule_html'])) {
+        $cm = $DB->get_record('course_modules', ['course' => (int)$course->id, 'idnumber' => $shortname . '-ONLINE-PREP']);
+        if ($cm) {
+            $page = $DB->get_record('page', ['id' => (int)$cm->instance]);
+            if ($page) {
+                $newBlock = (string)$courseSpec['student_schedule_html'];
+                $cur = (string)$page->content;
+                $updatedHtml = preg_replace(
+                    '/<h4>Vypsané termíny prezenčních komisionálních zkoušek.*?<\/table>/s',
+                    $newBlock,
+                    $cur,
+                    1,
+                    $replaced
+                );
+                if ($replaced > 0 && is_string($updatedHtml)) {
+                    $DB->set_field('page', 'content', $updatedHtml, ['id' => (int)$page->id]);
+                }
+            }
+        }
+    }
+
+    $afterCount = (int)$DB->count_records('event', [
+        'courseid' => (int)$course->id,
+        'eventtype' => 'course',
+        'modulename' => '',
+        'visible' => 1,
+    ]);
+    $summary['created'] += $cCreated;
+    $summary['updated'] += $cUpdated;
+    $summary['deleted'] += $cDeleted;
+    $summary['courses'][$shortname] = [
+        'active_terms' => count($desiredByUid),
+        'calendar_events_after' => $afterCount,
+        'created' => $cCreated,
+        'updated' => $cUpdated,
+        'deleted' => $cDeleted,
+    ];
+}
+echo json_encode($summary, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT) . "\n";
+"""
+
+
+def build_moodle_calendar_sync_request(
+    authoritative_terms: Sequence[Mapping[str, Any]],
+    *,
+    course_code: str | None = None,
+) -> dict[str, Any]:
+    """Sestaví vstupní JSON payload pro idempotentní synchronizaci kalendáře v Moodle."""
+    filter_cc = str(course_code or "").strip().upper() or None
+    courses: dict[str, dict[str, Any]] = {}
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    for t in authoritative_terms:
+        cc = str(t.get("course_code") or "").strip().upper()
+        if not cc or (filter_cc and cc != filter_cc):
+            continue
+        grouped.setdefault(cc, []).append(t)
+    if filter_cc and filter_cc not in grouped:
+        grouped[filter_cc] = []
+
+    for cc, terms in sorted(grouped.items()):
+        active = [t for t in terms if str(t.get("status") or "ACTIVE").strip().upper() == "ACTIVE"]
+        events = [build_calendar_event_payload(t) for t in active]
+        c_name = next((str(t.get("course_name") or "") for t in terms if t.get("course_name")), "")
+        courses[cc] = {
+            "events": events,
+            "student_schedule_html": render_student_exam_schedule_html(terms, course_code=cc, course_name=c_name),
+        }
+    return {"courses": courses}
+
+
+def sync_exam_calendar_to_moodle(
+    authoritative_terms: Sequence[Mapping[str, Any]],
+    *,
+    course_code: str | None = None,
+    moodle_container: str = DEFAULT_MOODLE_CONTAINER,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Synchronizuje autoritativní termíny do živého Moodle kalendáře (podle external_uid, bez duplicit)."""
+    req_payload = build_moodle_calendar_sync_request(authoritative_terms, course_code=course_code)
+    if dry_run:
+        return {"status": "dry_run", "moodle_container": moodle_container, "request": req_payload}
+    php_code = MOODLE_SYNC_CALENDAR_PHP.removeprefix("<?php\n").removeprefix("<?php")
+    cmd = ["incus", "exec", "-T", moodle_container, "--", "php", "-r", php_code]
+    done = subprocess.run(
+        cmd,
+        input=json.dumps(req_payload, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if done.returncode != 0:
+        raise RuntimeError(f"Moodle sync kalendáře selhal (rc={done.returncode}): {(done.stderr or done.stdout).strip()}")
+    return json.loads(done.stdout)
+
+
+def handle_sync_exam_calendar(args: argparse.Namespace) -> dict[str, Any]:
+    if args.input_json:
+        raw = json.loads(Path(args.input_json).read_text(encoding="utf-8"))
+        terms = raw.get("terms") if isinstance(raw, Mapping) else raw
+    else:
+        sql = (
+            "SELECT coalesce(json_agg(t ORDER BY t.exam_date ASC, t.start_time ASC, t.course_code ASC), '[]'::json)::text "
+            "FROM polarita_vlna34.skoleni_terminy t;"
+        )
+        raw_out = run_psql_in_postgres(sql, vm=args.postgres_vm)
+        terms = json.loads(raw_out) if raw_out else []
+    if not isinstance(terms, list):
+        raise ValueError("Neplatný seznam autoritativních termínů pro synchronizaci kalendáře.")
+    return sync_exam_calendar_to_moodle(
+        terms,
+        course_code=args.course,
+        moodle_container=args.moodle_container,
+        dry_run=bool(args.dry_run),
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Compliance Bridge pro Elektro Akademii Polarita (krok A-05)."
@@ -1638,6 +2185,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_moodle.add_argument("--min-score", type=float, default=PASSING_SCORE_PCT)
     p_moodle.add_argument("--brana-sock", default=str(DEFAULT_BRANA_SOCK))
 
+    p_sync_cal = sub.add_parser(
+        "sync-exam-calendar",
+        help="Idempotentně synchronizuje autoritativní termíny zkoušek 2027 do kalendáře Moodle podle external_uid.",
+    )
+    p_sync_cal.add_argument("--course", default=None, help="Volitelný filtr shortname kurzu (např. AKAD-E2A-ELEKTRO).")
+    p_sync_cal.add_argument("--input-json", default=None, help="Volitelný JSON seznam termínů místo čtení z PostgreSQL.")
+    p_sync_cal.add_argument("--postgres-vm", default=DEFAULT_POSTGRES_VM)
+    p_sync_cal.add_argument("--moodle-container", default=DEFAULT_MOODLE_CONTAINER)
+    p_sync_cal.add_argument("--dry-run", action="store_true", help="Vypíše plánovaný JSON syncu bez zápisu do Moodle.")
+
     return parser
 
 
@@ -1649,6 +2206,8 @@ def main(argv: list[str] | None = None) -> int:
         report = handle_propose_certificate(args)
     elif args.subcommand == "list-passing-moodle":
         report = handle_list_passing_moodle(args)
+    elif args.subcommand == "sync-exam-calendar":
+        report = handle_sync_exam_calendar(args)
     else:
         raise ValueError(f"Neznámý podpříkaz: {args.subcommand}")
 

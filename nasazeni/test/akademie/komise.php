@@ -20,6 +20,15 @@ $result = $DB->get_record('offlinequiz_results', ['offlinequizid' => $quizcm->in
 if (!$result->timefinish || (int)$result->timefinish > (int)$issue->timecreated) {
     throw new RuntimeException('Vydání osvědčení musí následovat po vyhodnocení zkoušky.');
 }
+$group = $DB->get_record('offlinequiz_groups', ['id' => $result->offlinegroupid], '*', MUST_EXIST);
+$maxPoints = (float)$group->sumgrades;
+if ($maxPoints <= 0.0) {
+    throw new RuntimeException('Cvičná zkouška nemá platné maximum bodů.');
+}
+$computedPct = round(((float)$result->sumgrades / $maxPoints) * 100.0, 2);
+if (abs($computedPct - (float)$data['znamky']['a']['procent']) > 0.05 || $computedPct < 80.0) {
+    throw new RuntimeException('Vypočtené procento z dosažených bodů neodpovídá předanému výsledku.');
+}
 $exam = (new DateTimeImmutable('@' . $result->timefinish))->setTimezone(new DateTimeZone('Europe/Prague'));
 $end = $exam->modify('+3 years');
 if ($exam->format('m') !== $end->format('m')) {
@@ -28,7 +37,8 @@ if ($exam->format('m') !== $end->format('m')) {
 $source = hash('sha256', $CFG->wwwroot . ':' . $issue->id . ':' . $issue->code);
 $record = ['rezim' => 'TEST', 'druh' => 'elektrotechnik', 'zkouska' => (int)$result->id,
     'vydani' => $source, 'osvedceni_sha256' => $data['osvedceni'], 'osoba' => $recipient->username,
-    'procent' => $data['znamky']['a']['procent'], 'provedeno' => $exam->format(DATE_ATOM),
+    'procent' => (int)round($computedPct), 'pisemna_body_dosazene' => (float)$result->sumgrades,
+    'pisemna_body_max' => $maxPoints, 'provedeno' => $exam->format(DATE_ATOM),
     'platnost_do' => $end->format('Y-m-d'), 'komise' => ['TEST-PREDS-1001', 'TEST-CLEN-02', 'TEST-CLEN-03']];
 $pdf = new pdf();
 $pdf->setPrintHeader(false);

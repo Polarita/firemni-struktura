@@ -52,7 +52,7 @@ def _load_approved_price_list() -> dict:
 
 
 def _build_valid_astro_dist(dist_dir: Path, ceny: dict, base: str = "/") -> list[str]:
-    """Vytvoří kompletní 30souborový výstup Astro odpovídající všem kontrolám over.py."""
+    """Vytvoří kompletní 31souborový výstup Astro odpovídající všem kontrolám over.py."""
     base = base if base.endswith("/") else base + "/"
     services_ld = [
         {
@@ -164,12 +164,13 @@ def _build_valid_astro_dist(dist_dir: Path, ceny: dict, base: str = "/") -> list
         "obchod/index.html": (
             '<!doctype html><html lang="cs"><head>'
             f'<link rel="icon" type="image/jpeg" href="{base}brand/polarita-logo.jpg">'
-            '<script src="./nakup.js?v=20261210vs" defer></script>'
+            '<script src="./nakup.js?v=20261211f1" defer></script>'
             '</head><body>'
             f'<img src="{base}brand/polarita-logo.jpg" alt="Polarita s.r.o.">'
-            '<button id="odeslat">Dokončit</button></body></html>'
+            '<button id="odeslat">Objednat s povinností platby</button></body></html>'
         ),
         "obchod/nakup.js": NAKUP_JS.read_text(encoding="utf-8"),
+        "obchod/katalog.json": (WEB_DIR / "public" / "obchod" / "katalog.json").read_text(encoding="utf-8"),
         "llms.txt": PUBLIC_LLMS.read_text(encoding="utf-8"),
         "llms-full.txt": (WEB_DIR / "public" / "llms-full.txt").read_text(encoding="utf-8"),
         "sitemap.xml": (WEB_DIR / "public" / "sitemap.xml").read_text(encoding="utf-8"),
@@ -278,7 +279,7 @@ class TestN08WebInstallerAndLlms(unittest.TestCase):
             encoding="utf-8",
         )
         expected_files = _build_valid_astro_dist(out_dir, self.ceny)
-        self.assertEqual(len(expected_files), 30)
+        self.assertEqual(len(expected_files), 31)
 
         rev = "a" * 64
         script = f"""
@@ -1423,8 +1424,10 @@ class TestWaveEPublicWebAuditFixes(unittest.TestCase):
         vs_fn = _extract_js_function(js_src, "normalizeSpaydVs")
         qr_fn = _extract_js_function(js_src, "renderQrPaymentBox")
 
-        self.assertIn(".slice(-10)", vs_fn)
+        self.assertIn("extractBackendVs", vs_fn)
+        self.assertIn("hashFullOrderIdTo10DigitVs", vs_fn)
         self.assertNotIn(".slice(0, 10)", vs_fn)
+        self.assertNotIn(".slice(-10)", vs_fn)
         self.assertIn("Automatické kopírování bylo blokováno", qr_fn)
         self.assertIn("showManualCopyFallback", qr_fn)
         self.assertIn("input.readOnly = true", qr_fn)
@@ -1500,23 +1503,28 @@ function loadSandbox(navigatorObj) {
 }
 
 (async () => {
-    // 1. Jedinečnost 10místného VS pro dvě po sobě jdoucí 11místná čísla objednávek
+    // 1. Jedinečnost 10místného VS pro 11místná čísla objednávek včetně shodných posledních 10 číslic
     const sb1 = loadSandbox({
         clipboard: { writeText: () => Promise.reject(new Error("Permission denied")) },
     });
     const vs1 = sb1.normalizeSpaydVs("10000000001");
     const vs2 = sb1.normalizeSpaydVs("10000000002");
+    const vs3 = sb1.normalizeSpaydVs("20000000001");
     assert.strictEqual(vs1.length, 10);
     assert.strictEqual(vs2.length, 10);
+    assert.strictEqual(vs3.length, 10);
     assert.notStrictEqual(vs1, vs2, "Dvě po sobě jdoucí 11místná ID nesmí kolidovat na stejném VS.");
-    assert.strictEqual(vs1, "0000000001");
-    assert.strictEqual(vs2, "0000000002");
+    assert.notStrictEqual(vs1, vs3, "11místná ID se shodnými posledními 10 číslicemi (10000000001 vs 20000000001) nesmí kolidovat na stejném VS.");
     assert.strictEqual(sb1.normalizeSpaydVs(90042), "90042");
+    assert.strictEqual(sb1.resolveOrderVs({ display_id: "10000000001", metadata: { vs: "7788990011" } }), "7788990011");
 
     const spayd1 = sb1.buildSpaydString({ display_id: "10000000001", total: 3900, currency_code: "czk" });
     const spayd2 = sb1.buildSpaydString({ display_id: "10000000002", total: 3900, currency_code: "czk" });
-    assert.ok(spayd1.includes("*X-VS:0000000001"));
-    assert.ok(spayd2.includes("*X-VS:0000000002"));
+    const spayd3 = sb1.buildSpaydString({ display_id: "20000000001", total: 3900, currency_code: "czk" });
+    assert.ok(spayd1.includes("*X-VS:" + vs1));
+    assert.ok(spayd2.includes("*X-VS:" + vs2));
+    assert.ok(spayd3.includes("*X-VS:" + vs3));
+    assert.notStrictEqual(spayd1, spayd3);
 
     // 2. Zamítnutý zápis do schránky (Promise.reject) zobrazí ruční fallback a označí read-only input
     const container1 = makeNode("div");
@@ -1555,6 +1563,644 @@ function loadSandbox(navigatorObj) {
 """
         proc = subprocess.run(
             [NODE_BIN, "-e", harness, str(NAKUP_JS)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+
+
+class TestWaveFAudit51Fixes(unittest.TestCase):
+    """Wave F (Polarita 5.1): katalog.json na .cz/.eu, paid order bez QR, anonymní nový nákup, tisk SVJ, ČOI tlačítko, VS evidence a rozsah projektování Vedoucího."""
+
+    PAGES_DIR = WEB_DIR / "src" / "pages"
+    KATALOG_JSON = WEB_DIR / "public" / "obchod" / "katalog.json"
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self.tmpdir.name)
+        self.ceny = _load_approved_price_list()
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def _run_over_py(self, dist_dir: Path) -> subprocess.CompletedProcess[str]:
+        import os
+
+        ceny_path = self.tmp / "cenik.json"
+        ceny_path.write_text(json.dumps(self.ceny, ensure_ascii=False), encoding="utf-8")
+        env = dict(os.environ)
+        env.pop("POLARITA_WEB_BASE", None)
+        return subprocess.run(
+            [sys.executable, str(OVER_PY), str(dist_dir), str(ceny_path)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    def test_katalog_json_in_public_and_verified_by_over_py_and_sestav_sh(self) -> None:
+        self.assertTrue(self.KATALOG_JSON.is_file(), "public/obchod/katalog.json musí existovat v repozitáři.")
+        data = json.loads(self.KATALOG_JSON.read_text(encoding="utf-8"))
+        self.assertTrue(data.get("publishable"))
+        self.assertTrue(data.get("region_id"))
+        self.assertEqual(data.get("academy_url"), "https://akademie.polarita.cz/")
+        courses = {c["sku"]: c["price_czk"] for c in data.get("courses", [])}
+        self.assertEqual(
+            courses,
+            {
+                "AKAD-POUCENA": 1490,
+                "AKAD-E2A-ELEKTRO": 3900,
+                "AKAD-E2A-VEDOUCI": 4900,
+                "AKAD-TRENAZER-RT": 2490,
+            },
+        )
+
+        sestav_src = (WEB_DIR / "sestav.sh").read_text(encoding="utf-8")
+        self.assertIn("dist/obchod/katalog.json", sestav_src)
+        proc_bash = subprocess.run(["bash", "-n", str(WEB_DIR / "sestav.sh")], capture_output=True, text=True, check=False)
+        self.assertEqual(proc_bash.returncode, 0, proc_bash.stderr)
+
+        # over.py musí odmítnout chybějící katalog.json
+        dist_missing = self.tmp / "dist_missing_katalog"
+        _build_valid_astro_dist(dist_missing, self.ceny, base="/")
+        (dist_missing / "obchod" / "katalog.json").unlink()
+        proc_missing = self._run_over_py(dist_missing)
+        self.assertNotEqual(proc_missing.returncode, 0, "over.py musí selhat při chybějícím obchod/katalog.json.")
+
+        # over.py musí odmítnout neúplný katalog.json (jen 3 kurzy)
+        dist_incomplete = self.tmp / "dist_incomplete_katalog"
+        _build_valid_astro_dist(dist_incomplete, self.ceny, base="/")
+        bad_katalog = dict(data)
+        bad_katalog["courses"] = data["courses"][:3]
+        (dist_incomplete / "obchod" / "katalog.json").write_text(json.dumps(bad_katalog), encoding="utf-8")
+        proc_incomplete = self._run_over_py(dist_incomplete)
+        self.assertNotEqual(proc_incomplete.returncode, 0, "over.py musí vyžadovat všechny 4 kurzy v katalog.json.")
+
+        # over.py musí odmítnout staré tlačítko 'Dokončit objednávku'
+        dist_old_btn = self.tmp / "dist_old_btn"
+        _build_valid_astro_dist(dist_old_btn, self.ceny, base="/")
+        shop_html = dist_old_btn / "obchod" / "index.html"
+        shop_html.write_text(
+            shop_html.read_text(encoding="utf-8").replace("Objednat s povinností platby", "Dokončit objednávku"),
+            encoding="utf-8",
+        )
+        proc_old_btn = self._run_over_py(dist_old_btn)
+        self.assertNotEqual(proc_old_btn.returncode, 0, "over.py musí odmítnout nejednoznačné tlačítko 'Dokončit objednávku'.")
+
+    def test_coi_button_and_vedouci_public_scope_without_forbidden_tokens(self) -> None:
+        obchod_src = (self.PAGES_DIR / "obchod.astro").read_text(encoding="utf-8")
+        self.assertIn("Objednat s povinností platby", obchod_src)
+        self.assertNotIn("Dokončit objednávku", obchod_src)
+        self.assertIn('src="./nakup.js?v=20261211f1"', obchod_src)
+
+        vedouci_src = (self.PAGES_DIR / "akademie" / "vedouci-elektrotechnik.astro").read_text(encoding="utf-8")
+        akademie_src = (self.PAGES_DIR / "akademie.astro").read_text(encoding="utf-8")
+        elektro_src = (self.PAGES_DIR / "akademie" / "elektrotechnik-e2a.astro").read_text(encoding="utf-8")
+        katalog_src = self.KATALOG_JSON.read_text(encoding="utf-8")
+
+        required_phrase = "nepodléhá autorizaci podle jiného právního předpisu"
+        for label, src in (
+            ("vedouci-elektrotechnik.astro", vedouci_src),
+            ("akademie.astro", akademie_src),
+            ("elektrotechnik-e2a.astro", elektro_src),
+            ("katalog.json", katalog_src),
+        ):
+            self.assertIn(required_phrase, src, f"{label} musí upřesnit rozsah projektování Vedoucího.")
+            self.assertNotRegex(src, r"§|\b194/2022\b|\b250/2021\b|\b190/2022\b|\bČSN\b|\bISO\b|\bIEC\b", label)
+            self.assertNotIn("Oprávnění TIČR E2A · Praha / Česká republika", src, label)
+
+    def test_finance_vs_evidence_ledger_prevents_collisions_and_matches_js_hash(self) -> None:
+        finance_dir = str(ROOT / "nasazeni" / "test" / "finance")
+        if finance_dir not in sys.path:
+            sys.path.insert(0, finance_dir)
+        import tisk  # type: ignore
+
+        vs_a = tisk.odvod_unikatni_vs("10000000001")
+        vs_b = tisk.odvod_unikatni_vs("20000000001")
+        self.assertEqual(len(vs_a), 10)
+        self.assertEqual(len(vs_b), 10)
+        self.assertNotEqual(vs_a, vs_b, "10000000001 a 20000000001 nesmí mít stejný VS.")
+        self.assertEqual(tisk.odvod_unikatni_vs("90042"), "90042")
+
+        with tisk.VsEvidenceLedger(":memory:") as ledger:
+            alloc_a = ledger.allocate("order_10000000001", preferred_vs="10000000001")
+            alloc_b = ledger.allocate("order_20000000001", preferred_vs="20000000001")
+            self.assertEqual(alloc_a, vs_a)
+            self.assertEqual(alloc_b, vs_b)
+            self.assertNotEqual(alloc_a, alloc_b)
+            # Idempotence pro stejnou objednávku
+            self.assertEqual(ledger.allocate("order_10000000001", preferred_vs="10000000001"), alloc_a)
+            # Přísná detekce kolize pro jinou objednávku se stejným VS
+            with self.assertRaises(tisk.VsCollisionError):
+                ledger.verify_unique("order_collision", alloc_a)
+            # Alokátor při vynuceném shodném preferovaném VS přiřadí jiný volný 10místný VS
+            resolved_c = ledger.allocate("order_forced_dup", preferred_vs=alloc_a)
+            self.assertNotEqual(resolved_c, alloc_a)
+            self.assertRegex(resolved_c, r"^[0-9]{10}$")
+
+            spayd_a = tisk.spayd_pro_platbu("1490.00", "10000000001", order_ref="order_10000000001", vs_ledger=ledger)
+            spayd_b = tisk.spayd_pro_platbu("1490.00", "20000000001", order_ref="order_20000000001", vs_ledger=ledger)
+            self.assertIn(f"*X-VS:{alloc_a}", spayd_a)
+            self.assertIn(f"*X-VS:{alloc_b}", spayd_b)
+            self.assertNotEqual(spayd_a, spayd_b)
+
+    @unittest.skipUnless(NODE_BIN is not None, "node runtime není na tomto hostiteli nainstalován")
+    def test_node_runtime_wave_f_paid_status_privacy_4_courses_and_vs_parity(self) -> None:
+        finance_dir = str(ROOT / "nasazeni" / "test" / "finance")
+        if finance_dir not in sys.path:
+            sys.path.insert(0, finance_dir)
+        import tisk  # type: ignore
+
+        expected_py_vs_1 = tisk.odvod_unikatni_vs("10000000001")
+        expected_py_vs_2 = tisk.odvod_unikatni_vs("20000000001")
+
+        harness = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const code = fs.readFileSync(process.argv[1], "utf8");
+const expectedPyVs1 = process.argv[2];
+const expectedPyVs2 = process.argv[3];
+
+function makeDomNode(id, tag, registry) {
+    const node = {
+        id: id || "",
+        tagName: (tag || "div").toUpperCase(),
+        _textContent: "",
+        get textContent() { return this._textContent; },
+        set textContent(v) { this._textContent = v == null ? "" : String(v); this.children = []; },
+        value: "",
+        placeholder: "",
+        href: "",
+        hidden: false,
+        disabled: false,
+        type: "",
+        className: "",
+        dataset: {},
+        children: [],
+        listeners: {},
+        attrs: {},
+        focused: false,
+        scrolled: false,
+        onclick: null,
+        appendChild(child) { this.children.push(child); return child; },
+        addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        focus() { this.focused = true; },
+        scrollIntoView() { this.scrolled = true; },
+    };
+    if (id && registry) registry.set(id, node);
+    return node;
+}
+
+function collectText(node) {
+    if (!node) return "";
+    return (node.textContent || "") + " " + (node.children || []).map(collectText).join(" ");
+}
+
+function findTag(node, tagName, acc) {
+    acc = acc || [];
+    if (!node) return acc;
+    if (node.tagName === tagName) acc.push(node);
+    (node.children || []).forEach((c) => findTag(c, tagName, acc));
+    return acc;
+}
+
+function createHarness(pathname, searchQuery, localMap, sessionMap, fetchImpl) {
+    const elements = new Map();
+    [
+        "katalog", "katalog-seznam", "kosik", "kosik-polozky", "kosik-vice-mist", "kosik-souhrn",
+        "doprava", "celkem", "zakaznik-email", "zakaznik-jmeno", "zakaznik-telefon",
+        "zakaznik-firma", "zakaznik-ico", "zakaznik-poznamka",
+        "odeslat", "odeslat-chyba", "odeslat-stav", "potvrzeno", "potvrzeno-stav-platby",
+        "doklad", "potvrzeno-detail", "potvrzeno-platba", "potvrzeno-kroky",
+        "znovu-poslat-pristup", "otevrit-kurz-odkaz", "znovu-poslat-panel",
+        "dohledani-objednavky", "posledni-objednavka-box", "dohledat-cislo",
+        "dohledat-email", "dohledat-btn", "dohledat-vysledek", "novy", "opakovat", "stav"
+    ].forEach((id) => makeDomNode(id, "div", elements));
+
+    const winLocation = { pathname: pathname || "/obchod/", search: searchQuery || "", hash: "" };
+    const sandbox = {
+        console, Intl, URLSearchParams, Set, Map, Error, Number, String, Array, Object, JSON, Math,
+        encodeURIComponent, setTimeout,
+        window: {
+            location: winLocation,
+            history: {
+                replaceState(_s, _t, nextUrl) {
+                    const qIdx = nextUrl.indexOf("?");
+                    winLocation.search = qIdx >= 0 ? nextUrl.slice(qIdx) : "";
+                },
+            },
+        },
+        sessionStorage: {
+            getItem(k) { return sessionMap.has(k) ? sessionMap.get(k) : null; },
+            setItem(k, v) { sessionMap.set(k, String(v)); },
+            removeItem(k) { sessionMap.delete(k); },
+        },
+        localStorage: {
+            getItem(k) { return localMap.has(k) ? localMap.get(k) : null; },
+            setItem(k, v) { localMap.set(k, String(v)); },
+            removeItem(k) { localMap.delete(k); },
+        },
+        document: {
+            getElementById(id) { return elements.get(id) || null; },
+            createElement(tag) { return makeDomNode("", tag, null); },
+            createElementNS(_ns, tag) { return makeDomNode("", tag, null); },
+            querySelectorAll() { return []; },
+        },
+        fetch: fetchImpl,
+    };
+    vm.createContext(sandbox);
+    const savedOdeslat = elements.get("odeslat");
+    elements.delete("odeslat");
+    vm.runInContext(code, sandbox);
+    elements.set("odeslat", savedOdeslat);
+    return { sandbox, elements, localMap, sessionMap };
+}
+
+const allFourProducts = [
+    { id: "p1", title: "Školení osob poučených", metadata: { course_shortname: "AKAD-POUCENA" }, variants: [{ id: "var_poucena", sku: "AKAD-POUCENA", calculated_price: { calculated_amount: 1490, currency_code: "czk" } }] },
+    { id: "p2", title: "Elektrotechnik (E2A)", metadata: { course_shortname: "AKAD-E2A-ELEKTRO" }, variants: [{ id: "var_e2a", sku: "AKAD-E2A-ELEKTRO", calculated_price: { calculated_amount: 3900, currency_code: "czk" } }] },
+    { id: "p3", title: "Vedoucí elektrotechnik (E2A)", metadata: { course_shortname: "AKAD-E2A-VEDOUCI" }, variants: [{ id: "var_vedouci", sku: "AKAD-E2A-VEDOUCI", calculated_price: { calculated_amount: 4900, currency_code: "czk" } }] },
+    { id: "p4", title: "Trenažér RT", metadata: { course_shortname: "AKAD-TRENAZER-RT" }, variants: [{ id: "var_rt", sku: "AKAD-TRENAZER-RT", calculated_price: { calculated_amount: 2490, currency_code: "czk" } }] },
+];
+
+(async () => {
+    // 1. Parita VS hashe mezi JS (nakup.js) a Pythonem (tisk.py)
+    const sbVs = createHarness("/obchod/", "", new Map(), new Map(), async () => { throw new Error("no fetch"); });
+    assert.strictEqual(sbVs.sandbox.normalizeSpaydVs("10000000001"), expectedPyVs1);
+    assert.strictEqual(sbVs.sandbox.normalizeSpaydVs("20000000001"), expectedPyVs2);
+    assert.notStrictEqual(expectedPyVs1, expectedPyVs2);
+
+    // 2. Všechny 4 kurzy lze vložit do košíku jak z .cz (/obchod/), tak z .eu (/)
+    for (const domainPath of ["/obchod/", "/"]) {
+        for (const prod of allFourProducts) {
+            const v = prod.variants[0];
+            let createdVariant = null;
+            const hCourse = createHarness(domainPath, "?kurz=" + v.sku + "&pridat=1", new Map(), new Map(), async (url, opts) => {
+                const method = (opts && opts.method) || "GET";
+                const body = opts && opts.body ? JSON.parse(opts.body) : null;
+                if (url === "./katalog.json") return { ok: true, status: 200, json: async () => ({ publishable: "pk_test", region_id: "reg_cz" }) };
+                if (url.startsWith("/store/products?")) return { ok: true, status: 200, json: async () => ({ products: allFourProducts }) };
+                if (url === "/store/carts" && method === "POST") {
+                    createdVariant = body.items[0].variant_id;
+                    assert.strictEqual(body.email, undefined);
+                    return { ok: true, status: 200, json: async () => ({ cart: { id: "cart_" + v.sku } }) };
+                }
+                if (url.startsWith("/store/carts/cart_" + v.sku + "?")) {
+                    return {
+                        ok: true, status: 200,
+                        json: async () => ({
+                            cart: {
+                                id: "cart_" + v.sku,
+                                email: null,
+                                currency_code: "czk",
+                                total: v.calculated_price.calculated_amount,
+                                subtotal: v.calculated_price.calculated_amount,
+                                shipping_total: 0,
+                                items: [{ id: "li_1", variant_id: v.id, variant_sku: v.sku, quantity: 1, title: prod.title, unit_price: v.calculated_price.calculated_amount, requires_shipping: false }],
+                            },
+                        }),
+                    };
+                }
+                throw new Error("Unexpected fetch: " + method + " " + url);
+            });
+            await hCourse.sandbox.load();
+            assert.strictEqual(createdVariant, v.id, "Kurz " + v.sku + " se musí přidat do košíku na " + domainPath);
+            assert.strictEqual(hCourse.elements.get("kosik").hidden, false);
+        }
+    }
+
+    // 3. Simulovaná plná úhrada ('captured' / 1490 Kč): uloží 'paid', skryje QR i výzvu k platbě, po reloadu i na jiném zařízení zůstane uhrazena
+    const sessionPaid = new Map();
+    const localPaid = new Map();
+    let orderLookupCalls = 0;
+    const paidFetch = async (url, opts) => {
+        const method = (opts && opts.method) || "GET";
+        if (url === "./katalog.json") return { ok: true, status: 200, json: async () => ({ publishable: "pk_test", region_id: "reg_cz" }) };
+        if (url.startsWith("/store/products?")) return { ok: true, status: 200, json: async () => ({ products: allFourProducts }) };
+        if (url === "/store/carts" && method === "POST") return { ok: true, status: 200, json: async () => ({ cart: { id: "cart_paid_1" } }) };
+        if (url.startsWith("/store/carts/cart_paid_1?")) {
+            return {
+                ok: true, status: 200,
+                json: async () => ({
+                    cart: {
+                        id: "cart_paid_1",
+                        email: "platce@priklad.cz",
+                        currency_code: "czk",
+                        total: 1490,
+                        subtotal: 1490,
+                        shipping_total: 0,
+                        items: [{ id: "li_p", variant_id: "var_poucena", variant_sku: "AKAD-POUCENA", quantity: 1, title: "Školení osob poučených", unit_price: 1490, requires_shipping: false }],
+                    },
+                }),
+            };
+        }
+        if (url === "/store/carts/cart_paid_1" && method === "POST") return { ok: true, status: 200, json: async () => ({ cart: { id: "cart_paid_1" } }) };
+        if (url === "/store/payment-collections") return { ok: true, status: 200, json: async () => ({ payment_collection: { id: "pc_paid", payment_sessions: [] } }) };
+        if (url === "/store/payment-collections/pc_paid/payment-sessions") return { ok: true, status: 200, json: async () => ({}) };
+        if (url === "/store/carts/cart_paid_1/complete") {
+            return {
+                ok: true, status: 200,
+                json: async () => ({
+                    type: "order",
+                    order: {
+                        id: "order_paid_1",
+                        display_id: 90111,
+                        total: 1490,
+                        currency_code: "czk",
+                        payment_status: "captured",
+                        summary: { paid_total: 1490, current_order_total: 1490, pending_difference: 0 },
+                    },
+                }),
+            };
+        }
+        if (url.startsWith("/store/orders/order_paid_1?")) {
+            orderLookupCalls += 1;
+            return {
+                ok: true, status: 200,
+                json: async () => ({
+                    order: {
+                        id: "order_paid_1",
+                        display_id: 90111,
+                        email: "platce@priklad.cz",
+                        total: 1490,
+                        currency_code: "czk",
+                        payment_status: "captured",
+                        summary: { paid_total: 1490, current_order_total: 1490, pending_difference: 0 },
+                    },
+                }),
+            };
+        }
+        throw new Error("Unexpected fetch: " + method + " " + url);
+    };
+
+    const hPaid = createHarness("/obchod/", "?kurz=AKAD-POUCENA&pridat=1", localPaid, sessionPaid, paidFetch);
+    await hPaid.sandbox.load();
+    hPaid.elements.get("zakaznik-jmeno").value = "Jan Platící";
+    hPaid.elements.get("zakaznik-email").value = "platce@priklad.cz";
+    await hPaid.sandbox.checkout();
+
+    const storedSession = JSON.parse(sessionPaid.get("polarita-obchod-v2"));
+    const storedLocal = JSON.parse(localPaid.get("polarita-obchod-posledni-objednavka-v1"));
+    assert.strictEqual(storedSession.order.payment_status, "paid", "Captured objednávka nesmí uložit unpaid.");
+    assert.strictEqual(storedLocal.payment_status, "paid", "LocalStorage musí uložit paid.");
+    assert.strictEqual(hPaid.elements.get("potvrzeno-platba").hidden, true, "U zaplacené objednávky musí být QR a výzva k platbě skryty.");
+    assert.strictEqual(findTag(hPaid.elements.get("potvrzeno-platba"), "SVG").length, 0, "U zaplacené objednávky nesmí být vykreslen QR kód.");
+    assert.ok(!hPaid.elements.get("potvrzeno-stav-platby").textContent.includes("Zbývá zaplatit"));
+    assert.ok(hPaid.elements.get("potvrzeno-stav-platby").textContent.includes("plně uhrazena"));
+
+    // Simulace reloadu i když byl v sessionStorage dříve uložen stav 'unpaid' -> prohlížeč živě ověří /store/orders/order_paid_1 a skryje QR!
+    sessionPaid.set("polarita-obchod-v2", JSON.stringify({
+        order: Object.assign({}, storedSession.order, { payment_status: "unpaid" }),
+    }));
+    const hPaidReload = createHarness("/obchod/", "", localPaid, sessionPaid, paidFetch);
+    await hPaidReload.sandbox.load();
+    assert.ok(orderLookupCalls >= 1, "Reload musí živě dotázat /store/orders/{id}.");
+    assert.strictEqual(JSON.parse(sessionPaid.get("polarita-obchod-v2")).order.payment_status, "paid");
+    assert.strictEqual(hPaidReload.elements.get("potvrzeno-platba").hidden, true);
+    assert.strictEqual(findTag(hPaidReload.elements.get("potvrzeno-platba"), "SVG").length, 0);
+
+    // Normalizace: 'authorized' + captured payment nebo paid_total >= total -> 'paid'
+    assert.strictEqual(hPaidReload.sandbox.normalizePaymentStatus({
+        total: 1490,
+        payment_status: "authorized",
+        payment_collections: [{ status: "captured", captured_amount: 1490 }],
+    }), "paid");
+    assert.strictEqual(hPaidReload.sandbox.normalizePaymentStatus({
+        total: 1490,
+        payment_status: "not_paid",
+        paid_total: 1490,
+    }), "paid");
+
+    // 4. „Začít nový nákup“ privacy leak: vymaže všechna kontaktní pole i úložiště a další košík je striktně anonymní
+    const sessionPriv = new Map();
+    const localPriv = new Map();
+    const cartCreates = [];
+    let cartSeq = 0;
+    const privFetch = async (url, opts) => {
+        const method = (opts && opts.method) || "GET";
+        const body = opts && opts.body ? JSON.parse(opts.body) : null;
+        if (url === "./katalog.json") return { ok: true, status: 200, json: async () => ({ publishable: "pk_test", region_id: "reg_cz" }) };
+        if (url.startsWith("/store/products?")) return { ok: true, status: 200, json: async () => ({ products: allFourProducts }) };
+        if (url === "/store/carts" && method === "POST") {
+            cartSeq += 1;
+            cartCreates.push(body);
+            return { ok: true, status: 200, json: async () => ({ cart: { id: "cart_priv_" + cartSeq } }) };
+        }
+        if (url.startsWith("/store/carts/cart_priv_")) {
+            const cid = url.split("/")[3].split("?")[0];
+            if (url.endsWith("/complete")) {
+                return { ok: true, status: 200, json: async () => ({ type: "order", order: { id: "order_priv_1", display_id: 90222, total: 1490, currency_code: "czk", payment_status: "not_paid" } }) };
+            }
+            if (method === "POST") return { ok: true, status: 200, json: async () => ({ cart: { id: cid } }) };
+            return {
+                ok: true, status: 200,
+                json: async () => ({
+                    cart: {
+                        id: cid,
+                        email: null,
+                        currency_code: "czk",
+                        total: 1490,
+                        subtotal: 1490,
+                        shipping_total: 0,
+                        items: [{ id: "li_1", variant_id: "var_poucena", variant_sku: "AKAD-POUCENA", quantity: 1, title: "Školení osob poučených", unit_price: 1490, requires_shipping: false }],
+                    },
+                }),
+            };
+        }
+        if (url === "/store/payment-collections") return { ok: true, status: 200, json: async () => ({ payment_collection: { id: "pc_priv", payment_sessions: [] } }) };
+        if (url === "/store/payment-collections/pc_priv/payment-sessions") return { ok: true, status: 200, json: async () => ({}) };
+        if (url.startsWith("/store/orders/order_priv_1?")) {
+            return { ok: true, status: 200, json: async () => ({ order: { id: "order_priv_1", display_id: 90222, total: 1490, currency_code: "czk", payment_status: "not_paid" } }) };
+        }
+        throw new Error("Unexpected fetch: " + method + " " + url);
+    };
+
+    const hPriv = createHarness("/obchod/", "", localPriv, sessionPriv, privFetch);
+    await hPriv.sandbox.load();
+    await hPriv.sandbox.addToCart("var_poucena", "Školení osob poučených", null);
+    hPriv.elements.get("zakaznik-jmeno").value = "Jan První";
+    hPriv.elements.get("zakaznik-email").value = "jan.prvni@priklad.cz";
+    hPriv.elements.get("zakaznik-telefon").value = "+420777111222";
+    hPriv.elements.get("zakaznik-firma").value = "První Firma s.r.o.";
+    hPriv.elements.get("zakaznik-ico").value = "12345678";
+    hPriv.elements.get("zakaznik-poznamka").value = "Poznámka zákazníka 1";
+    hPriv.elements.get("dohledat-cislo").value = "90222";
+    hPriv.elements.get("dohledat-email").value = "jan.prvni@priklad.cz";
+    await hPriv.sandbox.checkout();
+
+    // Simulace kliknutí na „Začít nový nákup“
+    await hPriv.sandbox.startNewPurchase();
+    for (const fid of [
+        "zakaznik-email", "zakaznik-jmeno", "zakaznik-telefon",
+        "zakaznik-firma", "zakaznik-ico", "zakaznik-poznamka",
+        "dohledat-cislo", "dohledat-email"
+    ]) {
+        assert.strictEqual(hPriv.elements.get(fid).value, "", "Pole " + fid + " musí být po 'Začít nový nákup' prázdné.");
+    }
+    assert.strictEqual(localPriv.get("polarita-obchod-posledni-objednavka-v1"), undefined, "Persisted order musí být smazán.");
+    assert.strictEqual(hPriv.elements.get("posledni-objednavka-box").hidden, true);
+    assert.strictEqual(hPriv.elements.get("potvrzeno").hidden, true);
+
+    // Další přidání kurzu do košíku nesmí poslat starý e-mail předchozího zákazníka
+    await hPriv.sandbox.addToCart("var_e2a", "Elektrotechnik (E2A)", null);
+    assert.strictEqual(cartCreates.length, 2);
+    assert.strictEqual(cartCreates[1].email, undefined, "Nový košík po 'Začít nový nákup' musí být striktně anonymní!");
+})().catch((err) => {
+    console.error(err);
+    process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [NODE_BIN, "-e", harness, str(NAKUP_JS), expected_py_vs_1, expected_py_vs_2],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+
+    @unittest.skipUnless(NODE_BIN is not None, "node runtime není na tomto hostiteli nainstalován")
+    def test_node_runtime_kalkulacka_svj_updates_on_input_and_beforeprint(self) -> None:
+        calc_astro = (self.PAGES_DIR / "kalkulacka-svj.astro").read_text(encoding="utf-8")
+        match = re.search(
+            r'<script[^>]*data-polarita-calculator="svj"[^>]*>(.*?)</script>',
+            calc_astro,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(match, "Inline skript kalkulačky SVJ nebyl nalezen.")
+        calc_js = match.group(1)
+
+        harness = r"""
+const assert = require("assert");
+const vm = require("vm");
+
+const calcCode = process.argv[1];
+
+function makeNode(id, tag) {
+    return {
+        id: id || "",
+        tagName: (tag || "div").toUpperCase(),
+        _textContent: "",
+        get textContent() { return this._textContent; },
+        set textContent(v) { this._textContent = v == null ? "" : String(v); this.children = []; },
+        hidden: true,
+        className: "",
+        href: "",
+        target: "",
+        rel: "",
+        type: "",
+        attrs: {},
+        children: [],
+        listeners: {},
+        appendChild(c) { this.children.push(c); return c; },
+        addEventListener(evt, fn) { (this.listeners[evt] = this.listeners[evt] || []).push(fn); },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        getAttribute(k) { return this.attrs[k] || null; },
+        scrollIntoView() {},
+    };
+}
+
+function collectText(node) {
+    if (!node) return "";
+    return (node.textContent || "") + " " + (node.children || []).map(collectText).join(" ");
+}
+
+function findTag(node, tagName, acc) {
+    acc = acc || [];
+    if (!node) return acc;
+    if (node.tagName === tagName) acc.push(node);
+    (node.children || []).forEach((c) => findTag(c, tagName, acc));
+    return acc;
+}
+
+const formFields = {
+    subjekt: { value: "svj" },
+    revize: { value: "po-lhute" },
+    kwh: { value: "12000" },
+    cena: { value: "5.50" },
+    procent: { value: "10" },
+};
+const form = makeNode("kalkulacka-svj-form", "form");
+form.elements = formFields;
+const errBox = makeNode("kalkulacka-svj-chyba", "p");
+const outBox = makeNode("kalkulacka-svj-vysledek", "section");
+
+const winListeners = {};
+let printCalls = 0;
+let printedSnapshot = "";
+
+const sandbox = {
+    console, Intl, Math, Number, String, Array, Object, Boolean, RegExp,
+    FormData: class {
+        constructor(f) { this.f = f; }
+        get(k) { return this.f.elements[k] ? this.f.elements[k].value : null; }
+    },
+    window: {
+        addEventListener(evt, fn) { (winListeners[evt] = winListeners[evt] || []).push(fn); },
+        print() {
+            printCalls += 1;
+            printedSnapshot = collectText(outBox);
+        },
+    },
+    document: {
+        currentScript: { getAttribute(k) { return k === "data-base" ? "/" : null; } },
+        getElementById(id) {
+            if (id === "kalkulacka-svj-form") return form;
+            if (id === "kalkulacka-svj-chyba") return errBox;
+            if (id === "kalkulacka-svj-vysledek") return outBox;
+            return null;
+        },
+        createElement(tag) { return makeNode("", tag); },
+        createTextNode(txt) { return { tagName: "#TEXT", textContent: String(txt), children: [] }; },
+    },
+};
+
+vm.createContext(sandbox);
+vm.runInContext(calcCode, sandbox);
+
+// 1. Výpočet 12 000 kWh * 5,50 * 10 % = 6 600 Kč
+form.listeners.submit[0]({ preventDefault() {} });
+assert.strictEqual(outBox.hidden, false);
+assert.strictEqual(outBox.attrs["data-uspora-kc"], "6600");
+assert.ok(collectText(outBox).includes("6\u00a0600 Kč") || collectText(outBox).includes("6 600 Kč"));
+
+// 2. Změna na 24 000 kWh -> input listener okamžitě přepočítá na 13 200 Kč
+formFields.kwh.value = "24000";
+form.listeners.input[0]({});
+assert.strictEqual(outBox.attrs["data-uspora-kc"], "13200");
+const afterInput = collectText(outBox);
+assert.ok(afterInput.includes("13\u00a0200 Kč") || afterInput.includes("13 200 Kč"), afterInput);
+
+// 3. Změna na 36 000 kWh BEZ input eventu + klik na tlačítko Tisk -> přepočítá na 19 800 Kč PŘED window.print()
+formFields.kwh.value = "36000";
+const printBtn = findTag(outBox, "BUTTON")[0];
+assert.ok(printBtn);
+printBtn.listeners.click[0]();
+assert.strictEqual(printCalls, 1);
+assert.strictEqual(outBox.attrs["data-uspora-kc"], "19800");
+assert.ok(printedSnapshot.includes("19\u00a0800 Kč") || printedSnapshot.includes("19 800 Kč"), printedSnapshot);
+
+// 4. Změna zpět na 24 000 kWh BEZ input eventu + window beforeprint -> přepočítá na 13 200 Kč
+formFields.kwh.value = "24000";
+assert.ok(Array.isArray(winListeners.beforeprint) && winListeners.beforeprint.length >= 1);
+winListeners.beforeprint[0]();
+assert.strictEqual(outBox.attrs["data-uspora-kc"], "13200");
+const afterBeforePrint = collectText(outBox);
+assert.ok(afterBeforePrint.includes("13\u00a0200 Kč") || afterBeforePrint.includes("13 200 Kč"), afterBeforePrint);
+
+// 5. Neplatný vstup před tiskem -> skryje zastaralý výsledek a nezavolá window.print()
+formFields.kwh.value = "";
+const printBtn2 = findTag(outBox, "BUTTON")[0];
+printBtn2.listeners.click[0]();
+assert.strictEqual(outBox.hidden, true, "Zastaralý výsledek se nesmí zobrazovat ani tisknout pro neplatný vstup.");
+assert.strictEqual(errBox.hidden, false);
+assert.strictEqual(printCalls, 1, "Neplatný vstup nesmí spustit window.print().");
+"""
+        proc = subprocess.run(
+            [NODE_BIN, "-e", harness, calc_js],
             capture_output=True,
             text=True,
             check=False,

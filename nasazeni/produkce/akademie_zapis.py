@@ -799,8 +799,13 @@ def build_forpsi_smtp_sender(
                     client.ehlo()
                 client.login(user, password)
                 refused = client.send_message(msg)
+                if not isinstance(refused, Mapping):
+                    raise SmtpDeliveryError(
+                        f"SMTP přepravce vrátil neplatný výsledek doručení: {refused!r}"
+                    )
                 if refused:
                     raise SmtpDeliveryError(f"SMTP server odmítl příjemce: {sorted(refused.keys())}")
+                smtp_response = "250 OK"
             finally:
                 try:
                     client.quit()
@@ -813,30 +818,214 @@ def build_forpsi_smtp_sender(
             raise SmtpDeliveryError(f"SMTP odeslání přes {host}:{port} selhalo: {safe_err}") from exc
 
         return {
+            "ok": True,
             "accepted": True,
             "sent": True,
+            "transport_confirmed": True,
             "transport": "forpsi_smtp_starttls" if use_starttls else "forpsi_smtp_ssl",
             "host": host,
             "port": port,
             "from": user,
             "to": to_addr,
+            "accepted_recipients": [to_addr],
+            "refused_recipients": [],
+            "smtp_response": smtp_response,
             "message_id": msg_id,
         }
 
     return _send
 
 
-def _sender_confirmed_delivery(sender_res: Any) -> bool:
-    """Ověří, že přepravce výslovně potvrdil převzetí zprávy (fail-closed)."""
-    if not isinstance(sender_res, dict):
-        return False
-    if sender_res.get("ok") is False or sender_res.get("sent") is False or sender_res.get("accepted") is False:
-        return False
-    return bool(
-        sender_res.get("accepted") is True
-        or sender_res.get("sent") is True
-        or str(sender_res.get("message_id") or "").strip()
+_LOCAL_ONLY_TRANSPORTS = frozenset({
+    "",
+    "none",
+    "local",
+    "local_only",
+    "spool",
+    "local_spool",
+    "queue",
+    "local_queue",
+    "stub",
+    "mock",
+    "noop",
+    "dry_run",
+    "memory",
+    "file",
+    "maildir",
+})
+_QUEUED_LOCAL_TRANSPORTS = frozenset({
+    "local",
+    "local_only",
+    "spool",
+    "local_spool",
+    "queue",
+    "local_queue",
+    "file",
+    "maildir",
+})
+_QUEUED_LOCAL_STATUSES = frozenset({
+    "queued",
+    "queued_local",
+    "queued_local_only",
+    "spooled",
+    "local_only",
+})
+_UNCONFIRMED_STATUSES = frozenset({
+    "draft",
+    "prepared",
+    "dry_run",
+    "stub",
+    "not_sent",
+    "not_sent_no_transport",
+    "not_sent_unconfirmed_transport",
+})
+
+
+def _evaluate_sender_confirmation(
+    sender_res: Any,
+    *,
+    expected_recipient: str | None = None,
+) -> tuple[bool, str, str]:
+    """Fail-closed ověření skutečného vzdáleného SMTP/API doručení.
+
+    Nikdy nepřijímá pouhé lokální přidělení ``message_id`` ani lokální spool/frontu.
+    Vyžaduje výslovné potvrzení vzdáleného přenosu (``transport_confirmed=True``,
+    ``sent=True``, ``accepted=True``, nevypuštěný ne-lokální ``transport``,
+    potvrzeného příjemce v ``accepted_recipients`` a odpověď vzdáleného serveru).
+    """
+    if not isinstance(sender_res, Mapping):
+        return False, "send_failed", "Přepravce nevrátil strukturované potvrzení převzetí zprávy."
+
+    if (
+        sender_res.get("ok") is False
+        or sender_res.get("sent") is False
+        or sender_res.get("accepted") is False
+    ):
+        return False, "send_failed", "Přepravce výslovně nepotvrdil odeslání zprávy."
+
+    for refused_key in ("refused", "refused_recipients", "rejected_recipients"):
+        refused_val = sender_res.get(refused_key)
+        if refused_val:
+            return False, "send_failed", f"Přepravce odmítl příjemce ({refused_key})."
+
+    raw_status = str(sender_res.get("status") or "").strip().lower()
+    raw_transport = str(sender_res.get("transport") or sender_res.get("mode") or "").strip().lower()
+
+    if (
+        sender_res.get("local_only") is True
+        or sender_res.get("queued") is True
+        or sender_res.get("spooled") is True
+        or raw_status in _QUEUED_LOCAL_STATUSES
+        or raw_transport in _QUEUED_LOCAL_TRANSPORTS
+    ):
+        return (
+            False,
+            "queued_local_only",
+            "Adaptér zprávu pouze zařadil lokálně/do spoolu bez potvrzeného vzdáleného SMTP přenosu.",
+        )
+
+    if sender_res.get("transport_confirmed") is False or raw_status in _UNCONFIRMED_STATUSES:
+        return (
+            False,
+            "not_sent_unconfirmed_transport",
+            "Adaptér nepotvrdil vzdálený přenos zprávy (transport_confirmed není potvrzen).",
+        )
+
+    if raw_transport in _LOCAL_ONLY_TRANSPORTS:
+        return (
+            False,
+            "not_sent_unconfirmed_transport",
+            "Adaptér nedoložil vzdálený přepravní kanál (pouhé přidělení lokálního ID zprávy nestačí).",
+        )
+
+    if (
+        sender_res.get("transport_confirmed") is not True
+        or sender_res.get("accepted") is not True
+        or sender_res.get("sent") is not True
+    ):
+        return (
+            False,
+            "not_sent_unconfirmed_transport",
+            "Chybí výslovné potvrzení vzdáleného přenosu (transport_confirmed=True, accepted=True, sent=True).",
+        )
+
+    accepted_rcpts = sender_res.get("accepted_recipients")
+    if not isinstance(accepted_rcpts, (list, tuple, set)) or not accepted_rcpts:
+        return (
+            False,
+            "not_sent_unconfirmed_transport",
+            "Chybí potvrzený seznam přijatých příjemců (accepted_recipients) ze vzdáleného serveru.",
+        )
+    norm_rcpts = {str(r).strip().lower() for r in accepted_rcpts if str(r).strip()}
+    if not norm_rcpts:
+        return (
+            False,
+            "not_sent_unconfirmed_transport",
+            "Seznam přijatých příjemců (accepted_recipients) je prázdný.",
+        )
+    if expected_recipient is not None and expected_recipient.strip().lower() not in norm_rcpts:
+        return (
+            False,
+            "send_failed",
+            f"Vzdálený server nepotvrdil cílového příjemce {expected_recipient}.",
+        )
+
+    remote_resp = (
+        str(sender_res.get("smtp_response") or "").strip()
+        or str(sender_res.get("server_response") or "").strip()
+        or str(sender_res.get("remote_response") or "").strip()
+        or str(sender_res.get("provider_receipt") or "").strip()
     )
+    if not remote_resp:
+        return (
+            False,
+            "not_sent_unconfirmed_transport",
+            "Chybí odpověď vzdáleného SMTP/API serveru (smtp_response / server_response).",
+        )
+
+    return True, "access_resent", ""
+
+
+def _sender_confirmed_delivery(
+    sender_res: Any,
+    *,
+    expected_recipient: str | None = None,
+) -> bool:
+    """Ověří, že vzdálený přepravce výslovně potvrdil převzetí zprávy (strict fail-closed)."""
+    confirmed, _, _ = _evaluate_sender_confirmation(sender_res, expected_recipient=expected_recipient)
+    return confirmed
+
+
+def classify_mail_delivery_result(
+    sender_res: Any,
+    *,
+    expected_recipient: str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed normalizace odpovědi libovolného mailového adaptéru."""
+    confirmed, status, reason = _evaluate_sender_confirmation(
+        sender_res,
+        expected_recipient=expected_recipient,
+    )
+    if confirmed:
+        return {
+            "ok": True,
+            "sent": True,
+            "accepted": True,
+            "transport_confirmed": True,
+            "status": "sent",
+            "accepted_recipients": list(sender_res.get("accepted_recipients") or []),
+            "message_id": str(sender_res.get("message_id") or "").strip(),
+            "result": dict(sender_res),
+        }
+    return {
+        "ok": False,
+        "sent": False,
+        "accepted": False,
+        "transport_confirmed": False,
+        "status": status,
+        "error": reason,
+        "result": dict(sender_res) if isinstance(sender_res, Mapping) else sender_res,
+    }
 
 
 def resend_access_for_order(
@@ -1063,21 +1252,32 @@ def resend_access_for_order(
             "support_contact": {"phone": SUPPORT_PHONE, "email": SUPPORT_EMAIL},
         }
 
-    if not _sender_confirmed_delivery(sender_res):
+    confirmed, fail_status, fail_reason = _evaluate_sender_confirmation(
+        sender_res,
+        expected_recipient=clean_email,
+    )
+    if not confirmed:
         return {
             **base_meta,
             "ok": False,
-            "status": "send_failed",
+            "status": fail_status,
             "sent": False,
             "resend_performed": False,
             "retryable": True,
             "dry_run": False,
-            "error": "Přepravce nepotvrdil převzetí zprávy.",
-            "delivery": {"mode": "sender", "sent": False, "result": sender_res},
+            "error": fail_reason or "Přepravce nepotvrdil převzetí zprávy.",
+            "delivery": {
+                "mode": "sender",
+                "sent": False,
+                "accepted": False,
+                "transport_confirmed": False,
+                "reason": fail_status,
+                "result": sender_res,
+            },
             "message": (
                 f"Zápis ke kurzu {clean_course} pro objednávku {clean_order_ref} byl ověřen, "
-                f"ale e-mailový přepravce nepotvrdil převzetí zprávy pro {clean_email}. "
-                f"Požadavek není vyřízen — bezpečně opakujte odeslání."
+                f"ale e-mailový přepravce nepotvrdil vzdálené převzetí zprávy pro {clean_email} "
+                f"({fail_status}: {fail_reason}). Požadavek není vyřízen — bezpečně opakujte odeslání."
             ),
             "support_contact": {"phone": SUPPORT_PHONE, "email": SUPPORT_EMAIL},
         }
@@ -1090,7 +1290,14 @@ def resend_access_for_order(
         "resend_performed": True,
         "retryable": False,
         "dry_run": False,
-        "delivery": {"mode": "sender", "sent": True, "accepted": True, "result": sender_res},
+        "delivery": {
+            "mode": "sender",
+            "sent": True,
+            "accepted": True,
+            "transport_confirmed": True,
+            "accepted_recipients": list(sender_res.get("accepted_recipients") or [clean_email]),
+            "result": sender_res,
+        },
         "message": (
             f"Přístup ke kurzu {clean_course} pro objednávku {clean_order_ref} byl ověřen "
             f"a přístupový e-mail byl potvrzeně převzat přepravcem k doručení na adresu {clean_email}."

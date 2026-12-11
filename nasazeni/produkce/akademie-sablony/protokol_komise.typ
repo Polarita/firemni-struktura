@@ -84,6 +84,13 @@
 
 #let kurz = val-or("kurz", "Elektro Akademie Polarita — Zkouška odborné způsobilosti")
 #let skore-pct = val-or("skore_pct", "—")
+#let body-dosazene = d.at("pisemna_body_dosazene", default: none)
+#let body-max = d.at("pisemna_body_max", default: none)
+#let body-str = if body-dosazene != none and body-max != none {
+  str(body-dosazene) + " / " + str(body-max) + " b."
+} else {
+  "—"
+}
 #let spravne-odpovedi = d.at("spravne_odpovedi", default: none)
 #let celkem-otazek = d.at("celkem_otazek", default: none)
 #let pocet-str = if spravne-odpovedi != none and celkem-otazek != none {
@@ -92,6 +99,18 @@
   str(spravne-odpovedi)
 } else {
   "—"
+}
+#let pisemna-detail-label = if body-dosazene != none and body-max != none and (spravne-odpovedi == none or str(body-dosazene) != str(spravne-odpovedi) or str(body-max) != str(celkem-otazek)) {
+  "Dosažené body (vážený test)"
+} else {
+  "Počet správných odpovědí / bodů"
+}
+#let pisemna-detail-val = if body-dosazene != none and body-max != none and pocet-str != "—" and (str(body-dosazene) != str(spravne-odpovedi) or str(body-max) != str(celkem-otazek)) {
+  body-str + " (" + pocet-str + " otázek)"
+} else if pocet-str != "—" {
+  pocet-str
+} else {
+  body-str
 }
 
 #let ustni-okruhy = d.at("ustni_okruhy", default: (
@@ -242,7 +261,7 @@
   stroke: 0.5pt + border,
   fill: (x, _) => if x == 0 or x == 2 { surface } else { white },
   [*Kurz / zkušební test*], table.cell(colspan: 3)[#kurz],
-  [*Procentní výsledek*], [#text(weight: "bold")[#skore-pct %]], [*Počet správných odpovědí*], [#pocet-str],
+  [*Procentní výsledek*], [#text(weight: "bold")[#skore-pct %]], [*#pisemna-detail-label*], [#pisemna-detail-val],
 )
 
 #v(3mm)

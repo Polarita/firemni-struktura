@@ -188,6 +188,7 @@ def over(root, ceny, web_base=None):
         "souhlas.js",
         "reklama-test.js",
         "obchod/nakup.js",
+        "obchod/katalog.json",
         "brand/polarita-logo.jpg",
         "brand/polarita-logo-stinovane.jpg",
         "brand/polarita-logo-bw.jpg",
@@ -203,6 +204,40 @@ def over(root, ceny, web_base=None):
     shop = (root / "obchod/index.html").read_text(encoding="utf-8")
     if 'src="./nakup.js' not in shop or 'id="odeslat"' not in shop:
         raise ValueError("V sestavení chybí ovládání nákupu v e-shopu.")
+    if "Objednat s povinností platby" not in shop:
+        raise ValueError("Tlačítko objednávky musí dle výkladu ČOI obsahovat 'Objednat s povinností platby'.")
+    if "Dokončit objednávku" in shop:
+        raise ValueError("Tlačítko objednávky nesmí používat nejednoznačný popisek 'Dokončit objednávku'.")
+
+    katalog_path = root / "obchod/katalog.json"
+    if not katalog_path.is_file():
+        raise ValueError("V sestavení chybí /obchod/katalog.json.")
+    try:
+        katalog_data = json.loads(katalog_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"/obchod/katalog.json není platný JSON: {exc}") from exc
+    if not isinstance(katalog_data, dict):
+        raise ValueError("/obchod/katalog.json musí být JSON objekt.")
+    for req_key in ("academy_url", "publishable", "region_id"):
+        if not isinstance(katalog_data.get(req_key), str) or not katalog_data[req_key].strip():
+            raise ValueError(f"/obchod/katalog.json postrádá povinný klíč {req_key!r}.")
+    courses = katalog_data.get("courses")
+    if not isinstance(courses, list):
+        raise ValueError("/obchod/katalog.json musí obsahovat seznam 'courses' se všemi 4 kurzy Akademie.")
+    expected_courses = {
+        "AKAD-POUCENA": 1490,
+        "AKAD-E2A-ELEKTRO": 3900,
+        "AKAD-E2A-VEDOUCI": 4900,
+        "AKAD-TRENAZER-RT": 2490,
+    }
+    found_courses = {}
+    for item in courses:
+        if isinstance(item, dict) and isinstance(item.get("sku"), str):
+            found_courses[item["sku"]] = item.get("price_czk")
+    if found_courses != expected_courses:
+        raise ValueError(
+            f"/obchod/katalog.json musí obsahovat přesně 4 kurzy Akademie {expected_courses!r}, nalezeno {found_courses!r}."
+        )
 
     pages = {}
     for page_rel in HTML_PAGES:

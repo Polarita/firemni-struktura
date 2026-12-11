@@ -146,20 +146,63 @@ function savePersistentOrder(order) {
     }
 }
 
+function clearPersistentOrder() {
+    try {
+        if (typeof localStorage === "undefined") return;
+        localStorage.removeItem(persistentOrderStorageName);
+    } catch (_err) {
+        // Ignore restricted storage errors.
+    }
+}
+
+const CONTACT_FIELD_IDS = [
+    "zakaznik-email",
+    "zakaznik-jmeno",
+    "zakaznik-telefon",
+    "zakaznik-firma",
+    "zakaznik-ico",
+    "zakaznik-poznamka",
+];
+
+const LOOKUP_FIELD_IDS = [
+    "dohledat-cislo",
+    "dohledat-email",
+];
+
+function clearContactFields(includeLookup) {
+    const ids = includeLookup === false ? CONTACT_FIELD_IDS : CONTACT_FIELD_IDS.concat(LOOKUP_FIELD_IDS);
+    ids.forEach((fieldId) => {
+        const node = el(fieldId);
+        if (node && typeof node.value !== "undefined") {
+            node.value = "";
+        }
+    });
+    const kosik = el("kosik");
+    if (kosik && typeof kosik.querySelectorAll === "function") {
+        kosik.querySelectorAll("input, textarea").forEach((node) => {
+            if (node && typeof node.value !== "undefined") {
+                node.value = "";
+            }
+        });
+    }
+}
+
 function getQuerySelection() {
     try {
         if (typeof window === "undefined" || !window.location || !window.location.search) {
-            return { sku: "", autoAdd: false };
+            return { sku: "", autoAdd: false, orderId: "" };
         }
         const params = new URLSearchParams(window.location.search);
         const rawSku = String(params.get("kurz") || "").trim().toUpperCase();
         const rawAdd = String(params.get("pridat") || "").trim().toLowerCase();
+        const rawOrderId = String(params.get("order_id") || params.get("objednavka") || "").trim();
         return {
             sku: rawSku,
             autoAdd: rawAdd === "1" || rawAdd === "true",
+            orderId: rawOrderId,
         };
     } catch (_err) {
-        return { sku: "", autoAdd: false };
+        return { sku: "", autoAdd: false, orderId: "" };
     }
 }
 
@@ -410,12 +453,24 @@ function renderPersistentOrderBanner() {
         "Kurz: " + courseText + " · Celkem " + money(savedOrder.total, savedOrder.currency_code) + (savedOrder.email ? " · E-mail: " + savedOrder.email : "")
     ));
 
-    const openBtn = createNode("button", "btn-sekundarni", "Zobrazit pokyny k platbě a poslat přístup znovu (#" + savedOrder.display_id + ")");
+    const savedPaid = isOrderPaid(savedOrder);
+    const openBtnLabel = savedPaid
+        ? "Zobrazit potvrzení úhrady a přístup (#" + savedOrder.display_id + ")"
+        : "Zobrazit pokyny k platbě a poslat přístup znovu (#" + savedOrder.display_id + ")";
+    const openBtn = createNode("button", "btn-sekundarni", openBtnLabel);
     openBtn.type = "button";
     openBtn.addEventListener("click", () => {
         receipt(savedOrder);
         const panel = el("znovu-poslat-panel");
         renderSupportPanel(panel, savedOrder);
+        if (savedOrder.id && config && config.publishable) {
+            refreshOrderStatus(savedOrder).then((liveOrder) => {
+                if (liveOrder) {
+                    receipt(liveOrder);
+                    renderSupportPanel(panel, liveOrder);
+                }
+            }).catch(() => {});
+        }
         const target = el("potvrzeno");
         if (target && typeof target.scrollIntoView === "function") {
             target.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -431,16 +486,166 @@ function formatSpaydAmount(rawTotal) {
     return num.toFixed(2);
 }
 
-function normalizeSpaydVs(rawDisplayId) {
-    const digits = String(rawDisplayId || "").replace(/[^0-9]/g, "");
+function extractBackendVs(orderObj) {
+    if (!orderObj || typeof orderObj !== "object") return "";
+    const meta = orderObj.metadata && typeof orderObj.metadata === "object" ? orderObj.metadata : null;
+    const candidates = [
+        orderObj.vs,
+        orderObj.variable_symbol,
+        orderObj.payment_vs,
+        meta && meta.vs,
+        meta && meta.variable_symbol,
+        meta && meta.payment_vs,
+    ];
+    for (let i = 0; i < candidates.length; i += 1) {
+        const raw = candidates[i];
+        if (raw === undefined || raw === null) continue;
+        const clean = String(raw).trim();
+        if (/^[0-9]{1,10}$/.test(clean) && Number(clean) > 0) {
+            return clean;
+        }
+    }
+    return "";
+}
+
+function hashFullOrderIdTo10DigitVs(fullDigits) {
+    const text = String(fullDigits || "");
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < text.length; i += 1) {
+        const ch = text.charCodeAt(i);
+        h1 ^= ch;
+        h1 = Math.imul(h1, 0x01000193) >>> 0;
+        h2 ^= (ch + ((i + 1) * 31)) & 0xff;
+        h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    }
+    h1 ^= h1 >>> 16;
+    h1 = Math.imul(h1, 0x7feb352d) >>> 0;
+    h2 ^= h2 >>> 15;
+    h2 = Math.imul(h2, 0x846ca68b) >>> 0;
+    const hi = 10000 + (h1 % 90000);
+    const lo = h2 % 100000;
+    return String(hi) + String(lo).padStart(5, "0");
+}
+
+function normalizeSpaydVs(rawDisplayId, orderObj) {
+    const backendVs = extractBackendVs(orderObj) || (rawDisplayId && typeof rawDisplayId === "object" ? extractBackendVs(rawDisplayId) : "");
+    if (backendVs) return backendVs;
+    const rawVal = rawDisplayId && typeof rawDisplayId === "object" ? rawDisplayId.display_id : rawDisplayId;
+    const digits = String(rawVal || "").replace(/[^0-9]/g, "");
     if (!digits) return "";
-    return digits.length > 10 ? digits.slice(-10) : digits;
+    if (digits.length <= 10) return digits;
+    return hashFullOrderIdTo10DigitVs(digits);
+}
+
+function resolveOrderVs(order) {
+    if (!order || typeof order !== "object") return "";
+    return extractBackendVs(order) || normalizeSpaydVs(order.display_id, order);
+}
+
+function extractPaidTotal(orderObj) {
+    if (!orderObj || typeof orderObj !== "object") return 0;
+    let best = 0;
+    const directCandidates = [
+        orderObj.paid_total,
+        orderObj.captured_total,
+        orderObj.summary && orderObj.summary.paid_total,
+        orderObj.summary && orderObj.summary.captured_total,
+    ];
+    for (let i = 0; i < directCandidates.length; i += 1) {
+        const val = Number(directCandidates[i]);
+        if (Number.isFinite(val) && val > best) {
+            best = val;
+        }
+    }
+    const collections = Array.isArray(orderObj.payment_collections) ? orderObj.payment_collections : [];
+    let collectionCapturedSum = 0;
+    collections.forEach((pc) => {
+        if (!pc || typeof pc !== "object") return;
+        const pcCaptured = Number(pc.captured_amount);
+        if (Number.isFinite(pcCaptured) && pcCaptured > 0) {
+            collectionCapturedSum += pcCaptured;
+            return;
+        }
+        const payments = Array.isArray(pc.payments) ? pc.payments : [];
+        let paySum = 0;
+        payments.forEach((p) => {
+            if (!p || typeof p !== "object") return;
+            const pStatus = String(p.status || "").trim().toLowerCase();
+            if (p.captured_at || pStatus === "captured" || pStatus === "paid") {
+                const amt = Number(p.amount || 0);
+                if (Number.isFinite(amt) && amt > 0) paySum += amt;
+            }
+        });
+        if (paySum > 0) {
+            collectionCapturedSum += paySum;
+        } else {
+            const pcStatus = String(pc.status || "").trim().toLowerCase();
+            if (pcStatus === "completed" || pcStatus === "captured") {
+                const pcAmt = Number(pc.amount || 0);
+                if (Number.isFinite(pcAmt) && pcAmt > 0) collectionCapturedSum += pcAmt;
+            }
+        }
+    });
+    if (collectionCapturedSum > best) {
+        best = collectionCapturedSum;
+    }
+    return best;
+}
+
+function normalizePaymentStatus(orderObj) {
+    if (!orderObj || typeof orderObj !== "object") return "unpaid";
+    const rawStatus = String(orderObj.payment_status || "").trim().toLowerCase();
+    if (rawStatus === "captured" || rawStatus === "paid") {
+        return "paid";
+    }
+    const total = Number(
+        orderObj.total !== undefined && orderObj.total !== null
+            ? orderObj.total
+            : (orderObj.summary && orderObj.summary.current_order_total) || 0
+    );
+    const paidTotal = extractPaidTotal(orderObj);
+    if (Number.isFinite(total) && total > 0 && paidTotal >= total) {
+        return "paid";
+    }
+    if (
+        orderObj.summary
+        && orderObj.summary.pending_difference !== undefined
+        && orderObj.summary.pending_difference !== null
+        && Number.isFinite(Number(orderObj.summary.pending_difference))
+        && Number(orderObj.summary.pending_difference) <= 0
+        && paidTotal > 0
+    ) {
+        return "paid";
+    }
+    if (rawStatus === "authorized") {
+        const collections = Array.isArray(orderObj.payment_collections) ? orderObj.payment_collections : [];
+        const hasCapturedPayment = Boolean(
+            orderObj.captured === true
+            || orderObj.payment_captured === true
+            || collections.some((pc) => {
+                if (!pc || typeof pc !== "object") return false;
+                const pcStatus = String(pc.status || "").trim().toLowerCase();
+                if (pcStatus === "captured" || pcStatus === "completed") return true;
+                if (Number(pc.captured_amount || 0) > 0) return true;
+                return Array.isArray(pc.payments) && pc.payments.some((p) => p && Boolean(p.captured_at));
+            })
+        );
+        if (hasCapturedPayment && (!Number.isFinite(total) || total <= 0 || paidTotal >= total || paidTotal === 0)) {
+            return "paid";
+        }
+    }
+    return "unpaid";
+}
+
+function isOrderPaid(orderObj) {
+    return normalizePaymentStatus(orderObj) === "paid";
 }
 
 function buildSpaydString(order) {
     if (!order || typeof order !== "object") return "";
     const amount = formatSpaydAmount(order.total);
-    const vs = normalizeSpaydVs(order.display_id);
+    const vs = resolveOrderVs(order);
     if (!amount || !vs) return "";
     const currency = String(order.currency_code || "czk").trim().toUpperCase() || "CZK";
     const msg = ("POLARITA AKADEMIE " + vs).replace(/[*]+/g, " ").slice(0, 60);
@@ -866,10 +1071,11 @@ function buildQrSvgNode(spaydText, displayId) {
 }
 
 function renderQrPaymentBox(container, order) {
+    if (isOrderPaid(order)) return null;
     const spayd = buildSpaydString(order);
     if (!spayd) return null;
     const displayId = String(order.display_id || "");
-    const vs = normalizeSpaydVs(displayId);
+    const vs = resolveOrderVs(order);
     const formattedTotal = money(order.total, order.currency_code || "czk");
     const msg = "Polarita Akademie #" + vs;
 
@@ -974,24 +1180,35 @@ function renderQrPaymentBox(container, order) {
 }
 
 function receipt(order) {
-    activeOrder = order;
+    const normalizedStatus = normalizePaymentStatus(order);
+    const normalizedOrder = Object.assign({}, order, { payment_status: normalizedStatus });
+    const paid = normalizedStatus === "paid";
+    activeOrder = normalizedOrder;
     if (el("kosik")) el("kosik").hidden = true;
-    const formattedTotal = money(order.total, order.currency_code);
-    const displayId = order.display_id;
-    const summary = "Číslo objednávky #" + displayId + " · Celkem " + formattedTotal + " · Přístupové údaje k vybraným kurzům Akademie Polarita zašleme na uvedený e-mail po úhradě.";
+    const formattedTotal = money(normalizedOrder.total, normalizedOrder.currency_code);
+    const displayId = normalizedOrder.display_id;
+    const summary = paid
+        ? "Číslo objednávky #" + displayId + " · Celkem " + formattedTotal + " · Úhrada potvrzena — přístupové údaje k vybraným kurzům Akademie Polarita doručujeme na uvedený e-mail."
+        : "Číslo objednávky #" + displayId + " · Celkem " + formattedTotal + " · Přístupové údaje k vybraným kurzům Akademie Polarita zašleme na uvedený e-mail po úhradě.";
     if (el("doklad")) {
         el("doklad").textContent = summary;
     }
 
     const payBanner = el("potvrzeno-stav-platby");
     if (payBanner) {
-        payBanner.textContent = "Objednávka je přijata. Zbývá zaplatit " + formattedTotal + ".";
+        if (paid) {
+            payBanner.className = "platba-vyzva platba-vyzva-uhrazeno";
+            payBanner.textContent = "Platbu jsme přijali. Objednávka #" + displayId + " je plně uhrazena (" + formattedTotal + ").";
+        } else {
+            payBanner.className = "platba-vyzva";
+            payBanner.textContent = "Objednávka je přijata. Zbývá zaplatit " + formattedTotal + ".";
+        }
     }
 
     const detailBox = el("potvrzeno-detail");
     if (detailBox) {
         detailBox.textContent = "";
-        const items = Array.isArray(order.items) ? order.items : [];
+        const items = Array.isArray(normalizedOrder.items) ? normalizedOrder.items : [];
         const courseSummary = items.length
             ? items.map((item) => item.title + (item.sku ? " (" + item.sku + ")" : "") + " · " + (item.quantity || 1) + " ks").join("; ")
             : "Vybraný kurz Akademie Polarita";
@@ -1000,63 +1217,77 @@ function receipt(order) {
         pCourse.appendChild(createNode("span", null, courseSummary));
         detailBox.appendChild(pCourse);
 
-        if (order.name) {
+        if (normalizedOrder.name) {
             const pName = createNode("p", null, "");
             pName.appendChild(createNode("strong", null, "Účastník: "));
-            pName.appendChild(createNode("span", null, order.name));
+            pName.appendChild(createNode("span", null, normalizedOrder.name));
             detailBox.appendChild(pName);
         }
 
         const pEmail = createNode("p", null, "");
         pEmail.appendChild(createNode("strong", null, "E-mail pro doručení přístupu: "));
-        pEmail.appendChild(createNode("span", null, order.email || "uvedený v objednávce"));
+        pEmail.appendChild(createNode("span", null, normalizedOrder.email || "uvedený v objednávce"));
         detailBox.appendChild(pEmail);
 
         const pTotal = createNode("p", null, "");
-        pTotal.appendChild(createNode("strong", null, "Číslo objednávky a částka k úhradě: "));
-        pTotal.appendChild(createNode("span", null, "#" + displayId + " · " + formattedTotal + " (čeká na úhradu)"));
+        if (paid) {
+            pTotal.appendChild(createNode("strong", null, "Číslo objednávky a stav úhrady: "));
+            pTotal.appendChild(createNode("span", null, "#" + displayId + " · " + formattedTotal + " (uhrazeno)"));
+        } else {
+            pTotal.appendChild(createNode("strong", null, "Číslo objednávky a částka k úhradě: "));
+            pTotal.appendChild(createNode("span", null, "#" + displayId + " · " + formattedTotal + " (čeká na úhradu)"));
+        }
         detailBox.appendChild(pTotal);
     }
 
     const payBox = el("potvrzeno-platba");
     if (payBox) {
         payBox.textContent = "";
-        const heading = createNode("p", null, "");
-        heading.appendChild(createNode("strong", null, "QR Platba a bankovní převod"));
-        payBox.appendChild(heading);
+        if (paid) {
+            payBox.hidden = true;
+        } else {
+            payBox.hidden = false;
+            const heading = createNode("p", null, "");
+            heading.appendChild(createNode("strong", null, "QR Platba a bankovní převod"));
+            payBox.appendChild(heading);
 
-        const paymentVs = normalizeSpaydVs(displayId) || String(displayId || "");
-        payBox.appendChild(createNode(
-            "p",
-            null,
-            "Objednávka #" + displayId + " zatím není uhrazena. Uhraďte částku " + formattedTotal + " naskenováním QR kódu v mobilním bankovnictví nebo bankovním převodem na účet " + paymentBank.account + " (IBAN " + paymentBank.ibanFormatted + ") a uveďte variabilní symbol " + paymentVs + " (číslo objednávky)."
-        ));
-        renderQrPaymentBox(payBox, order);
-        payBox.appendChild(createNode(
-            "p",
-            null,
-            "Ověření stavu: stav úhrady i zápisu do Akademie Polarita kdykoli ověříte pod číslem objednávky #" + displayId + " na " + supportEmail + " nebo telefonu " + supportPhone + ". Opakované načtení této stránky ani opakované potvrzení platby nevytvoří duplicitní objednávku ani dvojí zápis."
-        ));
+            const paymentVs = resolveOrderVs(normalizedOrder) || String(displayId || "");
+            payBox.appendChild(createNode(
+                "p",
+                null,
+                "Objednávka #" + displayId + " zatím není uhrazena. Uhraďte částku " + formattedTotal + " naskenováním QR kódu v mobilním bankovnictví nebo bankovním převodem na účet " + paymentBank.account + " (IBAN " + paymentBank.ibanFormatted + ") a uveďte variabilní symbol " + paymentVs + " (číslo objednávky)."
+            ));
+            renderQrPaymentBox(payBox, normalizedOrder);
+            payBox.appendChild(createNode(
+                "p",
+                null,
+                "Ověření stavu: stav úhrady i zápisu do Akademie Polarita kdykoli ověříte pod číslem objednávky #" + displayId + " na " + supportEmail + " nebo telefonu " + supportPhone + ". Opakované načtení této stránky ani opakované potvrzení platby nevytvoří duplicitní objednávku ani dvojí zápis."
+            ));
+        }
     }
 
     const stepsList = el("potvrzeno-kroky");
     if (stepsList) {
         stepsList.textContent = "";
-        const primaryCourseName = (Array.isArray(order.items) && order.items[0] && order.items[0].title)
-            ? order.items[0].title
+        const primaryCourseName = (Array.isArray(normalizedOrder.items) && normalizedOrder.items[0] && normalizedOrder.items[0].title)
+            ? normalizedOrder.items[0].title
             : "Akademie Polarita";
         const steps = [
             {
-                title: "1. Objednávka přijata (aktuální stav)",
-                body: "„Objednávka je přijata. Zbývá zaplatit " + formattedTotal + ".“ Objednávka #" + displayId + ", zvolený kurz i e-mail účastníka jsou uloženy.",
-                cls: "stav-krok stav-krok-aktivni",
-                current: true,
+                title: paid ? "1. Objednávka přijata (dokončeno)" : "1. Objednávka přijata (aktuální stav)",
+                body: paid
+                    ? "Objednávka #" + displayId + ", zvolený kurz i e-mail účastníka jsou uloženy."
+                    : "„Objednávka je přijata. Zbývá zaplatit " + formattedTotal + ".“ Objednávka #" + displayId + ", zvolený kurz i e-mail účastníka jsou uloženy.",
+                cls: paid ? "stav-krok" : "stav-krok stav-krok-aktivni",
+                current: !paid,
             },
             {
-                title: "2. Úhrada potvrzena",
-                body: "„Platbu jsme přijali. Přístup zašleme na váš e-mail.“ Po spárování platby s číslem objednávky #" + displayId + " systém provede jediný zápis bez duplicity.",
-                cls: "stav-krok",
-                current: false,
+                title: paid ? "2. Úhrada potvrzena (aktuální stav)" : "2. Úhrada potvrzena",
+                body: paid
+                    ? "„Platbu jsme přijali (" + formattedTotal + "). Přístup zašleme na váš e-mail.“ Objednávka #" + displayId + " je plně uhrazena — další platbu neodesílejte. Systém provede jediný zápis bez duplicity."
+                    : "„Platbu jsme přijali. Přístup zašleme na váš e-mail.“ Po spárování platby s číslem objednávky #" + displayId + " systém provede jediný zápis bez duplicity.",
+                cls: paid ? "stav-krok stav-krok-aktivni" : "stav-krok",
+                current: paid,
             },
             {
                 title: "3. Kurz zpřístupněn v Akademii",
@@ -1097,6 +1328,83 @@ function receipt(order) {
     renderPersistentOrderBanner();
 }
 
+function mergeOrderSnapshot(baseOrder, remoteOrder) {
+    const base = baseOrder && typeof baseOrder === "object" ? baseOrder : {};
+    const remote = remoteOrder && typeof remoteOrder === "object" ? remoteOrder : {};
+    const remoteItems = Array.isArray(remote.items) && remote.items.length
+        ? remote.items.map((item) => ({
+            title: item.title || (item.product_title || "Kurz Akademie Polarita"),
+            sku: item.variant_sku || (item.variant && item.variant.sku) || "",
+            quantity: Number(item.quantity || 1),
+            unit_price: item.unit_price,
+        }))
+        : null;
+    const mergedMetadata = Object.assign(
+        {},
+        base.metadata && typeof base.metadata === "object" ? base.metadata : {},
+        remote.metadata && typeof remote.metadata === "object" ? remote.metadata : {}
+    );
+    const combinedRaw = Object.assign({}, base, remote, {
+        metadata: Object.keys(mergedMetadata).length ? mergedMetadata : undefined,
+    });
+    const normalizedStatus = normalizePaymentStatus(combinedRaw);
+    const paidTotal = extractPaidTotal(combinedRaw);
+    const resolvedVs = extractBackendVs(combinedRaw) || base.vs || "";
+    return {
+        id: remote.id || base.id || "",
+        cart_id: base.cart_id || "",
+        display_id: remote.display_id !== undefined && remote.display_id !== null ? remote.display_id : base.display_id,
+        total: remote.total !== undefined && remote.total !== null ? remote.total : base.total,
+        currency_code: remote.currency_code || base.currency_code || "czk",
+        email: (isValidBuyerEmail(base.email) ? base.email : "") || (isValidBuyerEmail(remote.email) ? remote.email : ""),
+        name: base.name || "",
+        items: remoteItems || (Array.isArray(base.items) ? base.items : []),
+        payment_status: normalizedStatus,
+        raw_payment_status: remote.payment_status || base.raw_payment_status || normalizedStatus,
+        paid_total: paidTotal,
+        vs: resolvedVs || undefined,
+        metadata: Object.keys(mergedMetadata).length ? mergedMetadata : undefined,
+    };
+}
+
+async function refreshOrderStatus(orderRef) {
+    if (!orderRef || typeof orderRef !== "object") return orderRef;
+    const normalizedLocal = Object.assign({}, orderRef, {
+        payment_status: normalizePaymentStatus(orderRef),
+    });
+    if (!normalizedLocal.id || !config || !config.publishable) {
+        return normalizedLocal;
+    }
+    try {
+        const fields = new URLSearchParams({
+            fields: "id,display_id,email,total,currency_code,payment_status,status,metadata,summary,*payment_collections,*payment_collections.payments,items.title,items.variant_sku,items.quantity,items.unit_price",
+        });
+        const data = await store("orders/" + encodeURIComponent(normalizedLocal.id) + "?" + fields);
+        const remoteOrder = data && (data.order || data);
+        if (!remoteOrder || typeof remoteOrder !== "object") {
+            return normalizedLocal;
+        }
+        const merged = mergeOrderSnapshot(normalizedLocal, remoteOrder);
+        const currentSession = state();
+        if (currentSession.order && (
+            (currentSession.order.id && currentSession.order.id === merged.id)
+            || (String(currentSession.order.display_id || "") === String(merged.display_id || ""))
+        )) {
+            save(Object.assign({}, currentSession, { order: merged }));
+        }
+        const persisted = loadPersistentOrder();
+        if (persisted && (
+            (persisted.id && persisted.id === merged.id)
+            || (String(persisted.display_id || "") === String(merged.display_id || ""))
+        )) {
+            savePersistentOrder(merged);
+        }
+        return merged;
+    } catch (_err) {
+        return normalizedLocal;
+    }
+}
+
 async function confirmCart() {
     const emailInput = el("zakaznik-email");
     const jmenoInput = el("zakaznik-jmeno");
@@ -1111,23 +1419,26 @@ async function confirmCart() {
             unit_price: item.unit_price,
         }))
         : [];
+    const cartId = state().cart;
 
-    const result = await store("carts/" + state().cart + "/complete", {});
+    const result = await store("carts/" + cartId + "/complete", {});
     if (result.type !== "order") {
         throw new Error(result.error && result.error.message ? result.error.message : "Obchod zatím nepotvrdil dokončení objednávky.");
     }
-    const order = {
-        display_id: result.order.display_id,
-        total: result.order.total,
-        currency_code: result.order.currency_code,
+    const rawOrder = result.order || {};
+    let order = mergeOrderSnapshot({
+        cart_id: cartId || "",
         email: snapshotEmail,
         name: snapshotName,
         items: snapshotItems,
-        payment_status: "unpaid",
-    };
+    }, rawOrder);
+    if (order.id && order.payment_status !== "paid") {
+        order = await refreshOrderStatus(order);
+    }
     save({ order });
     savePersistentOrder(order);
     cart = null;
+    clearContactFields(false);
     receipt(order);
 }
 
@@ -1522,9 +1833,38 @@ async function load() {
     renderCatalog();
     renderPersistentOrderBanner();
 
+    if (selection.orderId) {
+        const fetched = await refreshOrderStatus({ id: selection.orderId });
+        if (fetched && fetched.display_id !== undefined && fetched.display_id !== null) {
+            save({ order: fetched });
+            savePersistentOrder(fetched);
+            receipt(fetched);
+            return;
+        }
+    }
+
     if (state().order) {
-        receipt(state().order);
+        const initialOrder = Object.assign({}, state().order, {
+            payment_status: normalizePaymentStatus(state().order),
+        });
+        save(Object.assign({}, state(), { order: initialOrder }));
+        receipt(initialOrder);
+        const liveOrder = await refreshOrderStatus(initialOrder);
+        if (liveOrder) {
+            save(Object.assign({}, state(), { order: liveOrder }));
+            savePersistentOrder(liveOrder);
+            receipt(liveOrder);
+        }
         return;
+    }
+
+    const persisted = loadPersistentOrder();
+    if (persisted && persisted.id) {
+        const refreshedPersisted = await refreshOrderStatus(persisted);
+        if (refreshedPersisted) {
+            savePersistentOrder(refreshedPersisted);
+            renderPersistentOrderBanner();
+        }
     }
     await syncCart();
     await applyQuerySelection();
@@ -1641,8 +1981,26 @@ function handleOrderLookup() {
     const saved = loadPersistentOrder();
     if (saved && String(saved.display_id) === rawId) {
         const merged = Object.assign({}, saved, rawEmail ? { email: rawEmail } : {});
-        renderSupportPanel(outBox, merged);
-        renderQrPaymentBox(outBox, merged);
+        const renderLookupResult = (orderData) => {
+            renderSupportPanel(outBox, orderData);
+            if (!isOrderPaid(orderData)) {
+                renderQrPaymentBox(outBox, orderData);
+            } else {
+                outBox.appendChild(createNode(
+                    "p",
+                    null,
+                    "Úhrada objednávky #" + orderData.display_id + " je již potvrzena — další platbu neodesílejte."
+                ));
+            }
+        };
+        renderLookupResult(merged);
+        if (merged.id && config && config.publishable) {
+            refreshOrderStatus(merged).then((liveOrder) => {
+                if (liveOrder) {
+                    renderLookupResult(Object.assign({}, liveOrder, rawEmail ? { email: rawEmail } : {}));
+                }
+            }).catch(() => {});
+        }
         return;
     }
     renderSupportPanel(outBox, {
@@ -1650,6 +2008,49 @@ function handleOrderLookup() {
         email: rawEmail,
         items: [],
     });
+}
+
+async function startNewPurchase() {
+    try {
+        if (typeof sessionStorage !== "undefined" && typeof sessionStorage.removeItem === "function") {
+            sessionStorage.removeItem(cartStorageName);
+        }
+    } catch (_err) {
+        // Ignore storage errors.
+    }
+    save({});
+    clearPersistentOrder();
+    activeOrder = null;
+    cart = null;
+    highlightedSku = "";
+    clearContactFields(true);
+    clearCheckoutMessages();
+    stripPridatQueryParam("");
+
+    [
+        "potvrzeno-stav-platby",
+        "doklad",
+        "potvrzeno-detail",
+        "potvrzeno-platba",
+        "potvrzeno-kroky",
+        "znovu-poslat-panel",
+        "posledni-objednavka-box",
+        "dohledat-vysledek",
+        "kosik-polozky",
+        "kosik-souhrn",
+        "kosik-vice-mist",
+    ].forEach((id) => {
+        const node = el(id);
+        if (node) node.textContent = "";
+    });
+    ["potvrzeno", "znovu-poslat-panel", "posledni-objednavka-box", "dohledat-vysledek", "kosik", "kosik-souhrn", "kosik-vice-mist"].forEach((id) => {
+        const node = el(id);
+        if (node) node.hidden = true;
+    });
+
+    renderCart();
+    renderPersistentOrderBanner();
+    await load();
 }
 
 async function perform(action, options) {
@@ -1678,7 +2079,8 @@ async function perform(action, options) {
 
     try {
         await action();
-        el("stav").textContent = opts.doneText || "";
+        const resolvedDoneText = typeof opts.doneText === "function" ? opts.doneText() : (opts.doneText || "");
+        el("stav").textContent = resolvedDoneText;
         if (opts.statusEl) {
             opts.statusEl.textContent = "";
             opts.statusEl.hidden = true;
@@ -1742,20 +2144,15 @@ if (typeof document !== "undefined" && el("odeslat")) {
 
     el("odeslat").onclick = () => perform(checkout, {
         pendingText: "Dokončuji objednávku…",
-        doneText: "Objednávka byla přijata — zkontrolujte pokyny k platbě níže.",
+        doneText: () => (activeOrder && isOrderPaid(activeOrder)
+            ? "Objednávka byla přijata a úhrada je potvrzena."
+            : "Objednávka byla přijata — zkontrolujte pokyny k platbě níže."),
         triggerBtn: el("odeslat"),
         triggerBusyLabel: "Dokončuji objednávku…",
         statusEl: el("odeslat-stav"),
         errorEl: el("odeslat-chyba"),
     });
-    el("novy").onclick = () => perform(async () => {
-        save({});
-        activeOrder = null;
-        cart = null;
-        clearCheckoutMessages();
-        el("potvrzeno").hidden = true;
-        await load();
-    }, { pendingText: "Připravuji nový nákup…" });
+    el("novy").onclick = () => perform(startNewPurchase, { pendingText: "Připravuji nový nákup…" });
     el("opakovat").onclick = () => perform(load, { pendingText: "Načítám katalog kurzů…" });
     perform(load, { pendingText: "Načítám katalog kurzů…" });
 }

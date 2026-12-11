@@ -1144,7 +1144,18 @@ class TestWaveDIdempotentEnrolmentAndResendAccess(unittest.TestCase):
 
         def fake_sender(mail_payload: dict[str, object]) -> dict[str, object]:
             sent_emails.append(dict(mail_payload))
-            return {"message_id": "<resend-90042@polarita.cz>"}
+            to_addr = str(mail_payload.get("to") or "")
+            return {
+                "ok": True,
+                "accepted": True,
+                "sent": True,
+                "transport_confirmed": True,
+                "transport": "forpsi_smtp_ssl",
+                "accepted_recipients": [to_addr],
+                "refused_recipients": [],
+                "smtp_response": "250 2.0.0 OK",
+                "message_id": "<resend-90042@polarita.cz>",
+            }
 
         # (a) Neuhrazená objednávka -> nesmí volat Moodle ani odeslat e-mail.
         def should_not_lookup(email: str, course: str) -> dict[str, object]:

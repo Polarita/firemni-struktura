@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""13týdenní predikce cash-flow a 4 samostatné osy stavu zakázky (krok M-20, Polarita-5.0).
+"""13týdenní predikce cash-flow a 4 samostatné osy stavu zakázky (krok M-20, Polarita-5.1).
 
 Čistý Python 3.10+ (pouze standardní knihovna, přesná finanční aritmetika v `Decimal`).
 Implementuje:
@@ -38,7 +38,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 VERSION = "3.35"
-RELEASE_TAG = "Polarita-5.0"
+RELEASE_TAG = "Polarita-5.1"
 SOURCE_DATABASE = "db_erp_lhutnik"
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 

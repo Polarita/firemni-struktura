@@ -1,13 +1,13 @@
-"""Tiskový stejnopis z ověřené tuzemské faktury ISDOC."""
+"""Tiskový stejnopis z ověřené tuzemské faktury ISDOC a evidence jedinečnosti VS."""
 from datetime import date
 from pathlib import Path
 import re
+import sqlite3
 import sys
 from xml.etree import ElementTree as ET
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from isdoc import NS
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pdf_qr import precti, vytiskni
 
 TEST_IBAN = "CZ7900000000000000000000"  # Nulový účet a kód banky 0000 pouze pro TEST.
 POLARITA_ACCOUNT = "6359094389/0800"
@@ -17,13 +17,165 @@ POLARITA_RECIPIENT = "POLARITA S.R.O."
 NSMAP = {"": NS}
 
 
-def spayd_pro_platbu(castka: str, vs: str, zprava: str = "", *, testovaci: bool = False) -> str:
-    """Sestaví český platební řetězec SPAYD 1.0 (QR Platba)."""
+class VsCollisionError(ValueError):
+    """Vyvolá se při kolizi variabilního symbolu mezi dvěma různými objednávkami."""
+
+
+def _imul32(a: int, b: int) -> int:
+    return (a * b) & 0xFFFFFFFF
+
+
+def hash_full_order_id_to_10_digit_vs(full_digits: str) -> str:
+    """Deterministicky převede celé číselné ID (>10 číslic) na 10místný VS (1000000000–9999999999)."""
+    text = str(full_digits or "")
+    h1 = 0x811C9DC5
+    h2 = 0x9E3779B9
+    for idx, ch in enumerate(text):
+        code = ord(ch)
+        h1 ^= code
+        h1 = _imul32(h1, 0x01000193)
+        h2 ^= (code + ((idx + 1) * 31)) & 0xFF
+        h2 = _imul32(h2, 0x85EBCA6B)
+    h1 ^= h1 >> 16
+    h1 = _imul32(h1, 0x7FEB352D)
+    h2 ^= h2 >> 15
+    h2 = _imul32(h2, 0x846CA68B)
+    hi = 10000 + (h1 % 90000)
+    lo = h2 % 100000
+    return f"{hi}{lo:05d}"
+
+
+def odvod_unikatni_vs(order_id: str | int) -> str:
+    """Odvozuje VS z celého identifikátoru objednávky bez ztrátového ořezu posledních 10 číslic."""
+    digits = re.sub(r"[^0-9]", "", str(order_id or ""))
+    if not digits:
+        raise ValueError("Identifikátor objednávky pro VS musí obsahovat číslice.")
+    if len(digits) <= 10:
+        if int(digits) <= 0:
+            raise ValueError("Variabilní symbol musí být kladné číslo.")
+        return digits
+    return hash_full_order_id_to_10_digit_vs(digits)
+
+
+class VsEvidenceLedger:
+    """SQLite evidence jedinečnosti variabilních symbolů v platební evidenci."""
+
+    def __init__(self, ledger_path: str | Path = ":memory:") -> None:
+        self._conn = sqlite3.connect(str(ledger_path))
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS vs_evidence (
+                order_ref TEXT PRIMARY KEY,
+                vs TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            )
+            """
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> "VsEvidenceLedger":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def get(self, order_ref: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT vs FROM vs_evidence WHERE order_ref = ?",
+            (str(order_ref).strip(),),
+        ).fetchone()
+        return row[0] if row else None
+
+    def owner_of(self, vs: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT order_ref FROM vs_evidence WHERE vs = ?",
+            (str(vs).strip(),),
+        ).fetchone()
+        return row[0] if row else None
+
+    def verify_unique(self, order_ref: str, vs: str) -> str:
+        ref = str(order_ref or "").strip()
+        vs_clean = str(vs or "").strip()
+        if not ref:
+            raise ValueError("Chybí identifikátor objednávky (order_ref).")
+        if not re.fullmatch(r"[0-9]{1,10}", vs_clean) or int(vs_clean) <= 0:
+            raise ValueError(f"Neplatný variabilní symbol (vyžadováno 1–10 nenulových číslic): {vs!r}")
+        existing_for_order = self.get(ref)
+        if existing_for_order is not None:
+            if existing_for_order != vs_clean:
+                raise VsCollisionError(
+                    f"Objednávka {ref!r} již má v evidenci přidělen jiný VS ({existing_for_order!r} != {vs_clean!r})."
+                )
+            return existing_for_order
+        existing_owner = self.owner_of(vs_clean)
+        if existing_owner is not None and existing_owner != ref:
+            raise VsCollisionError(
+                f"Kolize variabilního symbolu {vs_clean!r}: již přiřazen objednávce {existing_owner!r}, nelze použít pro {ref!r}."
+            )
+        self._conn.execute(
+            "INSERT INTO vs_evidence (order_ref, vs) VALUES (?, ?)",
+            (ref, vs_clean),
+        )
+        self._conn.commit()
+        return vs_clean
+
+    def allocate(self, order_ref: str, preferred_vs: str | int | None = None) -> str:
+        """Idempotentně přidělí a uloží jedinečný 1–10místný VS pro objednávku."""
+        ref = str(order_ref or "").strip()
+        if not ref:
+            raise ValueError("Chybí identifikátor objednávky (order_ref).")
+        existing = self.get(ref)
+        if existing is not None:
+            return existing
+
+        candidates: list[str] = []
+        if preferred_vs is not None:
+            pref_digits = re.sub(r"[^0-9]", "", str(preferred_vs))
+            if pref_digits:
+                if len(pref_digits) <= 10 and int(pref_digits) > 0:
+                    candidates.append(pref_digits)
+                else:
+                    candidates.append(hash_full_order_id_to_10_digit_vs(pref_digits))
+        else:
+            ref_digits = re.sub(r"[^0-9]", "", ref)
+            if ref_digits:
+                candidates.append(odvod_unikatni_vs(ref_digits))
+            else:
+                candidates.append(hash_full_order_id_to_10_digit_vs(ref))
+
+        for cand in candidates:
+            owner = self.owner_of(cand)
+            if owner is None or owner == ref:
+                return self.verify_unique(ref, cand)
+
+        for salt in range(1, 10000):
+            cand = hash_full_order_id_to_10_digit_vs(f"{ref}#{salt}")
+            owner = self.owner_of(cand)
+            if owner is None:
+                return self.verify_unique(ref, cand)
+        raise VsCollisionError(f"Nepodařilo se alokovat jedinečný VS pro objednávku {ref!r}.")
+
+
+def spayd_pro_platbu(
+    castka: str,
+    vs: str,
+    zprava: str = "",
+    *,
+    testovaci: bool = False,
+    order_ref: str | None = None,
+    vs_ledger: VsEvidenceLedger | None = None,
+) -> str:
+    """Sestaví český platební řetězec SPAYD 1.0 (QR Platba) s ověřením jedinečnosti VS."""
     if not re.fullmatch(r"[0-9]{1,7}\.[0-9]{2}", str(castka)):
         raise ValueError("Částku nelze zapsat do QR platby.")
-    vs_clean = re.sub(r"[^0-9]", "", str(vs or ""))[:10]
-    if not vs_clean:
-        raise ValueError("Variabilní symbol pro QR platbu musí obsahovat číslice.")
+    if vs_ledger is not None:
+        ref = order_ref if order_ref is not None else str(vs or "")
+        vs_clean = vs_ledger.allocate(ref, preferred_vs=vs)
+    else:
+        vs_clean = odvod_unikatni_vs(vs)
     if testovaci:
         return f"SPD*1.0*ACC:{TEST_IBAN}*AM:{castka}*CC:CZK*X-VS:{vs_clean}*MSG:TEST NEHRADIT"
     msg_clean = re.sub(r"[*]+", " ", str(zprava or f"POLARITA {vs_clean}")).strip()[:60]
@@ -68,6 +220,11 @@ def model(xml, spis):
 
 
 def stejnopis(xml, spis):
+    parent_dir = str(Path(__file__).resolve().parents[1])
+    if parent_dir not in sys.path:
+        sys.path.insert(0, parent_dir)
+    from pdf_qr import precti, vytiskni
+
     data, payload = model(xml, spis)
     pdf = vytiskni(Path(__file__).with_name("faktura.typ"), data, payload)
     if precti(pdf) != payload:

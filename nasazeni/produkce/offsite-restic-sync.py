@@ -33,6 +33,11 @@ LOCAL_USER = "polarita-test"
 LOCAL_CA = "/srv/polarita/infra/restic-test/server.crt"
 LOCK_FILE = Path("/srv/polarita/infra/restic-test/.offsite-sync.lock")
 RECEIPT_FILE = Path("/srv/polarita/infra/restic-test/posledni-offsite-zaloha.json")
+VOICE_ARCHIVE_REPO_NAME = "hovory-archiv"
+VOICE_RECEIPT_FILE = Path("/srv/polarita/infra/restic-test/posledni-offsite-hovory.json")
+DEFAULT_VOICE_REQUIRED_SCOPE_PATHS: tuple[str, ...] = (
+    "/voice-archive-manifest.json",
+)
 
 DEFAULT_MAX_SNAPSHOT_AGE_HOURS = 36.0
 DEFAULT_REQUIRED_SCOPE_PATHS: tuple[str, ...] = (
@@ -505,6 +510,69 @@ def run_offsite_sync(
     return 0, receipt
 
 
+def derive_named_repo_url(base_repo_url: str, repo_name: str = VOICE_ARCHIVE_REPO_NAME) -> str:
+    """Odvodí URL samostatného Restic repozitáře (např. hovory-archiv) ze základního URL /firma/."""
+    clean_name = str(repo_name or "").strip().strip("/")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", clean_name):
+        raise ValueError(f"Neplatný název Restic repozitáře: {repo_name!r}")
+    base = str(base_repo_url or "").strip()
+    if "/firma/" in base:
+        return base.replace("/firma/", f"/{clean_name}/", 1)
+    if base.endswith("/firma"):
+        return base[: -len("/firma")] + f"/{clean_name}/"
+    return base.rstrip("/") + f"/{clean_name}/"
+
+
+def run_voice_offsite_sync(
+    *,
+    combined_ca: str,
+    remote_env: dict[str, str],
+    local_env: dict[str, str],
+    copy_env: dict[str, str],
+    cert_sha: str,
+    repo_name: str = VOICE_ARCHIVE_REPO_NAME,
+    receipt_file: Path | None = VOICE_RECEIPT_FILE,
+    max_age_hours: float = DEFAULT_MAX_SNAPSHOT_AGE_HOURS,
+    required_paths: Iterable[str] = DEFAULT_VOICE_REQUIRED_SCOPE_PATHS,
+    now_utc: dt.datetime | None = None,
+    restic_runner: Callable[[str, dict[str, str], list[str], bool], subprocess.CompletedProcess[str]] = run_restic,
+) -> tuple[int, dict[str, Any]]:
+    """Synchronizuje samostatný hlasový Restic repozitář (hovory-archiv) na vzdálený off-site uzel."""
+    voice_remote_env = {
+        **remote_env,
+        "RESTIC_REPOSITORY": derive_named_repo_url(remote_env["RESTIC_REPOSITORY"], repo_name),
+    }
+    voice_local_env = {
+        **local_env,
+        "RESTIC_REPOSITORY": derive_named_repo_url(local_env["RESTIC_REPOSITORY"], repo_name),
+    }
+    voice_copy_env = {
+        **copy_env,
+        "RESTIC_REPOSITORY": voice_remote_env["RESTIC_REPOSITORY"],
+        "RESTIC_FROM_REPOSITORY": derive_named_repo_url(copy_env["RESTIC_FROM_REPOSITORY"], repo_name),
+    }
+    rc, receipt = run_offsite_sync(
+        combined_ca=combined_ca,
+        remote_env=voice_remote_env,
+        local_env=voice_local_env,
+        copy_env=voice_copy_env,
+        cert_sha=cert_sha,
+        receipt_file=None,
+        max_age_hours=max_age_hours,
+        required_paths=required_paths,
+        now_utc=now_utc,
+        restic_runner=restic_runner,
+    )
+    receipt["repo_name"] = repo_name
+    receipt["vzdaleny_repozitar"] = voice_remote_env["RESTIC_REPOSITORY"]
+    receipt["lokalni_repozitar"] = voice_local_env["RESTIC_REPOSITORY"]
+    if rc == 0 and receipt_file is not None:
+        receipt_file.parent.mkdir(parents=True, exist_ok=True)
+        receipt_file.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(receipt_file, 0o600)
+    return rc, receipt
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Šifrovaná off-site replikace Restic záloh Polarita s kontrolou čerstvosti a rozsahu (N26)."
@@ -521,6 +589,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         dest="required_paths",
         default=None,
         help="Povinná cesta souhlasů/auditu v záloze (lze uvést opakovaně).",
+    )
+    p.add_argument(
+        "--skip-voice",
+        action="store_true",
+        help="Přeskočí off-site replikaci samostatného hlasového repozitáře hovory-archiv.",
+    )
+    p.add_argument(
+        "--voice-only",
+        action="store_true",
+        help="Provede pouze off-site replikaci samostatného hlasového repozitáře hovory-archiv.",
     )
     return p
 
@@ -588,6 +666,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "RESTIC_FROM_PASSWORD": local_pass,
             }
             cert_sha = hashlib.sha256(Path(remote_ca).read_bytes()).hexdigest()
+            if args.voice_only:
+                vrc, voice_receipt = run_voice_offsite_sync(
+                    combined_ca=str(combined_ca),
+                    remote_env=remote_env,
+                    local_env=local_env,
+                    copy_env=copy_env,
+                    cert_sha=cert_sha,
+                    receipt_file=VOICE_RECEIPT_FILE,
+                    max_age_hours=max_age_hours,
+                )
+                print(json.dumps(voice_receipt, ensure_ascii=False))
+                if vrc != 0:
+                    print(
+                        "CHYBA off-site replikace hlasového archivu Restic: "
+                        + "; ".join(e["message"] for e in voice_receipt.get("errors") or []),
+                        file=sys.stderr,
+                    )
+                return vrc
+
             rc, receipt = run_offsite_sync(
                 combined_ca=str(combined_ca),
                 remote_env=remote_env,
@@ -598,11 +695,34 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_age_hours=max_age_hours,
                 required_paths=required_paths,
             )
+            if not args.skip_voice:
+                vrc, voice_receipt = run_voice_offsite_sync(
+                    combined_ca=str(combined_ca),
+                    remote_env=remote_env,
+                    local_env=local_env,
+                    copy_env=copy_env,
+                    cert_sha=cert_sha,
+                    receipt_file=VOICE_RECEIPT_FILE,
+                    max_age_hours=max_age_hours,
+                )
+                receipt["hovory_archiv"] = {
+                    "ok": voice_receipt["ok"],
+                    "repo_name": voice_receipt["repo_name"],
+                    "pocet_snimku": voice_receipt["pocet_snimku"],
+                    "posledni_snimek_id": voice_receipt["posledni_snimek_id"],
+                    "posledni_snimek_original": voice_receipt["posledni_snimek_original"],
+                    "errors": voice_receipt.get("errors") or [],
+                }
+                if vrc != 0:
+                    rc = vrc
             print(json.dumps(receipt, ensure_ascii=False))
             if rc != 0:
+                all_errs = list(receipt.get("errors") or [])
+                if isinstance(receipt.get("hovory_archiv"), dict):
+                    all_errs.extend(receipt["hovory_archiv"].get("errors") or [])
                 print(
                     "CHYBA off-site replikace Restic: "
-                    + "; ".join(e["message"] for e in receipt.get("errors") or []),
+                    + "; ".join(e["message"] for e in all_errs),
                     file=sys.stderr,
                 )
             return rc
@@ -612,4 +732,4 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

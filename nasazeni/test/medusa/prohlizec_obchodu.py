@@ -62,7 +62,7 @@ DEFAULT_TEST_BUYER_EMAIL = "ucastnik.e2e@priklad.cz"
 DEFAULT_TEST_BUYER_NAME = "Jan Testovací"
 
 ADD_TO_CART_BUTTON_LABEL = "Přidat do košíku"
-CHECKOUT_BUTTON_LABEL = "Dokončit objednávku"
+CHECKOUT_BUTTON_LABEL = "Objednat s povinností platby"
 ONLINE_DELIVERY_TEXT = "Online doručení — přístup do Akademie Polarita e-mailem"
 ORDER_CONFIRMED_HEADING = "Objednávka přijata"
 
