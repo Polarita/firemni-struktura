@@ -354,7 +354,9 @@ class TestExecutiveProfileUx(unittest.TestCase):
         }
         with patch.object(profil, "get_scheduled_tasks_snapshot", return_value=fake_snap):
             html_out = profil.render_planovac_page(EXEC_PROFILE, prefix="")
-        self.assertIn("Plánovač pravidelných úloh", html_out)
+        self.assertIn("Živý plánovač pravidelných úloh", html_out)
+        self.assertIn("/planovac?obnovit=1", html_out)
+        self.assertIn("/planovac/web-pridat", html_out)
         self.assertIn("polarita-ticr-mesicni-kontrola.timer", html_out)
         self.assertIn("polarita-moodle-cron.timer", html_out)
         self.assertIn("HLIDKA-3602-RANNI-PREHLED", html_out)
