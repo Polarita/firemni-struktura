@@ -306,10 +306,15 @@ def main():
         pg.run("incus","start",name)
         pg.start_restore_cluster(name)
         # Dočasný ověřovací cluster v izolované instanci může vypnout fsync a navýšit paměť pro rychlý import.
-        pg.inside(name,"runuser","-u","postgres","--","psql","-Xq","-v","ON_ERROR_STOP=1","-U","obnova_test","-d","postgres","-c",
-                  "ALTER SYSTEM SET fsync = 'off'; ALTER SYSTEM SET full_page_writes = 'off'; "
-                  "ALTER SYSTEM SET synchronous_commit = 'off'; ALTER SYSTEM SET maintenance_work_mem = '64MB'; "
-                  "ALTER SYSTEM SET checkpoint_timeout = '30min';")
+        # Pozn.: ALTER SYSTEM nelze spustit ve složeném `-c` (implicitní transakce), proto předáváme přes stdin.
+        pg.inside(name,"runuser","-u","postgres","--","psql","-Xq","-v","ON_ERROR_STOP=1","-U","obnova_test","-d","postgres",
+                  data=(
+                      b"ALTER SYSTEM SET fsync = 'off';\n"
+                      b"ALTER SYSTEM SET full_page_writes = 'off';\n"
+                      b"ALTER SYSTEM SET synchronous_commit = 'off';\n"
+                      b"ALTER SYSTEM SET maintenance_work_mem = '64MB';\n"
+                      b"ALTER SYSTEM SET checkpoint_timeout = '30min';\n"
+                  ))
         pg.inside(name,"runuser","-u","postgres","--",pg.PG+"pg_ctl","-D","/var/lib/postgresql/obnova",
                   "-l","/var/lib/postgresql/obnova/restore.log","-m","fast","-w","restart")
         pg.inside(name,"install","-d","-m","0700","/var/tmp/obnova-polarita")
