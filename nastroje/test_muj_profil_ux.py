@@ -196,6 +196,7 @@ class TestExecutiveProfileUx(unittest.TestCase):
                         f"{p}/cashflow" if p else "/cashflow",
                         f"{p}/bom-ce" if p else "/bom-ce",
                         f"{p}/dohled" if p else "/dohled",
+                        f"{p}/planovac" if p else "/planovac",
                     ]
                     for mod_url in expected_modules:
                         self.assertIn(mod_url, hrefs, f"Chybí odkaz na klíčový modul {mod_url}")
@@ -307,6 +308,60 @@ class TestExecutiveProfileUx(unittest.TestCase):
             self.assertIn("noopener", rel_tokens)
             self.assertIn("noreferrer", rel_tokens)
         self.assertIn("/brand/polarita-logo.jpg", html_out)
+
+    def test_planovac_page_renders_timers_routines_and_watched_portals(self) -> None:
+        fake_snap = {
+            "generated_at": "2026-12-11T08:00:00+00:00",
+            "host_timers": [
+                {
+                    "host": "polarita-hq",
+                    "unit": "polarita-ticr-mesicni-kontrola.timer",
+                    "activates": "polarita-ticr-mesicni-kontrola.service",
+                    "schedule": "*-*-01 07:30:00 Europe/Prague",
+                    "active": "active",
+                    "result": "success",
+                    "next_run": "Fri 2027-01-01 07:30:00 CET",
+                    "last_run": "—",
+                    "desc": "Měsíční kontrola zkušebních sad TIČR",
+                }
+            ],
+            "container_timers": [
+                {
+                    "host": "akademie-test",
+                    "unit": "polarita-moodle-cron.timer",
+                    "activates": "polarita-moodle-cron.service",
+                    "schedule": "každou minutu",
+                    "active": "active",
+                    "result": "success",
+                    "next_run": "Fri 2026-12-11 08:01:00 UTC",
+                    "last_run": "Fri 2026-12-11 08:00:00 UTC",
+                    "desc": "Pravidelný cron Moodle Akademie",
+                }
+            ],
+            "paperclip_routines": [
+                {
+                    "title": "HLIDKA-3602-RANNI-PREHLED",
+                    "status": "active",
+                    "cron": "0 7 * * 1-5",
+                    "enabled": "true",
+                }
+            ],
+            "ticr_receipt": {
+                "datum_kontroly": "2026-12-11",
+                "pocet_sad": 2,
+                "stav_zmeny": "initial_baseline",
+            },
+        }
+        with patch.object(profil, "get_scheduled_tasks_snapshot", return_value=fake_snap):
+            html_out = profil.render_planovac_page(EXEC_PROFILE, prefix="")
+        self.assertIn("Plánovač pravidelných úloh", html_out)
+        self.assertIn("polarita-ticr-mesicni-kontrola.timer", html_out)
+        self.assertIn("polarita-moodle-cron.timer", html_out)
+        self.assertIn("HLIDKA-3602-RANNI-PREHLED", html_out)
+        self.assertIn("https://www.ticr.eu/inpage/testove-otazky-ez/", html_out)
+        self.assertIn("https://www.e-sbirka.cz/", html_out)
+        self.assertIn("https://www.agentura-cas.cz/", html_out)
+        self.assertIn("initial_baseline", html_out)
 
 
 if __name__ == "__main__":

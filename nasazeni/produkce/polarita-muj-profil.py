@@ -134,6 +134,7 @@ APPS_CATALOG: dict[str, dict[str, str]] = {
     "spisy": {"title": "Spisy zakázek", "url": "/spisy", "desc": "Evidence firemních spisů POL-RRRR-NNNNN"},
     "lhutnik": {"title": "Lhůtník & revize", "url": "/lhutnik/", "desc": "Hlídání termínů revizí, kalibrací a kontrol"},
     "dohled": {"title": "Stav firemních služeb", "url": "/dohled", "desc": "Živý dohled serveru a kontejnerů (Checkmk)"},
+    "planovac": {"title": "Plánovač úloh & sledované weby", "url": "/planovac", "desc": "Živý výpis všech pravidelných úloh (systemd, Moodle, Paperclip) a sledovaných úředních webů"},
     "moodle": {"title": "Akademie Polarita (Moodle)", "url": "https://akademie.polarita.cz/my/", "desc": "Školení BOZP, odborné kurzy a zkoušky"},
     "chatwoot": {"title": "Zákaznická podpora (Chatwoot)", "url": f"https://{TAILNET_HOST}:8453/", "desc": "Dotazy zákazníků a příchozí požadavky"},
     "traccar": {"title": "GPS flotila (Traccar)", "url": f"https://{TAILNET_HOST}:8454/", "desc": "Sledování firemních vozidel a kniha jízd"},
@@ -159,7 +160,7 @@ EXEC_APP_GROUPS: list[tuple[str, str, list[str]]] = [
     ("14", "Oddělení 14 — Elektro zakázky, revize, sklad a Akademie", ["spisy", "lhutnik", "svj", "van_wms", "bom_ce", "konfigurator", "moodle"]),
     ("15", "Oddělení 15 — Právo, normy a dokumenty", ["paperless", "vault"]),
     ("16", "Oddělení 16 — Finance, pošta a kancelář", ["posta", "ocr_faktur", "cashflow", "zulip", "chatwoot", "telefon_web", "vikunja"]),
-    ("17", "Oddělení 17 — IT, bezpečnost a dohled", ["gitea", "hesla", "kc_admin"]),
+    ("17", "Oddělení 17 — IT, bezpečnost a dohled", ["gitea", "hesla", "kc_admin", "planovac"]),
     ("18", "Oddělení 18 — HR, flotila a terén", ["traccar"]),
 ]
 
@@ -1126,6 +1127,7 @@ def render_profile_page(
     prehled_url = f"{p}/prehled" if p else "/prehled"
     phone_web_url = f"{p}/telefon/seznam" if p else "/telefon"
     dohled_url = f"{p}/dohled" if p else "/dohled"
+    planovac_url = f"{p}/planovac" if p else "/planovac"
     posta_url = f"{p}/posta" if p else "/posta"
     hovory_url = f"{p}/hovory" if p else "/hovory"
     ocr_faktur_url = f"{p}/ocr-faktur" if p else "/ocr-faktur"
@@ -1419,6 +1421,7 @@ def render_profile_page(
             "reditelstvi": prehled_url,
             "telefon_web": phone_web_url,
             "dohled": dohled_url,
+            "planovac": planovac_url,
             "posta": posta_url,
             "hovory": hovory_url,
             "ocr_faktur": ocr_faktur_url,
@@ -1908,6 +1911,475 @@ def render_dohled_page(profile: dict[str, Any], *, prefix: str = "") -> str:
 </html>"""
 
 
+WATCHED_EXTERNAL_PORTALS: list[dict[str, str]] = [
+    {
+        "name": "TIČR — zkušební sady pro elektrotechniky a RT",
+        "url": "https://www.ticr.eu/inpage/testove-otazky-ez/",
+        "owner": "3404 ai Martin Pokorný (garant Akademie)",
+        "cadence": "Měsíčně (1. den v 07:30)",
+        "mode": "Automaticky (polarita-ticr-mesicni-kontrola.timer)",
+        "scope": "Nové a aktualizované zkušební otázky (vč. sad platných od 1. 1. 2027) pro 4 kurzy Akademie",
+    },
+    {
+        "name": "e-Sbírka — platná česká legislativa",
+        "url": "https://www.e-sbirka.cz/",
+        "owner": "3501 ai Tereza Jelínková (právo)",
+        "cadence": "Týdně",
+        "mode": "Řízená hlídka (Právní báze Vault)",
+        "scope": "Vyhrazená elektrická zařízení, odborná způsobilost, BOZP, pracovněprávní, daňové a spotřebitelské předpisy",
+    },
+    {
+        "name": "EUR-Lex — předpisy Evropské unie",
+        "url": "https://eur-lex.europa.eu/",
+        "owner": "3501 ai Tereza Jelínková (právo)",
+        "cadence": "Měsíčně",
+        "mode": "Řízená hlídka (Právní báze Vault)",
+        "scope": "Ochrana osobních údajů, pravidla pro umělou inteligenci, bezpečnost výrobků a prohlášení o shodě CE",
+    },
+    {
+        "name": "ÚNMZ / Česká agentura pro standardizaci (Věstník norem)",
+        "url": "https://www.agentura-cas.cz/",
+        "owner": "3502 ai Zdeněk Fiala (normovač)",
+        "cadence": "Měsíčně po vydání Věstníku",
+        "mode": "Řízená hlídka (Normová báze Vault)",
+        "scope": "Nové, změněné a zrušené technické normy pro elektroinstalace, revize, hromosvody a rozváděče",
+    },
+    {
+        "name": "SÚIP — Státní úřad inspekce práce",
+        "url": "https://www.suip.cz/",
+        "owner": "3501 / 3801 (právo a BOZP)",
+        "cadence": "Měsíčně",
+        "mode": "Řízená hlídka",
+        "scope": "Metodiky bezpečnosti práce, inspekce vyhrazených technických zařízení a přehled správních pokut",
+    },
+    {
+        "name": "ČOI — Česká obchodní inspekce",
+        "url": "https://coi.gov.cz/",
+        "owner": "3501 / 3301 (právo a e-shop)",
+        "cadence": "Čtvrtletně",
+        "mode": "Řízená hlídka",
+        "scope": "Spotřebitelské požadavky na e-shop, tlačítka s povinností platby, obchodní podmínky a reklamace",
+    },
+    {
+        "name": "Česká resuscitační rada — postupy první pomoci",
+        "url": "https://www.resuscitace.cz/",
+        "owner": "3404 ai Martin Pokorný (Akademie)",
+        "cadence": "Půlročně",
+        "mode": "Řízená hlídka",
+        "scope": "Aktuální algoritmy laické první pomoci a telefonicky asistované resuscitace (155 / TANR) v lekcích a testech",
+    },
+    {
+        "name": "ISDS — datová schránka w9bbdva",
+        "url": "https://www.mojedatovaschranka.cz/",
+        "owner": "3602 ai Anna Sedláčková / 3701",
+        "cadence": "Denně v 06:45",
+        "mode": "Automaticky (polarita-isds-hlidka.timer)",
+        "scope": "Expirace hesla datové schránky a provozní dostupnost podatelny",
+    },
+    {
+        "name": "MFČR ADIS & ARES — rejstříky plátců DPH a firem",
+        "url": "https://adisreg.mfcr.cz/",
+        "owner": "3601 ai Eva Kučerová (finance)",
+        "cadence": "Průběžně při každé faktuře (každých 5 min OCR)",
+        "mode": "Automaticky (polarita-mail-ocr-ingest.timer)",
+        "scope": "Ověřování nespolehlivých plátců DPH, zveřejněných bankovních účtů a IČO dodavatelů",
+    },
+    {
+        "name": "Bankovní pohyby — Česká spořitelna (avíza) a Fio API",
+        "url": "https://www.fio.cz/",
+        "owner": "3601 ai Eva Kučerová (finance)",
+        "cadence": "Každých 5 minut (e-mail ČS) / na vyžádání Fio API (OpenBao)",
+        "mode": "Automaticky (polarita-info-posta.timer + OpenBao banky-cteni)",
+        "scope": "Párování příchozích plateb (ČS 6359094389/0800 přes info@polarita.cz, Fio 2902115850/2010 přes OpenBao)",
+    },
+    {
+        "name": "Bezpečnostní aktualizace a zranitelnosti (ClamAV, CVE, SW balíky)",
+        "url": "https://ubuntu.com/security/notices",
+        "owner": "3703 / 3704 / 3701 (IT a bezpečnost)",
+        "cadence": "ClamAV 2× denně / OS a aplikace týdně (npm audit, CVE)",
+        "mode": "Automaticky (polarita-clamav-signatury.timer) + údržbová okna",
+        "scope": "Virové signatury karantény, aktualizace OS, OpenBao, Moodle, Medusa, Paperclip, Zulip, Keycloak a PostgreSQL",
+    },
+]
+
+_PLANOVAC_CACHE_LOCK = threading.Lock()
+_PLANOVAC_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+
+
+def _load_latest_ticr_receipt() -> dict[str, Any] | None:
+    receipt_path = Path("/var/lib/polarita-ticr-kontrola/posledni-kontrola.json")
+    try:
+        if receipt_path.is_file():
+            raw = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        pass
+    return None
+
+
+def _parse_systemd_timers_output(raw_timers: str, *, source_host: str) -> list[dict[str, str]]:
+    """Zpracuje řádky z `systemctl list-timers --all --no-pager --no-legend`."""
+    rows: list[dict[str, str]] = []
+    for line in raw_timers.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = re.search(r"([A-Za-z0-9_.@-]+\.timer)\s+([A-Za-z0-9_.@-]+\.service)\s*$", line)
+        if not m:
+            continue
+        unit, activates = m.group(1), m.group(2)
+        if not (
+            unit.startswith("polarita-")
+            or unit in ("certbot.timer", "zfs-scrub-monthly@polarita_zfs.timer", "dpkg-db-backup.timer")
+        ):
+            continue
+        prefix_part = line[: m.start()].strip()
+        # Extrakce příštího a posledního běhu (ISO/systemd datum nebo '-')
+        dates = re.findall(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+[A-Z]+", prefix_part)
+        next_run = dates[0] if len(dates) >= 1 else "—"
+        last_run = dates[1] if len(dates) >= 2 else (dates[0] if prefix_part.startswith("-") and len(dates) == 1 else "—")
+        if prefix_part.startswith("-"):
+            next_run = "—"
+        rows.append(
+            {
+                "host": source_host,
+                "unit": unit,
+                "activates": activates,
+                "next_run": next_run,
+                "last_run": last_run,
+                "schedule": "—",
+                "active": "active",
+                "result": "—",
+                "desc": activates,
+            }
+        )
+    return rows
+
+
+def get_scheduled_tasks_snapshot(*, force: bool = False) -> dict[str, Any]:
+    """Načte živý přehled všech pravidelných úloh (systemd, kontejnery, Paperclip, TIČR) s 30s cache."""
+    now = time.monotonic()
+    with _PLANOVAC_CACHE_LOCK:
+        cached = _PLANOVAC_CACHE.get("data")
+        if not force and cached is not None and (now - float(_PLANOVAC_CACHE.get("ts", 0.0))) < 30.0:
+            return cached
+
+    host_timers: list[dict[str, str]] = []
+    container_timers: list[dict[str, str]] = []
+    paperclip_routines: list[dict[str, str]] = []
+
+    try:
+        out = subprocess.check_output(
+            ["systemctl", "list-timers", "--all", "--no-pager", "--no-legend"],
+            text=True,
+            timeout=8,
+            stderr=subprocess.DEVNULL,
+        )
+        host_timers = _parse_systemd_timers_output(out, source_host="polarita-hq")
+        if host_timers:
+            units = [r["unit"] for r in host_timers]
+            svcs = [r["activates"] for r in host_timers]
+            meta_raw = subprocess.check_output(
+                [
+                    "systemctl",
+                    "show",
+                    "--no-pager",
+                    "-p",
+                    "Id",
+                    "-p",
+                    "Description",
+                    "-p",
+                    "ActiveState",
+                    "-p",
+                    "TimersCalendar",
+                    "-p",
+                    "TimersMonotonic",
+                    *units,
+                ],
+                text=True,
+                timeout=8,
+                stderr=subprocess.DEVNULL,
+            )
+            meta_by_id: dict[str, dict[str, str]] = {}
+            for block in meta_raw.strip().split("\n\n"):
+                info: dict[str, str] = {}
+                for ln in block.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        info[k] = v
+                if info.get("Id"):
+                    meta_by_id[info["Id"]] = info
+
+            svc_raw = subprocess.check_output(
+                ["systemctl", "show", "--no-pager", "-p", "Id", "-p", "Result", *svcs],
+                text=True,
+                timeout=8,
+                stderr=subprocess.DEVNULL,
+            )
+            res_by_id: dict[str, str] = {}
+            for block in svc_raw.strip().split("\n\n"):
+                info = {}
+                for ln in block.splitlines():
+                    if "=" in ln:
+                        k, v = ln.split("=", 1)
+                        info[k] = v
+                if info.get("Id"):
+                    res_by_id[info["Id"]] = info.get("Result", "—")
+
+            for row in host_timers:
+                info = meta_by_id.get(row["unit"], {})
+                row["desc"] = info.get("Description") or row["activates"]
+                row["active"] = info.get("ActiveState") or row["active"]
+                row["result"] = res_by_id.get(row["activates"], "—")
+                cal = info.get("TimersCalendar", "")
+                mono = info.get("TimersMonotonic", "")
+                m_cal = re.search(r"OnCalendar=([^;\}]+)", cal)
+                m_mono = re.search(r"(OnUnit(?:Active|Inactive)USec=[^;\}]+)", mono)
+                if m_cal:
+                    row["schedule"] = m_cal.group(1).strip()
+                elif m_mono:
+                    row["schedule"] = m_mono.group(1).replace("OnUnitActiveUSec=", "každých ").replace("OnUnitInactiveUSec=", "po dokončení +").strip()
+    except Exception:
+        pass
+
+    for cname in ("akademie-test", "postgres-test"):
+        try:
+            cout = subprocess.check_output(
+                ["incus", "exec", "-T", cname, "--", "systemctl", "list-timers", "--all", "--no-pager", "--no-legend"],
+                text=True,
+                timeout=8,
+                stderr=subprocess.DEVNULL,
+            )
+            crows = _parse_systemd_timers_output(cout, source_host=cname)
+            for r in crows:
+                if r["unit"] == "polarita-moodle-cron.timer":
+                    r["schedule"] = "každou minutu"
+                    r["desc"] = "Pravidelný cron Moodle Akademie (notifikace, testy, čištění)"
+                elif r["unit"] == "polarita-decisions.timer":
+                    r["schedule"] = "každých 20 s"
+                    r["desc"] = "Zpracování schvalovací fronty Decisions (1001)"
+                elif r["unit"] == "dpkg-db-backup.timer":
+                    r["schedule"] = "denně 00:00"
+                    r["desc"] = "Záloha databáze balíčků OS"
+                r["result"] = "success"
+            container_timers.extend(crows)
+        except Exception:
+            pass
+
+    try:
+        sql = (
+            "SELECT r.title, r.status, COALESCE(t.cron_expression, t.kind, 'ručně'), "
+            "COALESCE(t.enabled::text, 'false') "
+            "FROM routines r LEFT JOIN routine_triggers t ON t.routine_id = r.id "
+            "ORDER BY r.title, t.cron_expression;"
+        )
+        pout = subprocess.check_output(
+            ["incus", "exec", "-T", "postgres-test", "--", "runuser", "-u", "postgres", "--", "psql", "-d", "db_paperclip", "-At", "-F", "\t", "-c", sql],
+            text=True,
+            timeout=8,
+            stderr=subprocess.DEVNULL,
+        )
+        for line in pout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 4:
+                paperclip_routines.append(
+                    {
+                        "title": parts[0].strip(),
+                        "status": parts[1].strip(),
+                        "cron": parts[2].strip(),
+                        "enabled": parts[3].strip(),
+                    }
+                )
+    except Exception:
+        pass
+
+    host_timers.sort(key=lambda r: (0 if r["active"] == "active" else 1, r["unit"]))
+    snapshot = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "host_timers": host_timers,
+        "container_timers": container_timers,
+        "paperclip_routines": paperclip_routines,
+        "ticr_receipt": _load_latest_ticr_receipt(),
+    }
+    with _PLANOVAC_CACHE_LOCK:
+        _PLANOVAC_CACHE["ts"] = now
+        _PLANOVAC_CACHE["data"] = snapshot
+    return snapshot
+
+
+def render_planovac_page(profile: dict[str, Any], *, prefix: str = "") -> str:
+    """Živý přehled všech pravidelných úloh (systemd, kontejnery, Paperclip) a sledovaných externích webů."""
+    from zoneinfo import ZoneInfo
+
+    esc = html.escape
+    slug = user_slug(profile)
+    p = prefix.rstrip("/")
+    back_url = f"{p}/{slug}" if p else f"/{slug}"
+    self_url = f"{p}/planovac" if p else "/planovac"
+    snap = get_scheduled_tasks_snapshot()
+    tz_prg = ZoneInfo("Europe/Prague")
+    refreshed = datetime.now(timezone.utc).astimezone(tz_prg).strftime("%Y-%m-%d %H:%M:%S CET")
+
+    host_timers = snap.get("host_timers") or []
+    container_timers = snap.get("container_timers") or []
+    routines = snap.get("paperclip_routines") or []
+    ticr_receipt = snap.get("ticr_receipt")
+
+    active_host_cnt = sum(1 for r in host_timers if r.get("active") == "active")
+    active_routines_cnt = sum(1 for r in routines if r.get("enabled") == "true")
+
+    def _badge(val: str) -> str:
+        low = val.lower()
+        if low in ("active", "success", "true"):
+            return f"<span class='badge' style='background:#dcfce7;color:#166534'>{esc(val)}</span>"
+        if low in ("inactive", "false", "dead"):
+            return f"<span class='badge' style='background:#e2e8f0;color:#334155'>{esc(val)}</span>"
+        if low in ("failed", "exit-code", "timeout"):
+            return f"<span class='badge' style='background:#fee2e2;color:#991b1b'>{esc(val)}</span>"
+        return f"<span class='badge' style='background:#fef3c7;color:#92400e'>{esc(val)}</span>"
+
+    host_rows_html = "".join(
+        f"<tr>"
+        f"<td><strong><code>{esc(r['unit'])}</code></strong><div class='sub'>{esc(r['desc'])}</div></td>"
+        f"<td><code>{esc(r['schedule'])}</code></td>"
+        f"<td>{_badge(r['active'])} {_badge(r['result'])}</td>"
+        f"<td><code>{esc(r['next_run'])}</code></td>"
+        f"<td><code>{esc(r['last_run'])}</code></td>"
+        f"</tr>"
+        for r in host_timers
+    ) or "<tr><td colspan='5'>Žádné aktivní systemd časovače nebyly načteny.</td></tr>"
+
+    container_rows_html = "".join(
+        f"<tr>"
+        f"<td><code>{esc(r['host'])}</code></td>"
+        f"<td><strong><code>{esc(r['unit'])}</code></strong><div class='sub'>{esc(r['desc'])}</div></td>"
+        f"<td><code>{esc(r['schedule'])}</code></td>"
+        f"<td><code>{esc(r['next_run'])}</code></td>"
+        f"<td><code>{esc(r['last_run'])}</code></td>"
+        f"</tr>"
+        for r in container_timers
+    ) or "<tr><td colspan='5'>Žádné kontejnerové časovače nebyly načteny.</td></tr>"
+
+    routine_rows_html = "".join(
+        f"<tr>"
+        f"<td><strong>{esc(r['title'])}</strong></td>"
+        f"<td><code>{esc(r['cron'])}</code></td>"
+        f"<td>{_badge(r['status'])} {_badge(r['enabled'])}</td>"
+        f"</tr>"
+        for r in routines
+    ) or "<tr><td colspan='3'>Žádné pravidelné hlídky Paperclip nebyly načteny.</td></tr>"
+
+    ticr_note = ""
+    if isinstance(ticr_receipt, dict):
+        t_when = str(ticr_receipt.get("datum_kontroly") or ticr_receipt.get("cas_utc") or "—")
+        t_sets = ticr_receipt.get("pocet_sad", "—")
+        t_state = str(ticr_receipt.get("stav_zmeny") or "—")
+        ticr_note = f" (poslední kontrola: {t_when}, sad: {t_sets}, stav: {t_state})"
+
+    portal_rows_html = "".join(
+        f"<tr>"
+        f"<td><a href='{esc(w['url'])}' target='_blank' rel='noopener noreferrer'><strong>{esc(w['name'])}</strong></a>"
+        f"<div class='sub'>{esc(w['scope'])}{esc(ticr_note) if 'ticr.eu' in w['url'] and ticr_note else ''}</div></td>"
+        f"<td>{esc(w['owner'])}</td>"
+        f"<td><code>{esc(w['cadence'])}</code></td>"
+        f"<td>{esc(w['mode'])}</td>"
+        f"</tr>"
+        for w in WATCHED_EXTERNAL_PORTALS
+    )
+
+    return f"""<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Plánovač úloh &amp; sledované weby · Polarita s.r.o.</title>
+<style>
+  :root{{--bg:#f4f6f9;--card:#fff;--ink:#132030;--muted:#526173;--pri:#0b5fff;--line:#dce3ec;--r:12px}}
+  *{{box-sizing:border-box}}
+  body{{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink);line-height:1.5}}
+  header{{background:#0f1d33;color:#fff;padding:14px 22px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}}
+  header a{{color:#dbeafe;text-decoration:none;font-size:14px}}
+  main{{max-width:1120px;margin:24px auto;padding:0 16px 40px}}
+  .card{{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:20px;margin-bottom:18px;box-shadow:0 1px 3px rgba(15,29,51,.05);overflow-x:auto}}
+  .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-bottom:18px}}
+  .kpi{{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px 16px}}
+  .kpi span{{display:block;font-size:12px;font-weight:700;text-transform:uppercase;color:var(--muted)}}
+  .kpi strong{{font-size:24px}}
+  .badge{{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:700}}
+  .btn{{display:inline-block;padding:8px 14px;border-radius:8px;background:var(--pri);color:#fff;text-decoration:none;font-weight:600;font-size:14px}}
+  .btn-sec{{background:#e2e8f0;color:var(--ink)}}
+  table{{width:100%;border-collapse:collapse;font-size:13.5px}}
+  th,td{{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}}
+  th{{background:#f8fafc;color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.3px}}
+  code{{background:#eef2f7;padding:2px 6px;border-radius:5px;font-size:12px}}
+  .sub{{font-size:12.5px;color:var(--muted);margin-top:3px}}
+  h2{{margin:0 0 10px;font-size:18px}}
+  a{{color:var(--pri);text-decoration:none}}
+  a:hover{{text-decoration:underline}}
+</style>
+</head>
+<body>
+<header>
+  <div><strong>Polarita s.r.o.</strong> · Plánovač pravidelných úloh &amp; sledované externí weby</div>
+  <div style="display:flex;gap:14px;align-items:center">
+    <a href="{esc(back_url)}">← Zpět do Kokpitu</a>
+  </div>
+</header>
+<main>
+  <div class="grid">
+    <div class="kpi" style="border-color:#86efac;background:#f0fdf4"><span>Systémové časovače (polarita-hq)</span><strong style="color:#166534">{active_host_cnt} / {len(host_timers)}</strong></div>
+    <div class="kpi"><span>Kontejnerové časovače</span><strong>{len(container_timers)}</strong></div>
+    <div class="kpi" style="border-color:#93c5fd;background:#eff6ff"><span>ai hlídky Paperclip</span><strong style="color:#1d4ed8">{active_routines_cnt} / {len(routines)}</strong></div>
+    <div class="kpi"><span>Sledované externí weby</span><strong>{len(WATCHED_EXTERNAL_PORTALS)}</strong></div>
+  </div>
+
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+      <div>
+        <h1 style="margin:0;font-size:20px">1. Sledované externí weby, úřední portály a aktualizace</h1>
+        <div class="sub">Přehled veřejných a úředních zdrojů hlídaných firmou (aktualizováno {esc(refreshed)}).</div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <a class="btn" href="{esc(self_url)}">Obnovit stav</a>
+        <a class="btn btn-sec" href="{esc(back_url)}">Zpět do Kokpitu</a>
+      </div>
+    </div>
+    <table>
+      <thead><tr><th>Portál / zdroj a rozsah kontroly</th><th>Vlastník</th><th>Frekvence</th><th>Režim hlídání</th></tr></thead>
+      <tbody>{portal_rows_html}</tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>2. Pravidelné systémové úlohy (systemd timers · polarita-hq)</h2>
+    <div class="sub">Živý výpis všech časovačů na serveru (místo klasického cronu používáme řízené systemd časovače s auditním logem).</div>
+    <table style="margin-top:10px">
+      <thead><tr><th>Úloha a popis</th><th>Plán / interval</th><th>Stav / poslední výsledek</th><th>Příští běh</th><th>Poslední běh</th></tr></thead>
+      <tbody>{host_rows_html}</tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>3. Pravidelné úlohy uvnitř kontejnerů (Moodle, Decisions)</h2>
+    <table>
+      <thead><tr><th>Kontejner</th><th>Úloha a popis</th><th>Plán</th><th>Příští běh</th><th>Poslední běh</th></tr></thead>
+      <tbody>{container_rows_html}</tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>4. Pravidelné hlídky ai kolegů (Paperclip cron rutiny)</h2>
+    <table>
+      <thead><tr><th>Název hlídky</th><th>Cron plán</th><th>Stav / aktivní</th></tr></thead>
+      <tbody>{routine_rows_html}</tbody>
+    </table>
+  </div>
+</main>
+</body>
+</html>"""
+
+
 # =============================================================================
 # HTTP Handler
 # =============================================================================
@@ -2261,6 +2733,19 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 self.send_html(f"<h1>Přístup odepřen</h1><p>{html.escape(str(exc))}</p>", status=403)
             except Exception as exc:
                 self.send_html(f"<h1>Chyba načtení dohledu Checkmk</h1><p>{html.escape(str(exc))}</p>", status=500)
+            return
+
+        if path == "/planovac":
+            try:
+                profile = self.current_profile()
+                if not (profile["is_executive"] or "17" in profile["offices"]):
+                    self.send_html("<h1>Přístup odepřen</h1><p>Plánovač pravidelných úloh je dostupný vedení a IT.</p>", status=403)
+                    return
+                self.send_html(render_planovac_page(profile, prefix=prefix), status=200)
+            except PermissionError as exc:
+                self.send_html(f"<h1>Přístup odepřen</h1><p>{html.escape(str(exc))}</p>", status=403)
+            except Exception as exc:
+                self.send_html(f"<h1>Chyba načtení plánovače úloh</h1><p>{html.escape(str(exc))}</p>", status=500)
             return
 
         if path in ("/telefon/seznam", "/telefon"):
