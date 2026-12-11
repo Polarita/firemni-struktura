@@ -65,8 +65,11 @@ def request(method, path, body=None, token=None):
     return json.loads(content) if content else {}
 
 
-def wait_for(probe):
-    for _ in range(45):
+def wait_for(probe, server=None, max_wait_s=120):
+    for _ in range(max_wait_s):
+        if server is not None and server.poll() is not None:
+            tail = (work / "server.log").read_text(encoding="utf-8", errors="replace")[-1200:]
+            raise RuntimeError(f"Obnovovaný proces OpenBao skončil předčasně (rc={server.returncode}): {tail}")
         try:
             value = probe()
             if value:
@@ -74,21 +77,22 @@ def wait_for(probe):
         except OSError:
             pass
         time.sleep(1)
-    raise RuntimeError("Obnovovaný Raft ve stanoveném čase nepotvrdil očekávaný stav")
+    tail = (work / "server.log").read_text(encoding="utf-8", errors="replace")[-1200:]
+    raise RuntimeError(f"Obnovovaný Raft ve stanoveném čase nepotvrdil očekávaný stav: {tail}")
 
 
 with (work/"server.log").open("wb") as log:
     server = subprocess.Popen(["/var/tmp/bao","server","-config="+str(work/"server.hcl")],
                               stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.STDOUT)
     try:
-        wait_for(lambda: request("GET","sys/seal-status"))
+        wait_for(lambda: request("GET","sys/seal-status"), server=server)
         init = json.loads(subprocess.check_output(["/var/tmp/bao","operator","init","-format=json",
                                                   "-address=https://"+port,"-ca-cert="+str(work/"tls.crt"),
                                                   "-recovery-shares=5","-recovery-threshold=3"]))
-        wait_for(lambda: not request("GET","sys/seal-status")["sealed"])
+        wait_for(lambda: not request("GET","sys/seal-status")["sealed"], server=server)
         with (root/"openbao.snap").open("rb") as snapshot:
             request("POST","sys/storage/raft/snapshot",snapshot,init["root_token"])
-        manager = wait_for(lambda: request("POST","auth/approle/login",payload["manager"])["auth"]["client_token"])
+        manager = wait_for(lambda: request("POST","auth/approle/login",payload["manager"])["auth"]["client_token"], server=server)
         role = "auth/approle/role/reditelstvi-test/"
         try:
             identity = request("GET",role+"role-id",token=manager)["data"]["role_id"]

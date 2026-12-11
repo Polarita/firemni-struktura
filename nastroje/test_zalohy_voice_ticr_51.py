@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,8 +30,25 @@ def _load_module(name: str, path: Path):
     return mod
 
 
+def _ensure_optional_boto_stubs() -> None:
+    """V čistém CI venv bez `boto3`/`botocore` doplní lehké stuby pro import `sber.py` -> `provoz.py`."""
+    if importlib.util.find_spec("boto3") is None and "boto3" not in sys.modules:
+        sys.modules["boto3"] = types.ModuleType("boto3")
+    if importlib.util.find_spec("botocore") is None and "botocore" not in sys.modules:
+        botocore_mod = types.ModuleType("botocore")
+        config_mod = types.ModuleType("botocore.config")
+        exceptions_mod = types.ModuleType("botocore.exceptions")
+        setattr(config_mod, "Config", type("Config", (), {}))
+        setattr(exceptions_mod, "ClientError", type("ClientError", (Exception,), {}))
+        sys.modules["botocore"] = botocore_mod
+        sys.modules["botocore.config"] = config_mod
+        sys.modules["botocore.exceptions"] = exceptions_mod
+
+
 if str(ZALOHY_DIR) not in sys.path:
     sys.path.insert(0, str(ZALOHY_DIR))
+
+_ensure_optional_boto_stubs()
 
 sber_mod = _load_module("polarita_sber_51", ZALOHY_DIR / "sber.py")
 obnov_mod = _load_module("polarita_obnov_51", ZALOHY_DIR / "obnov.py")

@@ -346,7 +346,7 @@ def main():
         seal = pg.run("systemd-creds","decrypt","--name=bao-pecet",str(provoz.p.VAULT/"pecet.cred"),"-")
         payload = {"seal":base64.b64encode(seal).decode(),"manager":provoz.p.recover("bao-sprava")}
         subprocess.run(["incus","exec","-T",name,"--","python3","/run/obnov_raft.py"],
-                       input=json.dumps(payload).encode(), check=True, timeout=180)
+                       input=json.dumps(payload).encode(), check=True, timeout=240)
         phases["openbao_s"] = round(time.monotonic() - phase_t0, 2)
         phase_t0 = time.monotonic()
         # Import zapisuje do dočasného izolovaného clusteru. Po jeho dokončení vynutíme zápis celého WAL.
