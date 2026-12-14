@@ -31,7 +31,7 @@ jobs:
           POLARITA_ISDOC_SCHEMA=$(bash nasazeni/test/finance/schema.sh "$RUNNER_TEMP/isdoc") python -m pytest -q nasazeni/test/finance/test_isdoc.py
           POLARITA_PEPPOL_PRAVIDLA=$(bash nasazeni/test/finance/peppol/pravidla.sh "$RUNNER_TEMP/peppol") python -m pytest -q nasazeni/test/finance/test_peppol.py
           export POLARITA_XC4_SCHEMA="$RUNNER_TEMP/NZ.xsd"
-          curl --retry 3 -fsSL --proto '=https' --proto-redir '=https' https://www.xc4.cz/download/NZ.xsd -o "$POLARITA_XC4_SCHEMA"
+          curl --connect-timeout 15 --max-time 30 --retry 2 -fsSL --proto '=https' --proto-redir '=https' https://www.xc4.cz/download/NZ.xsd -o "$POLARITA_XC4_SCHEMA" || gzip -dc nasazeni/test/inzenyring/rozpocet/NZ.xsd.gz > "$POLARITA_XC4_SCHEMA"
           echo "43151f01c79707fc02e62fc2f02ff4bd7e73b407886777706b25d2fdfe664c1d  $POLARITA_XC4_SCHEMA" | sha256sum -c
           python -m pytest -q nasazeni/test/inzenyring/rozpocet/test_rozpocet.py
           bash nasazeni/test/zkouska-prubehu.sh
