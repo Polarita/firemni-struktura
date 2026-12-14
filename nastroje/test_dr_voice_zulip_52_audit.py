@@ -38,9 +38,9 @@ def _load_module(name: str, path: Path):
 
 
 def _ensure_optional_boto_stubs() -> None:
-    if importlib.util.find_spec("boto3") is None and "boto3" not in sys.modules:
+    if "boto3" not in sys.modules and importlib.util.find_spec("boto3") is None:
         sys.modules["boto3"] = types.ModuleType("boto3")
-    if importlib.util.find_spec("botocore") is None and "botocore" not in sys.modules:
+    if "botocore" not in sys.modules and importlib.util.find_spec("botocore") is None:
         botocore_mod = types.ModuleType("botocore")
         config_mod = types.ModuleType("botocore.config")
         exceptions_mod = types.ModuleType("botocore.exceptions")
