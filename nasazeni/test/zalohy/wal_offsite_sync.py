@@ -470,7 +470,100 @@ def run_live_wal_offsite_sync(*, verify_remote=False):
                 combined_ca.unlink()
 
 
+def evaluate_wal_rpo_status(
+    receipt_path=WAL_OFFSITE_RECEIPT_PATH,
+    *,
+    now_utc=None,
+    limit_s=RPO_TARGET_SECONDS,
+):
+    """Vyhodnotí alarmový stav off-site WAL RPO (lag i stáří cas_utc/flush_utc vůči limitu 900 s)."""
+    eff_now = (
+        parse_utc_timestamp(now_utc)
+        if now_utc is not None
+        else datetime.now(timezone.utc)
+    )
+    if eff_now is None:
+        eff_now = datetime.now(timezone.utc)
+    path = Path(receipt_path)
+    if not path.is_file():
+        return {
+            "ok": False,
+            "alarm": True,
+            "reason": "missing_receipt",
+            "limit_s": int(limit_s),
+            "offsite_wal_lag_s": None,
+            "cas_age_s": None,
+            "flush_age_s": None,
+        }
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {
+            "ok": False,
+            "alarm": True,
+            "reason": "invalid_receipt_json",
+            "limit_s": int(limit_s),
+            "offsite_wal_lag_s": None,
+            "cas_age_s": None,
+            "flush_age_s": None,
+        }
+    if not isinstance(data, dict):
+        return {
+            "ok": False,
+            "alarm": True,
+            "reason": "invalid_receipt_type",
+            "limit_s": int(limit_s),
+            "offsite_wal_lag_s": None,
+            "cas_age_s": None,
+            "flush_age_s": None,
+        }
+
+    lag_raw = data.get("offsite_wal_lag_s")
+    lag_s = (
+        round(float(lag_raw), 3)
+        if isinstance(lag_raw, (int, float)) and not isinstance(lag_raw, bool)
+        else None
+    )
+    cas_dt = parse_utc_timestamp(data.get("cas_utc") or data.get("completed_utc"))
+    flush_dt = parse_utc_timestamp(data.get("flush_utc"))
+    cas_age_s = round(max(0.0, (eff_now - cas_dt).total_seconds()), 3) if cas_dt is not None else None
+    flush_age_s = round(max(0.0, (eff_now - flush_dt).total_seconds()), 3) if flush_dt is not None else None
+
+    reasons = []
+    if data.get("ok") is not True:
+        reasons.append("receipt_not_ok")
+    if data.get("vzdaleny_wal_overen") is not True:
+        reasons.append("remote_wal_unverified")
+    if lag_s is None or lag_s < 0 or lag_s > float(limit_s):
+        reasons.append("lag_exceeds_limit")
+    if cas_age_s is None or cas_age_s > float(limit_s):
+        reasons.append("cas_utc_stale")
+    if flush_age_s is None or flush_age_s > float(limit_s):
+        reasons.append("flush_utc_stale")
+
+    ok = len(reasons) == 0
+    return {
+        "ok": ok,
+        "alarm": not ok,
+        "reason": "ok" if ok else ",".join(reasons),
+        "reasons": reasons,
+        "limit_s": int(limit_s),
+        "offsite_wal_lag_s": lag_s,
+        "cas_age_s": cas_age_s,
+        "flush_age_s": flush_age_s,
+        "cas_utc": str(data.get("cas_utc") or ""),
+        "flush_utc": str(data.get("flush_utc") or ""),
+        "vzdaleny_snimek_id": str(data.get("vzdaleny_snimek_id") or ""),
+    }
+
+
 def main():
+    if "--zkontrolovat-rpo" in sys.argv[1:]:
+        status = evaluate_wal_rpo_status()
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+        if not status.get("ok"):
+            raise SystemExit(2)
+        return
     verify_remote = "--overit-vzdaleny-wal" in sys.argv[1:]
     receipt = run_live_wal_offsite_sync(verify_remote=verify_remote)
     print(json.dumps(receipt, ensure_ascii=False, indent=2))

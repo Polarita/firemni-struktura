@@ -55,16 +55,16 @@ BRAND_LOGO_FILE = Path("/usr/local/lib/polarita-portal/brand/polarita-logo.jpg")
 
 import sys as _sys_portal
 
+_PORTAL_SRC_DIR = str(Path(__file__).resolve().parent)
+if _PORTAL_SRC_DIR not in _sys_portal.path:
+    _sys_portal.path.insert(0, _PORTAL_SRC_DIR)
 if "/usr/local/lib/polarita-portal" not in _sys_portal.path:
     _sys_portal.path.insert(0, "/usr/local/lib/polarita-portal")
 try:
     import kokpit_hlas  # type: ignore  # noqa: E402
 except ImportError:
     kokpit_hlas = None
-try:
-    import polarita_vlna34_portal  # type: ignore  # noqa: E402
-except ImportError:
-    polarita_vlna34_portal = None
+import polarita_vlna34_portal  # noqa: E402
 
 
 class _UnixHTTPConnection(HTTPConnection):
@@ -2491,10 +2491,39 @@ def _parse_systemd_timers_output(
     return rows
 
 
+PLANOVAC_JS = """(function () {
+  document.addEventListener("submit", function (ev) {
+    var form = ev.target;
+    if (!form || !form.getAttribute) {
+      return;
+    }
+    var msg = form.getAttribute("data-confirm");
+    if (msg && !window.confirm(msg)) {
+      ev.preventDefault();
+    }
+  });
+  var body = document.body;
+  var refreshUrl = body ? body.getAttribute("data-refresh-url") : "";
+  if (refreshUrl) {
+    setInterval(function () {
+      var tag = ((document.activeElement && document.activeElement.tagName) || "").toUpperCase();
+      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {
+        window.location.href = refreshUrl;
+      }
+    }, 60000);
+  }
+})();
+"""
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    return str(val or "").strip().lower() in ("true", "t", "1", "yes")
+
+
 def summarize_paperclip_routines(
     routines: list[dict[str, Any]],
 ) -> tuple[int, int, list[dict[str, str]]]:
-    """Deduplikuje rutiny Paperclip podle ID/názvu a přesně spočítá aktivní vs. celkový počet."""
+    """Deduplikuje rutiny Paperclip podle ID/názvu, vyřadí archivované spouštěče a spočítá aktivní vs. celkový počet."""
     by_key: dict[str, dict[str, Any]] = {}
     order: list[str] = []
     for raw in routines:
@@ -2506,27 +2535,43 @@ def summarize_paperclip_routines(
         if not key:
             continue
         status = str(raw.get("status") or "").strip()
+        if status.lower() == "archived":
+            continue
+        trigger_archived = _is_truthy_flag(raw.get("archived")) or _is_truthy_flag(raw.get("trigger_archived")) or (
+            str(raw.get("trigger_status") or "").strip().lower() == "archived"
+        )
         cron_val = str(raw.get("cron") or "ručně").strip() or "ručně"
         last_run = str(raw.get("last_run") or "—").strip() or "—"
+        next_run = str(raw.get("next_run") or "—").strip() or "—"
         has_enabled_key = "enabled" in raw and raw.get("enabled") is not None and str(raw.get("enabled")).strip() != ""
-        enabled_bool = str(raw.get("enabled")).strip().lower() in ("true", "t", "1", "yes") if has_enabled_key else (status.lower() == "active")
+        if trigger_archived:
+            enabled_bool = False
+            eff_cron = ""
+            eff_next_run = "—"
+        else:
+            enabled_bool = _is_truthy_flag(raw.get("enabled")) if has_enabled_key else (status.lower() == "active")
+            eff_cron = cron_val
+            eff_next_run = next_run if enabled_bool else "—"
         if key not in by_key:
             order.append(key)
             by_key[key] = {
                 "id": rid,
                 "title": title or key,
                 "status": status or "unknown",
-                "crons": [cron_val],
+                "crons": [eff_cron] if eff_cron else [],
                 "enabled_bool": enabled_bool,
                 "last_run": last_run,
+                "next_run": eff_next_run,
             }
         else:
             rec = by_key[key]
-            if cron_val and cron_val not in rec["crons"]:
-                rec["crons"].append(cron_val)
+            if eff_cron and eff_cron not in rec["crons"]:
+                rec["crons"].append(eff_cron)
             rec["enabled_bool"] = bool(rec["enabled_bool"] or enabled_bool)
             if rec["last_run"] == "—" and last_run != "—":
                 rec["last_run"] = last_run
+            if eff_next_run != "—" and (rec["next_run"] == "—" or eff_next_run < rec["next_run"]):
+                rec["next_run"] = eff_next_run
 
     normalized: list[dict[str, str]] = []
     active_cnt = 0
@@ -2535,13 +2580,15 @@ def summarize_paperclip_routines(
         is_active = rec["status"].lower() == "active" and bool(rec["enabled_bool"])
         if is_active:
             active_cnt += 1
+        crons_clean = [c for c in rec["crons"] if c and c != "ručně"] or (["ručně"] if not rec["crons"] else rec["crons"])
         normalized.append({
             "id": rec["id"],
             "title": rec["title"],
             "status": rec["status"],
-            "cron": " ; ".join(rec["crons"]),
+            "cron": " ; ".join(crons_clean),
             "enabled": "true" if rec["enabled_bool"] else "false",
             "last_run": rec["last_run"],
+            "next_run": rec["next_run"] if is_active else "—",
             "is_active": "true" if is_active else "false",
         })
     return active_cnt, len(normalized), normalized
@@ -2685,10 +2732,12 @@ def get_scheduled_tasks_snapshot(*, force: bool = False) -> dict[str, Any]:
     try:
         sql = (
             "SELECT r.id::text, r.title, r.status, "
-            "COALESCE(NULLIF(string_agg(DISTINCT COALESCE(t.cron_expression, t.kind), ' ; ' ORDER BY COALESCE(t.cron_expression, t.kind)), ''), 'ručně'), "
-            "COALESCE(bool_or(COALESCE(t.enabled, false))::text, 'false'), "
-            "COALESCE(to_char((SELECT max(rr.created_at) AT TIME ZONE 'Europe/Prague' FROM routine_runs rr WHERE rr.routine_id = r.id), 'YYYY-MM-DD HH24:MI'), '—') "
-            "FROM routines r LEFT JOIN routine_triggers t ON t.routine_id = r.id "
+            "COALESCE(NULLIF(string_agg(DISTINCT COALESCE(t.cron_expression, t.kind), ' ; ' ORDER BY COALESCE(t.cron_expression, t.kind)) FILTER (WHERE COALESCE(t.archived, false) = false), ''), 'ručně'), "
+            "COALESCE(bool_or(COALESCE(t.enabled, false)) FILTER (WHERE COALESCE(t.archived, false) = false)::text, 'false'), "
+            "COALESCE(to_char((SELECT max(rr.created_at) AT TIME ZONE 'Europe/Prague' FROM routine_runs rr WHERE rr.routine_id = r.id), 'YYYY-MM-DD HH24:MI'), '—'), "
+            "COALESCE(to_char(min(t.next_run_at) FILTER (WHERE COALESCE(t.enabled, false) = true AND COALESCE(t.archived, false) = false) AT TIME ZONE 'Europe/Prague', 'YYYY-MM-DD HH24:MI'), '—') "
+            "FROM routines r LEFT JOIN routine_triggers t ON t.routine_id = r.id AND COALESCE(t.archived, false) = false "
+            "WHERE COALESCE(r.status, '') <> 'archived' "
             "GROUP BY r.id, r.title, r.status "
             "ORDER BY r.title;"
         )
@@ -2709,6 +2758,7 @@ def get_scheduled_tasks_snapshot(*, force: bool = False) -> dict[str, Any]:
                         "cron": parts[3].strip(),
                         "enabled": parts[4].strip(),
                         "last_run": parts[5].strip() if len(parts) >= 6 else "—",
+                        "next_run": parts[6].strip() if len(parts) >= 7 else "—",
                     }
                 )
     except Exception as exc:
@@ -2755,6 +2805,7 @@ def render_planovac_page(
     p = prefix.rstrip("/")
     back_url = f"{p}/{slug}" if p else f"/{slug}"
     self_url = f"{p}/planovac?obnovit=1" if p else "/planovac?obnovit=1"
+    planovac_js_url = f"{p}/planovac.js" if p else "/planovac.js"
     add_portal_url = f"{p}/planovac/web-pridat" if p else "/planovac/web-pridat"
     del_portal_url = f"{p}/planovac/web-smazat" if p else "/planovac/web-smazat"
     restore_portals_url = f"{p}/planovac/web-obnovit" if p else "/planovac/web-obnovit"
@@ -2921,14 +2972,15 @@ def render_planovac_page(
     ) or ct_empty_msg
 
     routine_empty_msg = (
-        f"<tr><td colspan='4' style='color:#991b1b;font-weight:600'>Chyba načtení hlídek Paperclip: {esc(str(src_paperclip.get('error') or 'Zdroj nedostupný'))}</td></tr>"
+        f"<tr><td colspan='5' style='color:#991b1b;font-weight:600'>Chyba načtení hlídek Paperclip: {esc(str(src_paperclip.get('error') or 'Zdroj nedostupný'))}</td></tr>"
         if not paperclip_ok
-        else "<tr><td colspan='4'>Žádné pravidelné hlídky Paperclip nebyly nalezeny.</td></tr>"
+        else "<tr><td colspan='5'>Žádné pravidelné hlídky Paperclip nebyly nalezeny.</td></tr>"
     )
     routine_rows_html = "".join(
         f"<tr>"
         f"<td><strong>{esc(r['title'])}</strong></td>"
         f"<td><code>{esc(r['cron'])}</code></td>"
+        f"<td><code>{esc(r.get('next_run') or '—')}</code></td>"
         f"<td><code>{esc(r.get('last_run') or '—')}</code></td>"
         f"<td>{_badge(r['status'])} {_badge(r['enabled'])}</td>"
         f"</tr>"
@@ -2955,6 +3007,15 @@ def render_planovac_page(
         if not portals_ok
         else f"<tr><td colspan='{portal_colspan}'>Seznam sledovaných webů je prázdný.</td></tr>"
     )
+    is_last_watched_portal = len(watched_portals) == 1
+
+    def _delete_portal_confirm_msg(w: dict[str, Any]) -> str:
+        name = str(w.get("name") or "")
+        url = str(w.get("url") or "")
+        if is_last_watched_portal:
+            return f"Opravdu odebrat poslední sledovaný web „{name}“ ({url})? Seznam sledovaných webů zůstane prázdný."
+        return f"Opravdu odebrat sledovaný web „{name}“ ({url})?"
+
     portal_rows_html = "".join(
         f"<tr>"
         f"<td><a href='{esc(w['url'])}' target='_blank' rel='noopener noreferrer'><strong>{esc(w['name'])}</strong></a>"
@@ -2963,7 +3024,8 @@ def render_planovac_page(
         f"<td><code>{esc(w.get('cadence') or '—')}</code></td>"
         f"<td>{_live_portal_status(w)}<div class='sub'>{esc(w.get('mode') or '')}</div></td>"
         + (
-            f"<td><form method='post' action='{esc(del_portal_url)}' onsubmit=\"return confirm('Odebrat sledovaný web?');\">"
+            f"<td><form method='post' action='{esc(del_portal_url)}' "
+            f"data-confirm='{esc(_delete_portal_confirm_msg(w))}'>"
             f"<input type='hidden' name='url' value='{esc(w['url'])}'>"
             f"<button class='btn btn-sec' style='padding:4px 9px;font-size:12px' type='submit'>Odebrat</button></form></td>"
             if profile.get("is_executive")
@@ -2981,7 +3043,7 @@ def render_planovac_page(
 
     restore_defaults_html = (
         f"""
-        <form method="post" action="{esc(restore_portals_url)}" style="margin-top:10px" onsubmit="return confirm('Obnovit výchozí kanonický seznam sledovaných webů?');">
+        <form method="post" action="{esc(restore_portals_url)}" style="margin-top:10px" data-confirm="Obnovit výchozí kanonický seznam sledovaných webů?">
           <button class="btn btn-sec" type="submit">Obnovit výchozí seznam ({len(WATCHED_EXTERNAL_PORTALS)} portálů)</button>
         </form>"""
         if profile.get("is_executive") and not watched_portals
@@ -3037,17 +3099,9 @@ def render_planovac_page(
   a{{color:var(--pri);text-decoration:none}}
   a:hover{{text-decoration:underline}}
 </style>
-<script>
-  // Automatická živá obnova každých 60 s, pokud uživatel právě nevyplňuje formulář
-  setInterval(function() {{
-    var tag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
-    if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") {{
-      window.location.href = {json.dumps(self_url)};
-    }}
-  }}, 60000);
-</script>
+<script src="{esc(planovac_js_url)}" defer></script>
 </head>
-<body>
+<body data-refresh-url="{esc(self_url)}">
 <header>
   <div><strong>Polarita s.r.o.</strong> · Živý plánovač pravidelných úloh &amp; sledované externí weby</div>
   <div style="display:flex;gap:14px;align-items:center">
@@ -3103,7 +3157,7 @@ def render_planovac_page(
   <div class="card">
     <h2>4. Pravidelné hlídky ai kolegů (Paperclip cron rutiny · živě z PostgreSQL)</h2>
     <table>
-      <thead><tr><th>Název hlídky</th><th>Cron plán</th><th>Poslední běh</th><th>Stav / aktivní</th></tr></thead>
+      <thead><tr><th>Název hlídky</th><th>Cron plán</th><th>Příští běh</th><th>Poslední běh</th><th>Stav / aktivní</th></tr></thead>
       <tbody>{routine_rows_html}</tbody>
     </table>
   </div>
@@ -3317,7 +3371,7 @@ class ProfilHandler(BaseHTTPRequestHandler):
         path = self.normalize_route(parsed.path)
 
         if path == "/health":
-            self.send_json({"ok": True, "service": "polarita-muj-profil"})
+            self.send_json({"ok": polarita_vlna34_portal is not None, "service": "polarita-muj-profil", "vlna34_portal_loaded": polarita_vlna34_portal is not None, "vlna34_routes_count": len(polarita_vlna34_portal._GET_ROUTES) if polarita_vlna34_portal is not None else 0})
             return
 
         if path == "/brand/polarita-logo.jpg":
@@ -3356,6 +3410,26 @@ class ProfilHandler(BaseHTTPRequestHandler):
             try:
                 self.current_profile()
                 raw = CMDK_JS_FILE.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/javascript; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, private")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except PermissionError as exc:
+                self.send_json({"error": str(exc)}, status=403)
+            except Exception as exc:
+                self.send_json({"error": str(exc)}, status=500)
+            return
+
+        if path == "/planovac.js":
+            try:
+                profile = self.current_profile()
+                if not _can_access_planovac(profile):
+                    self.send_json({"error": "Plánovač úloh je dostupný pouze vedení a oddělení IT."}, status=403)
+                    return
+                raw = PLANOVAC_JS.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/javascript; charset=utf-8")
                 self.send_header("Cache-Control", "no-store, private")

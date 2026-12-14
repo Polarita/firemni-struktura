@@ -45,6 +45,9 @@ def model():
         raise ValueError("Chybí údaj ověření návrhu.")
     return {"typ":pas["typ_rozvadece"], "skrin":pas["skrinovy_system"], "napeti":pas["jmenovite_napeti_un"],
             "proud":pas["jmenovity_proud_ina"], "kryti":pas["stupen_kryti_ip"], "okoli":podklady["okoli_C"],
+            "vyrobce":pas.get("vyrobce") or eu.get("vyrobce") or "Polarita s.r.o.",
+            "datum_vyroby":pas["datum_vyroby"], "vyrobkova_norma":pas["vyrobkova_norma"],
+            "verze_sablony":f"PAS-S1-{pas.get('verze_pasu', '1.0')}",
             "pouziti":eu["urcene_pouziti"], "edice":metodika["edice"], "den":podklady["den_posouzeni"],
             "pravidla":metodika["pravidla"], "teplo":posud(metodika, podklady, prvky), "navrh":navrh,
             "prvky":[{**p,"popis":prvky[p["oznaceni"]][0],"sn":prvky[p["oznaceni"]][1]} for p in podklady["pristroje"]],

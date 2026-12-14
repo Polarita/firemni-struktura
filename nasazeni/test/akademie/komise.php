@@ -48,33 +48,65 @@ foreach ($groupQuestions as $gq) {
     }
 }
 $totalQuestions = count($archWeights);
+if ($course->shortname !== 'POL-TEST-AKADEMIE' && $totalQuestions < 10) {
+    throw new RuntimeException('Písemná část komisionální zkoušky musí obsahovat alespoň 10 otázek (zjištěno ' . $totalQuestions . ').');
+}
 $maxPoints = round($weightsSum, 4);
 if ($maxPoints <= 0.0 || abs((float)$group->sumgrades - $maxPoints) > 0.01) {
     throw new RuntimeException('Součet vah otázek zkušebního archu neodpovídá maximu bodů v Moodle.');
 }
 
-// Ověř vazbu na neměnný (frozen) manifest konkrétního archu, pokud je pro tento offlinequiz uložen.
-$variantLetter = ((int)$group->groupnumber === 2) ? 'B' : 'A';
+// Ověř vazbu na neměnný (frozen) manifest konkrétního archu a explicitní varianty A/B.
+$groupNumber = (int)$group->groupnumber;
+if ($groupNumber !== 1 && $groupNumber !== 2) {
+    throw new RuntimeException('Neplatná varianta zkušebního archu (očekáváno 1=A nebo 2=B, zjištěno ' . $groupNumber . ').');
+}
+$variantLetter = ($groupNumber === 2) ? 'B' : 'A';
+if (isset($data['arch_varianta']) && trim((string)$data['arch_varianta']) !== '') {
+    $reqVariant = strtoupper(trim((string)$data['arch_varianta']));
+    if ($reqVariant !== $variantLetter) {
+        throw new RuntimeException("Požadovaná varianta archu ({$reqVariant}) neodpovídá vyhodnocené skupině ({$variantLetter}).");
+    }
+}
 $manifestVariantKey = ($variantLetter === 'B') ? 'variant_b' : 'variant_a';
+$manifestVariantHashKey = ($variantLetter === 'B') ? 'variant_b_hash' : 'variant_a_hash';
 $frozenManifestSha = null;
+$frozenVariantHash = null;
 $frozenManifestJson = (string)(get_config('polarita_akademie', 'offline_manifest_by_oq_' . (int)$quizcm->instance) ?: '');
 if ($frozenManifestJson === '' && !empty($course->shortname)) {
     $frozenManifestJson = (string)(get_config('polarita_akademie', 'offline_manifest_json_' . (string)$course->shortname) ?: '');
 }
 if ($frozenManifestJson !== '') {
     $frozenManifest = json_decode($frozenManifestJson, true, 64, JSON_THROW_ON_ERROR);
-    if (is_array($frozenManifest) && !empty($frozenManifest[$manifestVariantKey]) && is_array($frozenManifest[$manifestVariantKey])) {
-        $manifestRows = array_values($frozenManifest[$manifestVariantKey]);
-        if (count($manifestRows) !== $totalQuestions) {
-            throw new RuntimeException('Počet otázek v neměnném manifestu neodpovídá použitému zkušebnímu archu.');
+    if (!is_array($frozenManifest) || empty($frozenManifest[$manifestVariantKey]) || !is_array($frozenManifest[$manifestVariantKey])) {
+        throw new RuntimeException("Neměnný manifest archu neobsahuje platný seznam otázek pro variantu {$variantLetter}.");
+    }
+    $manifestRows = array_values($frozenManifest[$manifestVariantKey]);
+    if (count($manifestRows) !== $totalQuestions) {
+        throw new RuntimeException('Počet otázek v neměnném manifestu (' . count($manifestRows) . ') neodpovídá použitému zkušebnímu archu (' . $totalQuestions . ').');
+    }
+    foreach ($groupQuestions as $idx => $gq) {
+        $mRow = $manifestRows[$idx] ?? null;
+        if (!is_array($mRow) || (int)($mRow['questionid'] ?? 0) !== (int)$gq->questionid) {
+            throw new RuntimeException('Neměnný manifest archu nesouhlasí s použitou verzí otázky na pozici ' . ($idx + 1) . '.');
         }
-        foreach ($groupQuestions as $idx => $gq) {
-            $mRow = $manifestRows[$idx] ?? null;
-            if (!is_array($mRow) || (int)($mRow['questionid'] ?? 0) !== (int)$gq->questionid) {
-                throw new RuntimeException('Neměnný manifest archu nesouhlasí s použitou verzí otázky na pozici ' . ($idx + 1) . '.');
-            }
+        $mWeight = round((float)($mRow['weight'] ?? 1.0), 4);
+        if (abs($mWeight - $archWeights[$idx]) > 1e-6) {
+            throw new RuntimeException('Váha otázky v manifestu nesouhlasí s použitým archem na pozici ' . ($idx + 1) . '.');
         }
-        $frozenManifestSha = (string)($frozenManifest['manifest_sha256'] ?? '');
+    }
+    $frozenManifestSha = trim((string)($frozenManifest['manifest_sha256'] ?? ''));
+    $frozenVariantHash = trim((string)($frozenManifest[$manifestVariantHashKey] ?? ''));
+    if ($frozenManifestSha === '') {
+        throw new RuntimeException('Neměnný manifest archu postrádá povinný otisk manifest_sha256.');
+    }
+    if (isset($data['arch_manifest_sha256']) && trim((string)$data['arch_manifest_sha256']) !== ''
+            && trim((string)$data['arch_manifest_sha256']) !== $frozenManifestSha) {
+        throw new RuntimeException('Předaný otisk arch_manifest_sha256 neodpovídá neměnnému manifestu zkoušky.');
+    }
+    if (isset($data['arch_varianta_hash']) && trim((string)$data['arch_varianta_hash']) !== ''
+            && $frozenVariantHash !== '' && trim((string)$data['arch_varianta_hash']) !== $frozenVariantHash) {
+        throw new RuntimeException("Předaný otisk varianty {$variantLetter} neodpovídá neměnnému manifestu zkoušky.");
     }
 }
 
@@ -129,6 +161,17 @@ $computedPct = round(($achievedPoints / $maxPoints) * 100.0, 2);
 if (abs($computedPct - (float)$data['znamky']['a']['procent']) > 0.05 || $computedPct < 80.0) {
     throw new RuntimeException('Vypočtené procento z dosažených bodů neodpovídá předanému výsledku.');
 }
+if (isset($data['ustni_vyhovujici'], $data['ustni_celkem'])) {
+    $oralPass = (int)$data['ustni_vyhovujici'];
+    $oralTotal = (int)$data['ustni_celkem'];
+    if ($oralTotal <= 0 || $oralPass < 0 || $oralPass > $oralTotal) {
+        throw new RuntimeException('Neplatné počty odpovědí ústní části zkoušky.');
+    }
+    $oralPct = ($oralPass / $oralTotal) * 100.0;
+    if ($oralPct < 80.0) {
+        throw new RuntimeException(sprintf('Ústní část zkoušky (%d/%d = %.2f %%) nedosáhla povinné hranice 80 %%.', $oralPass, $oralTotal, $oralPct));
+    }
+}
 $exam = (new DateTimeImmutable('@' . $result->timefinish))->setTimezone(new DateTimeZone('Europe/Prague'));
 $end = $exam->modify('+3 years');
 if ($exam->format('m') !== $end->format('m')) {
@@ -142,6 +185,7 @@ $record = ['rezim' => 'TEST', 'druh' => 'elektrotechnik', 'zkouska' => (int)$res
     'celkem_otazek' => $totalQuestions, 'arch_varianta' => $variantLetter,
     'arch_rezim' => $isUnitWeightArch ? 'jednobodovy' : 'vazeny',
     'arch_vahy' => $archWeights, 'arch_manifest_sha256' => $frozenManifestSha,
+    'arch_varianta_hash' => $frozenVariantHash,
     'provedeno' => $exam->format(DATE_ATOM),
     'platnost_do' => $end->format('Y-m-d'), 'komise' => ['TEST-PREDS-1001', 'TEST-CLEN-02', 'TEST-CLEN-03']];
 $pdf = new pdf();
@@ -169,5 +213,7 @@ $pdf->SetFont('freesans', '', 9);
 $pdf->MultiCell(0, 6, $record['osvedceni_sha256'], 0, 'L');
 $pdf->Ln(6);
 $pdf->SetFont('freesans', '', 10);
+$pdf->MultiCell(0, 7, 'Podpis zkoušené osoby: ____________________________', 0, 'L');
+$pdf->Ln(3);
 $pdf->MultiCell(0, 7, 'Instalační zkouška s fiktivním účastníkem a tříčlennou komisí. Dokument je určen k ověření místní testovací pečeti.', 0, 'L');
 echo json_encode(['udaje' => $record, 'pdf' => base64_encode($pdf->Output('', 'S'))], JSON_THROW_ON_ERROR);

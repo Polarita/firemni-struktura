@@ -1086,7 +1086,36 @@ function createWaveDHarness(searchQuery, sharedLocalStorage, sharedSessionStorag
             return {
                 ok: true,
                 status: 200,
-                json: async () => ({ type: "order", order: { display_id: 90042, total: 3900, currency_code: "czk" } }),
+                json: async () => ({
+                    type: "order",
+                    order: {
+                        id: "ord_e2a_90042",
+                        display_id: 90042,
+                        total: 3900,
+                        currency_code: "czk",
+                        status: "pending",
+                        payment_status: "not_paid",
+                        metadata: { variable_symbol: "90042", vs: "90042" },
+                    },
+                }),
+            };
+        }
+        if (url.startsWith("/store/orders/ord_e2a_90042?")) {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                    order: {
+                        id: "ord_e2a_90042",
+                        display_id: 90042,
+                        email: savedBuyerEmail,
+                        total: 3900,
+                        currency_code: "czk",
+                        status: "pending",
+                        payment_status: "not_paid",
+                        metadata: { variable_symbol: "90042", vs: "90042" },
+                    },
+                }),
             };
         }
         throw new Error("Unexpected fetch: " + method + " " + url);
@@ -1652,7 +1681,7 @@ class TestWaveFAudit51Fixes(unittest.TestCase):
         obchod_src = (self.PAGES_DIR / "obchod.astro").read_text(encoding="utf-8")
         self.assertIn("Objednat s povinností platby", obchod_src)
         self.assertNotIn("Dokončit objednávku", obchod_src)
-        self.assertIn('src="./nakup.js?v=20261211g1"', obchod_src)
+        self.assertIn('src="./nakup.js?v=20261214h2"', obchod_src)
 
         vedouci_src = (self.PAGES_DIR / "akademie" / "vedouci-elektrotechnik.astro").read_text(encoding="utf-8")
         akademie_src = (self.PAGES_DIR / "akademie.astro").read_text(encoding="utf-8")

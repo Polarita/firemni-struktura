@@ -84,6 +84,8 @@ class Stranka(HTMLParser):
                 return
             if self.page_rel == "kalkulacka-svj/index.html" and attr.get("data-polarita-calculator") == "svj":
                 return
+            if self.page_rel.startswith("akademie/") and attr.get("data-polarita-eu-cart-bridge") == "true":
+                return
             if attr.get("type") != "application/ld+json":
                 raise ValueError(f"{self.page_rel}: Neočekávaný spustitelný skript ve statické stránce.")
             self.in_schema = True

@@ -1,4 +1,4 @@
--- Polarita s.r.o. (Polarita-5.2) — Vlna 3 + Vlna 4 produkční PostgreSQL schéma (db_erp_lhutnik)
+-- Polarita s.r.o. (Polarita-5.3) — Vlna 3 + Vlna 4 produkční PostgreSQL schéma (db_erp_lhutnik)
 -- Idempotentní DDL + seedovací data pro živý webový portál (`polarita_vlna34_portal.py`).
 
 CREATE SCHEMA IF NOT EXISTS polarita_vlna34;
@@ -314,12 +314,14 @@ CREATE TABLE IF NOT EXISTS polarita_vlna34.skoleni_terminy (
     capacity         INTEGER NOT NULL DEFAULT 12,
     room             TEXT NOT NULL,
     status           TEXT NOT NULL DEFAULT 'ACTIVE',
+    term_version     TEXT NOT NULL DEFAULT '',
     cancel_reason    TEXT NOT NULL DEFAULT '',
     cancelled_at     TIMESTAMPTZ,
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE polarita_vlna34.skoleni_terminy
-    ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
+    ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS term_version TEXT NOT NULL DEFAULT '';
 CREATE UNIQUE INDEX IF NOT EXISTS skoleni_terminy_active_course_slot_uidx
     ON polarita_vlna34.skoleni_terminy (course_code, exam_date, start_time)
     WHERE status = 'ACTIVE';
@@ -327,6 +329,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS skoleni_terminy_active_course_slot_uidx
 CREATE TABLE IF NOT EXISTS polarita_vlna34.skoleni_waitlist (
     id                BIGSERIAL PRIMARY KEY,
     term_id           TEXT NOT NULL DEFAULT '',
+    term_version      TEXT NOT NULL DEFAULT '',
     term_code         TEXT NOT NULL,
     course_code       TEXT NOT NULL DEFAULT '',
     course_name       TEXT NOT NULL,
@@ -341,6 +344,7 @@ CREATE TABLE IF NOT EXISTS polarita_vlna34.skoleni_waitlist (
 );
 ALTER TABLE polarita_vlna34.skoleni_waitlist
     ADD COLUMN IF NOT EXISTS term_id TEXT NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS term_version TEXT NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS course_code TEXT NOT NULL DEFAULT '',
     ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS cancel_reason TEXT NOT NULL DEFAULT '';
@@ -351,15 +355,35 @@ DECLARE
     v_term_status TEXT;
 BEGIN
     IF upper(COALESCE(NEW.status, '')) IN ('CONFIRMED', 'OFFERED', 'WAITLISTED', 'POTVRZENO', 'CEKACI_LISTINA', 'REZERVOVANO') THEN
-        SELECT t.status INTO v_term_status
-        FROM polarita_vlna34.skoleni_terminy t
-        WHERE (COALESCE(NEW.term_id, '') <> '' AND t.term_id = NEW.term_id)
-           OR t.term_code = NEW.term_code
-        LIMIT 1
-        FOR SHARE;
-        IF FOUND AND upper(COALESCE(v_term_status, '')) NOT IN ('ACTIVE', 'AKTIVNI') THEN
-            RAISE EXCEPTION 'Termín % je ve stavu % — nelze rezervovat ani povýšit účastníka na zrušený/uzavřený termín.',
-                NEW.term_code, v_term_status USING ERRCODE = 'check_violation';
+        IF COALESCE(NEW.term_id, '') <> '' THEN
+            SELECT t.status INTO v_term_status
+            FROM polarita_vlna34.skoleni_terminy t
+            WHERE t.term_id = NEW.term_id
+            LIMIT 1
+            FOR SHARE;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Termín % (term_id=%) nebyl nalezen v autoritativním rozpisu.',
+                    NEW.term_code, NEW.term_id USING ERRCODE = 'check_violation';
+            END IF;
+            IF upper(COALESCE(v_term_status, '')) NOT IN ('ACTIVE', 'AKTIVNI') THEN
+                RAISE EXCEPTION 'Termín % je ve stavu % — nelze rezervovat ani povýšit účastníka na zrušený/uzavřený termín.',
+                    NEW.term_code, v_term_status USING ERRCODE = 'check_violation';
+            END IF;
+        ELSE
+            IF COALESCE(NEW.term_code, '') ~* '^(E2A|VED|EXAM|TERM-E2A-EL|TERM-E2A-VED)-'
+               OR upper(COALESCE(NEW.course_code, '')) IN ('AKAD-E2A-ELEKTRO', 'AKAD-E2A-VEDOUCI') THEN
+                RAISE EXCEPTION 'Rezervace zkouškového termínu % vyžaduje platnou vazbu term_id.',
+                    NEW.term_code USING ERRCODE = 'check_violation';
+            END IF;
+            SELECT t.status INTO v_term_status
+            FROM polarita_vlna34.skoleni_terminy t
+            WHERE t.term_code = NEW.term_code
+            LIMIT 1
+            FOR SHARE;
+            IF FOUND AND upper(COALESCE(v_term_status, '')) NOT IN ('ACTIVE', 'AKTIVNI') THEN
+                RAISE EXCEPTION 'Termín % je ve stavu % — nelze rezervovat ani povýšit účastníka na zrušený/uzavřený termín.',
+                    NEW.term_code, v_term_status USING ERRCODE = 'check_violation';
+            END IF;
         END IF;
     END IF;
     RETURN NEW;

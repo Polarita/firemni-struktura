@@ -1,6 +1,7 @@
 """Čtecí sondy ve firemní VM. Do Checkmk putují výhradně stavy a číselné metriky."""
 from concurrent.futures import ThreadPoolExecutor
 import csv
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -165,6 +166,75 @@ def age(path,limit):
     return state(0<=hours<limit,f"Poslední úspěch před {hours:.1f} h",f"age={int(hours*3600)}s")
 
 
+def _parse_iso_utc_ts(raw_ts):
+    if not isinstance(raw_ts, str):
+        return None
+    text = raw_ts.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).timestamp()
+
+
+def offsite_wal_rpo(
+    path="/srv/polarita/infra/restic-test/posledni-offsite-wal.json",
+    limit_s=900,
+    warn_s=750,
+    now_ts=None,
+):
+    """Hlídá off-site WAL RPO <= 900 s (lag přenosu i stáří cas_utc a flush_utc)."""
+    p = Path(path)
+    if not p.is_file():
+        return (2, f"wal_age=999999s;{warn_s};{limit_s}", "Chybí doklad off-site WAL replikace")
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return (2, "-", "Neplatný JSON dokladu off-site WAL replikace")
+    if not isinstance(data, dict):
+        return (2, "-", "Doklad off-site WAL replikace není JSON objekt")
+
+    eff_now = float(time.time() if now_ts is None else now_ts)
+    lag = data.get("offsite_wal_lag_s")
+    lag_ok = isinstance(lag, (int, float)) and not isinstance(lag, bool) and lag >= 0
+    cas_ts = _parse_iso_utc_ts(data.get("cas_utc") or data.get("completed_utc"))
+    flush_ts = _parse_iso_utc_ts(data.get("flush_utc"))
+    if not lag_ok or cas_ts is None or flush_ts is None:
+        return (2, "-", "Doklad off-site WAL postrádá platný čas nebo lag")
+
+    cas_age_s = max(0.0, eff_now - cas_ts)
+    flush_age_s = max(0.0, eff_now - flush_ts)
+    metrics = (
+        f"wal_lag={lag:.1f}s;{warn_s};{limit_s} "
+        f"wal_age={int(cas_age_s)}s;{warn_s};{limit_s} "
+        f"rpo_age={int(flush_age_s)}s;{warn_s};{limit_s}"
+    )
+
+    problems = []
+    if data.get("ok") is not True or data.get("vzdaleny_wal_overen") is not True:
+        problems.append("poslední přenos WAL nebyl ověřen")
+    if lag > limit_s:
+        problems.append(f"lag {lag:.1f} s > {limit_s} s")
+    if cas_age_s > limit_s:
+        problems.append(f"stáří dokladu {int(cas_age_s)} s > {limit_s} s")
+    if flush_age_s > limit_s:
+        problems.append(f"RPO stáří WAL {int(flush_age_s)} s > {limit_s} s")
+    if problems:
+        return (2, metrics, "ALARM Off-site WAL RPO: " + "; ".join(problems))
+
+    worst = max(float(lag), cas_age_s, flush_age_s)
+    if worst > warn_s:
+        return (1, metrics, f"Varování Off-site WAL RPO: lag {lag:.1f} s, stáří {int(cas_age_s)} s, RPO {int(flush_age_s)} s")
+    return (0, metrics, f"Off-site WAL OK: lag {lag:.1f} s, stáří {int(cas_age_s)} s, RPO {int(flush_age_s)} s (limit {limit_s} s)")
+
+
 def sample():
     with socket.create_connection(("127.0.0.1",18419),timeout=4) as conn:
         return state(conn.recv(16)==b"POLARITA OK\n","Kontrolní služba odpověděla")
@@ -174,6 +244,7 @@ PROBES={"OpenZFS":pool,"RAM":memory,"CPU":cpu,"Incus":instances,"Sitova rozhrani
         "OpenBao":bao,"Caddy TLS":proxy,"PostgreSQL":postgres,"PgBouncer":pgbouncer,
         "Zulip":zulip,"Paperclip":paperclip,"Valkey TLS":valkey,"Garage":garage,"MX SMTP":mx,"MX fronta":queue,"MX RocksDB":rocks,
         "Stari zalohy":lambda:age("/srv/polarita/infra/restic-test/posledni-otisk",30),
+        "Off-site WAL RPO":offsite_wal_rpo,
         "Posledni obnova":lambda:age("/srv/polarita/infra/restic-test/posledni-overena-obnova.json",8*24),
         "Zkusebni sluzba":sample}
 

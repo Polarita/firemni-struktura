@@ -69,6 +69,7 @@ def _make_raw_email(
     body: str,
     message_id: str,
     to_addr: str = "info@polarita.cz",
+    auth_results: str = "mx.polarita.cz; dkim=pass header.d=csas.cz; spf=pass smtp.mailfrom=info@csas.cz",
 ) -> bytes:
     msg = EmailMessage()
     msg["From"] = sender
@@ -76,6 +77,8 @@ def _make_raw_email(
     msg["Subject"] = subject
     msg["Date"] = "Fri, 11 Dec 2026 11:30:00 +0100"
     msg["Message-ID"] = message_id
+    if auth_results:
+        msg["Authentication-Results"] = auth_results
     msg.set_content(body, subtype="plain", charset="utf-8")
     return msg.as_bytes()
 
@@ -670,7 +673,7 @@ class TestPolarita52CsPaymentAvizoParser(unittest.TestCase):
             imap_uid=601,
         ))
         assert avizo_part1 is not None
-        res1 = info_posta.pair_cs_payment_avizo(avizo_part1, order_store=store, enrol_callback=on_enrol)
+        res1 = info_posta.pair_cs_payment_avizo(avizo_part1, order_store=store, enrol_callback=on_enrol, require_bank_settlement=False)
         self.assertEqual(res1["status"], "paired_partial")
         self.assertEqual(res1["paid_total_czk"], 500.0)
         self.assertEqual(res1["remaining_czk"], 990.0)
@@ -679,7 +682,7 @@ class TestPolarita52CsPaymentAvizoParser(unittest.TestCase):
         self.assertEqual(len(enrolled_log), 0)
 
         # 2. Duplicitní doručení téhož avíza -> ignorováno, nepřičte znovu 500 Kč!
-        res1_dup = info_posta.pair_cs_payment_avizo(avizo_part1, order_store=store, enrol_callback=on_enrol)
+        res1_dup = info_posta.pair_cs_payment_avizo(avizo_part1, order_store=store, enrol_callback=on_enrol, require_bank_settlement=False)
         self.assertEqual(res1_dup["status"], "duplicate")
         self.assertTrue(res1_dup["duplicate"])
         self.assertEqual(store.orders["order_cs_1"]["paid_total"], 500.0)
@@ -696,7 +699,7 @@ class TestPolarita52CsPaymentAvizoParser(unittest.TestCase):
             imap_uid=602,
         ))
         assert avizo_part2 is not None
-        res2 = info_posta.pair_cs_payment_avizo(avizo_part2, order_store=store, enrol_callback=on_enrol)
+        res2 = info_posta.pair_cs_payment_avizo(avizo_part2, order_store=store, enrol_callback=on_enrol, require_bank_settlement=False)
         self.assertEqual(res2["status"], "paired_full")
         self.assertEqual(res2["paid_total_czk"], 1490.0)
         self.assertEqual(res2["remaining_czk"], 0.0)
@@ -715,7 +718,7 @@ class TestPolarita52CsPaymentAvizoParser(unittest.TestCase):
             imap_uid=603,
         ))
         assert avizo_over is not None
-        res_over = info_posta.pair_cs_payment_avizo(avizo_over, order_store=store, enrol_callback=on_enrol)
+        res_over = info_posta.pair_cs_payment_avizo(avizo_over, order_store=store, enrol_callback=on_enrol, require_bank_settlement=False)
         self.assertEqual(res_over["status"], "paired_full")
         self.assertEqual(res_over["overpaid_czk"], 510.0)
         self.assertTrue(res_over["enrolment_triggered"])
@@ -732,7 +735,7 @@ class TestPolarita52CsPaymentAvizoParser(unittest.TestCase):
             imap_uid=604,
         ))
         assert avizo_unmatched is not None
-        res_unm = info_posta.pair_cs_payment_avizo(avizo_unmatched, order_store=store, enrol_callback=on_enrol)
+        res_unm = info_posta.pair_cs_payment_avizo(avizo_unmatched, order_store=store, enrol_callback=on_enrol, require_bank_settlement=False)
         self.assertEqual(res_unm["status"], "unmatched")
         self.assertFalse(res_unm["enrolment_triggered"])
         self.assertEqual(len(enrolled_log), 2)

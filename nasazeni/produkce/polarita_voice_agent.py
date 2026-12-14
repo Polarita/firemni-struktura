@@ -2099,12 +2099,23 @@ def synthesize_pcm_tone(
     sample_rate: int = 24000,
     duration_ms: int = 40,
     freq_hz: float = 440.0,
-    amplitude: int = 4000,
+    amplitude: int | float = 4000,
 ) -> bytes:
-    """Vygeneruje čistý sinusový 16bit PCM signál (použito pro odezvu a self-test)."""
+    """Vygeneruje čistý sinusový 16bit PCM signál (odezva, přepojení, výstražný tón a self-test).
+
+    Podporuje jak přímou 16bitovou špičkovou úroveň (``> 1``, např. ``4000``), tak normalizovanou
+    úroveň v intervalu ``(0.0, 1.0]`` (např. ``0.18`` -> ``~5898`` PCM).
+    """
+    amp_val = float(amplitude)
+    if amp_val <= 0.0:
+        peak = 0.0
+    elif amp_val <= 1.0:
+        peak = amp_val * 32767.0
+    else:
+        peak = min(32767.0, amp_val)
     total_samples = max(1, sample_rate * duration_ms // 1000)
     samples = [
-        _clamp_s16(amplitude * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
+        _clamp_s16(peak * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
         for i in range(total_samples)
     ]
     return _pack_pcm_s16le(samples)
@@ -2875,18 +2886,32 @@ class VoiceAgentServer:
                         flush=True,
                     )
                     await client.close()
+                    call_stop.set()
+                    tx_task.cancel()
+                    await asyncio.gather(tx_task, return_exceptions=True)
                     if transfer_count == 0:
                         try:
-                            # Krátký srozumitelný výstražný tón před ukončením, aby volající neslyšel jen ticho
-                            fallback_pcm = synthesize_pcm_tone(sample_rate=8000, duration_ms=320, freq_hz=425.0, amplitude=0.18)
-                            for frame in chunk_pcm_frames(fallback_pcm):
-                                writer.write(encode_tlv_frame(MSG_AUDIO, frame))
-                            writer.write(encode_tlv_frame(MSG_ERROR, b"\x01"))
+                            # Krátký slyšitelný výstražný tón před ukončením, aby volající neslyšel jen ticho
+                            fallback_pcm = synthesize_pcm_tone(
+                                sample_rate=8000,
+                                duration_ms=320,
+                                freq_hz=425.0,
+                                amplitude=5898,
+                            )
+                            for frame in chunk_bytes(fallback_pcm, frame_bytes):
+                                if len(frame) < frame_bytes:
+                                    frame = frame + (b"\x00" * (frame_bytes - len(frame)))
+                                writer.write(encode_audio_frame(frame))
+                            writer.write(encode_error_frame(0x01))
+                            writer.write(encode_hangup_frame())
                             await writer.drain()
-                        except Exception:
-                            pass
+                        except (ConnectionError, BrokenPipeError, OSError, RuntimeError) as tone_exc:
+                            print(
+                                f"fallback_tone_send_failed ({call_uuid}): {tone_exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                         session.finish("live_connect_failed")
-                    call_stop.set()
                     break
 
                 print(
@@ -3302,7 +3327,8 @@ class VoiceAgentServer:
             for task in (tx_task, rx_task):
                 task.cancel()
             await asyncio.gather(tx_task, rx_task, return_exceptions=True)
-            session.finish("completed")
+            if not session.call_ended:
+                session.finish("completed")
 
     async def _handle_audiosocket_client(
         self,

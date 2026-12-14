@@ -129,4 +129,35 @@ const schema = [
       </div>
     </div>
   </section>
+  <script is:inline data-polarita-eu-cart-bridge="true">
+    (function(){
+      var p=new URLSearchParams(window.location.search||"");
+      var obchod=String(p.get("obchod")||"").trim().toLowerCase();
+      var kosik=String(p.get("kosik")||"").trim();
+      if(kosik&&!/^cart_[A-Za-z0-9_-]{4,80}$/.test(kosik))kosik="";
+      if(obchod!=="eu"&&!kosik)return;
+      document.querySelectorAll("a[href]").forEach(function(a){
+        var raw=a.getAttribute("href")||"";
+        if(!raw||raw.indexOf("#")===0||raw.indexOf("mailto:")===0||raw.indexOf("tel:")===0)return;
+        try{
+          var u=new URL(raw,window.location.href);
+          if(u.pathname.indexOf("/obchod/")!==-1&&u.searchParams.has("kurz")){
+            if(obchod==="eu"){
+              var eu=new URL("https://www.polarita.eu/");
+              u.searchParams.forEach(function(v,k){eu.searchParams.set(k,v);});
+              if(kosik)eu.searchParams.set("kosik",kosik);
+              a.href=eu.toString();
+            }else if(kosik){
+              u.searchParams.set("kosik",kosik);
+              a.href=u.toString();
+            }
+          }else if(u.origin===window.location.origin&&u.pathname.indexOf("/akademie")===0){
+            if(obchod==="eu")u.searchParams.set("obchod","eu");
+            if(kosik)u.searchParams.set("kosik",kosik);
+            a.href=u.toString();
+          }
+        }catch(_e){}
+      });
+    })();
+  </script>
 </Web>

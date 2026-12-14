@@ -2,7 +2,7 @@
 """Offline-first terénní PWA a synchronizační jádro pro revizní a montážní techniky (krok M-13).
 
 Čistý Python 3.10+ (pouze standardní knihovna) + čisté HTML5/CSS/JS bez externích závislostí.
-Vlastníci dle plánu Polarita-5.2: 3701 (Ondřej Němec), 3403 (Lukáš Král), 3801 (Šárka Benešová).
+Vlastníci dle plánu Polarita-5.3: 3701 (Ondřej Němec), 3403 (Lukáš Král), 3801 (Šárka Benešová).
 
 Funkce modulu:
 1. Generuje kompletní PWA balíček (`manifest.webmanifest`, `sw.js` s cache-first + offline
@@ -44,7 +44,7 @@ from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 VERSION = "3.35"
-RELEASE_TAG = "Polarita-5.2"
+RELEASE_TAG = "Polarita-5.3"
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 
 PWA_IDB_NAME = "polarita_field_pwa_v1"
@@ -636,13 +636,45 @@ def render_mobile_html() -> str:
   .card h2 {{ font-size: 15px; margin: 0 0 10px; color: #38bdf8; }}
   label.item {{
     display: flex;
-    align-items: flex-start;
-    gap: 10px;
+    flex-direction: column;
+    gap: 6px;
     padding: 8px;
     border-radius: 8px;
     background: #0f172a;
     margin-bottom: 6px;
     border: 1px solid #1e293b;
+  }}
+  .item-head {{
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+  }}
+  .item-controls {{
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-left: 24px;
+  }}
+  .item-defect-flag {{
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    color: #fca5a5;
+  }}
+  .draft-row {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 8px;
+    border-radius: 8px;
+    background: #0f172a;
+    border: 1px solid var(--border);
+    margin-bottom: 6px;
+    font-size: 12px;
   }}
   input[type="text"], select, textarea {{
     width: 100%;
@@ -701,6 +733,11 @@ def render_mobile_html() -> str:
       <button id="btn-download-day" type="button" class="secondary">Stáhnout ranní výjezdy</button>
     </div>
   </header>
+
+  <section class="card" id="drafts-panel">
+    <h2>0. Rozpracované koncepty podle spisu</h2>
+    <div id="drafts-list" class="sub">Žádné uložené koncepty.</div>
+  </section>
 
   <section class="card">
     <h2>1. Aktivní výjezd a kalibrační zámek (M-08)</h2>
@@ -770,8 +807,14 @@ def render_mobile_html() -> str:
   <section class="card">
     <h2>6. Fronta a idempotentní synchronizace</h2>
     <div class="row">
-      <button id="btn-save-offline" type="button" class="secondary">Uložit do IndexedDB fronty</button>
+      <button id="btn-save-offline" type="button" class="secondary">Uložit / aktualizovat koncept</button>
       <button id="btn-sync-now" type="button" class="ok">Synchronizovat do /spisy a Paperless-ngx</button>
+    </div>
+    <div id="conflict-box" class="meta-box" style="display:none;margin-top:10px;border-color:#dc2626;color:#fecaca;">
+      <div id="conflict-message"></div>
+      <div class="row" style="margin-top:8px;">
+        <button id="btn-create-amendment" type="button" class="warn">Založit opravný dodatek</button>
+      </div>
     </div>
     <pre id="sync-status" class="meta-box" style="margin-top:10px;">Připraveno k práci v terénu.</pre>
   </section>
@@ -780,6 +823,7 @@ def render_mobile_html() -> str:
 <script>
 (() => {{
   const IDB_STORE_NAME = "{PWA_IDB_NAME}";
+  const LAST_SPIS_KEY = "polarita_teren_last_spis";
   const CHECKLIST_MAP = {templates_json};
   const TYPE_LABELS = {labels_json};
 
@@ -791,6 +835,10 @@ def render_mobile_html() -> str:
   let isDrawing = false;
   let queuedAudioChunks = [];
   let mediaRecorder = null;
+  let activeDraftSyncId = null;
+  let pendingAmendmentOf = "";
+  let pendingAmendmentProtocolId = "";
+  let conflictContext = null;
 
   function isOffline() {{
     return airplaneMode || !navigator.onLine;
@@ -809,7 +857,7 @@ def render_mobile_html() -> str:
 
   function openFieldStorage() {{
     return new Promise((resolve, reject) => {{
-      const req = indexedDB.open(IDB_STORE_NAME, 1);
+      const req = indexedDB.open(IDB_STORE_NAME, 2);
       req.onupgradeneeded = (ev) => {{
         const storeRoot = ev.target.result;
         if (!storeRoot.objectStoreNames.contains("dispatches")) {{
@@ -818,8 +866,21 @@ def render_mobile_html() -> str:
         if (!storeRoot.objectStoreNames.contains("sync_queue")) {{
           storeRoot.createObjectStore("sync_queue", {{ keyPath: "client_sync_id" }});
         }}
+        if (!storeRoot.objectStoreNames.contains("drafts")) {{
+          storeRoot.createObjectStore("drafts", {{ keyPath: "spis_id" }});
+        }}
       }};
       req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    }});
+  }}
+
+  async function idbGet(storeName, key) {{
+    const storeRoot = await openFieldStorage();
+    return new Promise((resolve, reject) => {{
+      const tx = storeRoot.transaction(storeName, "readonly");
+      const req = tx.objectStore(storeName).get(key);
+      req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => reject(req.error);
     }});
   }}
@@ -873,23 +934,98 @@ def render_mobile_html() -> str:
     for (const item of items) {{
       const label = document.createElement("label");
       label.className = "item";
+      const head = document.createElement("div");
+      head.className = "item-head";
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.dataset.itemId = item.id;
+      cb.addEventListener("change", () => {{ formDirty = true; }});
       const span = document.createElement("span");
       span.textContent = item.label + (item.required ? " *" : " (volitelné)");
-      label.appendChild(cb);
-      label.appendChild(span);
+      head.appendChild(cb);
+      head.appendChild(span);
+      label.appendChild(head);
+
+      const controls = document.createElement("div");
+      controls.className = "item-controls";
+      const defectWrap = document.createElement("span");
+      defectWrap.className = "item-defect-flag";
+      const defectCb = document.createElement("input");
+      defectCb.type = "checkbox";
+      defectCb.dataset.defectId = item.id;
+      defectCb.addEventListener("change", () => {{
+        if (defectCb.checked) cb.checked = true;
+        formDirty = true;
+      }});
+      const defectText = document.createElement("span");
+      defectText.textContent = "Závada";
+      defectWrap.appendChild(defectCb);
+      defectWrap.appendChild(defectText);
+      controls.appendChild(defectWrap);
+
+      const noteInput = document.createElement("input");
+      noteInput.type = "text";
+      noteInput.dataset.noteId = item.id;
+      noteInput.placeholder = item.id === "poznamka_zavady"
+        ? "Popište zjištěnou závadu (propíše se do PDF)..."
+        : "Poznámka / popis závady (volitelné)...";
+      noteInput.addEventListener("input", () => {{
+        if (noteInput.value.trim()) {{
+          cb.checked = true;
+          if (item.id === "poznamka_zavady") defectCb.checked = true;
+        }}
+        formDirty = true;
+      }});
+      controls.appendChild(noteInput);
+      label.appendChild(controls);
       box.appendChild(label);
     }}
   }}
 
   function readChecklistAnswers() {{
     const answers = {{}};
-    for (const cb of document.querySelectorAll("#checklist-box input[type=checkbox]")) {{
-      answers[cb.dataset.itemId] = cb.checked;
+    for (const cb of document.querySelectorAll("#checklist-box input[data-item-id]")) {{
+      const itemId = cb.dataset.itemId;
+      const defectCb = document.querySelector(`#checklist-box input[data-defect-id="${{itemId}}"]`);
+      const noteInput = document.querySelector(`#checklist-box input[data-note-id="${{itemId}}"]`);
+      const note = noteInput ? noteInput.value.trim() : "";
+      const isDefect = Boolean((defectCb && defectCb.checked) || (itemId === "poznamka_zavady" && note));
+      if (isDefect || note) {{
+        answers[itemId] = {{
+          checked: Boolean(cb.checked || isDefect || note),
+          defect: isDefect,
+          result: isDefect ? "ZAVADA" : "OK",
+          note: note,
+          defect_note: isDefect ? note : ""
+        }};
+      }} else {{
+        answers[itemId] = Boolean(cb.checked);
+      }}
     }}
     return answers;
+  }}
+
+  function applyChecklistAnswers(answers) {{
+    const map = answers && typeof answers === "object" ? answers : {{}};
+    for (const cb of document.querySelectorAll("#checklist-box input[data-item-id]")) {{
+      const itemId = cb.dataset.itemId;
+      const defectCb = document.querySelector(`#checklist-box input[data-defect-id="${{itemId}}"]`);
+      const noteInput = document.querySelector(`#checklist-box input[data-note-id="${{itemId}}"]`);
+      const val = map[itemId];
+      if (val && typeof val === "object") {{
+        cb.checked = Boolean(val.checked || val.ok || val.defect || val.note || val.defect_note);
+        if (defectCb) defectCb.checked = Boolean(val.defect || val.has_defect || val.result === "ZAVADA");
+        if (noteInput) noteInput.value = String(val.defect_note || val.note || "");
+      }} else if (typeof val === "string") {{
+        cb.checked = Boolean(val.trim());
+        if (defectCb) defectCb.checked = Boolean(val.trim() && itemId === "poznamka_zavady");
+        if (noteInput) noteInput.value = val;
+      }} else {{
+        cb.checked = Boolean(val);
+        if (defectCb) defectCb.checked = false;
+        if (noteInput) noteInput.value = "";
+      }}
+    }}
   }}
 
   async function currentGpsCoords() {{
@@ -977,15 +1113,39 @@ def render_mobile_html() -> str:
     }};
   }}
 
-  function buildSyncPayload() {{
+  function redrawSignatureCanvas() {{
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    for (const st of signatureStrokes) {{
+      if (!Array.isArray(st) || st.length === 0) continue;
+      ctx.beginPath();
+      ctx.moveTo(st[0].x, st[0].y);
+      for (let i = 1; i < st.length; i++) {{
+        ctx.lineTo(st[i].x, st[i].y);
+      }}
+      ctx.stroke();
+    }}
+  }}
+
+  function buildSyncPayload(opts) {{
+    const options = opts || {{}};
     const spisId = document.getElementById("spis-id").value.trim();
-    const clientSyncId = `sync-${{spisId}}-${{Date.now()}}`;
-    return {{
+    const stablePrefix = `draft-${{spisId}}`;
+    let clientSyncId = options.explicitSyncId || "";
+    if (!clientSyncId) {{
+      if (!options.forceNewSyncId && activeDraftSyncId && activeDraftSyncId.startsWith(stablePrefix)) {{
+        clientSyncId = activeDraftSyncId;
+      }} else {{
+        clientSyncId = `${{stablePrefix}}-${{Date.now()}}`;
+      }}
+    }}
+    activeDraftSyncId = clientSyncId;
+    const payload = {{
       client_sync_id: clientSyncId,
       idempotency_key: clientSyncId,
       spis_id: spisId,
       dispatch_type: document.getElementById("dispatch-type").value,
       technician_id: activeTechnicianId || "",
+      updated_at: new Date().toISOString(),
       meter: {{
         evidencni_cislo: document.getElementById("meter-id").value.trim(),
         kalibrace_platna_do: document.getElementById("meter-valid-until").value.trim(),
@@ -1006,6 +1166,13 @@ def render_mobile_html() -> str:
         }}
       ]
     }};
+    if (pendingAmendmentOf) {{
+      payload.amendment_of_protocol_id = pendingAmendmentOf;
+      if (pendingAmendmentProtocolId) {{
+        payload.protocol_id = pendingAmendmentProtocolId;
+      }}
+    }}
+    return payload;
   }}
 
   document.getElementById("btn-airplane").addEventListener("click", () => {{
@@ -1102,7 +1269,7 @@ def render_mobile_html() -> str:
 
   let formDirty = false;
   let lastSavedSyncId = null;
-  for (const elId of ["spis-id", "dispatch-type", "meter-id", "meter-valid-until", "voice-note-text"]) {{
+  for (const elId of ["spis-id", "dispatch-type", "meter-id", "meter-valid-until", "signer-name", "voice-note-text"]) {{
     const el = document.getElementById(elId);
     if (el) {{
       el.addEventListener("input", () => {{ formDirty = true; }});
@@ -1110,23 +1277,172 @@ def render_mobile_html() -> str:
     }}
   }}
 
-  document.getElementById("btn-save-offline").addEventListener("click", async () => {{
-    const payload = buildSyncPayload();
+  async function saveOrUpdateDraftOffline() {{
+    const spisId = document.getElementById("spis-id").value.trim();
+    const existingDraft = spisId ? await idbGet("drafts", spisId) : null;
+    const queued = await idbAll("sync_queue");
+    const existingQueuedForSpis = queued.filter((q) => q.spis_id === spisId);
+    const reuseSyncId = (existingDraft && existingDraft.client_sync_id)
+      || (existingQueuedForSpis.length > 0 ? existingQueuedForSpis[0].client_sync_id : "");
+    const payload = buildSyncPayload({{ explicitSyncId: reuseSyncId || undefined }});
+    for (const stale of existingQueuedForSpis) {{
+      if (stale.client_sync_id && stale.client_sync_id !== payload.client_sync_id) {{
+        await idbDelete("sync_queue", stale.client_sync_id);
+      }}
+    }}
     await idbPut("sync_queue", payload);
+    if (spisId) {{
+      await idbPut("drafts", payload);
+      try {{ localStorage.setItem(LAST_SPIS_KEY, spisId); }} catch (_e) {{}}
+    }}
     formDirty = false;
     lastSavedSyncId = payload.client_sync_id;
+    activeDraftSyncId = payload.client_sync_id;
+    await renderDraftsList();
+    return {{ payload, updated: Boolean(existingDraft || existingQueuedForSpis.length > 0) }};
+  }}
+
+  function applyDraftToForm(draft) {{
+    if (!draft || typeof draft !== "object") return;
+    if (draft.spis_id) document.getElementById("spis-id").value = draft.spis_id;
+    if (draft.dispatch_type) document.getElementById("dispatch-type").value = draft.dispatch_type;
+    renderChecklist();
+    if (draft.meter) {{
+      if (draft.meter.evidencni_cislo) document.getElementById("meter-id").value = draft.meter.evidencni_cislo;
+      if (draft.meter.kalibrace_platna_do) document.getElementById("meter-valid-until").value = draft.meter.kalibrace_platna_do;
+    }}
+    applyChecklistAnswers(draft.checklist);
+    capturedPhotos = Array.isArray(draft.photos) ? draft.photos : [];
+    renderPhotos();
+    if (draft.signature) {{
+      if (draft.signature.signer_name) document.getElementById("signer-name").value = draft.signature.signer_name;
+      signatureStrokes = Array.isArray(draft.signature.strokes) ? draft.signature.strokes : [];
+      redrawSignatureCanvas();
+    }}
+    const firstDict = Array.isArray(draft.voice_dictations) && draft.voice_dictations[0] ? draft.voice_dictations[0] : null;
+    document.getElementById("voice-note-text").value = firstDict && firstDict.text_preview ? firstDict.text_preview : "";
+    activeDraftSyncId = draft.client_sync_id || null;
+    lastSavedSyncId = draft.client_sync_id || null;
+    pendingAmendmentOf = draft.amendment_of_protocol_id || "";
+    pendingAmendmentProtocolId = draft.protocol_id || "";
+    formDirty = false;
+    if (draft.spis_id) {{
+      try {{ localStorage.setItem(LAST_SPIS_KEY, draft.spis_id); }} catch (_e) {{}}
+    }}
+  }}
+
+  async function renderDraftsList() {{
+    const box = document.getElementById("drafts-list");
+    if (!box) return;
+    const drafts = await idbAll("drafts");
+    drafts.sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
+    box.innerHTML = "";
+    if (drafts.length === 0) {{
+      box.textContent = "Žádné uložené koncepty.";
+      return;
+    }}
+    for (const d of drafts) {{
+      const row = document.createElement("div");
+      row.className = "draft-row";
+      const noteText = (d.voice_dictations && d.voice_dictations[0] && d.voice_dictations[0].text_preview) || "";
+      const checkedCount = Object.values(d.checklist || {{}}).filter((v) =>
+        typeof v === "object" && v !== null ? Boolean(v.checked || v.defect || v.note) : Boolean(v)
+      ).length;
+      const info = document.createElement("div");
+      info.textContent = `${{d.spis_id}} (${{d.dispatch_type || ""}}) · položek: ${{checkedCount}} · ${{noteText ? noteText.slice(0, 48) : "bez poznámky"}}`;
+      const actions = document.createElement("div");
+      actions.className = "row";
+      const btnOpen = document.createElement("button");
+      btnOpen.type = "button";
+      btnOpen.className = "secondary";
+      btnOpen.textContent = "Pokračovat v konceptu";
+      btnOpen.addEventListener("click", () => {{
+        applyDraftToForm(d);
+        document.getElementById("sync-status").textContent = `Načten rozpracovaný koncept pro spis ${{d.spis_id}}.`;
+      }});
+      const btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "secondary";
+      btnDel.textContent = "Smazat";
+      btnDel.addEventListener("click", async () => {{
+        await idbDelete("drafts", d.spis_id);
+        if (d.client_sync_id) await idbDelete("sync_queue", d.client_sync_id);
+        await renderDraftsList();
+      }});
+      actions.appendChild(btnOpen);
+      actions.appendChild(btnDel);
+      row.appendChild(info);
+      row.appendChild(actions);
+      box.appendChild(row);
+    }}
+  }}
+
+  async function restoreDraftsAndActiveForm() {{
+    const drafts = await idbAll("drafts");
+    const queued = await idbAll("sync_queue");
+    const bySpis = new Map();
+    for (const d of drafts) {{
+      if (d && d.spis_id) bySpis.set(d.spis_id, d);
+    }}
+    for (const q of queued) {{
+      if (q && q.spis_id && !bySpis.has(q.spis_id)) {{
+        await idbPut("drafts", q);
+        bySpis.set(q.spis_id, q);
+      }}
+    }}
+    await renderDraftsList();
+    let preferredSpis = "";
+    try {{ preferredSpis = localStorage.getItem(LAST_SPIS_KEY) || ""; }} catch (_e) {{}}
+    let activeDraft = preferredSpis ? bySpis.get(preferredSpis) : null;
+    if (!activeDraft && bySpis.size > 0) {{
+      const all = Array.from(bySpis.values());
+      all.sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
+      activeDraft = all[0];
+    }}
+    if (activeDraft) {{
+      applyDraftToForm(activeDraft);
+      document.getElementById("sync-status").textContent =
+        `Obnoven rozpracovaný koncept pro spis ${{activeDraft.spis_id}} (${{activeDraft.client_sync_id}}).`;
+    }}
+  }}
+
+  function showConflictBanner(body, item) {{
+    conflictContext = {{ body, item }};
+    const box = document.getElementById("conflict-box");
+    const msg = document.getElementById("conflict-message");
+    if (box && msg) {{
+      msg.textContent = `Konflikt synchronizace (HTTP 409): ${{body && body.message ? body.message : "Obsah pod stejným klíčem byl změněn."}}`;
+      box.style.display = "block";
+    }}
+  }}
+
+  document.getElementById("btn-create-amendment").addEventListener("click", async () => {{
+    if (!conflictContext) return;
+    const details = (conflictContext.body && conflictContext.body.details) || {{}};
+    pendingAmendmentOf = details.existing_protocol_id || `PROT-${{document.getElementById("spis-id").value.trim()}}`;
+    pendingAmendmentProtocolId = details.suggested_amendment_protocol_id || `${{pendingAmendmentOf}}-DODATEK-${{Date.now()}}`;
+    activeDraftSyncId = `dodatek-${{document.getElementById("spis-id").value.trim()}}-${{Date.now()}}`;
+    formDirty = true;
+    const box = document.getElementById("conflict-box");
+    if (box) box.style.display = "none";
     document.getElementById("sync-status").textContent =
-      `Uloženo offline do ${{IDB_STORE_NAME}} (client_sync_id=${{payload.client_sync_id}}).`;
+      `Připraven opravný dodatek ${{pendingAmendmentProtocolId}} k protokolu ${{pendingAmendmentOf}} — nyní klikněte na Synchronizovat.`;
+  }});
+
+  document.getElementById("btn-save-offline").addEventListener("click", async () => {{
+    const {{ payload, updated }} = await saveOrUpdateDraftOffline();
+    document.getElementById("sync-status").textContent = updated
+      ? `Koncept pro spis ${{payload.spis_id}} aktualizován v ${{IDB_STORE_NAME}} (client_sync_id=${{payload.client_sync_id}}).`
+      : `Koncept pro spis ${{payload.spis_id}} uložen offline do ${{IDB_STORE_NAME}} (client_sync_id=${{payload.client_sync_id}}).`;
   }});
 
   document.getElementById("btn-sync-now").addEventListener("click", async () => {{
     const status = document.getElementById("sync-status");
+    const conflictBox = document.getElementById("conflict-box");
+    if (conflictBox) conflictBox.style.display = "none";
     if (isOffline()) {{
-      const payload = buildSyncPayload();
-      await idbPut("sync_queue", payload);
-      formDirty = false;
-      lastSavedSyncId = payload.client_sync_id;
-      status.textContent = `Bez signálu: uloženo do IndexedDB fronty (${{payload.client_sync_id}}).`;
+      const {{ payload }} = await saveOrUpdateDraftOffline();
+      status.textContent = `Bez signálu: koncept uložen do IndexedDB fronty (${{payload.client_sync_id}}).`;
       return;
     }}
     const queued = await idbAll("sync_queue");
@@ -1138,12 +1454,16 @@ def render_mobile_html() -> str:
         currentForm.photos.length > 0 ||
         currentForm.signature.signature_svg ||
         currentForm.signature.signature_png_b64 ||
-        Object.values(currentForm.checklist || {{}}).some(Boolean) ||
+        Object.values(currentForm.checklist || {{}}).some((v) =>
+          typeof v === "object" && v !== null ? Boolean(v.checked || v.defect || v.note) : Boolean(v)
+        ) ||
         (currentForm.voice_dictations && currentForm.voice_dictations[0] &&
           (currentForm.voice_dictations[0].text_preview || currentForm.voice_dictations[0].audio_b64)))
     );
-    const alreadySavedUnchanged = lastSavedSyncId && queued.some((q) => q.client_sync_id === lastSavedSyncId) && !formDirty;
-    if (toSend.length === 0 || (hasDraft && !alreadySavedUnchanged)) {{
+    const sameIdx = toSend.findIndex((q) => q.client_sync_id === currentForm.client_sync_id);
+    if (sameIdx >= 0 && formDirty) {{
+      toSend[sameIdx] = currentForm;
+    }} else if (toSend.length === 0 || (hasDraft && sameIdx < 0)) {{
       toSend.push(currentForm);
     }}
     const results = [];
@@ -1155,17 +1475,28 @@ def render_mobile_html() -> str:
       }});
       const body = await res.json();
       results.push({{ http_status: res.status, body }});
+      if (res.status === 409) {{
+        showConflictBanner(body, item);
+        continue;
+      }}
       const confirmedDurable = Boolean(
         res.ok && body && body.ok !== false && body.persisted !== false &&
         (body.protocol_sha256 || (body.sync && (body.sync.protocol_sha256 || (body.sync.results && body.sync.results.length > 0))))
       );
       if (confirmedDurable && item.client_sync_id) {{
         await idbDelete("sync_queue", item.client_sync_id);
+        if (item.spis_id) {{
+          await idbDelete("drafts", item.spis_id);
+        }}
         if (item.client_sync_id === currentForm.client_sync_id) {{
           formDirty = false;
+          activeDraftSyncId = null;
+          pendingAmendmentOf = "";
+          pendingAmendmentProtocolId = "";
         }}
       }}
     }}
+    await renderDraftsList();
     status.textContent = JSON.stringify(results, null, 2);
   }});
 
@@ -1176,6 +1507,7 @@ def render_mobile_html() -> str:
   }}
   renderChecklist();
   refreshNetworkBadge();
+  restoreDraftsAndActiveForm().catch(() => {{}});
 }})();
 </script>
 </body>
@@ -1242,6 +1574,42 @@ def _build_pdf_v14_pages(lines: Sequence[tuple[bool, str]]) -> list[bytes]:
     return pages
 
 
+def _wrap_pdf_lines(prefix: str, text: str, max_chars: int = 88) -> list[str]:
+    """Rozdělí dlouhý text na čitelné PDF řádky bez oříznutí obsahu."""
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return []
+    first_budget = max(20, max_chars - len(prefix))
+    words = clean.split(" ")
+    out: list[str] = []
+    cur = ""
+    limit = first_budget
+    lead = prefix
+    for word in words:
+        if not cur:
+            if len(word) <= limit:
+                cur = word
+            else:
+                out.append(lead + word[:limit])
+                rest = word[limit:]
+                lead = "  "
+                limit = max(20, max_chars - len(lead))
+                while len(rest) > limit:
+                    out.append(lead + rest[:limit])
+                    rest = rest[limit:]
+                cur = rest
+        elif len(cur) + 1 + len(word) <= limit:
+            cur = f"{cur} {word}"
+        else:
+            out.append(lead + cur)
+            lead = "  "
+            limit = max(20, max_chars - len(lead))
+            cur = word
+    if cur:
+        out.append(lead + cur)
+    return out
+
+
 def generate_immutable_protocol_pdf(protocol_doc: Mapping[str, Any]) -> tuple[bytes, str]:
     """Vygeneruje platný deterministický PDF v1.4 dokument a spočítá jeho SHA-256 otisk."""
     spis_id = str(protocol_doc.get("spis_id") or "")
@@ -1250,6 +1618,10 @@ def generate_immutable_protocol_pdf(protocol_doc: Mapping[str, Any]) -> tuple[by
     technician_id = str(protocol_doc.get("technician_id") or "")
     locked_at = str(protocol_doc.get("locked_at") or "2026-01-01T00:00:00+00:00")
     client_sync_id = str(protocol_doc.get("client_sync_id") or "")
+    protocol_status = str(protocol_doc.get("protocol_status") or "LOCKED")
+    amendment_of = str(protocol_doc.get("amendment_of_protocol_id") or "").strip()
+    amendment_reason = str(protocol_doc.get("amendment_reason") or "").strip()
+    top_defect_note = str(protocol_doc.get("defect_note") or "").strip()
     meter = protocol_doc.get("meter") or {}
     checklist = protocol_doc.get("checklist") or {}
     photos = protocol_doc.get("photos") or []
@@ -1257,9 +1629,17 @@ def generate_immutable_protocol_pdf(protocol_doc: Mapping[str, Any]) -> tuple[by
     dictations = protocol_doc.get("voice_dictations") or []
 
     lines: list[tuple[bool, str]] = [
-        (True, f"Spis: {spis_id} | Protokol: {protocol_id} | Stav: LOCKED"),
+        (True, f"Spis: {spis_id} | Protokol: {protocol_id} | Stav: {protocol_status}"),
         (False, f"Typ vyjezdu: {dispatch_type} | Technik ID: {technician_id} | Zamceno: {locked_at}"),
         (False, f"Idempotency / client_sync_id: {client_sync_id}"),
+    ]
+    if amendment_of:
+        lines.append((True, f"Opravny dodatek k protokolu: {amendment_of}"))
+        if amendment_reason:
+            for ln in _wrap_pdf_lines("Duvod dodatku: ", amendment_reason):
+                lines.append((False, ln))
+
+    lines.extend([
         (True, "--- Meridlo a kalibracni zamek (M-08) ---"),
         (
             False,
@@ -1272,10 +1652,44 @@ def generate_immutable_protocol_pdf(protocol_doc: Mapping[str, Any]) -> tuple[by
             f"Paperless: {meter.get('paperless_url', '')}",
         ),
         (True, "--- Serverove overeny kontrolni seznam (checklist) ---"),
-    ]
+    ])
+
+    collected_defects: list[tuple[str, str]] = []
     for item in checklist.get("items", []):
-        mark = "OK" if item.get("checked") else "VOLITELNE"
-        lines.append((False, f"[{mark}] {item.get('id', '')}: {item.get('label', '')}"))
+        item_id = str(item.get("id") or "")
+        item_label = str(item.get("label") or "")
+        item_note = str(item.get("defect_note") or item.get("note") or "").strip()
+        is_defect = bool(
+            item.get("has_defect")
+            or str(item.get("result") or "").strip().upper() == "ZAVADA"
+            or bool(str(item.get("defect_note") or "").strip())
+            or (item_id == "poznamka_zavady" and bool(item_note))
+        )
+        if is_defect:
+            lines.append((True, f"[ZAVADA] {item_id}: {item_label}"))
+            detail_text = item_note or "Zaznamenana zavada bez doplnujiciho textu."
+            for ln in _wrap_pdf_lines("  Popis zavady: ", detail_text):
+                lines.append((False, ln))
+            collected_defects.append((item_id, detail_text))
+        elif item.get("checked"):
+            lines.append((False, f"[OK] {item_id}: {item_label}"))
+            if item_note:
+                for ln in _wrap_pdf_lines("  Poznamka: ", item_note):
+                    lines.append((False, ln))
+        else:
+            lines.append((False, f"[VOLITELNE] {item_id}: {item_label}"))
+
+    if top_defect_note and all(top_defect_note != txt for _, txt in collected_defects):
+        collected_defects.append(("defect_note", top_defect_note))
+
+    lines.append((True, "--- Zjistene zavady a celkovy zaver ---"))
+    if collected_defects:
+        lines.append((True, f"Vysledek kontroly: ZJISTENY ZAVADY ({len(collected_defects)}) — neni bez zavad"))
+        for idx, (def_id, def_text) in enumerate(collected_defects, 1):
+            for ln in _wrap_pdf_lines(f"Zavada #{idx} [{def_id}]: ", def_text):
+                lines.append((False, ln))
+    else:
+        lines.append((False, "Vysledek kontroly: Provedeno bez zapsane zavady."))
 
     lines.append((True, f"--- Fotodokumentace ({len(photos)} ks s GPS a SHA-256) ---"))
     for idx, photo in enumerate(photos, 1):
@@ -1300,13 +1714,16 @@ def generate_immutable_protocol_pdf(protocol_doc: Mapping[str, Any]) -> tuple[by
     lines.append((True, f"--- Hlasove poznamky ({STT_ENGINE} / {AIRGAP_ZONE} / Kanal R={KANAL_R_MODE}) ---"))
     if dictations:
         for d in dictations:
-            lines.append(
-                (
-                    False,
-                    f"Diktat {d.get('dictation_id', '')}: stav={d.get('queue_status', '')}, "
-                    f"kanal_r={d.get('kanal_r', KANAL_R_MODE)}, text={str(d.get('text_preview', ''))[:70]}",
-                )
+            header_prefix = (
+                f"Diktat {d.get('dictation_id', '')}: stav={d.get('queue_status', '')}, "
+                f"kanal_r={d.get('kanal_r', KANAL_R_MODE)}, text="
             )
+            preview = str(d.get("text_preview") or "").strip()
+            if preview:
+                for ln in _wrap_pdf_lines(header_prefix, preview):
+                    lines.append((False, ln))
+            else:
+                lines.append((False, header_prefix + "(prazdne)"))
     else:
         lines.append((False, "Bez hlasove poznamky."))
 
@@ -1548,7 +1965,14 @@ class FieldPwaEngine:
         elif isinstance(checklist_answers, Sequence) and not isinstance(checklist_answers, (str, bytes)):
             for entry in checklist_answers:
                 if isinstance(entry, Mapping) and entry.get("id"):
-                    answers_map[str(entry["id"])] = entry.get("checked", entry.get("ok", entry.get("value")))
+                    has_rich_fields = any(
+                        k in entry for k in ("note", "defect_note", "zavada", "defect", "has_defect", "result", "status", "text")
+                    )
+                    answers_map[str(entry["id"])] = (
+                        dict(entry)
+                        if has_rich_fields
+                        else entry.get("checked", entry.get("ok", entry.get("value")))
+                    )
         else:
             raise FieldPwaError(
                 422,
@@ -1559,25 +1983,51 @@ class FieldPwaEngine:
 
         missing_items: list[str] = []
         evaluated_items: list[dict[str, Any]] = []
+        defects: list[dict[str, str]] = []
         for item in template:
             item_id = item["id"]
             raw_val = answers_map.get(item_id)
             if isinstance(raw_val, Mapping):
-                checked = bool(raw_val.get("checked") or raw_val.get("ok"))
-                note = str(raw_val.get("note") or "")
+                note = str(
+                    raw_val.get("defect_note")
+                    or raw_val.get("zavada")
+                    or raw_val.get("note")
+                    or raw_val.get("text")
+                    or ""
+                ).strip()
+                raw_status = str(raw_val.get("result") or raw_val.get("status") or "").strip().upper()
+                explicit_defect = raw_val.get("defect") if "defect" in raw_val else raw_val.get("has_defect")
+                has_defect = bool(
+                    explicit_defect is True
+                    or str(raw_val.get("defect_note") or "").strip()
+                    or str(raw_val.get("zavada") or "").strip()
+                    or raw_status in {"ZAVADA", "ZÁVADA", "DEFECT", "NOK", "FAIL", "NEVYHOVUJE"}
+                    or (item_id == "poznamka_zavady" and bool(note) and explicit_defect is not False)
+                )
+                checked = bool(raw_val.get("checked") or raw_val.get("ok") or has_defect or bool(note))
+            elif isinstance(raw_val, str):
+                note = raw_val.strip()
+                checked = bool(note)
+                has_defect = bool(note) and (item_id == "poznamka_zavady" or "zavad" in item_id.lower())
             else:
                 checked = bool(raw_val)
                 note = ""
+                has_defect = False
 
             if item["required"] and not checked:
                 missing_items.append(item_id)
+            if has_defect:
+                defects.append({"id": item_id, "label": item["label"], "note": note})
             evaluated_items.append(
                 {
                     "id": item_id,
                     "label": item["label"],
                     "required": item["required"],
                     "checked": checked,
+                    "has_defect": has_defect,
+                    "result": "ZAVADA" if has_defect else ("OK" if checked else "VOLITELNE"),
                     "note": note,
+                    "defect_note": note if has_defect else "",
                 }
             )
 
@@ -1596,6 +2046,9 @@ class FieldPwaEngine:
             "dispatch_type": dispatch_type,
             "completed_required": sum(1 for i in evaluated_items if i["required"] and i["checked"]),
             "total_required": sum(1 for i in evaluated_items if i["required"]),
+            "has_defects": bool(defects),
+            "defects_count": len(defects),
+            "defects": defects,
             "items": evaluated_items,
         }
 
@@ -1942,6 +2395,84 @@ class FieldPwaEngine:
             )
         return normalized
 
+    @staticmethod
+    def _compute_sync_payload_fingerprint(payload: Mapping[str, Any]) -> tuple[str, dict[str, str]]:
+        """Spočítá deterministický otisk obsahu synchronizační dávky a otisky dílčích sekcí."""
+        spis_id = str(payload.get("spis_id") or "").strip().upper()
+        protocol_id = str(payload.get("protocol_id") or (f"PROT-{spis_id}" if spis_id else "")).strip()
+        meter_in = payload.get("meter") or payload.get("meter_code")
+        if isinstance(meter_in, Mapping):
+            meter_code = str(meter_in.get("evidencni_cislo") or meter_in.get("meter_code") or "").strip().upper()
+        else:
+            meter_code = str(meter_in or "").strip().upper()
+
+        norm_photos: list[dict[str, Any]] = []
+        for idx, ph in enumerate(payload.get("photos") or [], 1):
+            if not isinstance(ph, Mapping):
+                norm_photos.append({"index": idx, "raw": str(ph)})
+                continue
+            sha = str(ph.get("sha256") or "").strip().lower()
+            if not sha:
+                raw_bytes = ph.get("content_bytes")
+                raw_b64 = ph.get("content_b64")
+                if isinstance(raw_bytes, (bytes, bytearray)):
+                    sha = hashlib.sha256(bytes(raw_bytes)).hexdigest()
+                elif isinstance(raw_b64, str) and raw_b64.strip():
+                    sha = hashlib.sha256(raw_b64.strip().encode("utf-8")).hexdigest()
+            norm_photos.append(
+                {
+                    "filename": str(ph.get("filename") or f"foto-{idx:02d}.jpg").strip(),
+                    "captured_at": str(ph.get("captured_at") or "").strip(),
+                    "gps": ph.get("gps") if isinstance(ph.get("gps"), Mapping) else {},
+                    "sha256": sha,
+                }
+            )
+
+        sig_in = payload.get("signature") if isinstance(payload.get("signature"), Mapping) else {}
+        norm_sig = {
+            "signer_name": str(sig_in.get("signer_name") or "").strip(),
+            "signed_at": str(sig_in.get("signed_at") or "").strip(),
+            "signature_svg": str(sig_in.get("signature_svg") or "").strip(),
+            "signature_png_b64": str(sig_in.get("signature_png_b64") or "").strip(),
+        }
+
+        norm_dictations: list[dict[str, Any]] = []
+        for d in payload.get("voice_dictations") or []:
+            if not isinstance(d, Mapping):
+                norm_dictations.append({"raw": str(d)})
+                continue
+            audio_b64 = str(d.get("audio_b64") or "").strip()
+            norm_dictations.append(
+                {
+                    "dictation_id": str(d.get("dictation_id") or "").strip(),
+                    "mode": str(d.get("mode") or "offline_parakeet_queue").strip(),
+                    "kanal_r": str(d.get("kanal_r") or KANAL_R_MODE).strip().upper(),
+                    "text_preview": str(d.get("text_preview") or "").strip(),
+                    "audio_sha256": hashlib.sha256(audio_b64.encode("utf-8")).hexdigest() if audio_b64 else "",
+                }
+            )
+
+        sections = {
+            "header": {
+                "spis_id": spis_id,
+                "protocol_id": protocol_id,
+                "dispatch_type": str(payload.get("dispatch_type") or "").strip(),
+                "technician_id": str(payload.get("technician_id") or "3403").strip(),
+                "is_practice": bool(payload.get("is_practice")),
+                "amendment_of_protocol_id": str(payload.get("amendment_of_protocol_id") or "").strip(),
+                "amendment_reason": str(payload.get("amendment_reason") or "").strip(),
+            },
+            "meter": {"evidencni_cislo": meter_code},
+            "checklist": payload.get("checklist"),
+            "defect_note": str(payload.get("defect_note") or payload.get("poznamka_zavady") or "").strip(),
+            "photos": norm_photos,
+            "signature": norm_sig,
+            "voice_dictations": norm_dictations,
+        }
+        section_hashes = {k: _canonical_json_sha256(v) for k, v in sections.items()}
+        overall = _canonical_json_sha256(section_hashes)
+        return overall, section_hashes
+
     def _process_single_sync(
         self,
         payload: Mapping[str, Any],
@@ -1958,9 +2489,40 @@ class FieldPwaEngine:
                     "Chybí `client_sync_id` nebo `idempotency_key` pro idempotentní synchronizaci.",
                 )
 
-            # 1. Idempotence: opakované odeslání stejného klíče nikdy nevytvoří duplicitní spis ani dokument.
+            incoming_fp, incoming_sections = self._compute_sync_payload_fingerprint(payload)
+
+            # 1. Idempotence vs. konflikt obsahu pod stejným klíčem:
+            #    Shodný obsah -> HTTP 200 deduplicated=True; změněný obsah -> HTTP 409 IDEMPOTENCY_CONFLICT!
             existing = self._state["sync_records"].get(idempotency_key)
             if existing is not None:
+                stored_fp = str(existing.get("payload_fingerprint") or "")
+                stored_sections = existing.get("payload_section_hashes") or {}
+                if stored_fp and stored_fp != incoming_fp:
+                    changed_fields = [
+                        k for k, v in incoming_sections.items()
+                        if stored_sections.get(k) != v
+                    ]
+                    existing_proto_id = str(existing.get("protocol_id") or "")
+                    raise FieldPwaError(
+                        409,
+                        "IDEMPOTENCY_CONFLICT",
+                        (
+                            f"Konflikt idempotency klíče '{idempotency_key}': obsah protokolu {existing_proto_id} "
+                            f"byl změněn ({', '.join(changed_fields) or 'obsah'}). "
+                            "Původní uzamčený záznam nelze tiše přepsat — založte opravný dodatek s novým klíčem."
+                        ),
+                        details={
+                            "idempotency_key": idempotency_key,
+                            "existing_protocol_id": existing_proto_id,
+                            "existing_sha256": existing.get("protocol_sha256", ""),
+                            "existing_payload_fingerprint": stored_fp,
+                            "incoming_payload_fingerprint": incoming_fp,
+                            "changed_fields": changed_fields,
+                            "suggested_action": "CREATE_AMENDMENT",
+                            "suggested_amendment_protocol_id": f"{existing_proto_id}-DODATEK-1",
+                            "amendment_hint": "Odešlete nový požadavek s novým idempotency_key a polem amendment_of_protocol_id.",
+                        },
+                    )
                 return {
                     **existing,
                     "deduplicated": True,
@@ -2025,6 +2587,12 @@ class FieldPwaEngine:
             )
 
             is_practice = bool(payload.get("is_practice"))
+            amendment_of_protocol_id = ""
+            raw_amendment = str(payload.get("amendment_of_protocol_id") or "").strip()
+            if raw_amendment:
+                amendment_of_protocol_id = _validate_safe_id(raw_amendment, "amendment_of_protocol_id")
+            amendment_reason = str(payload.get("amendment_reason") or "").strip()
+            top_defect_note = str(payload.get("defect_note") or payload.get("poznamka_zavady") or "").strip()
 
             # 3. Generování deterministického neměnného PDF v1.4 protokolu.
             protocol_doc = {
@@ -2036,6 +2604,9 @@ class FieldPwaEngine:
                 "idempotency_key": idempotency_key,
                 "protocol_status": "PRACTICE" if is_practice else "LOCKED",
                 "is_practice": is_practice,
+                "amendment_of_protocol_id": amendment_of_protocol_id,
+                "amendment_reason": amendment_reason,
+                "defect_note": top_defect_note,
                 "locked_at": locked_at,
                 "meter": meter_res,
                 "checklist": checklist_res,
@@ -2212,6 +2783,16 @@ class FieldPwaEngine:
                 "deduplicated": False,
                 "client_sync_id": client_sync_id,
                 "idempotency_key": idempotency_key,
+                "payload_fingerprint": incoming_fp,
+                "payload_section_hashes": incoming_sections,
+                "amendment_of_protocol_id": amendment_of_protocol_id,
+                "amendment_reason": amendment_reason,
+                "has_defects": bool(checklist_res.get("has_defects") or top_defect_note),
+                "defects_count": int(checklist_res.get("defects_count") or 0) + (
+                    1
+                    if top_defect_note and all(top_defect_note != d.get("note") for d in checklist_res.get("defects") or [])
+                    else 0
+                ),
                 "spis_id": spis_id,
                 "protocol_id": protocol_id,
                 "dispatch_type": dispatch_type,

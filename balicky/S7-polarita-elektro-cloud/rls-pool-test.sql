@@ -1,5 +1,5 @@
 -- =====================================================================================
--- rls-pool-test.sql — Polarita Elektro Cloud · Blok 19 (S7) · Verze 5.2 (Polarita-5.2)
+-- rls-pool-test.sql — Polarita Elektro Cloud · Blok 19 (S7) · Verze 5.3 (Polarita-5.3)
 --
 -- EN: Tested on disposable PostgreSQL 18.7. Companion of rls-vzor.sql. That file runs in one
 --     transaction and switches roles with SET LOCAL ROLE; this script covers what it

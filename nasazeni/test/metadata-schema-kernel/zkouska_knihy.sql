@@ -4,7 +4,11 @@ DO $test$
 DECLARE
     kod text := polarita_test_spisy.zaloz(gen_random_uuid(),101)->>'case_id';
     cizi text := polarita_test_spisy.zaloz(gen_random_uuid(),101)->>'case_id';
+    kod_r4 text := polarita_test_spisy.zaloz(gen_random_uuid(),101)->>'case_id';
     id uuid := gen_random_uuid();
+    id_ke_kontrole uuid := gen_random_uuid();
+    id_faktura uuid := gen_random_uuid();
+    id_platna uuid := gen_random_uuid();
     otisk text := repeat('1',64);
     dnes date := (now() AT TIME ZONE 'Europe/Prague')::date;
     vysledek text;
@@ -12,6 +16,26 @@ BEGIN
     PERFORM polarita_test_spisy.prijmi_sanon(kod,id,otisk,42);
     IF polarita_test_spisy.zapis_revizi(kod,'TEST','R1',id,dnes-3,dnes,dnes+1) <> 'doklad'
     THEN RAISE EXCEPTION 'Přijata příloha v karanténě'; END IF;
+    -- R4: příloha ve stavu ke-kontrole nesmí založit termín revize ani blokovat skutečnou revizi
+    PERFORM polarita_test_spisy.prijmi_sanon(kod_r4,id_ke_kontrole,repeat('3',64),42);
+    IF NOT polarita_test_spisy.uzavri_ocr(id_ke_kontrole,kod_r4,repeat('3',64),repeat('4',64),2,'ke-kontrole')
+    THEN RAISE EXCEPTION 'Chybná příprava ke-kontrole'; END IF;
+    IF polarita_test_spisy.zapis_revizi(kod_r4,'TEST','R1',id_ke_kontrole,dnes-3,dnes,dnes) <> 'doklad'
+    THEN RAISE EXCEPTION 'Přijata neověřená příloha ve stavu ke-kontrole'; END IF;
+    -- R4: faktura (ani po dokončeném OCR) nesmí založit termín revize ani blokovat skutečnou revizi
+    PERFORM polarita_test_spisy.prijmi_sanon(kod_r4,id_faktura,repeat('5',64),42);
+    IF NOT polarita_test_spisy.uzavri_ocr(id_faktura,kod_r4,repeat('5',64),repeat('6',64),3,'ocr-hotovo')
+    THEN RAISE EXCEPTION 'Chybná příprava faktury'; END IF;
+    IF NOT polarita_test_spisy.oznac_druh_sanonu(id_faktura,kod_r4,'faktura')
+    THEN RAISE EXCEPTION 'Nepodařilo se označit druh faktura'; END IF;
+    IF polarita_test_spisy.zapis_revizi(kod_r4,'TEST','R1',id_faktura,dnes-3,dnes,dnes) <> 'doklad'
+    THEN RAISE EXCEPTION 'Přijata faktura jako revizní zpráva'; END IF;
+    -- Následná skutečná revizní zpráva pro stejný den a zařízení musí projít bez kolize
+    PERFORM polarita_test_spisy.prijmi_sanon(kod_r4,id_platna,repeat('7',64),42);
+    IF NOT polarita_test_spisy.uzavri_ocr(id_platna,kod_r4,repeat('7',64),repeat('8',64),4,'ocr-hotovo')
+    THEN RAISE EXCEPTION 'Chybná příprava platné revizní zprávy'; END IF;
+    IF polarita_test_spisy.zapis_revizi(kod_r4,'TEST','R1',id_platna,dnes-3,dnes,dnes+30) <> 'ulozeno'
+    THEN RAISE EXCEPTION 'Skutečná revizní zpráva narazila na kolizi po zamítnuté příloze'; END IF;
     IF NOT polarita_test_spisy.uzavri_ocr(id,kod,otisk,repeat('2',64),1,'ocr-hotovo')
     THEN RAISE EXCEPTION 'Chybná příprava testovacích dat'; END IF;
     IF polarita_test_spisy.zapis_revizi(cizi,'TEST','R1',id,dnes-3,dnes,dnes+1) <> 'doklad'

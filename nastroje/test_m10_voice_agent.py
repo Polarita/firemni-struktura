@@ -862,6 +862,105 @@ class TestM10VoiceAgent(unittest.TestCase):
         ]
         self.assertGreaterEqual(len(silence_frames), 8)
 
+    def test_gemini_live_connect_failure_emits_audible_tone_and_clean_termination(self) -> None:
+        """Regrese P2-16 (Polarita-5.3): při selhání spojení na Gemini Live musí přijít nenulový slyšitelný PCM tón a korektní ukončení AudioSocketu."""
+        # 1. Ověř samotný generátor tónu pro normalizovanou (0..1) i 16bitovou PCM amplitudu.
+        tone_norm = voice_agent.synthesize_pcm_tone(sample_rate=8000, duration_ms=160, freq_hz=425.0, amplitude=0.18)
+        samples_norm = voice_agent._unpack_pcm_s16le(tone_norm)
+        peak_norm = max(abs(s) for s in samples_norm)
+        self.assertGreater(peak_norm, 5000, f"Normalizovaná amplituda 0.18 nesmí zaokrouhlit na 0 (peak={peak_norm}).")
+
+        hold_samples = voice_agent._unpack_pcm_s16le(voice_agent.synthesize_hold_pulse_8k())
+        chime_samples = voice_agent._unpack_pcm_s16le(voice_agent.synthesize_transfer_chime_8k())
+        self.assertGreater(max(abs(s) for s in hold_samples), 1500)
+        self.assertGreater(max(abs(s) for s in chime_samples), 3500)
+
+        # 2. Vynucené selhání spojení na Gemini Live přes _run_gemini_live_bridge.
+        written_frames: list[tuple[int, bytes]] = []
+
+        class _CaptureWriter:
+            def is_closing(self) -> bool:
+                return False
+
+            def write(self, data: bytes) -> None:
+                if len(data) >= 3:
+                    mtype = data[0]
+                    mlen = int.from_bytes(data[1:3], "big")
+                    written_frames.append((mtype, data[3 : 3 + mlen]))
+
+            async def drain(self) -> None:
+                return None
+
+        class _BlockingReader:
+            def __init__(self) -> None:
+                self._ev = asyncio.Event()
+
+            async def readexactly(self, n: int) -> bytes:
+                await self._ev.wait()
+                raise EOFError("closed")
+
+        class _FailingGeminiClient:
+            def __init__(self, *, api_key: str, model: str) -> None:
+                self.api_key = api_key
+                self.model = model
+
+            async def connect(self, persona, *, system_prompt=None, enable_tools=True, timeout=10.0) -> None:
+                raise voice_agent._LiveWsClosed("Vynucený výpadek Gemini Live (P2-16 test).")
+
+            async def close(self) -> None:
+                return None
+
+        session = voice_agent.VoiceCallSession(call_id="00003602-0000-4000-8001-000792779599")
+
+        async def _run() -> None:
+            srv = voice_agent.VoiceAgentServer(host="127.0.0.1", port=0, health_port=0)
+            orig_cls = voice_agent.GeminiLiveWebSocketClient
+            voice_agent.GeminiLiveWebSocketClient = _FailingGeminiClient
+            try:
+                await srv._run_gemini_live_bridge(
+                    call_uuid="00003602-0000-4000-8001-000792779599",
+                    api_key="test-key",
+                    reader=_BlockingReader(),
+                    writer=_CaptureWriter(),
+                    resampler=voice_agent.StatefulPcmResampler(),
+                    echo_guard=voice_agent.PstnEchoGuard(),
+                    session=session,
+                )
+            finally:
+                voice_agent.GeminiLiveWebSocketClient = orig_cls
+
+        asyncio.run(_run())
+
+        frame_bytes = voice_agent.PSTN_FRAME_SAMPLES * 2
+        audio_frames = [payload for mtype, payload in written_frames if mtype == voice_agent.MSG_AUDIO_8K]
+        audible_frames = [
+            payload
+            for payload in audio_frames
+            if len(payload) == frame_bytes and max(abs(s) for s in voice_agent._unpack_pcm_s16le(payload)) >= 3000
+        ]
+        self.assertGreaterEqual(
+            len(audible_frames),
+            12,
+            f"Při selhání Gemini musí být odeslán slyšitelný chybový tón (>= 12 nenulových 20ms PCM rámců, přišlo {len(audible_frames)}).",
+        )
+        all_audible_samples = [s for payload in audible_frames for s in voice_agent._unpack_pcm_s16le(payload)]
+        self.assertGreater(max(abs(s) for s in all_audible_samples), 5000)
+
+        # Musí následovat korektní ukončení AudioSocketu (MSG_ERROR a MSG_HANGUP) až PO slyšitelném tónu.
+        msg_types = [mtype for mtype, _ in written_frames]
+        self.assertIn(voice_agent.MSG_ERROR, msg_types)
+        self.assertIn(voice_agent.MSG_HANGUP, msg_types)
+        last_audible_idx = max(
+            i for i, (mt, pl) in enumerate(written_frames)
+            if mt == voice_agent.MSG_AUDIO_8K and any(b != 0 for b in pl)
+        )
+        err_idx = msg_types.index(voice_agent.MSG_ERROR)
+        hangup_idx = msg_types.index(voice_agent.MSG_HANGUP)
+        self.assertLess(last_audible_idx, err_idx)
+        self.assertLess(err_idx, hangup_idx)
+        self.assertTrue(session.call_ended)
+        self.assertEqual(session.call_end_reason, "live_connect_failed")
+
 
 if __name__ == "__main__":
     unittest.main()

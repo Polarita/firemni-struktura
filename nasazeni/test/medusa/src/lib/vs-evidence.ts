@@ -16,9 +16,32 @@ export interface AllocateVsResult {
   authoritative: true
   source: "server_db"
   created: boolean
+  preserved_historical?: boolean
+}
+
+export class VsCollisionError extends Error {
+  readonly code = "VS_COLLISION"
+  readonly vs: string
+  readonly orderRef: string
+
+  constructor(message: string, orderRef: string, vs: string) {
+    super(message)
+    this.name = "VsCollisionError"
+    this.orderRef = orderRef
+    this.vs = vs
+  }
 }
 
 let tableEnsuredPromise: Promise<void> | null = null
+
+export function normalizeValidVs(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null
+  const clean = String(raw).trim()
+  if (/^[0-9]{1,10}$/.test(clean) && /[1-9]/.test(clean)) {
+    return clean
+  }
+  return null
+}
 
 export function hashFullOrderIdTo10DigitVs(fullText: string): string {
   const text = String(fullText || "")
@@ -68,6 +91,57 @@ export function deriveInitialVsCandidate(
   return hashFullOrderIdTo10DigitVs(orderRef)
 }
 
+export async function backfillLegacyOrdersToVsEvidence(pg: PgRawConnection): Promise<void> {
+  try {
+    await pg.raw(
+      `WITH legacy_candidates AS (
+         SELECT
+           o.id AS order_ref,
+           o.display_id::text AS display_id,
+           COALESCE(
+             CASE WHEN BTRIM(COALESCE(o.metadata->>'variable_symbol', '')) ~ '^[0-9]{1,10}$'
+                   AND BTRIM(COALESCE(o.metadata->>'variable_symbol', '')) ~ '[1-9]'
+                  THEN BTRIM(o.metadata->>'variable_symbol') END,
+             CASE WHEN BTRIM(COALESCE(o.metadata->>'vs', '')) ~ '^[0-9]{1,10}$'
+                   AND BTRIM(COALESCE(o.metadata->>'vs', '')) ~ '[1-9]'
+                  THEN BTRIM(o.metadata->>'vs') END,
+             CASE WHEN BTRIM(COALESCE(o.metadata->>'payment_vs', '')) ~ '^[0-9]{1,10}$'
+                   AND BTRIM(COALESCE(o.metadata->>'payment_vs', '')) ~ '[1-9]'
+                  THEN BTRIM(o.metadata->>'payment_vs') END,
+             CASE WHEN o.display_id IS NOT NULL
+                   AND o.display_id::text ~ '^[0-9]{1,10}$'
+                   AND o.display_id::text ~ '[1-9]'
+                  THEN o.display_id::text END
+           ) AS legacy_vs
+         FROM public."order" o
+         WHERE o.deleted_at IS NULL
+       ),
+       unique_legacy AS (
+         SELECT order_ref, display_id, legacy_vs
+         FROM legacy_candidates
+         WHERE legacy_vs IS NOT NULL
+           AND legacy_vs IN (
+             SELECT legacy_vs
+             FROM legacy_candidates
+             WHERE legacy_vs IS NOT NULL
+             GROUP BY legacy_vs
+             HAVING COUNT(*) = 1
+           )
+       )
+       INSERT INTO public.polarita_vs_evidence (order_ref, vs, display_id)
+       SELECT ul.order_ref, ul.legacy_vs, ul.display_id
+       FROM unique_legacy ul
+       WHERE NOT EXISTS (
+         SELECT 1 FROM public.polarita_vs_evidence ve
+         WHERE ve.order_ref = ul.order_ref OR ve.vs = ul.legacy_vs
+       )
+       ON CONFLICT DO NOTHING`,
+    )
+  } catch {
+    // Non-Medusa synthetic test DB without public."order" can skip legacy backfill.
+  }
+}
+
 export async function ensureVsEvidenceTable(pg: PgRawConnection): Promise<void> {
   if (!tableEnsuredPromise) {
     tableEnsuredPromise = pg
@@ -79,6 +153,7 @@ export async function ensureVsEvidenceTable(pg: PgRawConnection): Promise<void> 
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )`,
       )
+      .then(() => backfillLegacyOrdersToVsEvidence(pg))
       .then(() => undefined)
       .catch((err) => {
         tableEnsuredPromise = null
@@ -107,6 +182,40 @@ async function syncOrderMetadataVs(
     )
   } catch {
     // Non-Medusa synthetic order_ref (e.g. direct collision test) does not require a row in public."order".
+  }
+}
+
+async function isVsClaimedByOtherOrder(
+  pg: PgRawConnection,
+  orderRef: string,
+  candidate: string,
+): Promise<boolean> {
+  try {
+    const claimed = await pg.raw(
+      `SELECT id FROM public."order"
+       WHERE deleted_at IS NULL
+         AND id <> ?::text
+         AND (
+           NULLIF(BTRIM(COALESCE(metadata->>'variable_symbol', '')), '') = ?::text
+           OR NULLIF(BTRIM(COALESCE(metadata->>'vs', '')), '') = ?::text
+           OR NULLIF(BTRIM(COALESCE(metadata->>'payment_vs', '')), '') = ?::text
+           OR (
+             display_id IS NOT NULL
+             AND display_id::text = ?::text
+             AND COALESCE(
+               NULLIF(BTRIM(COALESCE(metadata->>'variable_symbol', '')), ''),
+               NULLIF(BTRIM(COALESCE(metadata->>'vs', '')), ''),
+               NULLIF(BTRIM(COALESCE(metadata->>'payment_vs', '')), ''),
+               display_id::text
+             ) = ?::text
+           )
+         )
+       LIMIT 1`,
+      [orderRef, candidate, candidate, candidate, candidate, candidate],
+    )
+    return claimed.rows.length > 0
+  } catch {
+    return false
   }
 }
 
@@ -145,28 +254,40 @@ export async function allocateAuthoritativeVs(
     }
   }
 
+  // Always inspect public."order" for BOTH historical metadata formats (variable_symbol, vs, payment_vs)
+  // and display_id so an already communicated historical VS is NEVER overwritten.
   let effectiveDisplayId = displayIdStr
-  if (!effectiveDisplayId) {
-    try {
-      const orderRow = await pg.raw(
-        `SELECT display_id, metadata->>'variable_symbol' AS meta_vs, metadata->>'vs' AS meta_vs_short
-         FROM public."order" WHERE id = ?::text LIMIT 1`,
-        [ref],
-      )
-      if (orderRow.rows.length > 0) {
-        const r = orderRow.rows[0]
-        if (r.display_id !== undefined && r.display_id !== null) {
-          effectiveDisplayId = String(r.display_id)
-        }
+  let historicalVs: string | null = null
+  try {
+    const orderRow = await pg.raw(
+      `SELECT
+         display_id,
+         metadata->>'variable_symbol' AS meta_vs,
+         metadata->>'vs' AS meta_vs_short,
+         metadata->>'payment_vs' AS meta_payment_vs
+       FROM public."order"
+       WHERE id = ?::text AND deleted_at IS NULL
+       LIMIT 1`,
+      [ref],
+    )
+    if (orderRow.rows.length > 0) {
+      const r = orderRow.rows[0]
+      if (!effectiveDisplayId && r.display_id !== undefined && r.display_id !== null) {
+        effectiveDisplayId = String(r.display_id)
       }
-    } catch {
-      // Ignore if public."order" lookup is unavailable.
+      historicalVs =
+        normalizeValidVs(r.meta_vs) ||
+        normalizeValidVs(r.meta_vs_short) ||
+        normalizeValidVs(r.meta_payment_vs)
     }
+  } catch {
+    // Ignore if public."order" lookup is unavailable.
   }
 
-  const initialCandidate = deriveInitialVsCandidate(ref, effectiveDisplayId, input.preferredVs)
-
-  const tryInsert = async (candidate: string): Promise<string | null> => {
+  const tryInsert = async (candidate: string, allowClaimedCheck: boolean): Promise<string | null> => {
+    if (allowClaimedCheck && (await isVsClaimedByOtherOrder(pg, ref, candidate))) {
+      return null
+    }
     const inserted = await pg.raw(
       `INSERT INTO public.polarita_vs_evidence (order_ref, vs, display_id)
        VALUES (?::text, ?::text, ?::text)
@@ -187,7 +308,40 @@ export async function allocateAuthoritativeVs(
     return null
   }
 
-  const firstWin = await tryInsert(initialCandidate)
+  // If this existing order ALREADY has a communicated historical VS in metadata, preserve it strictly.
+  if (historicalVs) {
+    const claimedElsewhere = await isVsClaimedByOtherOrder(pg, ref, historicalVs)
+    if (claimedElsewhere) {
+      throw new VsCollisionError(
+        `Kolize historického VS ${historicalVs} u objednávky ${ref} — předat k ručnímu dořešení účetní (3601).`,
+        ref,
+        historicalVs,
+      )
+    }
+    const preserved = await tryInsert(historicalVs, false)
+    if (preserved) {
+      await syncOrderMetadataVs(pg, ref, preserved)
+      return {
+        order_ref: ref,
+        display_id: effectiveDisplayId,
+        variable_symbol: preserved,
+        vs: preserved,
+        authoritative: true,
+        source: "server_db",
+        created: true,
+        preserved_historical: true,
+      }
+    }
+    throw new VsCollisionError(
+      `Historický VS ${historicalVs} pro objednávku ${ref} je již obsazen jinou objednávkou — předat účetní (3601).`,
+      ref,
+      historicalVs,
+    )
+  }
+
+  const initialCandidate = deriveInitialVsCandidate(ref, effectiveDisplayId, input.preferredVs)
+
+  const firstWin = await tryInsert(initialCandidate, true)
   if (firstWin) {
     await syncOrderMetadataVs(pg, ref, firstWin)
     return {
@@ -203,7 +357,7 @@ export async function allocateAuthoritativeVs(
 
   for (let salt = 1; salt <= 10000; salt += 1) {
     const saltedCandidate = hashFullOrderIdTo10DigitVs(`${ref}#${salt}`)
-    const won = await tryInsert(saltedCandidate)
+    const won = await tryInsert(saltedCandidate, true)
     if (won) {
       await syncOrderMetadataVs(pg, ref, won)
       return {

@@ -15,9 +15,11 @@ ALTER TABLE polarita_test_spisy.prijem_sanonu
     ADD COLUMN IF NOT EXISTS uzavreno timestamptz,
     ADD COLUMN IF NOT EXISTS dokument bigint CHECK (dokument > 0),
     ADD COLUMN IF NOT EXISTS stav text NOT NULL DEFAULT 'v-karantene'
-        CHECK (stav IN ('v-karantene','odmitnuto','ocr-hotovo','ke-kontrole'));
+        CHECK (stav IN ('v-karantene','odmitnuto','ocr-hotovo','ke-kontrole')),
+    ADD COLUMN IF NOT EXISTS druh_dokumentu text NOT NULL DEFAULT 'revizni-zprava'
+        CHECK (druh_dokumentu IN ('revizni-zprava','revize','faktura','objednavka','priloha','neovereno','jiny'));
 CREATE OR REPLACE VIEW polarita_test_spisy.potvrzeni_sanonu AS
-SELECT p.priloha,k.case_id,p.prijato,p.prijato + interval '48 hours' AS termin,p.bajtu,p.stav,p.dokument
+SELECT p.priloha,k.case_id,p.prijato,p.prijato + interval '48 hours' AS termin,p.bajtu,p.stav,p.dokument,p.druh_dokumentu
 FROM polarita_test_spisy.prijem_sanonu p JOIN polarita_test_spisy.karty k ON k.pozadavek=p.spis;
 
 CREATE OR REPLACE FUNCTION polarita_test_spisy.prijmi_sanon(kod text,id uuid,sha text,velikost integer)
@@ -59,4 +61,17 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION polarita_test_spisy.uzavri_ocr(uuid,text,text,text,bigint,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION polarita_test_spisy.uzavri_ocr(uuid,text,text,text,bigint,text) TO pol_prijem_sanonu;
+
+CREATE OR REPLACE FUNCTION polarita_test_spisy.oznac_druh_sanonu(id uuid,kod text,druh text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    IF druh IS NULL OR druh NOT IN ('revizni-zprava','revize','faktura','objednavka','priloha','neovereno','jiny') THEN
+        RETURN false;
+    END IF;
+    UPDATE polarita_test_spisy.prijem_sanonu p SET druh_dokumentu=druh
+        FROM polarita_test_spisy.karty k WHERE p.priloha=id AND p.spis=k.pozadavek AND k.case_id=kod;
+    RETURN FOUND;
+END $$;
+REVOKE ALL ON FUNCTION polarita_test_spisy.oznac_druh_sanonu(uuid,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION polarita_test_spisy.oznac_druh_sanonu(uuid,text,text) TO pol_prijem_sanonu,pol_metadata_api;
 COMMIT;

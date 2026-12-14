@@ -22,23 +22,59 @@ from tempfile import TemporaryDirectory
 _SNAP_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 RTO_TARGET_SECONDS = 3600
 RPO_TARGET_SECONDS = 900
+INCUS_INIT_TIMEOUT_SECONDS = 600
+INCUS_START_TIMEOUT_SECONDS = 300
 OFFSITE_CONFIG_PATH = Path("/etc/polarita/restic-offsite/config.json")
 REMOTE_VERIFY_PROOF_PATH = WORK / "posledni-vzdalena-obnova-overeni.json"
+
+
+_UNSET = object()
 
 
 def evaluate_dr_slos(
     rto_s,
     rpo_s,
     *,
-    offsite_rpo_s=None,
+    offsite_rpo_s=_UNSET,
+    offsite_rpo_ok=None,
+    vzdaleny_zdroj_overen=None,
+    require_offsite=None,
     rto_target_s=RTO_TARGET_SECONDS,
     rpo_target_s=RPO_TARGET_SECONDS,
 ):
-    """Vyhodnotí odděleně RTO, RPO vůči snímku i off-site RPO vůči limitům (<= 60 min / <= 15 min)."""
+    """Vyhodnotí odděleně lokální (lokalni_rto_rpo_ok) a vzdálenou obnovu (vzdalena_rto_rpo_ok) vůči limitům (<= 60 min / <= 15 min)."""
     rto_val = round(float(rto_s), 3)
     rpo_val = round(float(rpo_s), 3)
     rto_ok = 0.0 <= rto_val <= float(rto_target_s)
     rpo_ok = 0.0 <= rpo_val <= float(rpo_target_s)
+    local_ok = rto_ok and rpo_ok
+
+    offsite_context_given = (
+        offsite_rpo_s is not _UNSET
+        or offsite_rpo_ok is not None
+        or vzdaleny_zdroj_overen is not None
+    )
+    enforce_offsite = (
+        bool(require_offsite) if require_offsite is not None else offsite_context_given
+    )
+
+    if offsite_rpo_s is _UNSET or offsite_rpo_s is None:
+        offsite_val = None
+        eff_offsite_ok = False
+    else:
+        offsite_val = round(float(offsite_rpo_s), 3)
+        eff_offsite_ok = 0.0 <= offsite_val <= float(rpo_target_s)
+    if offsite_rpo_ok is not None:
+        eff_offsite_ok = bool(eff_offsite_ok and bool(offsite_rpo_ok))
+
+    if vzdaleny_zdroj_overen is not None:
+        eff_remote_verified = bool(vzdaleny_zdroj_overen)
+    else:
+        eff_remote_verified = offsite_val is not None and eff_offsite_ok
+
+    remote_ok = bool(local_ok and eff_offsite_ok and eff_remote_verified)
+    overall_ok = remote_ok if enforce_offsite else local_ok
+
     result = {
         "rto_s": rto_val,
         "rto_cil_s": int(rto_target_s),
@@ -47,14 +83,13 @@ def evaluate_dr_slos(
         "rpo_vs_snimek_s": rpo_val,
         "rpo_cil_s": int(rpo_target_s),
         "rpo_ok": rpo_ok,
-        "rto_rpo_ok": rto_ok and rpo_ok,
+        "lokalni_rto_rpo_ok": local_ok,
+        "offsite_rpo_s": offsite_val,
+        "offsite_rpo_ok": eff_offsite_ok,
+        "vzdaleny_zdroj_overen": eff_remote_verified,
+        "vzdalena_rto_rpo_ok": remote_ok,
+        "rto_rpo_ok": overall_ok,
     }
-    if offsite_rpo_s is not None:
-        offsite_val = round(float(offsite_rpo_s), 3)
-        offsite_ok = 0.0 <= offsite_val <= float(rpo_target_s)
-        result["offsite_rpo_s"] = offsite_val
-        result["offsite_rpo_ok"] = offsite_ok
-        result["rto_rpo_ok"] = rto_ok and rpo_ok and offsite_ok
     return result
 
 
@@ -489,6 +524,189 @@ def resolve_remote_snapshot_linkage(local_snap, offsite_receipt_path):
     return {"vzdaleny_snimek_id": matched, "vzdaleny_zdroj_id": matched}
 
 
+def init_restore_container(
+    prepared,
+    name,
+    *,
+    runner=None,
+    init_timeout_s=INCUS_INIT_TIMEOUT_SECONDS,
+    start_timeout_s=INCUS_START_TIMEOUT_SECONDS,
+):
+    """Vytvoří a spustí izolovaný obnovovací Incus kontejner s bezpečným limitem pro zátěž (P1-10)."""
+    run_fn = runner or pg.run
+    run_fn(
+        "incus",
+        "init",
+        prepared,
+        name,
+        "-p",
+        "default",
+        "-p",
+        "sandbox_airgap",
+        "-c",
+        "limits.memory=1536MiB",
+        timeout=int(init_timeout_s),
+    )
+    run_fn("incus", "start", name, timeout=int(start_timeout_s))
+
+
+def cleanup_restore_container(ct_name, *, subprocess_run=None, timeout_s=120):
+    """Bezpečně odstraní dočasný obnovovací kontejner bez maskování původní výjimky."""
+    run_fn = subprocess_run or subprocess.run
+    try:
+        run_fn(
+            ["incus", "delete", "--force", ct_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=int(timeout_s),
+        )
+    except (subprocess.SubprocessError, OSError):
+        pass
+
+
+def _extract_restic_snapshot_into_container(
+    name,
+    snap_id,
+    *,
+    ca_file,
+    env,
+    target_dir,
+    timeout_s=600,
+):
+    """Stáhne Restic snapshot do dočasného taru a přenese přes incus file push (bez křehkého websocket stdin)."""
+    remote_tar = f"/var/tmp/obnova-snap-{secrets.token_hex(4)}.tar"
+    with TemporaryDirectory(prefix="polarita-obnova-dump-") as tmp_dir:
+        local_tar = Path(tmp_dir) / "snap.tar"
+        with local_tar.open("wb") as out_f:
+            subprocess.run(
+                ["restic", "--cacert", str(ca_file), "--no-cache", "-o", "rest.connections=4", "dump", snap_id, "/"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out_f,
+                check=True,
+                timeout=timeout_s,
+            )
+        subprocess.run(
+            ["incus", "file", "push", str(local_tar), f"{name}{remote_tar}"],
+            check=True,
+            timeout=timeout_s,
+        )
+    try:
+        subprocess.run(
+            [
+                "incus", "exec", "-T", name, "--",
+                "tar", "-xf", remote_tar, "--no-same-owner", "-C", target_dir,
+            ],
+            check=True,
+            timeout=timeout_s,
+        )
+    finally:
+        subprocess.run(
+            ["incus", "exec", "-T", name, "--", "rm", "-f", remote_tar],
+            check=False,
+            timeout=30,
+        )
+
+
+def stage_remote_wal_into_container(
+    name,
+    *,
+    remote_wal_env,
+    remote_ca,
+    remote_wal_snap_id=None,
+    restic_runner=None,
+    popen_factory=None,
+    exec_runner=None,
+):
+    """Stáhne nejnovější vzdálený WAL řetězec (wal-archiv) přímo do obnovovacího kontejneru pro PITR."""
+    def _default_restic(ca_file, env, args, check=True):
+        cmd = ["restic", "--cacert", str(ca_file), "--no-cache", "-o", "rest.connections=4", *args]
+        return subprocess.run(cmd, env=env, text=True, capture_output=True, check=check)
+
+    runner = restic_runner or _default_restic
+    snaps_res = runner(remote_ca, remote_wal_env, ["snapshots", "--no-lock", "--json"], check=True)
+    snaps = json.loads(snaps_res.stdout or "[]")
+    if not snaps:
+        raise RuntimeError("Vzdálený off-site repozitář wal-archiv neobsahuje žádný snímek")
+    if remote_wal_snap_id:
+        chosen = next((s for s in snaps if str(s.get("id") or "") == remote_wal_snap_id), None)
+        if chosen is None:
+            raise RuntimeError(f"Vzdálený WAL snímek {remote_wal_snap_id} nebyl nalezen")
+    else:
+        chosen = sorted(snaps, key=lambda s: str(s.get("time") or ""))[-1]
+    wal_snap_id = str(chosen["id"])
+
+    run_exec = exec_runner or subprocess.run
+    run_exec(
+        ["incus", "exec", "-T", name, "--", "install", "-d", "-m", "0700", "/var/tmp/obnova-polarita/remote-wal"],
+        check=True,
+        timeout=60,
+    )
+    if exec_runner is None and popen_factory is None:
+        _extract_restic_snapshot_into_container(
+            name,
+            wal_snap_id,
+            ca_file=remote_ca,
+            env=remote_wal_env,
+            target_dir="/var/tmp/obnova-polarita/remote-wal",
+            timeout_s=600,
+        )
+    else:
+        popen_cls = popen_factory or subprocess.Popen
+        with popen_cls(
+            ["restic", "--cacert", str(remote_ca), "--no-cache", "-o", "rest.connections=4", "dump", wal_snap_id, "/"],
+            env=remote_wal_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+        ) as dump:
+            with dump.stdout:
+                run_exec(
+                    [
+                        "incus",
+                        "exec",
+                        "-T",
+                        name,
+                        "--",
+                        "tar",
+                        "-xf",
+                        "-",
+                        "--no-same-owner",
+                        "-C",
+                        "/var/tmp/obnova-polarita/remote-wal",
+                    ],
+                    stdin=dump.stdout,
+                    check=True,
+                    timeout=600,
+                )
+            if dump.wait():
+                raise RuntimeError("Restic nedokončil čtení vzdáleného WAL snímku")
+
+    normalize_script = (
+        "set -euo pipefail\n"
+        "rw=/var/tmp/obnova-polarita/remote-wal\n"
+        "pitr=$(find \"$rw\" -maxdepth 4 -type f -name 'pitr-cil.txt' | head -n 1)\n"
+        "meta=$(find \"$rw\" -maxdepth 4 -type f -name 'wal-sync-meta.json' | head -n 1)\n"
+        "test -n \"$pitr\" && cp -f \"$pitr\" \"$rw/pitr-cil.txt\"\n"
+        "if [ -n \"$meta\" ]; then cp -f \"$meta\" \"$rw/wal-sync-meta.json\"; cat \"$rw/wal-sync-meta.json\"; else echo '{}'; fi\n"
+    )
+    meta_out = run_exec(
+        ["incus", "exec", "-T", name, "--", "bash", "-ec", normalize_script],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    ).stdout.strip()
+    meta_obj = json.loads(meta_out) if meta_out else {}
+    return {
+        "remote_wal_snapshot_id": wal_snap_id,
+        "remote_wal_snapshot_time": str(chosen.get("time") or ""),
+        "remote_wal_flush_utc": str(meta_obj.get("flush_utc") or ""),
+        "remote_wal_pitr_target": str(meta_obj.get("pitr_target") or ""),
+        "remote_wal_segment": str(meta_obj.get("wal_segment") or ""),
+    }
+
+
 def _query_cluster_max_tx_utc(name):
     """Dotáže obnovený cluster (db_paperclip) na poslední čas transakce/auditu jako záložní zdroj."""
     query = (
@@ -531,10 +749,16 @@ def main():
             raise SystemExit(1)
         return
 
-    use_remote = "--zdroj-vzdaleny" in args
+    use_remote = "--zdroj-vzdaleny" in args or "--zdroj-vzdaleny-wal" in args
+    use_remote_wal = use_remote and ("--bez-vzdaleneho-wal" not in args)
+    remote_wal_env = None
     if use_remote:
+        import wal_offsite_sync
         cfg, active_env = load_remote_offsite_env()
         active_ca = str(cfg["ca_file"])
+        if use_remote_wal:
+            remote_wal_repo = wal_offsite_sync.derive_wal_repo_url(cfg["repo_url"])
+            _, remote_wal_env = load_remote_offsite_env(repo_override=remote_wal_repo)
         snaps_raw = subprocess.run(
             ["restic", "--cacert", active_ca, "--no-cache", "-o", "rest.connections=4", "snapshots", "--json", "--no-lock"],
             env=active_env,
@@ -579,17 +803,8 @@ def main():
         if snap_dt is None:
             raise RuntimeError("Snímek neobsahuje platnou časovou značku")
         age = (datetime.now(timezone.utc) - snap_dt).total_seconds()
-        def _cleanup_container(ct_name: str = name) -> None:
-            subprocess.run(
-                ["incus", "delete", "--force", ct_name],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                timeout=120,
-            )
-        stack.callback(_cleanup_container)
-        pg.run("incus","init",prepared,name,"-p","default","-p","sandbox_airgap","-c","limits.memory=1536MiB")
-        pg.run("incus","start",name)
+        stack.callback(cleanup_restore_container, name)
+        init_restore_container(prepared, name)
         pg.start_restore_cluster(name)
         # Dočasný ověřovací cluster v izolované instanci může vypnout fsync a navýšit paměť pro rychlý import.
         # Pozn.: ALTER SYSTEM nelze spustit ve složeném `-c` (implicitní transakce), proto předáváme přes stdin.
@@ -606,13 +821,14 @@ def main():
         pg.inside(name,"install","-d","-m","0700","/var/tmp/obnova-polarita")
         phases["incus_init_s"] = round(time.monotonic() - phase_t0, 2)
         phase_t0 = time.monotonic()
-        with subprocess.Popen(["restic","--cacert",active_ca,"--no-cache","-o","rest.connections=4","dump",snap,"/"],env=active_env,
-                              stdin=subprocess.DEVNULL,stdout=subprocess.PIPE) as dump:
-            with dump.stdout:
-                subprocess.run(["incus","exec","-T",name,"--","tar","-xf","-","--no-same-owner",
-                                "-C","/var/tmp/obnova-polarita"],stdin=dump.stdout,check=True)
-            if dump.wait():
-                raise RuntimeError("Restic nedokončil čtení snapshotu")
+        _extract_restic_snapshot_into_container(
+            name,
+            snap,
+            ca_file=active_ca,
+            env=active_env,
+            target_dir="/var/tmp/obnova-polarita",
+            timeout_s=600,
+        )
         phases["restic_dump_s"] = round(time.monotonic() - phase_t0, 2)
         phase_t0 = time.monotonic()
         subprocess.run(["incus","file","push","--mode=0755","/srv/polarita/infra/openbao-test/bin/bao",name+"/var/tmp/bao"],check=True)
@@ -658,13 +874,32 @@ gzip -dc /var/tmp/obnova-polarita/cluster.sql.gz |
         pg.inside(name,"bash","-ec",
                   "runuser -u postgres -- /usr/lib/postgresql/18/bin/pg_ctl -D /var/lib/postgresql/obnova -m fast -w stop >/dev/null 2>&1 || true; "
                   "rm -rf /var/lib/postgresql/obnova /var/tmp/obnova-polarita/cluster.sql.gz")
+        remote_wal_staged = None
+        if use_remote_wal and remote_wal_env is not None:
+            remote_wal_staged = stage_remote_wal_into_container(
+                name,
+                remote_wal_env=remote_wal_env,
+                remote_ca=active_ca,
+            )
+            phases["remote_wal_fetch_s"] = round(time.monotonic() - phase_t0, 2)
+            phase_t0 = time.monotonic()
         pitr_meta = None
-        if subprocess.run(["incus","exec","-T",name,"--","test","-f","/var/tmp/obnova-polarita/pitr-cil.txt"]).returncode == 0:
+        if (
+            remote_wal_staged is not None
+            or subprocess.run(["incus","exec","-T",name,"--","test","-f","/var/tmp/obnova-polarita/pitr-cil.txt"]).returncode == 0
+        ):
             subprocess.run(["incus","exec","-T",name,"--","bash","-se"],input=(TEST/"zalohy/wal-obnov.sh").read_bytes(),check=True)
             if subprocess.run(["incus","exec","-T",name,"--","test","-f","/var/tmp/obnova-polarita/pitr-meta.json"]).returncode == 0:
                 pitr_meta = json.loads(pg.inside(name,"cat","/var/tmp/obnova-polarita/pitr-meta.json").decode())
         phases["pitr_wal_s"] = round(time.monotonic() - phase_t0, 2)
-        tx_info = select_last_recovered_tx(snap_dt, pitr_meta=pitr_meta, cluster_max_tx_utc=cluster_max_tx_utc)
+        rpo_ref_dt = snap_dt
+        if remote_wal_staged is not None:
+            wal_ref_dt = parse_utc_iso(remote_wal_staged.get("remote_wal_flush_utc")) or parse_utc_iso(
+                remote_wal_staged.get("remote_wal_snapshot_time")
+            )
+            if wal_ref_dt is not None:
+                rpo_ref_dt = wal_ref_dt
+        tx_info = select_last_recovered_tx(rpo_ref_dt, pitr_meta=pitr_meta, cluster_max_tx_utc=cluster_max_tx_utc)
         remote_link = (
             {"vzdaleny_snimek_id": snap, "vzdaleny_zdroj_id": snap}
             if use_remote
@@ -693,13 +928,24 @@ gzip -dc /var/tmp/obnova-polarita/cluster.sql.gz |
             rto_elapsed,
             tx_info["rpo_transakce_s"],
             offsite_rpo_s=offsite_rpo_info["offsite_rpo_s"],
+            offsite_rpo_ok=offsite_rpo_info["offsite_rpo_ok"],
+            vzdaleny_zdroj_overen=remote_verified,
+            require_offsite=True,
         )
         evidence = {
             "restic_snapshot": snap,
-            "zdroj_obnovy": "remote-offsite-restic" if use_remote else (
-                "local-restic+remote-verified" if remote_verified else "local-restic"
+            "zdroj_obnovy": (
+                "remote-offsite-restic+wal" if (use_remote and remote_wal_staged is not None)
+                else "remote-offsite-restic" if use_remote
+                else "local-restic+remote-verified" if remote_verified
+                else "local-restic"
             ),
             "vzdaleny_zdroj_overen": remote_verified,
+            "vzdaleny_wal_obnoven": remote_wal_staged is not None,
+            "vzdaleny_wal_snimek_id": (remote_wal_staged or {}).get("remote_wal_snapshot_id", ""),
+            "vzdaleny_wal_flush_utc": (remote_wal_staged or {}).get("remote_wal_flush_utc", ""),
+            "vzdaleny_wal_segment": (remote_wal_staged or {}).get("remote_wal_segment", ""),
+            "pitr_zdroj": str((pitr_meta or {}).get("pitr_source") or "snapshot-pgbackrest"),
             "snimek_cas_utc": tx_info["snimek_cas_utc"],
             "posledni_transakce_utc": tx_info["posledni_transakce_utc"],
             "posledni_transakce_zdroj": tx_info["posledni_transakce_zdroj"],
@@ -726,6 +972,8 @@ gzip -dc /var/tmp/obnova-polarita/cluster.sql.gz |
             "rto_s": slo_eval["rto_s"],
             "rto_cil_s": slo_eval["rto_cil_s"],
             "rto_ok": slo_eval["rto_ok"],
+            "lokalni_rto_rpo_ok": slo_eval["lokalni_rto_rpo_ok"],
+            "vzdalena_rto_rpo_ok": slo_eval["vzdalena_rto_rpo_ok"],
             "rto_rpo_ok": slo_eval["rto_rpo_ok"],
             "faze_s": phases,
             "dokonceno_utc": now_done.isoformat(),

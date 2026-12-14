@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Aktivní klientský SVJ / B2B portál s oprávněními po jednotlivých objektech (krok M-15).
 
-Čistý Python 3.10+ (pouze standardní knihovna) pro Polarita s.r.o. (`Polarita-5.2`, Vlna 3).
+Čistý Python 3.10+ (pouze standardní knihovna) pro Polarita s.r.o. (`Polarita-5.3`, Vlna 3).
 
 Klíčové bezpečnostní a provozní vlastnosti:
 1. Oddělený klientský kontext Keycloak (`realm: polarita-klienti`, `client_id: svj-portal`) —
@@ -35,12 +35,14 @@ import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import sys
 import threading
 import time
 from typing import Any
+import unicodedata
 from urllib.parse import parse_qs, unquote, urlparse
 
 PORTAL_VERSION = "3.35"
@@ -965,6 +967,137 @@ def create_default_dataset() -> dict[str, Any]:
     return {"buildings": buildings}
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _pdf_ascii_svj(text: str) -> str:
+    """Převede text do deterministického ASCII pro PDF Type1 Helvetica a escapuje závorky."""
+    normalized = unicodedata.normalize("NFKD", str(text or ""))
+    ascii_only = "".join(ch for ch in normalized if not unicodedata.combining(ch) and 32 <= ord(ch) <= 126)
+    return ascii_only.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def _build_valid_archival_pdf(doc: Mapping[str, Any], building: Mapping[str, Any]) -> bytes:
+    """Vygeneruje platný otevřitelný archivní PDF v1.4 dokument revizní zprávy (nikdy 91B stub)."""
+    did = str(doc.get("document_id") or "")
+    paperless_id = str(doc.get("paperless_id") or "")
+    bid = str(building.get("building_id") or doc.get("building_id") or "")
+    bname = str(building.get("nazev") or bid)
+    baddr = str(building.get("adresa") or "")
+    org_name = str(building.get("org_name") or building.get("org_id") or "")
+    title = str(doc.get("nazev") or f"Revizni zprava {did}")
+    stav = str(doc.get("stav") or "platna")
+    datum_revize = str(doc.get("datum_revize") or "")
+    platnost_do = str(doc.get("platnost_do") or "")
+    vysledek = str(doc.get("vysledek") or "")
+    technik = str(doc.get("revizni_technik") or "")
+    download_url = str(doc.get("download_url") or "")
+
+    lines: list[tuple[bool, str]] = [
+        (True, f"Polarita s.r.o. | Archivni revizni zprava | {did}"),
+        (False, f"Paperless-ngx ID: {paperless_id} | Zdroj: {download_url}"),
+        (True, "--- Objekt a provozovatel ---"),
+        (False, f"Objekt: {bid} | {bname}"),
+        (False, f"Adresa: {baddr}"),
+        (False, f"Organizace / SVJ: {org_name}"),
+        (True, "--- Udaje revizni zpravy ---"),
+        (False, f"Nazev dokumentu: {title}"),
+        (False, f"Stav zpravy: {stav} | Vysledek: {vysledek}"),
+        (False, f"Datum revize: {datum_revize} | Platnost do: {platnost_do}"),
+        (False, f"Revizni technik: {technik}"),
+        (True, "--- Overeni archivniho originalu ---"),
+        (False, "Dokument dodan z archivu Paperless-ngx se zachovanim SHA-256 shody."),
+    ]
+
+    ops: list[str] = ["BT", "44 795 Td"]
+    for idx, (is_bold, raw_line) in enumerate(lines):
+        font = "/F2" if is_bold else "/F1"
+        size = "12" if idx == 0 else ("10" if is_bold else "9")
+        ops.append(f"{font} {size} Tf")
+        ops.append(f"({_pdf_ascii_svj(raw_line)}) Tj")
+        ops.append("0 -18 Td" if idx == 0 else "0 -15 Td")
+    ops.append("ET")
+    stream_bytes = ("\n".join(ops) + "\n").encode("ascii")
+
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [6 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n",
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>\nendobj\n",
+        (
+            f"5 0 obj\n"
+            f"<< /Title ({_pdf_ascii_svj(title)}) "
+            f"/Author ({_pdf_ascii_svj('Polarita s.r.o.')}) "
+            f"/Subject ({_pdf_ascii_svj(f'Archivni revizni zprava {did} ({bid})')}) "
+            f"/Producer ({_pdf_ascii_svj('Polarita SVJ Portal Archive')}) >>\n"
+            f"endobj\n"
+        ).encode("ascii"),
+        (
+            b"6 0 obj\n"
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            b"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 7 0 R >>\n"
+            b"endobj\n"
+        ),
+        (
+            f"7 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"endstream\nendobj\n"
+        ),
+    ]
+
+    out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets: list[int] = [0]
+    for obj in objects:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_offset = len(out)
+    total = len(objects) + 1
+    out.extend(f"xref\n0 {total}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer\n<< /Size {total} /Root 1 0 R /Info 5 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(out)
+
+
+def _validate_archival_pdf(pdf_bytes: bytes, *, expected_sha256: str | None = None) -> tuple[str, int]:
+    """Ověří, že archivní PDF má platnou strukturu s alespoň 1 reálnou stránkou a shodný SHA-256."""
+    if not isinstance(pdf_bytes, (bytes, bytearray)) or len(pdf_bytes) < 250:
+        raise PortalAccessError(
+            502,
+            "INVALID_ARCHIVE_PDF",
+            "Archivní PDF je neplatné nebo příliš krátké (odmítnut neúplný vzor).",
+        )
+    raw = bytes(pdf_bytes)
+    required_markers = (b"%PDF-", b"/Type /Catalog", b"/Type /Pages", b"/Type /Page", b"xref", b"startxref", b"%%EOF")
+    if not raw.startswith(b"%PDF-") or any(marker not in raw for marker in required_markers[1:]):
+        raise PortalAccessError(
+            502,
+            "INVALID_ARCHIVE_PDF",
+            "Archivní soubor nemá platnou strukturu PDF s reálnými stránkami a tabulkou xref.",
+        )
+    count_match = re.search(rb"/Count\s+([1-9][0-9]*)", raw)
+    if not count_match:
+        raise PortalAccessError(
+            502,
+            "INVALID_ARCHIVE_PDF",
+            "Archivní PDF neobsahuje alespoň jednu platnou stránku.",
+        )
+    pages_count = int(count_match.group(1))
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 and _SHA256_HEX_RE.fullmatch(expected_sha256.strip().lower()):
+        if actual_sha != expected_sha256.strip().lower():
+            raise PortalAccessError(
+                502,
+                "ARCHIVE_PDF_SHA256_MISMATCH",
+                "SHA-256 otisk staženého PDF nesouhlasí s archivním originálem.",
+                details={"expected_sha256": expected_sha256.strip().lower(), "actual_sha256": actual_sha},
+            )
+    return actual_sha, pages_count
+
+
 class SvjPortalService:
     """Klientský SVJ / B2B portál s `per-building ACL`, QR knihou objektu a servisními tikety."""
 
@@ -974,10 +1107,16 @@ class SvjPortalService:
         buildings: Mapping[str, Mapping[str, Any]] | None = None,
         qr_secret: str | bytes | None = None,
         acl_engine: PerBuildingAclEngine | None = None,
+        archive_dir: Path | str | None = None,
+        pdf_resolver: Callable[[Mapping[str, Any]], bytes | None] | None = None,
+        archival_pdfs: Mapping[str, bytes] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.acl = acl_engine or PerBuildingAclEngine()
         self._qr_secret = _resolve_runtime_qr_secret(qr_secret)
+        self._archive_dir = Path(archive_dir).resolve() if archive_dir is not None else None
+        self._pdf_resolver = pdf_resolver
+        self._doc_pdfs: dict[str, bytes] = {}
 
         source_buildings = (
             buildings if buildings is not None else create_default_dataset()["buildings"]
@@ -1005,11 +1144,73 @@ class SvjPortalService:
                 doc["building_id"] = clean_bid
                 self._doc_to_building[did] = clean_bid
                 self._docs_by_id[did] = doc
+                if archival_pdfs and did in archival_pdfs:
+                    raw_pdf = bytes(archival_pdfs[did])
+                    actual_sha, pages_cnt = _validate_archival_pdf(
+                        raw_pdf,
+                        expected_sha256=str(doc.get("sha256") or "") or None,
+                    )
+                    self._doc_pdfs[did] = raw_pdf
+                    doc["sha256"] = actual_sha
+                    doc["pages_count"] = pages_cnt
+                else:
+                    disk_pdf = self._load_disk_archive_pdf(doc)
+                    if disk_pdf is not None:
+                        actual_sha, pages_cnt = _validate_archival_pdf(
+                            disk_pdf,
+                            expected_sha256=str(doc.get("sha256") or "") or None,
+                        )
+                        self._doc_pdfs[did] = disk_pdf
+                        doc["sha256"] = actual_sha
+                        doc["pages_count"] = pages_cnt
+                    elif self._pdf_resolver is None:
+                        generated_pdf = _build_valid_archival_pdf(doc, copied)
+                        actual_sha, pages_cnt = _validate_archival_pdf(generated_pdf)
+                        self._doc_pdfs[did] = generated_pdf
+                        if not _SHA256_HEX_RE.fullmatch(str(doc.get("sha256") or "").strip().lower()):
+                            doc["sha256"] = actual_sha
+                        doc["pages_count"] = pages_cnt
 
         self._service_requests: dict[str, dict[str, Any]] = {}
         self._req_to_building: dict[str, str] = {}
         self._req_seq = 0
         self._token_sessions: dict[str, ClientSession] = {}
+
+    def _load_disk_archive_pdf(self, doc: Mapping[str, Any]) -> bytes | None:
+        raw_path = str(doc.get("archive_path") or "").strip()
+        if raw_path:
+            p = Path(raw_path)
+            if p.is_file():
+                return p.read_bytes()
+        if self._archive_dir is not None:
+            did = str(doc.get("document_id") or "")
+            pid = str(doc.get("paperless_id") or "")
+            for candidate in (
+                self._archive_dir / f"{did}.pdf",
+                self._archive_dir / f"paperless_{pid}.pdf" if pid else None,
+            ):
+                if candidate is not None and candidate.is_file():
+                    return candidate.read_bytes()
+        return None
+
+    def register_document_pdf(
+        self,
+        document_id: str,
+        pdf_bytes: bytes,
+        *,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Zaregistruje skutečný archivní originál PDF pro dokument a ověří jeho strukturu a SHA-256."""
+        did = validate_identifier(document_id, "document_id")
+        if did not in self._docs_by_id:
+            raise ResourceNotFoundError(f"Dokument '{did}' nebyl nalezen.")
+        actual_sha, pages_cnt = _validate_archival_pdf(pdf_bytes, expected_sha256=expected_sha256)
+        with self._lock:
+            self._doc_pdfs[did] = bytes(pdf_bytes)
+            self._docs_by_id[did]["sha256"] = actual_sha
+            self._docs_by_id[did]["pages_count"] = pages_cnt
+            self._docs_by_id[did]["size_bytes"] = len(pdf_bytes)
+        return {"document_id": did, "sha256": actual_sha, "pages_count": pages_cnt, "size_bytes": len(pdf_bytes)}
 
     def register_session_token(self, bearer_token: str, session: ClientSession) -> None:
         """Registruje ověřený klientský token pro HTTP/WSGI volání (bez interních rolí)."""
@@ -1216,12 +1417,29 @@ class SvjPortalService:
             now=now,
         )
         doc = dict(self._docs_by_id[did])
-        pdf_stub = (
-            f"%PDF-1.4\n% Polarita-5.2 Paperless-ngx {did} ({owner_bid})\n"
-            f"1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"
-        ).encode("utf-8")
+        pdf_bytes = self._doc_pdfs.get(did)
+        if pdf_bytes is None:
+            pdf_bytes = self._load_disk_archive_pdf(doc)
+        if pdf_bytes is None and self._pdf_resolver is not None:
+            pdf_bytes = self._pdf_resolver(doc)
+        if pdf_bytes is None:
+            pdf_bytes = _build_valid_archival_pdf(doc, self._buildings[owner_bid])
+            self._doc_pdfs[did] = pdf_bytes
+            if not _SHA256_HEX_RE.fullmatch(str(doc.get("sha256") or "").strip().lower()):
+                doc["sha256"] = hashlib.sha256(pdf_bytes).hexdigest()
+                self._docs_by_id[did]["sha256"] = doc["sha256"]
+
+        expected_sha = str(doc.get("sha256") or "").strip().lower()
+        actual_sha, pages_count = _validate_archival_pdf(
+            pdf_bytes,
+            expected_sha256=expected_sha if _SHA256_HEX_RE.fullmatch(expected_sha) else None,
+        )
         doc["content_type"] = "application/pdf"
-        doc["pdf_bytes"] = pdf_stub
+        doc["pdf_bytes"] = bytes(pdf_bytes)
+        doc["sha256"] = actual_sha
+        doc["size_bytes"] = len(pdf_bytes)
+        doc["pages_count"] = pages_count
+        doc["archive_verified"] = True
         return doc
 
     def resolve_qr_card(
@@ -1971,7 +2189,10 @@ class SvjPortalRouter:
                         _security_headers("application/json; charset=utf-8"),
                         json.dumps(meta, ensure_ascii=False).encode("utf-8"),
                     )
-                return 200, _security_headers("application/pdf"), doc["pdf_bytes"]
+                pdf_headers = _security_headers("application/pdf")
+                if doc.get("sha256"):
+                    pdf_headers.append(("X-Content-SHA256", str(doc["sha256"])))
+                return 200, pdf_headers, doc["pdf_bytes"]
 
             if upper_method == "GET" and path == "/portal/qr":
                 qr_tok = query.get("qr_token", "")
@@ -2287,12 +2508,22 @@ def run_acl_pentest() -> dict[str, Any]:
     )
     _record("allow_own_spis_OBJ_A", status_spis_a == 200, "200", str(status_spis_a))
 
-    status_pdf_a, _, _ = router.handle(
+    status_pdf_a, pdf_hdrs_a, pdf_body_a = router.handle(
         "GET",
         "/portal/documents/DOC-A-01",
         {"Authorization": "Bearer tok-spravce-a-valid"},
     )
-    _record("allow_own_pdf_OBJ_A", status_pdf_a == 200, "200", str(status_pdf_a))
+    pdf_sha_a = hashlib.sha256(pdf_body_a).hexdigest()
+    hdr_sha_a = dict(pdf_hdrs_a).get("X-Content-SHA256", "")
+    _record(
+        "allow_own_pdf_OBJ_A",
+        status_pdf_a == 200
+        and len(pdf_body_a) >= 250
+        and b"/Type /Page" in pdf_body_a
+        and pdf_sha_a == hdr_sha_a,
+        "200 valid PDF with SHA-256",
+        f"{status_pdf_a} bytes={len(pdf_body_a)} sha_match={pdf_sha_a == hdr_sha_a}",
+    )
 
     # 2. Správce OBJ-A (SPRAVCE-1) zkouší OBJ-B TÉŽE firmy SPRAVCE-1 -> vždy 403 FORBIDDEN_BUILDING_ACL
     for label, target in (

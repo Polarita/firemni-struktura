@@ -831,6 +831,7 @@ def build_forpsi_smtp_sender(
             "accepted_recipients": [to_addr],
             "refused_recipients": [],
             "error": None,
+            "smtp_phase": "DATA",
             "smtp_code": 250,
             "smtp_response": smtp_response,
             "message_id": msg_id,
@@ -900,9 +901,19 @@ _FAILED_DELIVERY_STATUSES = frozenset({
     "canceled",
     "timeout",
 })
-_SMTP_LINE_CODE_RE = re.compile(r"^\s*([1-5]\d{2})(?:[\s\-]|$)")
-_SMTP_EMBEDDED_NEG_CODE_RE = re.compile(r"(?:^|[\s(,;:/=-])([45]\d{2})(?:[\s\-),;:.]|$)")
-_SMTP_ENHANCED_CODE_RE = re.compile(r"\b([245])\.(\d{1,3})\.(\d{1,3})\b")
+# RFC 5321 Section 4.2 & DATA (Section 4.1.1.4):
+# - Řádek SMTP odpovědi má na začátku 3ciferný kód následovaný '-' (pokračování) nebo ' ' (finální řádek).
+# - Přijetí dat zprávy po příkazu DATA potvrzuje VÝHRADNĚ dokončená odpověď '250 ' (nikoli 220/221/235 ani neukončená '250-...').
+# - Chybové kódy 4xx/5xx se vyhodnocují přísně jako SMTP stavový kód na začátku řádku, nikoli uvnitř textu ID fronty.
+_SMTP_ACCEPTED_DATA_CODES = frozenset({250})
+_SMTP_NON_DATA_2XX_REASONS: dict[int, str] = {
+    220: "pozdrav SMTP serveru (220 Service ready), nikoli potvrzení přijetí zprávy (250)",
+    221: "ukončení SMTP relace (221 Closing), nikoli potvrzení přijetí zprávy (250)",
+    235: "pouhé přihlášení AUTH (235 Authentication successful), nikoli potvrzení přijetí zprávy (250)",
+}
+_SMTP_LINE_CODE_RE = re.compile(r"^([1-5]\d{2})(?:([ -])|$)")
+_SMTP_NEG_LINE_CODE_RE = re.compile(r"^([45]\d{2})(?:[ -]|$)")
+_SMTP_ENHANCED_CODE_RE = re.compile(r"(?:^|\s)([245])\.(\d{1,3})\.(\d{1,3})(?:\s|$)")
 _SMTP_NEGATIVE_TEXT_RE = re.compile(
     r"\b(?:user\s+unknown|mailbox\s+unavailable|try\s+again|temp(?:orary)?\s+fail(?:ure)?|"
     r"perm(?:anent)?\s+fail(?:ure)?|rejected|refused|deferred|bounced|greylist(?:ed)?|"
@@ -923,23 +934,60 @@ def _parse_smtp_int_code(raw: Any) -> int | None:
     return None
 
 
+def _reject_non_data_smtp_code(code_val: int) -> str | None:
+    if code_val in _SMTP_ACCEPTED_DATA_CODES:
+        return None
+    if code_val in _SMTP_NON_DATA_2XX_REASONS:
+        return f"SMTP kód {code_val} je {_SMTP_NON_DATA_2XX_REASONS[code_val]}."
+    return f"SMTP kód {code_val} není platné potvrzení přijetí zprávy po DATA (očekáváno 250)."
+
+
 def _inspect_smtp_response_text(text: str) -> tuple[int | None, list[int], str | None]:
-    """Analyzuje text odpovědi vzdáleného SMTP serveru a vrátí (finální_kód, všechny_kódy, důvod_odmítnutí)."""
-    lines = [ln.strip() for ln in re.split(r"[\r\n]+", text) if ln.strip()]
+    """Analyzuje text odpovědi vzdáleného SMTP serveru dle RFC 5321 DATA a vrátí (finální_kód, všechny_kódy, důvod_odmítnutí)."""
+    raw_lines = [ln.lstrip(" \t") for ln in re.split(r"\r\n|\r|\n", text)]
+    lines = [ln for ln in raw_lines if ln.strip()]
     if not lines:
         return None, [], "Prázdná odpověď vzdáleného SMTP serveru."
 
     line_codes: list[int] = []
-    for ln in lines:
-        m_line = _SMTP_LINE_CODE_RE.match(ln)
-        if m_line:
-            code_val = int(m_line.group(1))
-            line_codes.append(code_val)
-            if not (200 <= code_val <= 299):
-                return code_val, line_codes, f"SMTP odpověď obsahuje záporný nebo nefinální kód {code_val}: {ln!r}"
-        for m_neg in _SMTP_EMBEDDED_NEG_CODE_RE.finditer(ln):
+    final_is_completed_250 = False
+    for idx, ln in enumerate(lines):
+        is_last = idx == (len(lines) - 1)
+        m_neg = _SMTP_NEG_LINE_CODE_RE.match(ln)
+        if m_neg:
             neg_code = int(m_neg.group(1))
-            return neg_code, [*line_codes, neg_code], f"SMTP odpověď obsahuje chybový kód {neg_code}: {ln!r}"
+            line_codes.append(neg_code)
+            return neg_code, line_codes, f"SMTP odpověď obsahuje chybový kód {neg_code} na začátku řádku: {ln!r}"
+
+        m_line = _SMTP_LINE_CODE_RE.match(ln)
+        if not m_line:
+            return None, line_codes, f"Řádek SMTP odpovědi postrádá platný 3ciferný stavový kód na začátku řádku: {ln!r}"
+
+        code_val = int(m_line.group(1))
+        sep = m_line.group(2)
+        line_codes.append(code_val)
+
+        non_data_reason = _reject_non_data_smtp_code(code_val)
+        if non_data_reason is not None:
+            return code_val, line_codes, f"{non_data_reason} ({ln!r})"
+
+        if sep == "-":
+            if is_last:
+                return (
+                    None,
+                    line_codes,
+                    f"Víceřádková SMTP odpověď '250-' nebyla řádně ukončena finálním řádkem '250 ': {ln!r}",
+                )
+        elif sep == " ":
+            if is_last:
+                final_is_completed_250 = True
+        else:
+            return (
+                None,
+                line_codes,
+                f"SMTP odpověď po DATA musí obsahovat dokončený tvar '250 ' s mezerou po kódu: {ln!r}",
+            )
+
         for m_enh in _SMTP_ENHANCED_CODE_RE.finditer(ln):
             if m_enh.group(1) in {"4", "5"}:
                 enh = f"{m_enh.group(1)}.{m_enh.group(2)}.{m_enh.group(3)}"
@@ -947,11 +995,9 @@ def _inspect_smtp_response_text(text: str) -> tuple[int | None, list[int], str |
         if _SMTP_NEGATIVE_TEXT_RE.search(ln):
             return None, line_codes, f"SMTP odpověď hlásí odmítnutí nebo selhání doručení: {ln!r}"
 
-    final_match = _SMTP_LINE_CODE_RE.match(lines[-1])
-    final_code = int(final_match.group(1)) if final_match else None
-    if final_code is not None and not (200 <= final_code <= 299):
-        return final_code, line_codes, f"Finální SMTP kód není kladný 2xx ({final_code}): {lines[-1]!r}"
-    return final_code, line_codes, None
+    if not final_is_completed_250:
+        return None, line_codes, f"Chybí dokončený finální řádek '250 ' po předání dat: {lines[-1]!r}"
+    return 250, line_codes, None
 
 
 def _evaluate_sender_confirmation(
@@ -1084,17 +1130,17 @@ def _evaluate_sender_confirmation(
                 entry = norm_map[target]
                 if isinstance(entry, (tuple, list)) and entry:
                     r_code = _parse_smtp_int_code(entry[0])
-                    if r_code is None or not (200 <= r_code <= 299):
-                        return False, "send_failed", f"Příjemce {target} nemá kladný SMTP kód 2xx ({entry!r})."
+                    if r_code is None or r_code not in _SMTP_ACCEPTED_DATA_CODES:
+                        return False, "send_failed", f"Příjemce {target} nemá platný SMTP kód 250 ({entry!r})."
                 elif isinstance(entry, int) and not isinstance(entry, bool):
-                    if not (200 <= entry <= 299):
-                        return False, "send_failed", f"Příjemce {target} nemá kladný SMTP kód 2xx ({entry})."
+                    if entry not in _SMTP_ACCEPTED_DATA_CODES:
+                        return False, "send_failed", f"Příjemce {target} nemá platný SMTP kód 250 ({entry})."
                 elif isinstance(entry, str):
                     r_final, _, r_err = _inspect_smtp_response_text(entry)
-                    if r_err or r_final is None or not (200 <= r_final <= 299):
-                        return False, "send_failed", f"Příjemce {target} nemá kladnou SMTP 2xx odpověď: {r_err or entry!r}"
+                    if r_err or r_final not in _SMTP_ACCEPTED_DATA_CODES:
+                        return False, "send_failed", f"Příjemce {target} nemá dokončenou SMTP 250 odpověď: {r_err or entry!r}"
 
-    # Kontrola všech explicitních číselných polí SMTP kódu (musí být v 200..299 a bez rozporu).
+    # Kontrola všech explicitních číselných polí SMTP kódu (dle RFC 5321 DATA výhradně 250, nikdy 220/221/235).
     explicit_codes: list[tuple[str, int]] = []
     for code_key in ("smtp_code", "smtp_status", "status_code", "response_code", "code"):
         if code_key in sender_res and sender_res.get(code_key) not in (None, ""):
@@ -1105,11 +1151,12 @@ def _evaluate_sender_confirmation(
                     "send_failed",
                     f"Neplatný SMTP kód v poli '{code_key}': {sender_res.get(code_key)!r}",
                 )
-            if not (200 <= parsed_code <= 299):
+            non_data_reason = _reject_non_data_smtp_code(parsed_code)
+            if non_data_reason is not None:
                 return (
                     False,
                     "send_failed",
-                    f"Vzdálený SMTP server vrátil záporný/nekladný kód {parsed_code} v poli '{code_key}'.",
+                    f"Vzdálený SMTP server vrátil neplatný kód v poli '{code_key}': {non_data_reason}",
                 )
             explicit_codes.append((code_key, parsed_code))
     if len({c for _, c in explicit_codes}) > 1:
@@ -1156,11 +1203,11 @@ def _evaluate_sender_confirmation(
         )
 
     verified_code = explicit_code if explicit_code is not None else (text_final_codes[0] if text_final_codes else None)
-    if verified_code is None or not (200 <= verified_code <= 299):
+    if verified_code not in _SMTP_ACCEPTED_DATA_CODES:
         return (
             False,
             "send_failed",
-            "Chybí ověřený finální kladný SMTP stavový kód 2xx (200..299); libovolný neprázdný text nestačí.",
+            "Chybí ověřený dokončený finální SMTP stavový kód '250 ' po předání dat (RFC 5321 DATA).",
         )
 
     return True, "access_resent", ""

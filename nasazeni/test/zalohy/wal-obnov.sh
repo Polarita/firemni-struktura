@@ -3,13 +3,24 @@
 set -euo pipefail
 [[ $(hostname -s) =~ ^restic-obnova-[a-f0-9]{12}$ && $(ls /sys/class/net) == lo && $EUID == 0 ]]
 source_dir=/var/tmp/obnova-polarita
-read -r target before after <"$source_dir/pitr-cil.txt"
-[[ $target =~ ^polarita_[a-f0-9]{32}$ && $before =~ ^[0-9A-F]+/[0-9A-F]+$ && $after =~ ^[0-9A-F]+/[0-9A-F]+$ ]]
+remote_wal_dir="$source_dir/remote-wal"
 work=/var/lib/postgresql/obnova-pitr
 pg=(runuser -u postgres --)
 install -d -m 0700 -o postgres -g postgres "$work" "$work/db" "$work/repo" "$work/socket"
-"${pg[@]}" tar --no-same-owner -xf - -C "$work/repo" <"$source_dir/pgbackrest.tar"
-rm -f "$source_dir/pgbackrest.tar"
+pitr_source="snapshot-pgbackrest"
+if [[ -f "$remote_wal_dir/pitr-cil.txt" && -d "$remote_wal_dir/backup" && -d "$remote_wal_dir/archive" ]]; then
+    read -r target before after <"$remote_wal_dir/pitr-cil.txt"
+    cp -a "$remote_wal_dir/backup" "$work/repo/"
+    cp -a "$remote_wal_dir/archive" "$work/repo/"
+    chown -R postgres:postgres "$work/repo"
+    rm -rf "$remote_wal_dir" "$source_dir/pgbackrest.tar"
+    pitr_source="remote-offsite-wal-archiv"
+else
+    read -r target before after <"$source_dir/pitr-cil.txt"
+    "${pg[@]}" tar --no-same-owner -xf - -C "$work/repo" <"$source_dir/pgbackrest.tar"
+    rm -f "$source_dir/pgbackrest.tar"
+fi
+[[ $target =~ ^polarita_[a-f0-9]{32}$ && $before =~ ^[0-9A-F]+/[0-9A-F]+$ && $after =~ ^[0-9A-F]+/[0-9A-F]+$ ]]
 cat >"$work/pgbackrest.conf" <<CONF
 [global]
 repo1-path=$work/repo
@@ -56,8 +67,9 @@ for i in {1..60}; do
 done
 [[ $("${sql[@]}" -d postgres -c "SELECT pg_is_in_recovery() AND pg_get_wal_replay_pause_state()='paused' AND pg_last_wal_replay_lsn()>='$before'::pg_lsn AND pg_last_wal_replay_lsn()<'$after'::pg_lsn") == t ]]
 [[ $("${sql[@]}" -d keycloak -c "SELECT count(*) FROM user_entity WHERE username='spravce'") == 1 ]]
-"${sql[@]}" -d postgres -v target="$target" -v before="$before" -v after="$after" >"$source_dir/pitr-meta.json" <<'SQL'
+"${sql[@]}" -d postgres -v target="$target" -v before="$before" -v after="$after" -v pitr_source="$pitr_source" >"$source_dir/pitr-meta.json" <<'SQL'
 SELECT json_build_object(
+    'pitr_source', :'pitr_source',
     'pitr_target', :'target',
     'pitr_before_lsn', :'before',
     'pitr_after_lsn', :'after',

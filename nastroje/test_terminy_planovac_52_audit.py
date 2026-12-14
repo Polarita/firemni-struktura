@@ -115,6 +115,8 @@ def _pg_cmd_prefix() -> list[str]:
 
 
 def _can_reach_live_postgres() -> bool:
+    if os.environ.get("POLARITA_SKIP_LIVE_PG") == "1":
+        return False
     try:
         done = subprocess.run(
             _pg_cmd_prefix() + ["-c", "SELECT 1;"],

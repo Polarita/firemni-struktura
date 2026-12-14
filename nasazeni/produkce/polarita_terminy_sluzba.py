@@ -16,7 +16,8 @@ Zajišťuje klíčové invarianty:
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -30,7 +31,29 @@ _ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 _AMBIGUOUS_DATE_TERM_RE = re.compile(r"^TERM-\d{4}-\d{2}-\d{2}$", re.IGNORECASE)
+_EXAM_CODE_TIME_RE = re.compile(r"^(E2A|VED)-(\d{4}-\d{2}-\d{2})-(\d{4})$", re.IGNORECASE)
+_EXAM_TERM_PREFIX_RE = re.compile(r"^(?:E2A|VED|EXAM|TERM-E2A-EL|TERM-E2A-VED)-", re.IGNORECASE)
+_TERM_VERSION_RE = re.compile(r"^v\d+-[0-9a-f]{8,64}$")
 _TIME_FLEX_RE = re.compile(r"^(\d{1,2})[:.](\d{2})(?::\d{2})?$")
+
+
+class TermConflictError(ValueError):
+    """Konflikt verze nebo zastaralého odkazu zkouškového termínu (HTTP 409 Conflict)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "term_changed",
+        current_term: Mapping[str, Any] | None = None,
+        expected_version: str = "",
+        actual_version: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.reason = str(reason or "term_changed")
+        self.current_term = deepcopy(dict(current_term)) if current_term is not None else None
+        self.expected_version = str(expected_version or "").strip()
+        self.actual_version = str(actual_version or "").strip()
 
 EXAM_COURSE_CATALOG: dict[str, dict[str, Any]] = {
     "AKAD-E2A-ELEKTRO": {
@@ -232,6 +255,101 @@ def _is_ambiguous_date_only_term_code(term_code: str) -> bool:
     return bool(_AMBIGUOUS_DATE_TERM_RE.match(str(term_code or "").strip()))
 
 
+def compute_exam_term_version(term: Mapping[str, Any]) -> str:
+    """Deterministická verze termínu zkoušky odvozená ze stabilního ID, času, kapacity, místnosti a stavu."""
+    raw_start = str(term.get("start_time") or term.get("start_iso") or "09:00").strip()
+    try:
+        norm_time = normalize_exam_start_time(raw_start)
+    except ValueError:
+        norm_time = raw_start
+    parts = [
+        str(term.get("term_id") or "").strip().upper(),
+        str(term.get("term_code") or "").strip().upper(),
+        normalize_exam_course_code(str(term.get("course_code") or "")),
+        str(term.get("exam_date") or term.get("date") or "").strip(),
+        norm_time,
+        str(int(term.get("duration_minutes") or 180)),
+        str(int(term.get("capacity") or 12)),
+        str(term.get("room") or DEFAULT_EXAM_ROOM).strip(),
+        str(term.get("status") or "ACTIVE").strip().upper() or "ACTIVE",
+    ]
+    digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+    return f"v1-{digest}"
+
+
+def _attach_term_version(term: dict[str, Any]) -> dict[str, Any]:
+    """Zajistí, že záznam termínu vždy nese aktuální deterministickou `term_version`."""
+    term["term_version"] = compute_exam_term_version(term)
+    return term
+
+
+def encode_term_selection(term_id: str, term_version: str) -> str:
+    """Zakóduje stabilní dvojici `term_id@term_version` pro bez-JS HTML `<select>` formuláře."""
+    tid = str(term_id or "").strip()
+    ver = str(term_version or "").strip()
+    if tid and ver:
+        return f"{tid}@{ver}"
+    return tid
+
+
+def parse_term_selection(raw_value: str) -> tuple[str, str]:
+    """Rozparsuje hodnotu `term_id@term_version` z HTML formuláře na `(term_id, term_version)`."""
+    val = str(raw_value or "").strip()
+    if "@" in val:
+        left, right = val.rsplit("@", 1)
+        left = left.strip()
+        right = right.strip()
+        if left and _TERM_VERSION_RE.match(right):
+            return left, right
+    return val, ""
+
+
+def is_exam_term_booking_ref(
+    *,
+    term_code: str = "",
+    term_id: str = "",
+    course_code: str = "",
+    course_name: str = "",
+) -> bool:
+    """Určí, zda požadavek cílí na autoritativní zkouškový termín (vyžaduje platné `term_id`)."""
+    if str(term_id or "").strip():
+        return True
+    clean_code = str(term_code or "").strip()
+    if clean_code and _EXAM_TERM_PREFIX_RE.match(clean_code):
+        return True
+    norm_cc = normalize_exam_course_code(course_code)
+    if norm_cc in EXAM_COURSE_CATALOG:
+        return True
+    inferred = _infer_course_code(course_code=course_code, course_name=course_name, term_code=clean_code)
+    return inferred in EXAM_COURSE_CATALOG
+
+
+def _extract_exam_term_id_from_code(term_code: str) -> str:
+    """Z časového kódu zkoušky (např. `VED-2027-02-25-0900`) odvodí stabilní `EXAM-VED-2027-02-25`."""
+    clean = str(term_code or "").strip().upper()
+    m = _EXAM_CODE_TIME_RE.match(clean)
+    if m:
+        cc = normalize_exam_course_code(m.group(1))
+        if cc:
+            return canonical_exam_term_id(cc, m.group(2))
+    resolved = _resolve_term_ref_key(clean)
+    if resolved.startswith("EXAM-"):
+        return resolved
+    return ""
+
+
+def _is_published_alias_for_term(term_code: str, term: Mapping[str, Any]) -> bool:
+    """Ověří, zda je `term_code` platný bezčasový alias (např. `TERM-E2A-VED-2027-01-14`) pro daný termín."""
+    key_up = str(term_code or "").strip().upper()
+    if not key_up:
+        return False
+    tid = str(term.get("term_id") or "").strip().upper()
+    ext_uid = str(term.get("external_uid") or "").strip().upper()
+    if key_up in (tid, ext_uid):
+        return True
+    return _resolve_term_ref_key(key_up) == tid and not _EXAM_CODE_TIME_RE.match(key_up)
+
+
 def load_canonical_exam_terms_2027(courses_json_path: Path | str | None = None) -> list[dict[str, Any]]:
     """Načte kanonické termíny prezenčních zkoušek 2027 z jednotného zdroje bez kolize kódů."""
     path = Path(courses_json_path) if courses_json_path is not None else (_HERE / "akademie-kurzy-data.json")
@@ -275,7 +393,7 @@ def load_canonical_exam_terms_2027(courses_json_path: Path | str | None = None) 
                         if t_id in seen_ids:
                             continue
                         seen_ids.add(t_id)
-                        terms.append({
+                        terms.append(_attach_term_version({
                             "term_id": t_id,
                             "external_uid": canonical_exam_external_uid(t_id),
                             "term_code": t_code,
@@ -293,7 +411,7 @@ def load_canonical_exam_terms_2027(courses_json_path: Path | str | None = None) 
                             "cancel_reason": str(slot.get("cancel_reason") or "").strip(),
                             "cancelled_at": None,
                             "updated_at": "2026-12-11T00:00:00+00:00",
-                        })
+                        }))
         except Exception:
             terms = []
             seen_ids.clear()
@@ -302,7 +420,7 @@ def load_canonical_exam_terms_2027(courses_json_path: Path | str | None = None) 
         for c_code, meta in EXAM_COURSE_CATALOG.items():
             for exam_date in DEFAULT_2027_EXAM_DATES:
                 t_id = canonical_exam_term_id(c_code, exam_date)
-                terms.append({
+                terms.append(_attach_term_version({
                     "term_id": t_id,
                     "external_uid": canonical_exam_external_uid(t_id),
                     "term_code": canonical_exam_term_code(c_code, exam_date, "09:00"),
@@ -319,7 +437,7 @@ def load_canonical_exam_terms_2027(courses_json_path: Path | str | None = None) 
                     "cancel_reason": "",
                     "cancelled_at": None,
                     "updated_at": "2026-12-11T00:00:00+00:00",
-                })
+                }))
 
     terms.sort(key=lambda t: (str(t["exam_date"]), str(t["start_time"]), str(t["course_code"]), str(t["term_id"])))
     return terms
@@ -327,21 +445,26 @@ def load_canonical_exam_terms_2027(courses_json_path: Path | str | None = None) 
 
 def _validate_term_booking_identity(
     *,
-    term_code: str,
+    term_code: str = "",
+    term_id: str = "",
+    expected_term_version: str = "",
     requested_course_code: str = "",
     requested_course_name: str = "",
     authoritative_term: Mapping[str, Any] | None = None,
+    stale_candidate_term: Mapping[str, Any] | None = None,
     existing_term_rows: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[str, str, int, str]:
-    """Fail-closed ověření identity zkouškového termínu proti kolizi kurzů ve stejný den.
+    """Fail-closed ověření identity a verze zkouškového termínu proti posunu času a kolizi kurzů.
 
     Vrací (resolved_course_code, resolved_course_name, resolved_capacity, resolved_term_id).
     """
     clean_code = str(term_code or "").strip()
-    if not clean_code:
-        raise ValueError("Kód termínu je povinný.")
+    clean_tid = str(term_id or "").strip()
+    clean_exp_ver = str(expected_term_version or "").strip()
+    if not clean_code and not clean_tid:
+        raise ValueError("Identifikátor nebo kód termínu je povinný.")
 
-    if _is_ambiguous_date_only_term_code(clean_code):
+    if clean_code and _is_ambiguous_date_only_term_code(clean_code):
         raise ValueError(
             f"Nejednoznačný kód termínu '{clean_code}' bez rozlišení kurzu. "
             f"Použijte kurzově rozlišený kód (např. E2A-{clean_code[5:]}-0900 nebo VED-{clean_code[5:]}-0900)."
@@ -349,29 +472,107 @@ def _validate_term_booking_identity(
 
     norm_req_cc = normalize_exam_course_code(requested_course_code)
     inferred_req_name_cc = _infer_course_code(course_name=requested_course_name)
-    inferred_term_cc = _infer_course_code(term_code=clean_code)
+    inferred_term_cc = _infer_course_code(term_code=clean_code or clean_tid)
 
     if authoritative_term is not None:
         term_cc = normalize_exam_course_code(str(authoritative_term.get("course_code") or ""))
         term_cname = str(authoritative_term.get("course_name") or "").strip()
         term_cap = max(1, int(authoritative_term.get("capacity") or 12))
-        term_id = str(authoritative_term.get("term_id") or "").strip()
+        resolved_term_id = str(authoritative_term.get("term_id") or "").strip()
         term_status = str(authoritative_term.get("status") or "ACTIVE").strip().upper()
+        actual_code = str(authoritative_term.get("term_code") or "").strip()
+        actual_version = compute_exam_term_version(authoritative_term)
+        term_with_ver = {**dict(authoritative_term), "term_version": actual_version}
+
+        if clean_exp_ver and clean_exp_ver != actual_version:
+            if not is_term_active(term_status):
+                raise TermConflictError(
+                    f"Termín zkoušky '{actual_code}' ({resolved_term_id}) byl mezi otevřením a odesláním formuláře "
+                    f"změněn na stav {term_status} a nelze se na něj přihlásit.",
+                    reason="term_cancelled",
+                    current_term=term_with_ver,
+                    expected_version=clean_exp_ver,
+                    actual_version=actual_version,
+                )
+            raise TermConflictError(
+                f"Termín zkoušky {resolved_term_id} byl mezitím změněn — nový čas je "
+                f"{authoritative_term.get('exam_date')} {authoritative_term.get('start_time')} "
+                f"({actual_code}, kapacita {term_cap}). Potvrďte prosím přihlášku na aktuální termín.",
+                reason="term_changed",
+                current_term=term_with_ver,
+                expected_version=clean_exp_ver,
+                actual_version=actual_version,
+            )
+
         if not is_term_active(term_status):
             raise ValueError(
-                f"Termín '{clean_code}' ({term_id}) je ve stavu {term_status} a nelze se na něj přihlásit."
+                f"Termín '{clean_code or actual_code}' ({resolved_term_id}) je ve stavu {term_status} a nelze se na něj přihlásit."
             )
+
+        if (
+            clean_code
+            and clean_code.upper() != actual_code.upper()
+            and not _is_published_alias_for_term(clean_code, authoritative_term)
+        ):
+            raise TermConflictError(
+                f"Kód termínu '{clean_code}' je zastaralý — zkouška {resolved_term_id} byla přesunuta na "
+                f"{authoritative_term.get('exam_date')} {authoritative_term.get('start_time')} ({actual_code}). "
+                "Potvrďte prosím přihlášku na nový čas.",
+                reason="stale_term_code",
+                current_term=term_with_ver,
+                expected_version=clean_exp_ver,
+                actual_version=actual_version,
+            )
+
         if norm_req_cc and term_cc and norm_req_cc != term_cc:
             raise ValueError(
-                f"Nesoulad kurzu a termínu: termín '{clean_code}' patří ke kurzu {term_cc}, "
+                f"Nesoulad kurzu a termínu: termín '{actual_code}' patří ke kurzu {term_cc}, "
                 f"nikoli k požadovanému kurzu {norm_req_cc}."
             )
         if inferred_req_name_cc and term_cc and inferred_req_name_cc != term_cc:
             raise ValueError(
-                f"Nesoulad názvu kurzu a termínu: termín '{clean_code}' patří ke kurzu {term_cc}, "
+                f"Nesoulad názvu kurzu a termínu: termín '{actual_code}' patří ke kurzu {term_cc}, "
                 f"nikoli k '{requested_course_name}'."
             )
-        return term_cc, term_cname, term_cap, term_id
+        return term_cc, term_cname, term_cap, resolved_term_id
+
+    if stale_candidate_term is not None:
+        actual_version = compute_exam_term_version(stale_candidate_term)
+        cand_with_ver = {**dict(stale_candidate_term), "term_version": actual_version}
+        cand_status = str(stale_candidate_term.get("status") or "ACTIVE").strip().upper()
+        if not is_term_active(cand_status):
+            raise TermConflictError(
+                f"Termín zkoušky '{clean_code or clean_tid}' ({stale_candidate_term.get('term_id')}) byl mezitím "
+                f"zrušen (stav {cand_status}) a nelze se na něj přihlásit.",
+                reason="term_cancelled",
+                current_term=cand_with_ver,
+                expected_version=clean_exp_ver,
+                actual_version=actual_version,
+            )
+        raise TermConflictError(
+            f"Termín zkoušky '{clean_code or clean_tid}' byl mezi otevřením a odesláním formuláře přesunut na "
+            f"{stale_candidate_term.get('exam_date')} {stale_candidate_term.get('start_time')} "
+            f"({stale_candidate_term.get('term_code')}). Potvrďte prosím přihlášku na nový čas.",
+            reason="stale_term_code",
+            current_term=cand_with_ver,
+            expected_version=clean_exp_ver,
+            actual_version=actual_version,
+        )
+
+    if is_exam_term_booking_ref(
+        term_code=clean_code,
+        term_id=clean_tid,
+        course_code=requested_course_code,
+        course_name=requested_course_name,
+    ):
+        raise TermConflictError(
+            f"Termín zkoušky '{clean_tid or clean_code}' nebyl v autoritativním rozpisu nalezen "
+            "(chybí platná vazba na existující term_id). Obnovte prosím stránku a vyberte aktuální termín.",
+            reason="missing_term_link",
+            current_term=None,
+            expected_version=clean_exp_ver,
+            actual_version="",
+        )
 
     if inferred_term_cc:
         if norm_req_cc and norm_req_cc != inferred_term_cc:
@@ -441,7 +642,7 @@ def _normalize_term_record(term: Mapping[str, Any]) -> dict[str, Any]:
     cat = EXAM_COURSE_CATALOG.get(c_code, {})
     status = str(term.get("status") or "ACTIVE").strip().upper() or "ACTIVE"
     now_iso = datetime.now(timezone.utc).isoformat()
-    return {
+    return _attach_term_version({
         "term_id": term_id,
         "external_uid": ext_uid,
         "term_code": term_code,
@@ -458,7 +659,7 @@ def _normalize_term_record(term: Mapping[str, Any]) -> dict[str, Any]:
         "cancel_reason": str(term.get("cancel_reason") or "").strip(),
         "cancelled_at": term.get("cancelled_at") or (now_iso if is_term_cancelled(status) else None),
         "updated_at": now_iso,
-    }
+    })
 
 
 def build_terminy_schema_ddl(
@@ -483,15 +684,18 @@ def build_terminy_schema_ddl(
         "  capacity INTEGER NOT NULL DEFAULT 12,\n"
         "  room TEXT NOT NULL,\n"
         "  status TEXT NOT NULL DEFAULT 'ACTIVE',\n"
+        "  term_version TEXT NOT NULL DEFAULT '',\n"
         "  cancel_reason TEXT NOT NULL DEFAULT '',\n"
         "  cancelled_at TIMESTAMPTZ,\n"
         "  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n"
         ");\n"
         f"ALTER TABLE {sch}.skoleni_terminy ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;\n"
+        f"ALTER TABLE {sch}.skoleni_terminy ADD COLUMN IF NOT EXISTS term_version TEXT NOT NULL DEFAULT '';\n"
         f"CREATE UNIQUE INDEX IF NOT EXISTS skoleni_terminy_active_course_slot_uidx "
         f"ON {sch}.skoleni_terminy (course_code, exam_date, start_time) "
         "WHERE status = 'ACTIVE';\n"
         f"ALTER TABLE {sch}.skoleni_waitlist ADD COLUMN IF NOT EXISTS term_id TEXT NOT NULL DEFAULT '';\n"
+        f"ALTER TABLE {sch}.skoleni_waitlist ADD COLUMN IF NOT EXISTS term_version TEXT NOT NULL DEFAULT '';\n"
         f"ALTER TABLE {sch}.skoleni_waitlist ADD COLUMN IF NOT EXISTS course_code TEXT NOT NULL DEFAULT '';\n"
         f"ALTER TABLE {sch}.skoleni_waitlist ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;\n"
         f"ALTER TABLE {sch}.skoleni_waitlist ADD COLUMN IF NOT EXISTS cancel_reason TEXT NOT NULL DEFAULT '';\n"
@@ -501,15 +705,35 @@ def build_terminy_schema_ddl(
         "  v_term_status TEXT;\n"
         "BEGIN\n"
         f"  IF upper(COALESCE(NEW.status, '')) IN {_SQL_ACTIVE_WL_IN} THEN\n"
-        "    SELECT t.status INTO v_term_status\n"
-        f"    FROM {sch}.skoleni_terminy t\n"
-        "    WHERE (COALESCE(NEW.term_id, '') <> '' AND t.term_id = NEW.term_id)\n"
-        "       OR t.term_code = NEW.term_code\n"
-        "    LIMIT 1\n"
-        "    FOR SHARE;\n"
-        "    IF FOUND AND upper(COALESCE(v_term_status, '')) NOT IN ('ACTIVE', 'AKTIVNI') THEN\n"
-        "      RAISE EXCEPTION 'Termín % je ve stavu % — nelze rezervovat ani povýšit účastníka na zrušený/uzavřený termín.',\n"
-        "        NEW.term_code, v_term_status USING ERRCODE = 'check_violation';\n"
+        "    IF COALESCE(NEW.term_id, '') <> '' THEN\n"
+        "      SELECT t.status INTO v_term_status\n"
+        f"      FROM {sch}.skoleni_terminy t\n"
+        "      WHERE t.term_id = NEW.term_id\n"
+        "      LIMIT 1\n"
+        "      FOR SHARE;\n"
+        "      IF NOT FOUND THEN\n"
+        "        RAISE EXCEPTION 'Termín % (term_id=%) nebyl nalezen v autoritativním rozpisu.',\n"
+        "          NEW.term_code, NEW.term_id USING ERRCODE = 'check_violation';\n"
+        "      END IF;\n"
+        "      IF upper(COALESCE(v_term_status, '')) NOT IN ('ACTIVE', 'AKTIVNI') THEN\n"
+        "        RAISE EXCEPTION 'Termín % je ve stavu % — nelze rezervovat ani povýšit účastníka na zrušený/uzavřený termín.',\n"
+        "          NEW.term_code, v_term_status USING ERRCODE = 'check_violation';\n"
+        "      END IF;\n"
+        "    ELSE\n"
+        "      IF COALESCE(NEW.term_code, '') ~* '^(E2A|VED|EXAM|TERM-E2A-EL|TERM-E2A-VED)-'\n"
+        "         OR upper(COALESCE(NEW.course_code, '')) IN ('AKAD-E2A-ELEKTRO', 'AKAD-E2A-VEDOUCI') THEN\n"
+        "        RAISE EXCEPTION 'Rezervace zkouškového termínu % vyžaduje platnou vazbu term_id.',\n"
+        "          NEW.term_code USING ERRCODE = 'check_violation';\n"
+        "      END IF;\n"
+        "      SELECT t.status INTO v_term_status\n"
+        f"      FROM {sch}.skoleni_terminy t\n"
+        "      WHERE t.term_code = NEW.term_code\n"
+        "      LIMIT 1\n"
+        "      FOR SHARE;\n"
+        "      IF FOUND AND upper(COALESCE(v_term_status, '')) NOT IN ('ACTIVE', 'AKTIVNI') THEN\n"
+        "        RAISE EXCEPTION 'Termín % je ve stavu % — nelze rezervovat ani povýšit účastníka na zrušený/uzavřený termín.',\n"
+        "          NEW.term_code, v_term_status USING ERRCODE = 'check_violation';\n"
+        "      END IF;\n"
         "    END IF;\n"
         "  END IF;\n"
         "  RETURN NEW;\n"
@@ -563,6 +787,7 @@ def build_terminy_schema_ddl(
                 _sql_int(t["capacity"]),
                 _sql_lit(t["room"]),
                 _sql_lit(t["status"]),
+                _sql_lit(t.get("term_version") or compute_exam_term_version(t)),
                 _sql_lit(t.get("cancel_reason") or ""),
             ])
             + ")"
@@ -572,7 +797,7 @@ def build_terminy_schema_ddl(
             ddl += (
                 f"INSERT INTO {sch}.skoleni_terminy (\n"
                 "  term_id, external_uid, term_code, course_code, course_name, exam_date, start_time,\n"
-                "  timezone_name, start_iso, duration_minutes, capacity, room, status, cancel_reason\n"
+                "  timezone_name, start_iso, duration_minutes, capacity, room, status, term_version, cancel_reason\n"
                 ") VALUES\n"
                 + seed_values
                 + "\nON CONFLICT (term_id) DO NOTHING;\n"
@@ -603,6 +828,32 @@ class InMemoryTerminyService:
                 return raw
         return None
 
+    def _find_stale_term_candidate_unlocked(
+        self,
+        term_code: str,
+        *,
+        course_code: str = "",
+        course_name: str = "",
+    ) -> dict[str, Any] | None:
+        derived_tid = _extract_exam_term_id_from_code(term_code)
+        if derived_tid:
+            found = self._find_term_unlocked(derived_tid)
+            if found is not None:
+                return found
+        m_code = _EXAM_CODE_TIME_RE.match(str(term_code or "").strip().upper())
+        if m_code:
+            inferred_cc = normalize_exam_course_code(m_code.group(1)) or _infer_course_code(
+                course_code=course_code, course_name=course_name, term_code=term_code
+            )
+            exam_date = m_code.group(2)
+            for raw in self.state.get("skoleni_terminy", []):
+                if (
+                    normalize_exam_course_code(str(raw.get("course_code") or "")) == inferred_cc
+                    and str(raw.get("exam_date") or "") == exam_date
+                ):
+                    return raw
+        return None
+
     def _matches_term(self, wl_row: Mapping[str, Any], term_id: str, term_code: str) -> bool:
         wl_tid = str(wl_row.get("term_id") or "")
         wl_code = str(wl_row.get("term_code") or "")
@@ -623,7 +874,7 @@ class InMemoryTerminyService:
                     continue
                 if norm_cc and normalize_exam_course_code(str(raw.get("course_code") or "")) != norm_cc:
                     continue
-                item = deepcopy(raw)
+                item = _attach_term_version(deepcopy(raw))
                 t_code = str(item.get("term_code") or "")
                 t_id = str(item.get("term_id") or "")
                 wl_rows = [
@@ -646,10 +897,43 @@ class InMemoryTerminyService:
     def get_exam_term(self, term_ref: str) -> dict[str, Any] | None:
         with self._lock:
             found = self._find_term_unlocked(term_ref)
-            return deepcopy(found) if found is not None else None
+            return _attach_term_version(deepcopy(found)) if found is not None else None
 
     def create_exam_term(self, term: Mapping[str, Any]) -> dict[str, Any]:
         return self.upsert_exam_term(term)
+
+    def _promote_waitlist_to_capacity_unlocked(
+        self,
+        term_id: str,
+        term_code: str,
+        capacity: int,
+        *,
+        exclude_email: str = "",
+    ) -> list[str]:
+        """Povýší čekající účastníky v přísném FIFO pořadí do volné kapacity aktivního termínu."""
+        term_rows = sorted(
+            (r for r in self.state.get("skoleni_waitlist", []) if self._matches_term(r, term_id, term_code)),
+            key=lambda r: (str(r.get("created_at") or ""), int(r["id"])),
+        )
+        confirmed_cnt = sum(
+            1 for r in term_rows if str(r.get("status") or "").upper() in CONFIRMED_WAITLIST_STATUSES
+        )
+        free_seats = max(0, int(capacity) - confirmed_cnt)
+        if free_seats <= 0:
+            return []
+        excl = exclude_email.strip().lower()
+        promoted: list[str] = []
+        for r in term_rows:
+            if free_seats <= 0:
+                break
+            if str(r.get("status") or "").upper() not in WAITLISTED_WAITLIST_STATUSES:
+                continue
+            if excl and str(r.get("participant_email") or "").strip().lower() == excl:
+                continue
+            r["status"] = "CONFIRMED"
+            promoted.append(str(r["participant_email"]))
+            free_seats -= 1
+        return promoted
 
     def upsert_exam_term(self, term: Mapping[str, Any]) -> dict[str, Any]:
         rec = _normalize_term_record(term)
@@ -664,20 +948,37 @@ class InMemoryTerminyService:
                 if str(existing.get("term_id")) == term_id:
                     old_code = str(existing.get("term_code") or "")
                     old_active = is_term_active(existing.get("status"))
+                    matched_wl = [
+                        wl for wl in self.state.get("skoleni_waitlist", [])
+                        if self._matches_term(wl, term_id, old_code or term_code)
+                    ]
+                    confirmed_cnt = sum(
+                        1 for wl in matched_wl if str(wl.get("status") or "").upper() in CONFIRMED_WAITLIST_STATUSES
+                    )
+                    if is_term_active(rec["status"]) and int(rec["capacity"]) < confirmed_cnt:
+                        raise TermConflictError(
+                            f"Kapacitu termínu {term_id} nelze snížit na {rec['capacity']} — obsazeno je již "
+                            f"{confirmed_cnt} potvrzených míst (minimum je {confirmed_cnt}).",
+                            reason="capacity_below_confirmed",
+                            current_term=_attach_term_version(deepcopy(existing)),
+                            actual_version=compute_exam_term_version(existing),
+                        )
                     terms[idx] = rec
-                    if old_code and old_code != term_code:
-                        for wl in self.state.get("skoleni_waitlist", []):
-                            if self._matches_term(wl, term_id, old_code):
-                                wl["term_id"] = term_id
-                                wl["term_code"] = term_code
-                                wl["course_code"] = c_code
-                                wl["exam_date"] = exam_date
-                                wl["start_time"] = start_time
-                                wl["room"] = rec["room"]
+                    for wl in matched_wl:
+                        wl["term_id"] = term_id
+                        wl["term_code"] = term_code
+                        wl["course_code"] = c_code
+                        wl["course_name"] = rec["course_name"]
+                        wl["capacity"] = rec["capacity"]
+                        wl["exam_date"] = exam_date
+                        wl["start_time"] = start_time
+                        wl["room"] = rec["room"]
                     if old_active and is_term_cancelled(rec["status"]):
                         self._close_waitlist_for_cancelled_term_unlocked(
                             term_id, term_code, reason=rec["cancel_reason"]
                         )
+                    elif is_term_active(rec["status"]):
+                        self._promote_waitlist_to_capacity_unlocked(term_id, term_code, int(rec["capacity"]))
                     return deepcopy(rec)
             terms.append(rec)
             return deepcopy(rec)
@@ -727,6 +1028,7 @@ class InMemoryTerminyService:
             target["room"] = eff_room
             target["term_code"] = new_code
             target["updated_at"] = datetime.now(timezone.utc).isoformat()
+            _attach_term_version(target)
 
             for wl in self.state.get("skoleni_waitlist", []):
                 if self._matches_term(wl, term_id, old_code):
@@ -790,6 +1092,7 @@ class InMemoryTerminyService:
             target["cancel_reason"] = clean_reason
             target["cancelled_at"] = target.get("cancelled_at") or now_iso
             target["updated_at"] = now_iso
+            _attach_term_version(target)
             result = deepcopy(target)
             result.update(affected)
             return result
@@ -821,6 +1124,7 @@ class InMemoryTerminyService:
                     rec["start_iso"] = linked["start_iso"]
                     rec["room"] = linked["room"]
                     rec["term_status"] = linked["status"]
+                    rec["term_version"] = compute_exam_term_version(linked)
                 if norm_cc and normalize_exam_course_code(str(rec.get("course_code") or "")) != norm_cc:
                     continue
                 rows.append(rec)
@@ -830,7 +1134,9 @@ class InMemoryTerminyService:
     def enroll_waitlist_atomic(
         self,
         *,
-        term_code: str,
+        term_code: str = "",
+        term_id: str = "",
+        expected_term_version: str = "",
         course_name: str = "",
         capacity: int = 12,
         participant_email: str,
@@ -839,37 +1145,76 @@ class InMemoryTerminyService:
     ) -> dict[str, Any]:
         norm_email = participant_email.strip().lower()
         clean_term_code = str(term_code or "").strip()
+        clean_term_id = str(term_id or "").strip()
+        clean_exp_ver = str(expected_term_version or "").strip()
         with self._lock:
-            auth_term = self._find_term_unlocked(clean_term_code)
+            auth_term = self._find_term_unlocked(clean_term_id) if clean_term_id else None
+            if auth_term is None and not clean_term_id and clean_term_code:
+                auth_term = self._find_term_unlocked(clean_term_code)
+            stale_candidate = (
+                self._find_stale_term_candidate_unlocked(
+                    clean_term_code, course_code=course_code, course_name=course_name
+                )
+                if auth_term is None and clean_term_code
+                else None
+            )
             effective_code = str(auth_term["term_code"]) if auth_term is not None else clean_term_code
             term_rows = [
                 r for r in self.state["skoleni_waitlist"]
-                if self._matches_term(r, str(auth_term["term_id"]) if auth_term else "", effective_code)
+                if self._matches_term(r, str(auth_term["term_id"]) if auth_term else clean_term_id, effective_code)
             ]
             resolved_cc, resolved_cname, resolved_cap, resolved_tid = _validate_term_booking_identity(
                 term_code=clean_term_code,
+                term_id=clean_term_id,
+                expected_term_version=clean_exp_ver,
                 requested_course_code=course_code,
                 requested_course_name=course_name,
                 authoritative_term=auth_term,
+                stale_candidate_term=stale_candidate,
                 existing_term_rows=term_rows,
             )
+            resolved_version = compute_exam_term_version(auth_term) if auth_term is not None else ""
             eff_cap = int(auth_term["capacity"]) if auth_term is not None else (
                 int(term_rows[0]["capacity"]) if term_rows else int(capacity or resolved_cap)
             )
             eff_course = resolved_cname or (term_rows[0]["course_name"] if term_rows else course_name) or effective_code
+            # Přísné FIFO: pokud na termínu existují starší čekatelé a volná místa, napřed povýšíme je.
+            if auth_term is None or is_term_active(auth_term.get("status")):
+                self._promote_waitlist_to_capacity_unlocked(
+                    resolved_tid, effective_code, eff_cap, exclude_email=norm_email
+                )
             existing = next((r for r in term_rows if r["participant_email"].lower() == norm_email), None)
             if existing is not None:
+                prev_status_up = str(existing.get("status") or "").strip().upper()
                 existing["participant_name"] = participant_name
                 if resolved_tid:
                     existing["term_id"] = resolved_tid
+                if resolved_version:
+                    existing["term_version"] = resolved_version
                 if resolved_cc:
                     existing["course_code"] = resolved_cc
-                if str(existing["status"]).upper() in CONFIRMED_WAITLIST_STATUSES:
+                if prev_status_up in CONFIRMED_WAITLIST_STATUSES:
                     return {**deepcopy(existing), "already_confirmed": True}
                 confirmed_cnt = sum(1 for r in term_rows if str(r["status"]).upper() in CONFIRMED_WAITLIST_STATUSES)
                 existing["status"] = "CONFIRMED" if confirmed_cnt < eff_cap else "WAITLISTED"
                 existing["cancelled_at"] = None
                 existing["cancel_reason"] = ""
+                if prev_status_up in CANCELLED_WAITLIST_STATUSES:
+                    now_dt = datetime.now(timezone.utc)
+                    max_dt = now_dt
+                    for tr in term_rows:
+                        raw_ts = str(tr.get("created_at") or "").strip()
+                        if not raw_ts:
+                            continue
+                        try:
+                            parsed_ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                            if parsed_ts.tzinfo is None:
+                                parsed_ts = parsed_ts.replace(tzinfo=timezone.utc)
+                            if parsed_ts >= max_dt:
+                                max_dt = parsed_ts + timedelta(microseconds=1)
+                        except ValueError:
+                            continue
+                    existing["created_at"] = max(now_dt, max_dt).isoformat()
                 return {**deepcopy(existing), "already_confirmed": False}
             confirmed_cnt = sum(1 for r in term_rows if str(r["status"]).upper() in CONFIRMED_WAITLIST_STATUSES)
             status = "CONFIRMED" if confirmed_cnt < eff_cap else "WAITLISTED"
@@ -877,6 +1222,7 @@ class InMemoryTerminyService:
             rec: dict[str, Any] = {
                 "id": next_id,
                 "term_id": resolved_tid,
+                "term_version": resolved_version,
                 "term_code": effective_code,
                 "course_code": resolved_cc,
                 "course_name": eff_course,
@@ -924,13 +1270,73 @@ class InMemoryTerminyService:
             nxt["status"] = "CONFIRMED"
             return str(nxt["participant_email"])
 
-    def cancel_waitlist_atomic(self, *, term_code: str, participant_email: str) -> dict[str, Any]:
+    def cancel_waitlist_atomic(
+        self,
+        *,
+        term_code: str = "",
+        participant_email: str,
+        term_id: str = "",
+        expected_term_version: str = "",
+    ) -> dict[str, Any]:
         norm_email = participant_email.strip().lower()
         clean_ref = str(term_code or "").strip()
+        clean_tid = str(term_id or "").strip()
+        clean_exp_ver = str(expected_term_version or "").strip()
         with self._lock:
-            auth_term = self._find_term_unlocked(clean_ref)
+            auth_term = self._find_term_unlocked(clean_tid) if clean_tid else None
+            if auth_term is None and not clean_tid and clean_ref:
+                auth_term = self._find_term_unlocked(clean_ref)
+            if auth_term is None:
+                stale_candidate = self._find_stale_term_candidate_unlocked(clean_ref) if clean_ref else None
+                if stale_candidate is not None:
+                    actual_ver = compute_exam_term_version(stale_candidate)
+                    cand_with_ver = {**deepcopy(stale_candidate), "term_version": actual_ver}
+                    raise TermConflictError(
+                        f"Termín zkoušky '{clean_ref}' byl mezitím přesunut na "
+                        f"{stale_candidate['exam_date']} {stale_candidate['start_time']} "
+                        f"({stale_candidate['term_code']}). Potvrďte prosím odhlášení na aktuálním termínu.",
+                        reason="stale_term_code",
+                        current_term=cand_with_ver,
+                        expected_version=clean_exp_ver,
+                        actual_version=actual_ver,
+                    )
+                if clean_tid or clean_exp_ver:
+                    raise TermConflictError(
+                        f"Termín zkoušky '{clean_tid or clean_ref}' nebyl v autoritativním rozpisu nalezen.",
+                        reason="missing_term_link",
+                        current_term=None,
+                        expected_version=clean_exp_ver,
+                        actual_version="",
+                    )
+            else:
+                actual_ver = compute_exam_term_version(auth_term)
+                term_with_ver = {**deepcopy(auth_term), "term_version": actual_ver}
+                if clean_exp_ver and clean_exp_ver != actual_ver:
+                    raise TermConflictError(
+                        f"Termín zkoušky {auth_term['term_id']} byl mezi otevřením a odesláním formuláře změněn "
+                        f"(aktuálně {auth_term['exam_date']} {auth_term['start_time']}, {auth_term['term_code']}). "
+                        "Potvrďte prosím odhlášení na aktuálním termínu.",
+                        reason="term_changed" if is_term_active(auth_term.get("status")) else "term_cancelled",
+                        current_term=term_with_ver,
+                        expected_version=clean_exp_ver,
+                        actual_version=actual_ver,
+                    )
+                if (
+                    clean_ref
+                    and clean_ref.upper() != str(auth_term["term_code"]).upper()
+                    and not _is_published_alias_for_term(clean_ref, auth_term)
+                ):
+                    raise TermConflictError(
+                        f"Kód termínu '{clean_ref}' je zastaralý — zkouška {auth_term['term_id']} má nyní kód "
+                        f"{auth_term['term_code']} ({auth_term['exam_date']} {auth_term['start_time']}). "
+                        "Potvrďte prosím odhlášení na aktuálním termínu.",
+                        reason="stale_term_code",
+                        current_term=term_with_ver,
+                        expected_version=clean_exp_ver,
+                        actual_version=actual_ver,
+                    )
             term_is_cancelled = auth_term is not None and not is_term_active(auth_term.get("status"))
-            eff_tid = str(auth_term["term_id"]) if auth_term is not None else ""
+            eff_tid = str(auth_term["term_id"]) if auth_term is not None else clean_tid
             eff_code = str(auth_term["term_code"]) if auth_term is not None else clean_ref
             term_rows = sorted(
                 (r for r in self.state["skoleni_waitlist"] if self._matches_term(r, eff_tid, eff_code)),
@@ -1077,10 +1483,10 @@ class PgTerminyService:
             norm_cc = normalize_exam_course_code(course_code)
             clauses.append("t.course_code = " + _sql_lit(norm_cc))
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        return self._query_json(
+        rows = self._query_json(
             "SELECT t.term_id, t.external_uid, t.term_code, t.course_code, t.course_name, "
             "t.exam_date, t.start_time, t.timezone_name, t.start_iso, t.duration_minutes, "
-            "t.capacity, t.room, t.status, t.cancel_reason, t.cancelled_at, t.updated_at, "
+            "t.capacity, t.room, t.status, t.term_version, t.cancel_reason, t.cancelled_at, t.updated_at, "
             f"coalesce((SELECT count(*) FROM {sch}.skoleni_waitlist w "
             f"  WHERE ((w.term_id <> '' AND w.term_id = t.term_id) OR w.term_code = t.term_code) "
             f"    AND upper(w.status) IN {_SQL_CONFIRMED_IN}), 0)::int AS confirmed_count, "
@@ -1094,6 +1500,7 @@ class PgTerminyService:
             + where
             + " ORDER BY t.exam_date ASC, t.start_time ASC, t.course_code ASC, t.term_id ASC"
         )
+        return [_attach_term_version(dict(r)) for r in rows]
 
     def get_exam_term(self, term_ref: str) -> dict[str, Any] | None:
         key_up = _resolve_term_ref_key(term_ref)
@@ -1104,12 +1511,44 @@ class PgTerminyService:
         k_up = _sql_lit(key_up)
         rows = self._query_json(
             "SELECT term_id, external_uid, term_code, course_code, course_name, exam_date, start_time, "
-            "timezone_name, start_iso, duration_minutes, capacity, room, status, cancel_reason, cancelled_at, updated_at "
+            "timezone_name, start_iso, duration_minutes, capacity, room, status, term_version, cancel_reason, cancelled_at, updated_at "
             f"FROM {sch}.skoleni_terminy "
             f"WHERE upper(term_id) = {k_up} OR upper(term_code) = {k_up} OR upper(external_uid) = {k_up} "
             "LIMIT 1"
         )
-        return rows[0] if rows else None
+        return _attach_term_version(dict(rows[0])) if rows else None
+
+    def _find_stale_term_candidate(
+        self,
+        term_code: str,
+        *,
+        course_code: str = "",
+        course_name: str = "",
+    ) -> dict[str, Any] | None:
+        derived_tid = _extract_exam_term_id_from_code(term_code)
+        if derived_tid:
+            found = self.get_exam_term(derived_tid)
+            if found is not None:
+                return found
+        m_code = _EXAM_CODE_TIME_RE.match(str(term_code or "").strip().upper())
+        if m_code:
+            inferred_cc = normalize_exam_course_code(m_code.group(1)) or _infer_course_code(
+                course_code=course_code, course_name=course_name, term_code=term_code
+            )
+            exam_date = m_code.group(2)
+            if inferred_cc:
+                self.ensure_schema()
+                sch = self.schema
+                rows = self._query_json(
+                    "SELECT term_id, external_uid, term_code, course_code, course_name, exam_date, start_time, "
+                    "timezone_name, start_iso, duration_minutes, capacity, room, status, term_version, cancel_reason, cancelled_at, updated_at "
+                    f"FROM {sch}.skoleni_terminy "
+                    f"WHERE course_code = {_sql_lit(inferred_cc)} AND exam_date = {_sql_lit(exam_date)} "
+                    "ORDER BY updated_at DESC LIMIT 1"
+                )
+                if rows:
+                    return _attach_term_version(dict(rows[0]))
+        return None
 
     def create_exam_term(self, term: Mapping[str, Any]) -> dict[str, Any]:
         return self.upsert_exam_term(term)
@@ -1120,18 +1559,54 @@ class PgTerminyService:
         sch = self.schema
         tid_lit = _sql_lit(rec["term_id"])
         code_lit = _sql_lit(rec["term_code"])
+        cap_int = _sql_int(rec["capacity"])
+        cap_guard_sql = ""
+        fifo_promote_sql = ""
+        if is_term_active(rec["status"]):
+            cap_guard_sql = (
+                "DO $$\n"
+                "DECLARE\n"
+                "  v_conf INT;\n"
+                "BEGIN\n"
+                f"  SELECT count(*)::int INTO v_conf FROM {sch}.skoleni_waitlist w\n"
+                f"  WHERE ((w.term_id <> '' AND w.term_id = {tid_lit}) OR w.term_code = {code_lit})\n"
+                f"    AND upper(w.status) IN {_SQL_CONFIRMED_IN};\n"
+                f"  IF {cap_int} < v_conf THEN\n"
+                "    RAISE EXCEPTION 'Kapacitu termínu % nelze snížit na % — obsazeno je již % potvrzených míst (minimum je %).',\n"
+                f"      {tid_lit}, {cap_int}, v_conf, v_conf USING ERRCODE = 'check_violation';\n"
+                "  END IF;\n"
+                "END $$;\n"
+            )
+            fifo_promote_sql = (
+                f"UPDATE {sch}.skoleni_waitlist SET status = 'CONFIRMED'\n"
+                "WHERE id IN (\n"
+                f"  SELECT w.id FROM {sch}.skoleni_waitlist w\n"
+                f"  WHERE ((w.term_id <> '' AND w.term_id = {tid_lit}) OR w.term_code = {code_lit})\n"
+                f"    AND upper(w.status) IN {_SQL_WAITLISTED_IN}\n"
+                "  ORDER BY w.created_at ASC, w.id ASC\n"
+                f"  LIMIT GREATEST(0, {cap_int} - (\n"
+                f"    SELECT count(*)::int FROM {sch}.skoleni_waitlist c\n"
+                f"    WHERE ((c.term_id <> '' AND c.term_id = {tid_lit}) OR c.term_code = {code_lit})\n"
+                f"      AND upper(c.status) IN {_SQL_CONFIRMED_IN}\n"
+                "  ))\n"
+                "  FOR UPDATE SKIP LOCKED\n"
+                ");\n"
+            )
         sql = (
             "BEGIN;\n"
+            "SELECT pg_advisory_xact_lock(hashtext(" + _sql_lit("skoleni_waitlist:" + rec["term_id"]) + "));\n"
             f"SELECT term_id FROM {sch}.skoleni_terminy WHERE term_id = {tid_lit} FOR UPDATE;\n"
-            f"INSERT INTO {sch}.skoleni_terminy (\n"
+            f"SELECT id FROM {sch}.skoleni_waitlist WHERE (term_id <> '' AND term_id = {tid_lit}) OR term_code = {code_lit} FOR UPDATE;\n"
+            + cap_guard_sql
+            + f"INSERT INTO {sch}.skoleni_terminy (\n"
             "  term_id, external_uid, term_code, course_code, course_name, exam_date, start_time,\n"
-            "  timezone_name, start_iso, duration_minutes, capacity, room, status, cancel_reason, cancelled_at, updated_at\n"
+            "  timezone_name, start_iso, duration_minutes, capacity, room, status, term_version, cancel_reason, cancelled_at, updated_at\n"
             ") VALUES (\n"
             f"  {tid_lit}, {_sql_lit(rec['external_uid'])}, {code_lit}, {_sql_lit(rec['course_code'])}, "
             f"{_sql_lit(rec['course_name'])}, {_sql_lit(rec['exam_date'])}, {_sql_lit(rec['start_time'])}, "
             f"{_sql_lit(rec['timezone_name'])}, {_sql_lit(rec['start_iso'])}, {_sql_int(rec['duration_minutes'])}, "
-            f"{_sql_int(rec['capacity'])}, {_sql_lit(rec['room'])}, {_sql_lit(rec['status'])}, "
-            f"{_sql_lit(rec['cancel_reason'])}, "
+            f"{cap_int}, {_sql_lit(rec['room'])}, {_sql_lit(rec['status'])}, "
+            f"{_sql_lit(rec['term_version'])}, {_sql_lit(rec['cancel_reason'])}, "
             + ("NOW()" if is_term_cancelled(rec["status"]) else "NULL")
             + ", NOW()\n"
             ") ON CONFLICT (term_id) DO UPDATE SET\n"
@@ -1147,14 +1622,29 @@ class PgTerminyService:
             "  capacity = EXCLUDED.capacity,\n"
             "  room = EXCLUDED.room,\n"
             "  status = EXCLUDED.status,\n"
+            "  term_version = EXCLUDED.term_version,\n"
             "  cancel_reason = EXCLUDED.cancel_reason,\n"
             f"  cancelled_at = CASE WHEN upper(EXCLUDED.status) NOT IN ('ACTIVE','AKTIVNI') THEN COALESCE({sch}.skoleni_terminy.cancelled_at, NOW()) ELSE NULL END,\n"
             "  updated_at = NOW();\n"
-            f"UPDATE {sch}.skoleni_waitlist SET term_code = {code_lit}, course_code = {_sql_lit(rec['course_code'])} "
-            f"WHERE term_id = {tid_lit};\n"
-            "COMMIT;\n"
+            f"UPDATE {sch}.skoleni_waitlist SET term_code = {code_lit}, course_code = {_sql_lit(rec['course_code'])}, "
+            f"course_name = {_sql_lit(rec['course_name'])}, capacity = {cap_int} "
+            f"WHERE term_id = {tid_lit} OR term_code = {code_lit};\n"
+            + fifo_promote_sql
+            + "COMMIT;\n"
         )
-        self._run_sql(sql)
+        try:
+            self._run_sql(sql)
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "nelze snížit na" in msg or "23514" in msg or "check_violation" in msg:
+                current = self.get_exam_term(rec["term_id"])
+                raise TermConflictError(
+                    msg,
+                    reason="capacity_below_confirmed",
+                    current_term=current,
+                    actual_version=compute_exam_term_version(current) if current else "",
+                ) from exc
+            raise
         saved = self.get_exam_term(rec["term_id"])
         if saved is None:
             raise RuntimeError(f"Termín '{rec['term_id']}' nebyl nalezen po uložení.")
@@ -1183,10 +1673,20 @@ class PgTerminyService:
         new_code = canonical_exam_term_code(c_code, eff_date, eff_time)
         tz_name = str(target.get("timezone_name") or DEFAULT_EXAM_TZ)
         new_iso = build_exam_start_iso(eff_date, eff_time, tz_name)
+        new_version = compute_exam_term_version({
+            **target,
+            "exam_date": eff_date,
+            "start_time": eff_time,
+            "start_iso": new_iso,
+            "room": eff_room,
+            "term_code": new_code,
+            "status": "ACTIVE",
+        })
         sch = self.schema
         tid_lit = _sql_lit(term_id)
         sql = (
             "BEGIN;\n"
+            "SELECT pg_advisory_xact_lock(hashtext(" + _sql_lit("skoleni_waitlist:" + term_id) + "));\n"
             f"SELECT term_id FROM {sch}.skoleni_terminy WHERE term_id = {tid_lit} FOR UPDATE;\n"
             f"UPDATE {sch}.skoleni_terminy SET "
             f"exam_date = {_sql_lit(eff_date)}, "
@@ -1194,6 +1694,7 @@ class PgTerminyService:
             f"start_iso = {_sql_lit(new_iso)}, "
             f"room = {_sql_lit(eff_room)}, "
             f"term_code = {_sql_lit(new_code)}, "
+            f"term_version = {_sql_lit(new_version)}, "
             "updated_at = NOW() "
             f"WHERE term_id = {tid_lit} AND upper(status) IN ('ACTIVE', 'AKTIVNI');\n"
             f"UPDATE {sch}.skoleni_waitlist SET "
@@ -1255,6 +1756,7 @@ class PgTerminyService:
             f"UPDATE {sch}.skoleni_terminy t\n"
             "SET\n"
             "  status = 'CANCELLED',\n"
+            "  term_version = 'v1-cancelled-' || substr(md5(t.term_id || ':' || t.term_code), 1, 8),\n"
             f"  cancel_reason = {_sql_lit(clean_reason)},\n"
             "  cancelled_at = COALESCE(t.cancelled_at, NOW()),\n"
             "  updated_at = NOW()\n"
@@ -1264,7 +1766,7 @@ class PgTerminyService:
             "  'term', (\n"
             "    SELECT row_to_json(row_t) FROM (\n"
             "      SELECT term_id, external_uid, term_code, course_code, course_name, exam_date, start_time,\n"
-            "             timezone_name, start_iso, duration_minutes, capacity, room, status, cancel_reason,\n"
+            "             timezone_name, start_iso, duration_minutes, capacity, room, status, term_version, cancel_reason,\n"
             "             cancelled_at, updated_at\n"
             f"      FROM {sch}.skoleni_terminy\n"
             "      WHERE term_id IN (SELECT term_id FROM _term_cancel_ctx)\n"
@@ -1283,7 +1785,7 @@ class PgTerminyService:
         payload = json.loads(json_line) if json_line else {}
         if not payload.get("found") or not isinstance(payload.get("term"), dict):
             raise ValueError(f"Termín '{term_ref}' nebyl nalezen.")
-        result = dict(payload["term"])
+        result = _attach_term_version(dict(payload["term"]))
         conf_emails = list(payload.get("affected_confirmed_emails") or [])
         wl_emails = list(payload.get("affected_waitlisted_emails") or [])
         result["affected_confirmed_count"] = int(payload.get("affected_confirmed_count") or 0)
@@ -1311,6 +1813,7 @@ class PgTerminyService:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         return self._query_json(
             "SELECT w.id, coalesce(t.term_id, w.term_id, '') AS term_id, "
+            "coalesce(NULLIF(t.term_version, ''), w.term_version, '') AS term_version, "
             "coalesce(t.term_code, w.term_code) AS term_code, "
             "coalesce(t.course_code, w.course_code, '') AS course_code, "
             "coalesce(t.course_name, w.course_name) AS course_name, "
@@ -1331,7 +1834,9 @@ class PgTerminyService:
     def enroll_waitlist_atomic(
         self,
         *,
-        term_code: str,
+        term_code: str = "",
+        term_id: str = "",
+        expected_term_version: str = "",
         course_name: str = "",
         capacity: int = 12,
         participant_email: str,
@@ -1340,66 +1845,133 @@ class PgTerminyService:
     ) -> dict[str, Any]:
         norm_email = participant_email.strip().lower()
         clean_term_code = str(term_code or "").strip()
-        if _is_ambiguous_date_only_term_code(clean_term_code):
+        clean_term_id = str(term_id or "").strip()
+        clean_exp_ver = str(expected_term_version or "").strip()
+        if clean_term_code and _is_ambiguous_date_only_term_code(clean_term_code):
             raise ValueError(
                 f"Nejednoznačný kód termínu '{clean_term_code}' bez rozlišení kurzu. "
                 f"Použijte kurzově rozlišený kód (např. E2A-{clean_term_code[5:]}-0900 nebo VED-{clean_term_code[5:]}-0900)."
             )
-        auth_term = self.get_exam_term(clean_term_code)
+        auth_term = self.get_exam_term(clean_term_id) if clean_term_id else None
+        if auth_term is None and not clean_term_id and clean_term_code:
+            auth_term = self.get_exam_term(clean_term_code)
+        stale_candidate = (
+            self._find_stale_term_candidate(
+                clean_term_code, course_code=course_code, course_name=course_name
+            )
+            if auth_term is None and clean_term_code
+            else None
+        )
         effective_code = str(auth_term["term_code"]) if auth_term is not None else clean_term_code
         sch = self.schema
-        existing_rows = self._query_json(
-            "SELECT id, term_id, term_code, course_code, course_name, capacity "
-            f"FROM {sch}.skoleni_waitlist WHERE term_code = " + _sql_id(effective_code) + " ORDER BY id ASC LIMIT 1"
+        existing_rows = (
+            self._query_json(
+                "SELECT id, term_id, term_code, course_code, course_name, capacity "
+                f"FROM {sch}.skoleni_waitlist WHERE term_code = " + _sql_id(effective_code) + " ORDER BY id ASC LIMIT 1"
+            )
+            if effective_code
+            else []
         )
         resolved_cc, resolved_cname, resolved_cap, resolved_tid = _validate_term_booking_identity(
             term_code=clean_term_code,
+            term_id=clean_term_id,
+            expected_term_version=clean_exp_ver,
             requested_course_code=course_code,
             requested_course_name=course_name,
             authoritative_term=auth_term,
+            stale_candidate_term=stale_candidate,
             existing_term_rows=existing_rows,
         )
+        resolved_version = compute_exam_term_version(auth_term) if auth_term is not None else ""
         eff_cap = int(auth_term["capacity"]) if auth_term is not None else int(capacity or resolved_cap)
         eff_course = resolved_cname or course_name or effective_code
         t_sql = _sql_id(effective_code)
         tid_sql = _sql_lit(resolved_tid)
+        ver_sql = _sql_lit(resolved_version)
+        lock_key = resolved_tid or effective_code
+
+        if auth_term is not None:
+            guard_clause = (
+                f"EXISTS (SELECT 1 FROM {sch}.skoleni_terminy t "
+                f"WHERE t.term_id = {tid_sql} "
+                f"AND upper(t.status) IN ('ACTIVE', 'AKTIVNI') "
+                f"AND t.term_code = {t_sql} "
+                f"AND t.exam_date = {_sql_lit(auth_term['exam_date'])} "
+                f"AND t.start_time = {_sql_lit(auth_term['start_time'])} "
+                f"AND t.capacity = {_sql_int(eff_cap)} "
+                f"AND t.room = {_sql_lit(auth_term['room'])} "
+                f"AND (t.term_version = '' OR t.term_version = {ver_sql}))"
+            )
+            wl_match = f"((w.term_id <> '' AND w.term_id = {tid_sql}) OR w.term_code = {t_sql})"
+            wl_match_w2 = f"((w2.term_id <> '' AND w2.term_id = {tid_sql}) OR w2.term_code = {t_sql})"
+            wl_match_c = f"((c.term_id <> '' AND c.term_id = {tid_sql}) OR c.term_code = {t_sql})"
+            eff_cap_sql = f"coalesce((SELECT t.capacity FROM {sch}.skoleni_terminy t WHERE t.term_id = {tid_sql} LIMIT 1), {_sql_int(eff_cap)})"
+            eff_course_sql = f"coalesce((SELECT t.course_name FROM {sch}.skoleni_terminy t WHERE t.term_id = {tid_sql} LIMIT 1), {_sql_lit(eff_course)})"
+        else:
+            guard_clause = "TRUE"
+            wl_match = f"(w.term_code = {t_sql})"
+            wl_match_w2 = f"(w2.term_code = {t_sql})"
+            wl_match_c = f"(c.term_code = {t_sql})"
+            eff_cap_sql = f"coalesce((SELECT capacity FROM {sch}.skoleni_waitlist w WHERE {wl_match} ORDER BY id ASC LIMIT 1), {_sql_int(eff_cap)})"
+            eff_course_sql = f"coalesce((SELECT course_name FROM {sch}.skoleni_waitlist w WHERE {wl_match} ORDER BY id ASC LIMIT 1), {_sql_lit(eff_course)})"
+
         sql = (
             "BEGIN;\n"
-            "SELECT pg_advisory_xact_lock(hashtext(" + _sql_lit("skoleni_waitlist:" + effective_code) + "));\n"
-            f"SELECT term_id, status FROM {sch}.skoleni_terminy "
+            "SELECT pg_advisory_xact_lock(hashtext(" + _sql_lit("skoleni_waitlist:" + lock_key) + "));\n"
+            f"SELECT term_id, status, term_code, term_version, capacity FROM {sch}.skoleni_terminy "
             f"WHERE ({tid_sql} <> '' AND term_id = {tid_sql}) OR term_code = {t_sql} FOR UPDATE;\n"
-            f"SELECT id FROM {sch}.skoleni_waitlist WHERE term_code = {t_sql} FOR UPDATE;\n"
-            "WITH existing AS ("
-            "  SELECT id, status, capacity, course_name "
-            f"  FROM {sch}.skoleni_waitlist "
-            f"  WHERE term_code = {t_sql} AND lower(participant_email) = {_sql_lit(norm_email)} "
-            "  LIMIT 1"
-            "), meta AS ("
+            f"SELECT id FROM {sch}.skoleni_waitlist w WHERE {wl_match} FOR UPDATE;\n"
+            # Přísné FIFO: případné dřívější čekatele povýšit do volné kapacity dříve než nového zájemce
+            f"UPDATE {sch}.skoleni_waitlist SET status = 'CONFIRMED'\n"
+            "WHERE id IN (\n"
+            f"  SELECT w.id FROM {sch}.skoleni_waitlist w\n"
+            f"  WHERE {wl_match}\n"
+            f"    AND ({guard_clause})\n"
+            f"    AND lower(w.participant_email) <> {_sql_lit(norm_email)}\n"
+            f"    AND upper(w.status) IN {_SQL_WAITLISTED_IN}\n"
+            "  ORDER BY w.created_at ASC, w.id ASC\n"
+            f"  LIMIT GREATEST(0, ({eff_cap_sql}) - (\n"
+            f"    SELECT count(*)::int FROM {sch}.skoleni_waitlist c\n"
+            f"    WHERE {wl_match_c} AND upper(c.status) IN {_SQL_CONFIRMED_IN}\n"
+            "  ))\n"
+            "  FOR UPDATE SKIP LOCKED\n"
+            ");\n"
+            "WITH meta AS ("
             "  SELECT "
-            f"    coalesce((SELECT capacity FROM {sch}.skoleni_waitlist WHERE term_code = {t_sql} ORDER BY id ASC LIMIT 1), {_sql_int(eff_cap)}) AS eff_cap, "
-            f"    coalesce((SELECT course_name FROM {sch}.skoleni_waitlist WHERE term_code = {t_sql} ORDER BY id ASC LIMIT 1), {_sql_lit(eff_course)}) AS eff_course, "
-            f"    (SELECT count(*) FROM {sch}.skoleni_waitlist WHERE term_code = {t_sql} AND upper(status) IN {_SQL_CONFIRMED_IN}) AS confirmed_cnt"
+            f"    {eff_cap_sql} AS eff_cap, "
+            f"    {eff_course_sql} AS eff_course, "
+            f"    (SELECT count(*) FROM {sch}.skoleni_waitlist w WHERE {wl_match} AND upper(w.status) IN {_SQL_CONFIRMED_IN}) AS confirmed_cnt, "
+            f"    ({guard_clause}) AS term_ok"
             "), ins AS ("
             f"  INSERT INTO {sch}.skoleni_waitlist ("
-            "    term_id, term_code, course_code, course_name, capacity, participant_email, participant_name, status, cancelled_at, cancel_reason"
+            "    term_id, term_version, term_code, course_code, course_name, capacity, participant_email, participant_name, status, cancelled_at, cancel_reason"
             "  ) "
             "  SELECT "
-            f"    {tid_sql}, {t_sql}, {_sql_lit(resolved_cc)}, "
+            f"    {tid_sql}, {ver_sql}, {t_sql}, {_sql_lit(resolved_cc)}, "
             "    meta.eff_course, meta.eff_cap, "
             f"    {_sql_lit(norm_email)}, {_sql_lit(participant_name)}, "
             "    CASE WHEN meta.confirmed_cnt < meta.eff_cap THEN 'CONFIRMED' ELSE 'WAITLISTED' END, NULL, '' "
             "  FROM meta "
+            "  WHERE meta.term_ok "
             "  ON CONFLICT (term_code, participant_email) DO UPDATE SET "
             "    participant_name = EXCLUDED.participant_name, "
+            "    course_name = EXCLUDED.course_name, "
+            "    capacity = EXCLUDED.capacity, "
             f"    term_id = CASE WHEN EXCLUDED.term_id <> '' THEN EXCLUDED.term_id ELSE {sch}.skoleni_waitlist.term_id END, "
+            f"    term_version = CASE WHEN EXCLUDED.term_version <> '' THEN EXCLUDED.term_version ELSE {sch}.skoleni_waitlist.term_version END, "
             f"    course_code = CASE WHEN EXCLUDED.course_code <> '' THEN EXCLUDED.course_code ELSE {sch}.skoleni_waitlist.course_code END, "
             "    cancelled_at = NULL, "
             "    cancel_reason = '', "
+            "    created_at = CASE "
+            f"      WHEN upper({sch}.skoleni_waitlist.status) IN {_SQL_CANCELLED_WL_IN} THEN "
+            f"        GREATEST(clock_timestamp(), coalesce((SELECT max(w2.created_at) + INTERVAL '1 microsecond' FROM {sch}.skoleni_waitlist w2 WHERE {wl_match_w2}), clock_timestamp())) "
+            f"      ELSE {sch}.skoleni_waitlist.created_at "
+            "    END, "
             "    status = CASE "
             f"      WHEN upper({sch}.skoleni_waitlist.status) IN {_SQL_CONFIRMED_IN} THEN {sch}.skoleni_waitlist.status "
             "      ELSE EXCLUDED.status "
             "    END "
-            "  RETURNING id, term_id, term_code, course_code, course_name, capacity, participant_email, participant_name, status, created_at"
+            "  RETURNING id, term_id, term_version, term_code, course_code, course_name, capacity, participant_email, participant_name, status, created_at"
             ") SELECT coalesce(json_agg(ins), '[]'::json)::text FROM ins;\n"
             "COMMIT;\n"
         )
@@ -1407,11 +1979,32 @@ class PgTerminyService:
             out = self._run_sql(sql)
         except RuntimeError as exc:
             msg = str(exc)
-            if "zrušený/uzavřený termín" in msg or "23514" in msg or "check_violation" in msg:
+            if (
+                "zrušený/uzavřený termín" in msg
+                or "vyžaduje platnou vazbu term_id" in msg
+                or "23514" in msg
+                or "check_violation" in msg
+            ):
                 raise ValueError(msg) from exc
             raise
         json_line = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip().startswith("[")), "[]")
         rows = json.loads(json_line) if json_line else []
+        if not rows and auth_term is not None:
+            latest = self.get_exam_term(resolved_tid)
+            actual_ver = compute_exam_term_version(latest) if latest is not None else ""
+            raise TermConflictError(
+                f"Termín zkoušky {resolved_tid} byl během odesílání přihlášky změněn"
+                + (
+                    f" na {latest['exam_date']} {latest['start_time']} ({latest['term_code']}). "
+                    "Potvrďte prosím přihlášku na nový čas."
+                    if latest is not None
+                    else ". Obnovte prosím přehled termínů."
+                ),
+                reason="term_changed" if (latest is None or is_term_active(latest.get("status"))) else "term_cancelled",
+                current_term=latest,
+                expected_version=clean_exp_ver or resolved_version,
+                actual_version=actual_ver,
+            )
         res = rows[0] if rows else {}
         if res and auth_term is not None:
             res["exam_date"] = auth_term["exam_date"]
@@ -1419,6 +2012,7 @@ class PgTerminyService:
             res["start_iso"] = auth_term["start_iso"]
             res["room"] = auth_term["room"]
             res["external_uid"] = auth_term["external_uid"]
+            res["term_version"] = resolved_version
         return res
 
     def promote_next_waitlist(self, term_ref: str) -> str | None:
@@ -1448,8 +2042,13 @@ class PgTerminyService:
             "      ) "
             f"      AND (SELECT count(*) FROM {sch}.skoleni_waitlist c "
             f"           WHERE (c.term_code = {t_sql} OR c.term_id = {t_sql}) AND upper(c.status) IN {_SQL_CONFIRMED_IN}) "
-            f"          < coalesce((SELECT cap.capacity FROM {sch}.skoleni_waitlist cap "
-            f"                      WHERE (cap.term_code = {t_sql} OR cap.term_id = {t_sql}) ORDER BY cap.id ASC LIMIT 1), 1) "
+            f"          < coalesce("
+            f"              (SELECT t.capacity FROM {sch}.skoleni_terminy t "
+            f"               WHERE upper(t.term_id) = upper({t_sql}) OR upper(t.term_code) = upper({t_sql}) LIMIT 1), "
+            f"              (SELECT cap.capacity FROM {sch}.skoleni_waitlist cap "
+            f"               WHERE (cap.term_code = {t_sql} OR cap.term_id = {t_sql}) ORDER BY cap.id ASC LIMIT 1), "
+            f"              1"
+            f"            ) "
             "    ORDER BY w.created_at ASC, w.id ASC "
             "    LIMIT 1 "
             "    FOR UPDATE SKIP LOCKED"
@@ -1465,17 +2064,122 @@ class PgTerminyService:
                 return ln
         return None
 
-    def cancel_waitlist_atomic(self, *, term_code: str, participant_email: str) -> dict[str, Any]:
+    def cancel_waitlist_atomic(
+        self,
+        *,
+        term_code: str = "",
+        participant_email: str,
+        term_id: str = "",
+        expected_term_version: str = "",
+    ) -> dict[str, Any]:
         norm_email = participant_email.strip().lower()
-        t_sql = _sql_id(term_code)
+        clean_ref = str(term_code or "").strip()
+        clean_tid = str(term_id or "").strip()
+        clean_exp_ver = str(expected_term_version or "").strip()
+
+        eff_ref = clean_tid or clean_ref
+        auth_term: dict[str, Any] | None = None
+        expected_tx_ver = ""
+        if clean_tid or clean_exp_ver or is_exam_term_booking_ref(term_code=clean_ref):
+            auth_term = self.get_exam_term(clean_tid) if clean_tid else None
+            if auth_term is None and not clean_tid and clean_ref:
+                auth_term = self.get_exam_term(clean_ref)
+            if auth_term is None:
+                stale_candidate = self._find_stale_term_candidate(clean_ref) if clean_ref else None
+                if stale_candidate is not None:
+                    actual_ver = compute_exam_term_version(stale_candidate)
+                    raise TermConflictError(
+                        f"Termín zkoušky '{clean_ref}' byl mezitím přesunut na "
+                        f"{stale_candidate['exam_date']} {stale_candidate['start_time']} "
+                        f"({stale_candidate['term_code']}). Potvrďte prosím odhlášení na aktuálním termínu.",
+                        reason="stale_term_code",
+                        current_term={**stale_candidate, "term_version": actual_ver},
+                        expected_version=clean_exp_ver,
+                        actual_version=actual_ver,
+                    )
+                if clean_tid or clean_exp_ver:
+                    raise TermConflictError(
+                        f"Termín zkoušky '{clean_tid or clean_ref}' nebyl v autoritativním rozpisu nalezen.",
+                        reason="missing_term_link",
+                        current_term=None,
+                        expected_version=clean_exp_ver,
+                        actual_version="",
+                    )
+            else:
+                actual_ver = compute_exam_term_version(auth_term)
+                term_with_ver = {**auth_term, "term_version": actual_ver}
+                if clean_exp_ver and clean_exp_ver != actual_ver:
+                    raise TermConflictError(
+                        f"Termín zkoušky {auth_term['term_id']} byl mezi otevřením a odesláním formuláře změněn "
+                        f"(aktuálně {auth_term['exam_date']} {auth_term['start_time']}, {auth_term['term_code']}). "
+                        "Potvrďte prosím odhlášení na aktuálním termínu.",
+                        reason="term_changed" if is_term_active(auth_term.get("status")) else "term_cancelled",
+                        current_term=term_with_ver,
+                        expected_version=clean_exp_ver,
+                        actual_version=actual_ver,
+                    )
+                if (
+                    clean_ref
+                    and clean_ref.upper() != str(auth_term["term_code"]).upper()
+                    and not _is_published_alias_for_term(clean_ref, auth_term)
+                ):
+                    raise TermConflictError(
+                        f"Kód termínu '{clean_ref}' je zastaralý — zkouška {auth_term['term_id']} má nyní kód "
+                        f"{auth_term['term_code']} ({auth_term['exam_date']} {auth_term['start_time']}). "
+                        "Potvrďte prosím odhlášení na aktuálním termínu.",
+                        reason="stale_term_code",
+                        current_term=term_with_ver,
+                        expected_version=clean_exp_ver,
+                        actual_version=actual_ver,
+                    )
+                eff_ref = str(auth_term["term_id"])
+                expected_tx_ver = clean_exp_ver or actual_ver
+
+        t_sql = _sql_id(eff_ref)
         e_sql = _sql_lit(norm_email)
         sch = self.schema
+        if auth_term is not None:
+            tid_lit = _sql_lit(str(auth_term["term_id"]))
+            code_lit = _sql_lit(str(auth_term["term_code"]))
+            wl_match = f"((w.term_id <> '' AND w.term_id = {tid_lit}) OR w.term_code = {code_lit})"
+            wl_match_c = f"((c.term_id <> '' AND c.term_id = {tid_lit}) OR c.term_code = {code_lit})"
+            wl_match_cap = f"((cap.term_id <> '' AND cap.term_id = {tid_lit}) OR cap.term_code = {code_lit})"
+            wl_match_plain = f"((term_id <> '' AND term_id = {tid_lit}) OR term_code = {code_lit})"
+            term_lock_where = f"term_id = {tid_lit}"
+            if clean_exp_ver or (clean_ref and not _is_published_alias_for_term(clean_ref, auth_term)):
+                tx_guard_sql = (
+                    "NOT EXISTS ("
+                    f"  SELECT 1 FROM {sch}.skoleni_terminy t "
+                    f"  WHERE t.term_id = {tid_lit} "
+                    f"    AND t.term_code = {code_lit} "
+                    f"    AND t.exam_date = {_sql_lit(auth_term['exam_date'])} "
+                    f"    AND t.start_time = {_sql_lit(auth_term['start_time'])} "
+                    f"    AND t.capacity = {_sql_int(auth_term['capacity'])} "
+                    f"    AND t.room = {_sql_lit(auth_term['room'])} "
+                    f"    AND upper(t.status) = upper({_sql_lit(auth_term['status'])}) "
+                    f"    AND (t.term_version = '' OR t.term_version = {_sql_lit(expected_tx_ver)})"
+                    ")"
+                )
+            else:
+                tx_guard_sql = "FALSE"
+        else:
+            wl_match = f"(w.term_code = {t_sql} OR w.term_id = {t_sql})"
+            wl_match_c = f"(c.term_code = {t_sql} OR c.term_id = {t_sql})"
+            wl_match_cap = f"(cap.term_code = {t_sql} OR cap.term_id = {t_sql})"
+            wl_match_plain = f"(term_code = {t_sql} OR term_id = {t_sql})"
+            term_lock_where = f"term_code = {t_sql} OR upper(term_id) = upper({t_sql})"
+            tx_guard_sql = "FALSE"
+
         sql = (
             "BEGIN;\n"
-            "SELECT pg_advisory_xact_lock(hashtext(" + _sql_lit("skoleni_waitlist:" + term_code) + "));\n"
-            f"SELECT term_id, status FROM {sch}.skoleni_terminy "
-            f"WHERE term_code = {t_sql} OR upper(term_id) = upper({t_sql}) FOR UPDATE;\n"
-            f"SELECT id FROM {sch}.skoleni_waitlist WHERE term_code = {t_sql} OR term_id = {t_sql} FOR UPDATE;\n"
+            "SELECT pg_advisory_xact_lock(hashtext(" + _sql_lit("skoleni_waitlist:" + eff_ref) + "));\n"
+            f"SELECT term_id, status, term_code, term_version, capacity FROM {sch}.skoleni_terminy "
+            f"WHERE {term_lock_where} FOR UPDATE;\n"
+            f"SELECT id FROM {sch}.skoleni_waitlist w WHERE {wl_match} FOR UPDATE;\n"
+            "CREATE TEMP TABLE _wl_cancel_guard ("
+            "  version_conflict BOOLEAN DEFAULT FALSE"
+            ") ON COMMIT DROP;\n"
+            f"INSERT INTO _wl_cancel_guard (version_conflict) SELECT ({tx_guard_sql});\n"
             "CREATE TEMP TABLE _wl_cancel_step ("
             "  target_id BIGINT, "
             "  prev_status TEXT, "
@@ -1488,7 +2192,8 @@ class PgTerminyService:
             "  WHERE ((COALESCE(w.term_id, '') <> '' AND t.term_id = w.term_id) OR t.term_code = w.term_code) "
             "    AND upper(t.status) NOT IN ('ACTIVE', 'AKTIVNI')"
             f") FROM {sch}.skoleni_waitlist w "
-            f"WHERE (w.term_code = {t_sql} OR w.term_id = {t_sql}) "
+            f"WHERE {wl_match} "
+            f"  AND NOT EXISTS (SELECT 1 FROM _wl_cancel_guard WHERE version_conflict) "
             f"  AND lower(w.participant_email) = {e_sql} "
             f"  AND upper(w.status) IN {_SQL_ACTIVE_WL_IN} "
             "LIMIT 1;\n"
@@ -1499,7 +2204,8 @@ class PgTerminyService:
             f"  UPDATE {sch}.skoleni_waitlist SET status = 'CONFIRMED' "
             "  WHERE id = ("
             f"    SELECT w.id FROM {sch}.skoleni_waitlist w "
-            f"    WHERE (w.term_code = {t_sql} OR w.term_id = {t_sql}) "
+            f"    WHERE {wl_match} "
+            f"      AND NOT EXISTS (SELECT 1 FROM _wl_cancel_guard WHERE version_conflict) "
             f"      AND upper(w.status) IN {_SQL_WAITLISTED_IN} "
             f"      AND EXISTS (SELECT 1 FROM _wl_cancel_step WHERE upper(prev_status) IN {_SQL_CONFIRMED_IN} AND NOT term_cancelled) "
             f"      AND NOT EXISTS ("
@@ -1508,9 +2214,14 @@ class PgTerminyService:
             "          AND upper(t.status) NOT IN ('ACTIVE', 'AKTIVNI')"
             "      ) "
             f"      AND (SELECT count(*) FROM {sch}.skoleni_waitlist c "
-            f"           WHERE (c.term_code = {t_sql} OR c.term_id = {t_sql}) AND upper(c.status) IN {_SQL_CONFIRMED_IN}) "
-            f"          < coalesce((SELECT cap.capacity FROM {sch}.skoleni_waitlist cap "
-            f"                      WHERE (cap.term_code = {t_sql} OR cap.term_id = {t_sql}) ORDER BY cap.id ASC LIMIT 1), 1) "
+            f"           WHERE {wl_match_c} AND upper(c.status) IN {_SQL_CONFIRMED_IN}) "
+            f"          < coalesce("
+            f"              (SELECT t.capacity FROM {sch}.skoleni_terminy t "
+            f"               WHERE {term_lock_where} LIMIT 1), "
+            f"              (SELECT cap.capacity FROM {sch}.skoleni_waitlist cap "
+            f"               WHERE {wl_match_cap} ORDER BY cap.id ASC LIMIT 1), "
+            f"              1"
+            f"            ) "
             "    ORDER BY w.created_at ASC, w.id ASC "
             "    LIMIT 1 "
             "    FOR UPDATE SKIP LOCKED"
@@ -1518,15 +2229,16 @@ class PgTerminyService:
             "  RETURNING participant_email"
             ") UPDATE _wl_cancel_step SET promoted_email = (SELECT participant_email FROM prom LIMIT 1);\n"
             "SELECT json_build_object("
+            "  'version_conflict', EXISTS (SELECT 1 FROM _wl_cancel_guard WHERE version_conflict), "
             "  'found', EXISTS (SELECT 1 FROM _wl_cancel_step), "
             f"  'freed_seat', EXISTS (SELECT 1 FROM _wl_cancel_step WHERE upper(prev_status) IN {_SQL_CONFIRMED_IN} AND NOT term_cancelled), "
             "  'already_cancelled', (NOT EXISTS (SELECT 1 FROM _wl_cancel_step) AND EXISTS ("
             f"    SELECT 1 FROM {sch}.skoleni_waitlist "
-            f"    WHERE (term_code = {t_sql} OR term_id = {t_sql}) AND lower(participant_email) = {e_sql} AND upper(status) IN {_SQL_CANCELLED_WL_IN}"
+            f"    WHERE {wl_match_plain} AND lower(participant_email) = {e_sql} AND upper(status) IN {_SQL_CANCELLED_WL_IN}"
             "  )), "
             "  'term_cancelled', EXISTS ("
             f"    SELECT 1 FROM {sch}.skoleni_terminy t "
-            f"    WHERE (t.term_code = {t_sql} OR upper(t.term_id) = upper({t_sql})) AND upper(t.status) NOT IN ('ACTIVE', 'AKTIVNI')"
+            f"    WHERE ({term_lock_where}) AND upper(t.status) NOT IN ('ACTIVE', 'AKTIVNI')"
             "  ), "
             "  'promoted_email', (SELECT promoted_email FROM _wl_cancel_step LIMIT 1)"
             ")::text;\n"
@@ -1534,13 +2246,30 @@ class PgTerminyService:
         )
         out = self._run_sql(sql)
         json_line = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip().startswith("{")), "{}")
-        return json.loads(json_line) if json_line else {
+        payload = json.loads(json_line) if json_line else {
             "found": False,
             "already_cancelled": False,
             "freed_seat": False,
             "promoted_email": None,
             "term_cancelled": False,
         }
+        if payload.get("version_conflict") and auth_term is not None:
+            latest = self.get_exam_term(str(auth_term["term_id"]))
+            actual_ver = compute_exam_term_version(latest) if latest is not None else ""
+            raise TermConflictError(
+                f"Termín zkoušky {auth_term['term_id']} byl během odhlášení změněn"
+                + (
+                    f" na {latest['exam_date']} {latest['start_time']} ({latest['term_code']}). "
+                    "Potvrďte prosím odhlášení na aktuálním termínu."
+                    if latest is not None
+                    else ". Obnovte prosím přehled termínů."
+                ),
+                reason="term_changed" if (latest is None or is_term_active(latest.get("status"))) else "term_cancelled",
+                current_term=latest,
+                expected_version=clean_exp_ver or expected_tx_ver,
+                actual_version=actual_ver,
+            )
+        return payload
 
     def enroll_waitlist(
         self,
@@ -1599,6 +2328,7 @@ def build_exam_schedule_snapshot(
         timestart = int(datetime.fromisoformat(start_iso).timestamp())
         tz_abbr = datetime.fromisoformat(start_iso).tzname() or "CET"
         term_id = str(t["term_id"])
+        term_version = str(t.get("term_version") or compute_exam_term_version(t))
         ext_uid = str(t.get("external_uid") or canonical_exam_external_uid(term_id))
         t_code = str(t["term_code"])
         c_code = str(t["course_code"])
@@ -1613,6 +2343,7 @@ def build_exam_schedule_snapshot(
 
         participant_view.append({
             "term_id": term_id,
+            "term_version": term_version,
             "external_uid": ext_uid,
             "term_code": t_code,
             "course_code": c_code,
@@ -1631,6 +2362,7 @@ def build_exam_schedule_snapshot(
         })
         commission_view.append({
             "term_id": term_id,
+            "term_version": term_version,
             "external_uid": ext_uid,
             "term_code": t_code,
             "course_code": c_code,
@@ -1647,6 +2379,7 @@ def build_exam_schedule_snapshot(
         })
         calendar_events.append({
             "term_id": term_id,
+            "term_version": term_version,
             "external_uid": ext_uid,
             "term_code": t_code,
             "course_code": c_code,

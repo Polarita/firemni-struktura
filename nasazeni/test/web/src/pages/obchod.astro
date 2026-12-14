@@ -14,7 +14,7 @@ const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
   <meta property="og:title" content="E-shop Akademie Polarita | Polarita s.r.o." />
   <meta property="og:description" content="Kurzy odborné způsobilosti v elektrotechnice a trenažér revizního technika TIČR — přehledný výběr, přímá objednávka a jasné platební pokyny." />
   <meta property="og:image" content="https://www.polarita.eu/brand/polarita-logo-stinovane.jpg" />
-  <script is:inline src="./nakup.js?v=20261211g1" defer></script>
+  <script is:inline src="./nakup.js?v=20261214h2" defer></script>
 </head>
 <body>
   <header>
@@ -105,18 +105,20 @@ const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
       <h2 id="dohledani-nadpis">Dohledat objednávku / E-mail nedorazil?</h2>
       <p class="dohledani-uvod">Pokud jste již objednávku dokončili a nedorazil e-mail s přístupem nebo potřebujete ověřit stav úhrady, vyhledejte ji níže. Opětovné doručení přístupu nevytváří novou objednávku ani další platbu.</p>
       <div id="posledni-objednavka-box" class="souhrn-box" hidden></div>
-      <div class="objednavka-udaje">
-        <label>
-          <span>Číslo objednávky (bez #)</span>
-          <input id="dohledat-cislo" type="text" inputmode="numeric" placeholder="např. 90017" />
-        </label>
-        <label>
-          <span>E-mail uvedený v objednávce</span>
-          <input id="dohledat-email" type="email" autocomplete="email" placeholder="jmeno@firma.cz" />
-        </label>
-      </div>
-      <div class="objednavka-akce">
-        <button id="dohledat-btn" type="button" class="btn-sekundarni">Poslat přístup znovu / Dohledat přes podporu</button>
+      <div id="dohledat-form">
+        <div class="objednavka-udaje">
+          <label>
+            <span>Číslo objednávky (bez #)</span>
+            <input id="dohledat-cislo" type="text" inputmode="numeric" placeholder="např. 90017" />
+          </label>
+          <label>
+            <span>E-mail uvedený v objednávce</span>
+            <input id="dohledat-email" type="email" autocomplete="email" placeholder="jmeno@firma.cz" />
+          </label>
+        </div>
+        <div class="objednavka-akce">
+          <button id="dohledat-btn" type="button" class="btn-sekundarni">Poslat přístup znovu / Dohledat přes podporu</button>
+        </div>
       </div>
       <div id="dohledat-vysledek" class="podpora-panel" hidden></div>
     </section>
@@ -219,6 +221,7 @@ const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
     .platba-vyzva-uhrazeno{background:#ecfdf5;border-color:#10b981;border-left-color:#047857;color:#065f46}
     .platba-vyzva-castecne{background:#fff7ed;border-color:#f97316;border-left-color:#c2410c;color:#7c2d12}
     .platba-vyzva-refund{background:#f1f5f9;border-color:#64748b;border-left-color:#334155;color:#1e293b}
+    .platba-vyzva-storno{background:#fef2f2;border-color:#fca5a5;border-left-color:#991b1b;color:#7f1d1d}
     .platba-vyzva-neovereno{background:#fef2f2;border-color:#ef4444;border-left-color:#b91c1c;color:#991b1b}
     .platba-neovereno-box{padding:.9rem 1rem;background:#fef2f2;border:1px solid #fecaca;border-left:4px solid #b91c1c;border-radius:.25rem;color:#7f1d1d}
     .platba-neovereno-box p{margin:.3rem 0}
@@ -252,6 +255,7 @@ const base = rawBase.endsWith("/") ? rawBase : `${rawBase}/`;
     .podpora-panel p{margin:.3rem 0}
     .podpora-panel a{color:#163a38;font-weight:700}
     .dohledani-uvod{margin:0 0 .9rem;color:#31464d;font-size:.94rem}
+    #dohledani-objednavky[data-conflict-highlight="true"]{border:2px solid #b45309;background:#fffbeb}
     #stav{margin:.6rem 0;font-weight:600;color:#163a38}
     #stav:empty{display:none}
     .kontakt-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:.9rem;margin-bottom:.9rem}

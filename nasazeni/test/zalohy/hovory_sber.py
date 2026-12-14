@@ -40,6 +40,8 @@ VOICE_REMOTE_RESTORE_PROOF_PATH = DEFAULT_RESTIC_WORK / "posledni-overena-obnova
 DEFAULT_LEGAL_HOLD_REGISTRY = DEFAULT_RESTIC_WORK / "hovory-legal-hold.json"
 OFFSITE_CONFIG_PATH = Path("/etc/polarita/restic-offsite/config.json")
 LEGAL_HOLD_TAG = "legal-hold"
+LEGAL_HOLD_VOICE_TAG = "hovory-legal-hold"
+REGULAR_VOICE_TAG = "hovory-bezne"
 RETENTION_90D_TAG = "retence-90d"
 
 _AUDIO_SUFFIXES = frozenset({".wav", ".flac", ".ogg", ".mp3", ".opus", ".gsm", ".pcm"})
@@ -111,12 +113,17 @@ def build_voice_snapshot_tags(
     call_ids=None,
     extra_tags=None,
 ):
-    """Sestaví deterministické Restic tagy pro životní cyklus hlasového snímku (datum + legal hold / retence)."""
+    """Sestaví deterministické Restic tagy pro oddělený životní cyklus hlasového snímku (běžný vs. legal-hold)."""
     eff_dt = (capture_date or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    mode_tags = (
+        [LEGAL_HOLD_VOICE_TAG, LEGAL_HOLD_TAG]
+        if legal_hold
+        else [REGULAR_VOICE_TAG, RETENTION_90D_TAG]
+    )
     tags = [
         str(repo_name).strip(),
         f"hovor-datum-{eff_dt.strftime('%Y-%m-%d')}",
-        LEGAL_HOLD_TAG if legal_hold else RETENTION_90D_TAG,
+        *mode_tags,
     ]
     for cid in sorted({str(c).strip() for c in (call_ids or ()) if str(c).strip()}):
         if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", cid):
@@ -126,6 +133,83 @@ def build_voice_snapshot_tags(
         if clean and clean not in tags:
             tags.append(clean)
     return tags
+
+
+def _collect_legal_hold_classification(sources, *, legal_hold_registry=None):
+    """Určí množinu chráněných call_id a souborů v právní úschově napříč všemi hlasovými oblastmi."""
+    held_ids = set()
+    held_rel_paths = set()
+    file_call_ids = {}
+
+    if isinstance(legal_hold_registry, dict):
+        for cid, entry in (legal_hold_registry.get("calls") or {}).items():
+            if isinstance(entry, dict) and entry.get("legal_hold") is True:
+                clean_cid = str(cid).strip()
+                if clean_cid:
+                    held_ids.add(clean_cid)
+            elif entry is True:
+                clean_cid = str(cid).strip()
+                if clean_cid:
+                    held_ids.add(clean_cid)
+
+    for area in sorted(sources):
+        src_dir = Path(sources[area])
+        if not src_dir.is_dir():
+            continue
+        for src_file in sorted(p for p in src_dir.rglob("*") if p.is_file() and not p.is_symlink()):
+            rel_parts = src_file.relative_to(src_dir).parts
+            if any(part.startswith(".") for part in rel_parts):
+                continue
+            rel_posix = Path(area, *rel_parts).as_posix()
+            if area == "voice-legal-archive":
+                held_rel_paths.add(rel_posix)
+            if src_file.suffix.lower() == ".json" and src_file.name != VOICE_ARCHIVE_MANIFEST_NAME:
+                try:
+                    obj = json.loads(src_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    obj = None
+                if isinstance(obj, dict):
+                    cid = str(obj.get("call_id") or "").strip()
+                    if cid:
+                        file_call_ids[rel_posix] = cid
+                    if area == "voice-legal-archive" and cid:
+                        held_ids.add(cid)
+                    if obj.get("legal_hold") is True:
+                        held_rel_paths.add(rel_posix)
+                        if cid:
+                            held_ids.add(cid)
+                    elif cid and cid in held_ids:
+                        held_rel_paths.add(rel_posix)
+
+    return held_ids, held_rel_paths, file_call_ids
+
+
+def _file_matches_held_call_id(rel_parts, held_ids):
+    if not held_ids:
+        return False
+    filename = rel_parts[-1]
+    for cid in held_ids:
+        if cid in rel_parts[:-1]:
+            return True
+        if (
+            filename == cid
+            or filename.startswith(cid + ".")
+            or filename.startswith(cid + "-")
+            or filename.startswith(cid + "_")
+        ):
+            return True
+    return False
+
+
+def _is_voice_file_legal_hold(area, rel_parts, rel_posix, *, held_ids, held_rel_paths, file_call_ids):
+    if area == "voice-legal-archive":
+        return True
+    if rel_posix in held_rel_paths:
+        return True
+    cid = file_call_ids.get(rel_posix, "")
+    if cid and cid in held_ids:
+        return True
+    return _file_matches_held_call_id(rel_parts, held_ids)
 
 
 def _detect_stage_legal_hold(stage_root, *, legal_hold_registry=None):
@@ -222,8 +306,12 @@ def stage_voice_archive(
     transcripts_dir=None,
     spool_dir=None,
     now=None,
+    mode="all",
+    legal_hold_registry=None,
 ):
-    """Připraví kopii všech tří aktivních hlasových adresářů a deterministický SHA-256 manifest."""
+    """Připraví kopii hlasových adresářů a deterministický SHA-256 manifest (all / regular / legal_hold)."""
+    if mode not in {"all", "regular", "legal_hold"}:
+        raise ValueError(f"Neplatný režim stagingu hlasového archivu: {mode!r}")
     stage_path = Path(stage_root)
     stage_path.mkdir(parents=True, exist_ok=True)
     sources = voice_archive_sources(
@@ -232,10 +320,15 @@ def stage_voice_archive(
         spool_dir=spool_dir,
     )
     generated_at = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    held_ids, held_rel_paths, file_call_ids = _collect_legal_hold_classification(
+        sources,
+        legal_hold_registry=legal_hold_registry,
+    )
 
     files_map = {}
     sha_lines = []
     counts_by_area = {}
+    matched_call_ids = set()
 
     for area in sorted(sources):
         src_dir = sources[area]
@@ -251,6 +344,18 @@ def stage_voice_archive(
                 if any(part.startswith(".") for part in rel_parts):
                     continue
                 rel_posix = Path(area, *rel_parts).as_posix()
+                is_held = _is_voice_file_legal_hold(
+                    area,
+                    rel_parts,
+                    rel_posix,
+                    held_ids=held_ids,
+                    held_rel_paths=held_rel_paths,
+                    file_call_ids=file_call_ids,
+                )
+                if mode == "regular" and is_held:
+                    continue
+                if mode == "legal_hold" and not is_held:
+                    continue
                 dst_file = stage_path / rel_posix
                 dst_file.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src_file, dst_file)
@@ -261,7 +366,11 @@ def stage_voice_archive(
                     "kind": _classify_voice_file(area, rel_posix),
                     "sha256": digest,
                     "size": size,
+                    "legal_hold": is_held,
                 }
+                cid = file_call_ids.get(rel_posix, "")
+                if cid:
+                    matched_call_ids.add(cid)
                 sha_lines.append(f"{digest}  {rel_posix}")
                 area_count += 1
         counts_by_area[area] = area_count
@@ -269,9 +378,11 @@ def stage_voice_archive(
     sorted_files = dict(sorted(files_map.items()))
     manifest = {
         "schema": "polarita.voice-archive-backup.v1",
+        "retention_mode": mode,
         "generated_at_utc": generated_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "sources": {area: str(sources[area]) for area in sorted(sources)},
         "counts_by_area": counts_by_area,
+        "call_ids": sorted(matched_call_ids),
         "file_count": len(sorted_files),
         "audio_count": sum(1 for item in sorted_files.values() if item["kind"] == "audio"),
         "transcript_count": sum(
@@ -292,6 +403,46 @@ def stage_voice_archive(
     return manifest
 
 
+def _backup_staged_voice_snapshot(
+    folder,
+    *,
+    env,
+    repo_name,
+    capture_date,
+    is_legal_hold,
+    call_ids,
+    extra_tags,
+    rest_fn,
+):
+    tags = build_voice_snapshot_tags(
+        repo_name,
+        capture_date=capture_date,
+        legal_hold=is_legal_hold,
+        call_ids=call_ids,
+        extra_tags=extra_tags,
+    )
+    tag_args = []
+    for tag in tags:
+        tag_args.extend(["--tag", tag])
+    result = rest_fn(
+        env,
+        "backup",
+        "--host",
+        "polarita-hq",
+        *tag_args,
+        "--json",
+        ".",
+        cwd=folder,
+        capture_output=True,
+    )
+    snapshot_id = next(
+        item["snapshot_id"]
+        for item in map(json.loads, result.stdout.splitlines())
+        if item.get("message_type") == "summary"
+    )
+    return snapshot_id, tags
+
+
 def collect_voice_archive(
     now=None,
     *,
@@ -308,7 +459,7 @@ def collect_voice_archive(
     ensure_repo_fn=ensure_repo,
     rest_fn=rest,
 ):
-    """Zazálohuje všechny tři aktivní hlasové adresáře do Restic repozitáře s SHA-256 manifestem a retenčními tagy."""
+    """Zazálohuje hlasový archiv do oddělených Restic snímků: běžné (hovory-bezne) a právní úschova (hovory-legal-hold)."""
     if repo_name != VOICE_ARCHIVE_REPO_DEFAULT and not re.fullmatch(
         r"zkouska-hovory-archiv-[a-f0-9]{24}", repo_name
     ):
@@ -316,54 +467,134 @@ def collect_voice_archive(
     eff_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     base_dir = Path(backup_dir) if backup_dir is not None else BACKUPS
     registry = load_legal_hold_registry(legal_hold_registry_path) if legal_hold_registry_path else None
-    with TemporaryDirectory(dir=base_dir) as tmp:
-        folder = Path(tmp)
-        manifest = stage_voice_archive(
-            folder,
+    env = rest_env_fn(REPO.replace("/firma/", "/" + repo_name + "/"))
+    ensure_repo_fn(env)
+
+    # Explicitní jednorežimové volání (zpětná kompatibilita)
+    if legal_hold is not None:
+        has_legal_hold = bool(legal_hold)
+        with TemporaryDirectory(dir=base_dir) as tmp:
+            folder = Path(tmp)
+            manifest = stage_voice_archive(
+                folder,
+                legal_archive_dir=legal_archive_dir,
+                transcripts_dir=transcripts_dir,
+                spool_dir=spool_dir,
+                now=eff_now,
+                mode="all",
+                legal_hold_registry=registry,
+            )
+            eff_call_ids = call_ids if call_ids is not None else manifest.get("call_ids")
+            snapshot_id, tags = _backup_staged_voice_snapshot(
+                folder,
+                env=env,
+                repo_name=repo_name,
+                capture_date=eff_now,
+                is_legal_hold=has_legal_hold,
+                call_ids=eff_call_ids,
+                extra_tags=extra_tags,
+                rest_fn=rest_fn,
+            )
+        entry = {
+            "repo": repo_name,
+            "snapshot_id": snapshot_id,
+            "tags": tags,
+            "legal_hold": has_legal_hold,
+            "manifest": manifest,
+        }
+        return {
+            **entry,
+            "split_mode": False,
+            "regular_snapshot": None if has_legal_hold else entry,
+            "legal_hold_snapshot": entry if has_legal_hold else None,
+            "snapshots": [entry],
+        }
+
+    # Výchozí oddělený režim (P2-20): běžné hovory (hovory-bezne) a právní úschova (hovory-legal-hold)
+    # NIKDY nesdílí jeden Restic snímek.
+    regular_entry = None
+    hold_entry = None
+    with TemporaryDirectory(dir=base_dir) as tmp_reg, TemporaryDirectory(dir=base_dir) as tmp_hold:
+        reg_folder = Path(tmp_reg)
+        hold_folder = Path(tmp_hold)
+        reg_manifest = stage_voice_archive(
+            reg_folder,
             legal_archive_dir=legal_archive_dir,
             transcripts_dir=transcripts_dir,
             spool_dir=spool_dir,
             now=eff_now,
+            mode="regular",
+            legal_hold_registry=registry,
         )
-        has_legal_hold = (
-            bool(legal_hold)
-            if legal_hold is not None
-            else _detect_stage_legal_hold(folder, legal_hold_registry=registry)
+        hold_manifest = stage_voice_archive(
+            hold_folder,
+            legal_archive_dir=legal_archive_dir,
+            transcripts_dir=transcripts_dir,
+            spool_dir=spool_dir,
+            now=eff_now,
+            mode="legal_hold",
+            legal_hold_registry=registry,
         )
-        tags = build_voice_snapshot_tags(
-            repo_name,
-            capture_date=eff_now,
-            legal_hold=has_legal_hold,
-            call_ids=call_ids,
-            extra_tags=extra_tags,
-        )
-        env = rest_env_fn(REPO.replace("/firma/", "/" + repo_name + "/"))
-        ensure_repo_fn(env)
-        tag_args = []
-        for tag in tags:
-            tag_args.extend(["--tag", tag])
-        result = rest_fn(
-            env,
-            "backup",
-            "--host",
-            "polarita-hq",
-            *tag_args,
-            "--json",
-            ".",
-            cwd=folder,
-            capture_output=True,
-        )
-        snapshot_id = next(
-            item["snapshot_id"]
-            for item in map(json.loads, result.stdout.splitlines())
-            if item.get("message_type") == "summary"
-        )
+
+        # Pokud existují běžné hovory (nebo jsou obě sady prázdné), uložíme běžný snímek BEZ tagu legal-hold.
+        if reg_manifest["file_count"] > 0 or hold_manifest["file_count"] == 0:
+            reg_cids = list(reg_manifest.get("call_ids") or [])
+            if call_ids:
+                held_set = set(hold_manifest.get("call_ids") or [])
+                for c in call_ids:
+                    if c not in held_set and c not in reg_cids:
+                        reg_cids.append(c)
+            reg_sid, reg_tags = _backup_staged_voice_snapshot(
+                reg_folder,
+                env=env,
+                repo_name=repo_name,
+                capture_date=eff_now,
+                is_legal_hold=False,
+                call_ids=reg_cids,
+                extra_tags=extra_tags,
+                rest_fn=rest_fn,
+            )
+            regular_entry = {
+                "repo": repo_name,
+                "snapshot_id": reg_sid,
+                "tags": reg_tags,
+                "legal_hold": False,
+                "manifest": reg_manifest,
+            }
+
+        # Chráněné hovory v právní úschově dostanou vždy samostatný snímek s vlastním manifestem a tagy legal-hold.
+        if hold_manifest["file_count"] > 0:
+            hold_cids = list(hold_manifest.get("call_ids") or [])
+            hold_sid, hold_tags = _backup_staged_voice_snapshot(
+                hold_folder,
+                env=env,
+                repo_name=repo_name,
+                capture_date=eff_now,
+                is_legal_hold=True,
+                call_ids=hold_cids,
+                extra_tags=extra_tags,
+                rest_fn=rest_fn,
+            )
+            hold_entry = {
+                "repo": repo_name,
+                "snapshot_id": hold_sid,
+                "tags": hold_tags,
+                "legal_hold": True,
+                "manifest": hold_manifest,
+            }
+
+    primary = regular_entry if regular_entry is not None else hold_entry
+    all_snaps = [item for item in (regular_entry, hold_entry) if item is not None]
     return {
         "repo": repo_name,
-        "snapshot_id": snapshot_id,
-        "tags": tags,
-        "legal_hold": has_legal_hold,
-        "manifest": manifest,
+        "split_mode": True,
+        "snapshot_id": primary["snapshot_id"] if primary else "",
+        "tags": primary["tags"] if primary else [],
+        "legal_hold": bool(primary["legal_hold"]) if primary else False,
+        "manifest": primary["manifest"] if primary else {},
+        "regular_snapshot": regular_entry,
+        "legal_hold_snapshot": hold_entry,
+        "snapshots": all_snaps,
     }
 
 
@@ -1250,10 +1481,22 @@ def main():
         with closing(provoz.client(creds)) as s3:
             snapshots = collect(s3, now)
         archive_result = collect_voice_archive(now)
+    reg_snap = archive_result.get("regular_snapshot")
+    hold_snap = archive_result.get("legal_hold_snapshot")
+    parts = []
+    if reg_snap is not None:
+        parts.append(
+            f"běžné ({REGULAR_VOICE_TAG}): {reg_snap['manifest']['file_count']} souborů, "
+            f"snapshot {reg_snap['snapshot_id']}"
+        )
+    if hold_snap is not None:
+        parts.append(
+            f"právní úschova ({LEGAL_HOLD_VOICE_TAG}): {hold_snap['manifest']['file_count']} souborů, "
+            f"snapshot {hold_snap['snapshot_id']}"
+        )
     print(
         f"Počet denních repozitářů obsahujících běžné hovory z tohoto sběru: {len(snapshots)}. "
-        f"Hlasový archiv ({archive_result['repo']}): {archive_result['manifest']['file_count']} souborů, "
-        f"snapshot {archive_result['snapshot_id']}."
+        f"Hlasový archiv ({archive_result['repo']}): {'; '.join(parts)}."
     )
 
 

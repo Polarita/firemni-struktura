@@ -45,7 +45,7 @@ import polarita_terminy_sluzba as terminy_sluzba
 import polarita_van_wms as m14a
 import polarita_verejny_asistent as m17
 
-RELEASE_TAG = "Polarita-5.2"
+RELEASE_TAG = "Polarita-5.3"
 DEFAULT_PG_VM = "postgres-test"
 DEFAULT_PG_DB = "db_erp_lhutnik"
 DEFAULT_TERENNI_STORAGE_DIR = "/srv/polarita/data/terenni-protokoly"
@@ -1702,7 +1702,9 @@ class InMemoryVlna34Backend:
     def enroll_waitlist_atomic(
         self,
         *,
-        term_code: str,
+        term_code: str = "",
+        term_id: str = "",
+        expected_term_version: str = "",
         course_name: str = "",
         capacity: int = 12,
         participant_email: str,
@@ -1711,6 +1713,8 @@ class InMemoryVlna34Backend:
     ) -> dict[str, Any]:
         return self._terminy.enroll_waitlist_atomic(
             term_code=term_code,
+            term_id=term_id,
+            expected_term_version=expected_term_version,
             course_name=course_name,
             capacity=capacity,
             participant_email=participant_email,
@@ -1721,8 +1725,20 @@ class InMemoryVlna34Backend:
     def promote_next_waitlist(self, term_ref: str) -> str | None:
         return self._terminy.promote_next_waitlist(term_ref)
 
-    def cancel_waitlist_atomic(self, *, term_code: str, participant_email: str) -> dict[str, Any]:
-        return self._terminy.cancel_waitlist_atomic(term_code=term_code, participant_email=participant_email)
+    def cancel_waitlist_atomic(
+        self,
+        *,
+        term_code: str = "",
+        participant_email: str,
+        term_id: str = "",
+        expected_term_version: str = "",
+    ) -> dict[str, Any]:
+        return self._terminy.cancel_waitlist_atomic(
+            term_code=term_code,
+            participant_email=participant_email,
+            term_id=term_id,
+            expected_term_version=expected_term_version,
+        )
 
     def enroll_waitlist(
         self,
@@ -2738,7 +2754,9 @@ class PgLhutnikBackend:
     def enroll_waitlist_atomic(
         self,
         *,
-        term_code: str,
+        term_code: str = "",
+        term_id: str = "",
+        expected_term_version: str = "",
         course_name: str = "",
         capacity: int = 12,
         participant_email: str,
@@ -2747,6 +2765,8 @@ class PgLhutnikBackend:
     ) -> dict[str, Any]:
         return self._terminy.enroll_waitlist_atomic(
             term_code=term_code,
+            term_id=term_id,
+            expected_term_version=expected_term_version,
             course_name=course_name,
             capacity=capacity,
             participant_email=participant_email,
@@ -2757,8 +2777,20 @@ class PgLhutnikBackend:
     def promote_next_waitlist(self, term_ref: str) -> str | None:
         return self._terminy.promote_next_waitlist(term_ref)
 
-    def cancel_waitlist_atomic(self, *, term_code: str, participant_email: str) -> dict[str, Any]:
-        return self._terminy.cancel_waitlist_atomic(term_code=term_code, participant_email=participant_email)
+    def cancel_waitlist_atomic(
+        self,
+        *,
+        term_code: str = "",
+        participant_email: str,
+        term_id: str = "",
+        expected_term_version: str = "",
+    ) -> dict[str, Any]:
+        return self._terminy.cancel_waitlist_atomic(
+            term_code=term_code,
+            participant_email=participant_email,
+            term_id=term_id,
+            expected_term_version=expected_term_version,
+        )
 
     def enroll_waitlist(
         self,
@@ -6332,7 +6364,13 @@ _SAMPLE_TRANSCRIPT_SEGMENTS: tuple[dict[str, Any], ...] = (
 
 
 def _render_skoleni_page(
-    backend: Any, profile: Mapping[str, Any], prefix: str, *, flash: str = "", flash_kind: str = "ok"
+    backend: Any,
+    profile: Mapping[str, Any],
+    prefix: str,
+    *,
+    flash: str = "",
+    flash_kind: str = "ok",
+    conflict_confirm: Mapping[str, Any] | None = None,
 ) -> str:
     p = prefix.rstrip("/")
     active_terms = backend.list_exam_terms(active_only=True)
@@ -6340,15 +6378,23 @@ def _render_skoleni_page(
     entries = backend.list_waitlist()
     dialplan = m22.render_confbridge_dialplan(room="8000")
 
-    term_options = "".join(
-        f"<option value='{_esc(t['term_code'])}'>"
-        f"{_esc(t['term_code'])} — {_esc(t['course_code'])} · {_esc(t['exam_date'])} {_esc(t['start_time'])} "
-        f"({int(t.get('confirmed_count') or 0)}/{int(t.get('capacity') or 12)} obsazeno, místnost: {_esc(t.get('room') or DEFAULT_EXAM_ROOM)})"
-        f"</option>"
-        for t in active_terms
-    )
+    term_manifest_map: dict[str, list[str]] = {}
+    term_option_parts: list[str] = []
+    for t in active_terms:
+        t_tid = str(t["term_id"])
+        t_code = str(t["term_code"])
+        t_ver = str(t.get("term_version") or terminy_sluzba.compute_exam_term_version(t))
+        term_manifest_map[t_code] = [t_tid, t_ver]
+        term_option_parts.append(
+            f"<option value='{_esc(t_code)}' data-term-id='{_esc(t_tid)}' data-term-version='{_esc(t_ver)}'>"
+            f"{_esc(t_code)} — {_esc(t['course_code'])} · {_esc(t['exam_date'])} {_esc(t['start_time'])} "
+            f"({int(t.get('confirmed_count') or 0)}/{int(t.get('capacity') or 12)} obsazeno, místnost: {_esc(t.get('room') or DEFAULT_EXAM_ROOM)})"
+            f"</option>"
+        )
+    term_options = "".join(term_option_parts)
     if not term_options:
         term_options = "<option value=''>Žádné aktivní termíny 2027</option>"
+    term_manifest_json = json.dumps(term_manifest_map, ensure_ascii=False, separators=(",", ":"))
 
     manage_options = "".join(
         f"<option value='{_esc(t['term_id'])}'>"
@@ -6367,7 +6413,7 @@ def _render_skoleni_page(
 
     term_rows = "".join(
         f"<tr>"
-        f"<td><code>{_esc(t['term_id'])}</code></td>"
+        f"<td><code>{_esc(t['term_id'])}</code><br><small><code>{_esc(t.get('term_version') or terminy_sluzba.compute_exam_term_version(t))}</code></small></td>"
         f"<td><code>{_esc(t['term_code'])}</code></td>"
         f"<td><code>{_esc(t['course_code'])}</code></td>"
         f"<td>{_esc(t['exam_date'])} <strong>{_esc(t['start_time'])}</strong> ({_esc(format_exam_time_cz(str(t['start_time'])))})</td>"
@@ -6390,13 +6436,53 @@ def _render_skoleni_page(
         f"<td><span class='badge {'badge-ok' if e['status'] == 'CONFIRMED' else ('badge-err' if str(e['status']).upper() in terminy_sluzba.CANCELLED_WAITLIST_STATUSES else 'badge-warn')}'>{_esc(e['status'])}</span></td></tr>"
         for e in entries
     )
+
+    conflict_banner = ""
+    if isinstance(conflict_confirm, Mapping) and isinstance(conflict_confirm.get("current_term"), Mapping):
+        ct = conflict_confirm["current_term"]
+        ct_tid = str(ct.get("term_id") or "")
+        ct_ver = str(ct.get("term_version") or terminy_sluzba.compute_exam_term_version(ct))
+        ct_sel = terminy_sluzba.encode_term_selection(ct_tid, ct_ver)
+        ct_action = str(conflict_confirm.get("action") or "enroll")
+        ct_email = str(conflict_confirm.get("participant_email") or "")
+        ct_name = str(conflict_confirm.get("participant_name") or "")
+        ct_cc = str(conflict_confirm.get("course_code") or "")
+        action_label = "Potvrdit přihlášku na nový termín" if ct_action != "cancel" else "Potvrdit odhlášení ze změněného termínu"
+        confirm_form_html = (
+            f"""
+            <form method="post" action="{_esc(p)}/skoleni/waitlist" style="margin-top:10px">
+              <input type="hidden" name="term_selection" value="{_esc(ct_sel)}">
+              <input type="hidden" name="term_id" value="{_esc(ct_tid)}">
+              <input type="hidden" name="term_version" value="{_esc(ct_ver)}">
+              <input type="hidden" name="course_code" value="{_esc(ct_cc)}">
+              <input type="hidden" name="action" value="{_esc(ct_action)}">
+              <input type="hidden" name="participant_name" value="{_esc(ct_name)}">
+              <input type="hidden" name="participant_email" value="{_esc(ct_email)}">
+              <button class="btn" type="submit">{_esc(action_label)} ({_esc(ct.get('exam_date'))} {_esc(ct.get('start_time'))})</button>
+            </form>
+            """
+            if terminy_sluzba.is_term_active(ct.get("status"))
+            else ""
+        )
+        conflict_banner = f"""
+        <div class="card" role="alert" style="border-color:#f59e0b;background:#fffbeb">
+          <h2 style="color:#92400e">Konflikt verze termínu (HTTP 409) — termín byl mezitím změněn</h2>
+          <p>Původní otevřený formulář neodpovídá aktuálnímu rozpisu. Aktuální údaje termínu
+          <code>{_esc(ct_tid)}</code>: <strong>{_esc(ct.get('exam_date'))} {_esc(ct.get('start_time'))}</strong>
+          (<code>{_esc(ct.get('term_code'))}</code>, verze <code>{_esc(ct_ver)}</code>, stav <strong>{_esc(ct.get('status'))}</strong>).</p>
+          {confirm_form_html}
+        </div>
+        """
+
     body = f"""
+    {conflict_banner}
     <div class="split">
       <div class="card">
         <h2>Waitlist FIFO &amp; zápis na termín zkoušky 2027 (M-22)</h2>
         <form method="post" action="{_esc(p)}/skoleni/waitlist">
+          <input type="hidden" name="term_manifest" value="{_esc(term_manifest_json)}">
           <div class="fgrid">
-            <div><label>Termín zkoušky (2027)</label><select name="term_code">{term_options}</select></div>
+            <div><label>Termín zkoušky (2027 · stabilní ID + verze)</label><select name="term_code">{term_options}</select></div>
             <div><label>Ověření kurzu (volitelné)</label><select name="course_code">{course_options}</select></div>
             <div><label>Akce</label><select name="action"><option value="enroll">Zapsat účastníka (FIFO)</option><option value="cancel">Odhlásit a povýšit čekajícího</option></select></div>
             <div><label>Jméno účastníka</label><input name="participant_name" value="Lucie Veselá" required></div>
@@ -6423,7 +6509,7 @@ def _render_skoleni_page(
     <div class="card">
       <h2>Autoritativní rozpis prezenčních zkoušek 2027 (účastník · komise · kalendář · waitlist)</h2>
       <table>
-        <thead><tr><th>Stabilní ID</th><th>Rezervační kód</th><th>Kurz</th><th>Datum a čas</th><th>Místnost</th><th>Obsazenost</th><th>Stav</th></tr></thead>
+        <thead><tr><th>Stabilní ID / verze</th><th>Rezervační kód</th><th>Kurz</th><th>Datum a čas</th><th>Místnost</th><th>Obsazenost</th><th>Stav</th></tr></thead>
         <tbody>{term_rows or '<tr><td colspan="7">Žádné vypsané termíny</td></tr>'}</tbody>
       </table>
     </div>
@@ -6452,10 +6538,37 @@ def _handle_skoleni_waitlist(
     raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
 ) -> tuple[int, str, bytes]:
     form, _ = _parse_post_payload(raw_body, content_type)
+    raw_selection = (form.get("term_selection") or "").strip()
+    sel_tid, sel_ver = terminy_sluzba.parse_term_selection(raw_selection) if raw_selection else ("", "")
+    term_id = (form.get("term_id") or "").strip() or sel_tid
+    expected_term_version = (form.get("term_version") or form.get("expected_term_version") or "").strip() or sel_ver
     term_code = (form.get("term_code") or "").strip()
-    if not term_code:
+    if term_code and not term_id and "@" in term_code:
+        parsed_tid, parsed_ver = terminy_sluzba.parse_term_selection(term_code)
+        if parsed_ver:
+            term_id = parsed_tid
+            expected_term_version = expected_term_version or parsed_ver
+            term_code = ""
+    raw_manifest = (form.get("term_manifest") or "").strip()
+    if raw_manifest and term_code and (not term_id or not expected_term_version):
+        try:
+            manifest = json.loads(raw_manifest)
+            if isinstance(manifest, dict):
+                entry = manifest.get(term_code)
+                if isinstance(entry, list) and len(entry) >= 2:
+                    if not term_id and isinstance(entry[0], str):
+                        term_id = entry[0].strip()
+                    if not expected_term_version and isinstance(entry[1], str):
+                        expected_term_version = entry[1].strip()
+        except (ValueError, TypeError):
+            pass
+    if not term_id and not term_code:
         active = backend.list_exam_terms(active_only=True)
-        term_code = str(active[0]["term_code"]) if active else "E2A-2027-01-14-0900"
+        if active:
+            term_id = str(active[0]["term_id"])
+            term_code = str(active[0]["term_code"])
+        else:
+            term_code = "E2A-2027-01-14-0900"
     action = (form.get("action") or "enroll").strip()
     email = (form.get("participant_email") or "").strip().lower()
     full_name = (form.get("participant_name") or email or "Účastník").strip()
@@ -6464,7 +6577,8 @@ def _handle_skoleni_waitlist(
     if not email:
         return _html_resp(400, _render_skoleni_page(backend, profile, prefix, flash="E-mail účastníka je povinný.", flash_kind="err"))
 
-    auth_term = backend.get_exam_term(term_code)
+    lookup_ref = term_id or term_code
+    auth_term = backend.get_exam_term(lookup_ref)
     if auth_term is not None:
         default_cap = int(auth_term.get("capacity") or 12)
         default_course = requested_course_name or str(auth_term.get("course_name") or "")
@@ -6473,8 +6587,34 @@ def _handle_skoleni_waitlist(
         default_course = requested_course_name or ""
 
     if action == "cancel":
-        effective_cancel_code = str(auth_term["term_code"]) if auth_term is not None else term_code
-        cancel_res = backend.cancel_waitlist_atomic(term_code=effective_cancel_code, participant_email=email)
+        try:
+            cancel_res = backend.cancel_waitlist_atomic(
+                term_code=term_code,
+                term_id=term_id,
+                expected_term_version=expected_term_version,
+                participant_email=email,
+            )
+        except terminy_sluzba.TermConflictError as exc:
+            return _html_resp(
+                409,
+                _render_skoleni_page(
+                    backend,
+                    profile,
+                    prefix,
+                    flash=str(exc),
+                    flash_kind="err",
+                    conflict_confirm={
+                        "current_term": exc.current_term,
+                        "action": "cancel",
+                        "participant_email": email,
+                        "participant_name": full_name,
+                        "course_code": requested_course_code,
+                    },
+                ),
+            )
+        except ValueError as exc:
+            return _html_resp(400, _render_skoleni_page(backend, profile, prefix, flash=str(exc), flash_kind="err"))
+        effective_cancel_code = str(auth_term["term_code"]) if auth_term is not None else (term_code or term_id)
         if not cancel_res.get("found"):
             if cancel_res.get("already_cancelled"):
                 return _html_resp(
@@ -6495,18 +6635,40 @@ def _handle_skoleni_waitlist(
     try:
         res = backend.enroll_waitlist_atomic(
             term_code=term_code,
+            term_id=term_id,
+            expected_term_version=expected_term_version,
             course_code=requested_course_code,
             course_name=default_course,
             capacity=default_cap,
             participant_email=email,
             participant_name=full_name,
         )
+    except terminy_sluzba.TermConflictError as exc:
+        return _html_resp(
+            409,
+            _render_skoleni_page(
+                backend,
+                profile,
+                prefix,
+                flash=str(exc),
+                flash_kind="err",
+                conflict_confirm={
+                    "current_term": exc.current_term,
+                    "action": "enroll",
+                    "participant_email": email,
+                    "participant_name": full_name,
+                    "course_code": requested_course_code,
+                },
+            ),
+        )
     except ValueError as exc:
         return _html_resp(400, _render_skoleni_page(backend, profile, prefix, flash=str(exc), flash_kind="err"))
 
     status = str(res.get("status") or "WAITLISTED")
-    eff_code = str(res.get("term_code") or term_code)
-    return _html_resp(200, _render_skoleni_page(backend, profile, prefix, flash=f"Účastník {email} zapsán na termín {eff_code} se stavem {status}."))
+    eff_code = str(res.get("term_code") or term_code or term_id)
+    eff_tid = str(res.get("term_id") or "")
+    tid_suffix = f" ({eff_tid})" if eff_tid else ""
+    return _html_resp(200, _render_skoleni_page(backend, profile, prefix, flash=f"Účastník {email} zapsán na termín {eff_code}{tid_suffix} se stavem {status}."))
 
 
 def _handle_skoleni_termin(

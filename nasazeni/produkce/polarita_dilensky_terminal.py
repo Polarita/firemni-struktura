@@ -2,7 +2,7 @@
 """Dílenský terminál rozváděčů a půjčovna měřidel/elektrocentrál (S4 / Blok 16, krok M-14).
 
 Čistý Python 3.10+ (pouze standardní knihovna), bez externích závislostí.
-Implementuje specifikaci `balicky/S4-dilensky-terminal-a-pujcovna/README.md` (`Polarita-5.2`):
+Implementuje specifikaci `balicky/S4-dilensky-terminal-a-pujcovna/README.md` (`Polarita-5.3`):
   1. Dílenský kiosk kompletace a kusového ověření rozváděčů dle platné normy pro
      rozváděče nízkého napětí (registr `3502`, bez oteplení v kusové zkoušce):
      - operace `Start / Pauza / Stop` ke spisu `POL-RRRR-NNNNN` (max 1 běžící na osobu),
@@ -38,7 +38,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
-RELEASE_TAG = "Polarita-5.2"
+RELEASE_TAG = "Polarita-5.3"
 
 CASE_ID_RE = re.compile(r"^POL-[0-9]{4}-[0-9]{5}$")
 INSTRUMENT_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{2,47}$")
@@ -246,6 +246,15 @@ class SwitchboardUnit:
     required_serialized_bom: list[str] = field(default_factory=list)
     status: str = "IN_ASSEMBLY"
     label_jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    manufacturer_name: str = ""
+    is_external_order: bool = False
+    datum_vyroby: str = ""
+    product_standard: str = "vyrobkova-norma-rozvadece-nn"
+    rated_voltage: str = "3x400/230 V, 50 Hz"
+    rated_current: str = "63 A"
+    ip_rating: str = "IP40/20"
+    template_version: str = "S4-LABEL-2026.2"
+    label_history: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.case_id = _validate_case_id(self.case_id)
@@ -253,9 +262,48 @@ class SwitchboardUnit:
             raise TerminalProblem(400, f"Neplatný sklad '{self.warehouse_code}'.", error_code="NEPLATNY_SKLAD")
         if not self.label_jobs:
             self.label_jobs = {
-                "CE_NAMEPLATE": {"label_type": "CE_NAMEPLATE", "status": "BLOCKED"},
-                "PHE_BASIS": {"label_type": "PHE_BASIS", "status": "BLOCKED"},
+                "CE_NAMEPLATE": {"label_type": "CE_NAMEPLATE", "status": "BLOCKED", "version": 1},
+                "PHE_BASIS": {"label_type": "PHE_BASIS", "status": "BLOCKED", "version": 1},
             }
+
+
+def _render_label_artwork_svg(
+    *,
+    label_id: str,
+    unit: SwitchboardUnit,
+    label_type: str,
+    manufacturer_name: str,
+    datum_vyroby: str,
+    product_standard: str,
+    template_version: str,
+    nahrazuje_stitek_id: str = "",
+) -> tuple[bytes, str]:
+    """Vygeneruje skutečný tiskový soubor štítku (SVG v měřítku 1:1 v mm) a jeho grafický SHA-256."""
+    qr_target = f"https://polarita.cz/lhutnik/spisy?spis={unit.case_id}&amp;sn={unit.serial_number}"
+    reprint_line = (
+        f'<text x="5" y="54" font-family="monospace" font-size="2.6" fill="#334155">'
+        f'Dotisk — nahrazuje: {escape(nahrazuje_stitek_id)}</text>'
+        if nahrazuje_stitek_id
+        else ""
+    )
+    svg = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="60mm" viewBox="0 0 100 60">\n'
+        '  <rect x="1" y="1" width="98" height="58" rx="2" fill="#ffffff" stroke="#0f172a" stroke-width="0.6"/>\n'
+        f'  <text x="5" y="9" font-family="sans-serif" font-size="4.2" font-weight="bold" fill="#0f172a">{escape(manufacturer_name)}</text>\n'
+        f'  <text x="5" y="15" font-family="sans-serif" font-size="3.2" fill="#0f172a">Typ: {escape(unit.type_designation)} | {escape(label_type)}</text>\n'
+        f'  <text x="5" y="21" font-family="monospace" font-size="3.1" fill="#0f172a">S/N: {escape(unit.serial_number)} | Spis: {escape(unit.case_id)}</text>\n'
+        f'  <text x="5" y="27" font-family="sans-serif" font-size="2.9" fill="#0f172a">Un: {escape(unit.rated_voltage)} | InA: {escape(unit.rated_current)} | {escape(unit.ip_rating)}</text>\n'
+        f'  <text x="5" y="33" font-family="sans-serif" font-size="2.9" fill="#0f172a">Datum výroby: {escape(datum_vyroby)}</text>\n'
+        f'  <text x="5" y="39" font-family="sans-serif" font-size="2.8" fill="#0f172a">Výrobková norma: {escape(product_standard)}</text>\n'
+        f'  <text x="5" y="45" font-family="monospace" font-size="2.6" fill="#475569">Šablona: {escape(template_version)} | ID: {escape(label_id)}</text>\n'
+        f'  <rect x="75" y="12" width="20" height="20" fill="#f8fafc" stroke="#0f172a" stroke-width="0.4"/>\n'
+        f'  <text x="85" y="23" text-anchor="middle" font-family="monospace" font-size="2.4" fill="#0f172a">QR</text>\n'
+        f'  <metadata data-qr-url="{qr_target}" data-template-version="{escape(template_version)}" data-label-id="{escape(label_id)}"/>\n'
+        f'  {reprint_line}\n'
+        '</svg>\n'
+    ).encode("utf-8")
+    return svg, hashlib.sha256(svg).hexdigest()
 
 
 class WorkshopTerminalService:
@@ -278,7 +326,9 @@ class WorkshopTerminalService:
         self.declarations: dict[str, dict[str, Any]] = {}
         self.decisions_queue: list[dict[str, Any]] = []
         self.protocols: list[dict[str, Any]] = []
+        self.revoked_labels: list[dict[str, Any]] = []
         self._ver_seq: int = 0
+        self._label_seq: int = 0
 
     def set_person_competence(self, person_no: int, competent: bool) -> None:
         self.persons_competent[_validate_person_no(person_no)] = bool(competent)
@@ -712,7 +762,7 @@ class WorkshopTerminalService:
             }
 
         unit.status = "VERIFIED_PASS"
-        unit.passport_ref = f"PAS-{unit.serial_number}"
+        unit.passport_ref = f"PAS-{unit.serial_number}-{ver['verification_id']}"
         dec_id = f"DECL-{len(self.declarations) + 1:05d}"
         decl = {
             "declaration_id": dec_id,
@@ -789,7 +839,7 @@ class WorkshopTerminalService:
         return {"declaration": decl, "unit_status": unit.status, "label_jobs": unit.label_jobs}
 
     def void_passed_verification(self, *, verification_id: str, confirmed_by_person_no: int, reason: str) -> dict[str, Any]:
-        """Atomicky zneplatní uzavřené ověření, odvolá prohlášení a zamkne tiskové úlohy READY."""
+        """Atomicky zneplatní uzavřené ověření, odvolá prohlášení, zamkne čekající a zneplatní vytištěné štítky (Š2)."""
         if confirmed_by_person_no != 1001:
             raise TerminalProblem(403, "Zneplatnit ověření smí pouze 1001 v Decisions.", error_code="VYHRAZENO_1001")
         if len(reason.strip()) < 5:
@@ -810,15 +860,80 @@ class WorkshopTerminalService:
                 decl["status"] = "REVOKED"
                 decl["revoke_reason"] = reason.strip()
 
+        revoked_now: list[dict[str, Any]] = []
+        now_ts = _now_iso()
         for job in unit.label_jobs.values():
-            if job["status"] == "READY":
+            prev_status = job.get("status")
+            if prev_status == "READY":
                 job["status"] = "BLOCKED"
+            elif prev_status == "READY_FOR_PRINT":
+                job["status"] = "BLOCKED"
+                job["cancelled_before_print"] = True
+                job["cancel_reason"] = reason.strip()
+            elif prev_status == "PRINTED":
+                job["status"] = "REVOKED"
+                job["stav_cz"] = "ZNEPLATNENO"
+                job["revoked_at"] = now_ts
+                job["revoked_by_person_no"] = confirmed_by_person_no
+                job["revoke_reason"] = reason.strip()
+                recall_entry = {
+                    "required": True,
+                    "status": "PENDING_REMOVAL",
+                    "old_label_id": job.get("label_id", ""),
+                    "old_artwork_sha256": job.get("artwork_sha256", ""),
+                    "reason": reason.strip(),
+                    "removed_at": None,
+                    "removed_by_person_no": None,
+                    "disposal_note": "",
+                    "photo_ref": "",
+                    "replaced_by_label_id": None,
+                }
+                job["recall"] = recall_entry
+                snapshot = deepcopy(job)
+                unit.label_history.append(snapshot)
+                self.revoked_labels.append(snapshot)
+                revoked_now.append(snapshot)
         unit.revoked_passport_ref = unit.passport_ref
         unit.status = "IN_VERIFICATION"
-        return {"verification_status": ver["status"], "label_jobs": unit.label_jobs, "unit_status": unit.status}
+        return {
+            "verification_status": ver["status"],
+            "label_jobs": unit.label_jobs,
+            "unit_status": unit.status,
+            "revoked_labels": revoked_now,
+        }
 
-    def print_label(self, *, unit_id: str, label_type: str, person_no: int, station_code: str = "KIOSK-101-01") -> dict[str, Any]:
-        """Vytiskne štítek CE / PHE až po aktuálním ověření všech podkladů."""
+    def _has_valid_label_prerequisites(self, unit: SwitchboardUnit) -> bool:
+        has_signed_decl = any(
+            d["unit_id"] == unit.unit_id
+            and d["status"] == "SIGNED"
+            and self.verifications[d["verification_id"]]["status"] == "CLOSED_PASS"
+            for d in self.declarations.values()
+        )
+        passport_valid = bool(unit.passport_ref) and unit.passport_ref != unit.revoked_passport_ref
+        return has_signed_decl and passport_valid
+
+    def print_label(
+        self,
+        *,
+        unit_id: str,
+        label_type: str,
+        person_no: int,
+        station_code: str = "KIOSK-101-01",
+        template_version: str | None = None,
+        datum_vyroby: date | str | None = None,
+        product_standard: str | None = None,
+        manufacturer_name: str | None = None,
+        output_dir: Path | str | None = None,
+        confirm_physical_print: bool = False,
+        printer_job_id: str | None = None,
+        photo_ref: str = "",
+    ) -> dict[str, Any]:
+        """Připraví skutečný tiskový soubor štítku (SVG) a přepne úlohu do `READY_FOR_PRINT` (Š1).
+
+        Bez reálného tiskového souboru a potvrzení fyzického tisku (`confirm_label_printed` /
+        `confirm_physical_print=True` s `printer_job_id`) se úloha NESMÍ přepnout do `PRINTED`
+        a kus do `LABELLED`.
+        """
         unit = self.units.get(unit_id)
         if unit is None:
             raise TerminalProblem(404, f"Rozváděč '{unit_id}' nenalezen.", error_code="ROZVADEC_NENALEZEN")
@@ -827,26 +942,250 @@ class WorkshopTerminalService:
         if job is None:
             raise TerminalProblem(400, f"Neznámý typ štítku '{label_type}'.", error_code="NEPLATNY_STITEK")
 
-        has_signed_decl = any(
-            d["unit_id"] == unit_id and d["status"] == "SIGNED" and self.verifications[d["verification_id"]]["status"] == "CLOSED_PASS"
-            for d in self.declarations.values()
-        )
-        passport_valid = bool(unit.passport_ref) and unit.passport_ref != unit.revoked_passport_ref
-        if job["status"] != "READY" or not has_signed_decl or not passport_valid:
+        if job["status"] != "READY" or not self._has_valid_label_prerequisites(unit):
             raise TerminalProblem(
                 422,
-                "Tisk štítku CE/PHE je zablokován: chybí platné ověření, pas nebo podepsané prohlášení 1001.",
+                "Tisk štítku CE/PHE je zablokován: chybí platné ověření, pas nebo podepsané prohlášení 1001 (příp. chybí řízený dotisk).",
+                error_code="TISK_ZABLOKOVAN",
+            )
+
+        eff_template = str(template_version if template_version is not None else unit.template_version).strip()
+        if not eff_template:
+            raise TerminalProblem(422, "Chybí povinná verze šablony štítku (template_version).", error_code="CHYBI_VERZE_SABLONY")
+
+        eff_date_raw = datum_vyroby if datum_vyroby is not None else (unit.datum_vyroby or _now_prague().date().isoformat())
+        eff_date = _parse_date(eff_date_raw, "datum_vyroby").isoformat()
+
+        eff_standard = str(product_standard if product_standard is not None else unit.product_standard).strip()
+        if not eff_standard:
+            raise TerminalProblem(422, "Chybí povinné označení výrobkové normy.", error_code="CHYBI_VYROBKOVA_NORMA")
+
+        eff_manufacturer = str(manufacturer_name if manufacturer_name is not None else unit.manufacturer_name).strip()
+        if not eff_manufacturer:
+            if unit.is_external_order:
+                raise TerminalProblem(
+                    422,
+                    "U cizí zakázky musí být výslovně zadán skutečný výrobce rozváděče (nelze automaticky dosadit Polarita s.r.o.).",
+                    error_code="CHYBI_VYROBCE",
+                )
+            eff_manufacturer = "Polarita s.r.o."
+
+        self._label_seq += 1
+        version = int(job.get("version") or 1)
+        label_id = f"LBL-{unit.serial_number}-{label_type}-V{version}-{self._label_seq:04d}"
+        replaces_id = str(job.get("nahrazuje_stitek_id") or "")
+
+        svg_bytes, artwork_sha256 = _render_label_artwork_svg(
+            label_id=label_id,
+            unit=unit,
+            label_type=label_type,
+            manufacturer_name=eff_manufacturer,
+            datum_vyroby=eff_date,
+            product_standard=eff_standard,
+            template_version=eff_template,
+            nahrazuje_stitek_id=replaces_id,
+        )
+
+        print_file_path = ""
+        if output_dir is not None:
+            out_path = Path(output_dir)
+            out_path.mkdir(parents=True, exist_ok=True)
+            target_file = out_path / f"{label_id}.svg"
+            target_file.write_bytes(svg_bytes)
+            if hashlib.sha256(target_file.read_bytes()).hexdigest() != artwork_sha256:
+                raise TerminalProblem(500, "Ověření SHA-256 zapsaného tiskového souboru selhalo.", error_code="CHYBA_TISKOVEHO_SOUBORU")
+            print_file_path = str(target_file)
+
+        job["label_id"] = label_id
+        job["version"] = version
+        job["status"] = "READY_FOR_PRINT"
+        job["render_state"] = "RENDERED"
+        job["rendered_by_person_no"] = person
+        job["rendered_at"] = _now_iso()
+        job["station_code"] = station_code
+        job["template_version"] = eff_template
+        job["datum_vyroby"] = eff_date
+        job["product_standard"] = eff_standard
+        job["manufacturer_name"] = eff_manufacturer
+        job["print_file_name"] = f"{label_id}.svg"
+        job["print_file_mime"] = "image/svg+xml"
+        job["print_file_size_bytes"] = len(svg_bytes)
+        job["print_file_path"] = print_file_path
+        job["print_file_svg"] = svg_bytes.decode("utf-8")
+        job["artwork_sha256"] = artwork_sha256
+        job["payload_hash"] = artwork_sha256
+
+        if confirm_physical_print:
+            return self.confirm_label_printed(
+                unit_id=unit_id,
+                label_type=label_type,
+                person_no=person,
+                print_file_sha256=artwork_sha256,
+                printer_job_id=str(printer_job_id or ""),
+                station_code=station_code,
+                photo_ref=photo_ref,
+            )
+        return job
+
+    def confirm_label_printed(
+        self,
+        *,
+        unit_id: str,
+        label_type: str,
+        person_no: int,
+        print_file_sha256: str,
+        printer_job_id: str,
+        station_code: str = "KIOSK-101-01",
+        photo_ref: str = "",
+    ) -> dict[str, Any]:
+        """Potvrdí skutečnou fyzickou výrobu/tisk vygenerovaného štítku a teprve poté nastaví `PRINTED` / `LABELLED`."""
+        unit = self.units.get(unit_id)
+        if unit is None:
+            raise TerminalProblem(404, f"Rozváděč '{unit_id}' nenalezen.", error_code="ROZVADEC_NENALEZEN")
+        person = self._assert_person_competent(person_no)
+        job = unit.label_jobs.get(label_type)
+        if job is None:
+            raise TerminalProblem(400, f"Neznámý typ štítku '{label_type}'.", error_code="NEPLATNY_STITEK")
+
+        if job.get("status") != "READY_FOR_PRINT" or not job.get("artwork_sha256"):
+            raise TerminalProblem(
+                409,
+                "Nelze potvrdit tisk: úloha nemá vygenerovaný tiskový soubor ve stavu READY_FOR_PRINT.",
+                error_code="CHYBI_TISKOVY_SOUBOR",
+            )
+        if not str(printer_job_id or "").strip():
+            raise TerminalProblem(
+                422,
+                "Potvrzení fyzického tisku vyžaduje identifikátor tiskové úlohy / stroje (printer_job_id).",
+                error_code="CHYBI_POTVRZENI_TISKU",
+            )
+        if str(print_file_sha256 or "").strip().lower() != str(job["artwork_sha256"]).lower():
+            raise TerminalProblem(
+                422,
+                "SHA-256 otisk tisknutého souboru nesouhlasí s vygenerovanou grafikou štítku.",
+                error_code="NESOULAD_OTISKU_GRAFIKY",
+            )
+        if not self._has_valid_label_prerequisites(unit):
+            job["status"] = "BLOCKED"
+            raise TerminalProblem(
+                422,
+                "Podklady k rozváděči byly před dokončením tisku zneplatněny — tisk byl zablokován.",
                 error_code="TISK_ZABLOKOVAN",
             )
 
         job["status"] = "PRINTED"
         job["printed_by_person_no"] = person
         job["printed_at"] = _now_iso()
+        job["printer_job_id"] = str(printer_job_id).strip()
         job["station_code"] = station_code
-        job["payload_hash"] = _sha256_canonical({"unit_id": unit_id, "label_type": label_type, "sn": unit.serial_number})
+        if photo_ref:
+            job["label_photo_ref"] = str(photo_ref).strip()
+
+        replaces_id = str(job.get("nahrazuje_stitek_id") or "")
+        if replaces_id:
+            for hist in unit.label_history:
+                if hist.get("label_id") == replaces_id and isinstance(hist.get("recall"), dict):
+                    hist["recall"]["replaced_by_label_id"] = job["label_id"]
+                    hist["recall"]["status"] = "REPLACED"
+            for rev in self.revoked_labels:
+                if rev.get("label_id") == replaces_id and isinstance(rev.get("recall"), dict):
+                    rev["recall"]["replaced_by_label_id"] = job["label_id"]
+                    rev["recall"]["status"] = "REPLACED"
+
         if label_type == "CE_NAMEPLATE":
             unit.status = "LABELLED"
         return job
+
+    def record_label_recall(
+        self,
+        *,
+        unit_id: str,
+        label_type: str,
+        person_no: int,
+        disposal_note: str,
+        photo_ref: str = "",
+    ) -> dict[str, Any]:
+        """Zaeviduje fyzické stažení / zničení zneplatněného štítku (Š2)."""
+        unit = self.units.get(unit_id)
+        if unit is None:
+            raise TerminalProblem(404, f"Rozváděč '{unit_id}' nenalezen.", error_code="ROZVADEC_NENALEZEN")
+        person = self._assert_person_competent(person_no)
+        job = unit.label_jobs.get(label_type)
+        if job is None:
+            raise TerminalProblem(400, f"Neznámý typ štítku '{label_type}'.", error_code="NEPLATNY_STITEK")
+        if job.get("status") != "REVOKED" or not isinstance(job.get("recall"), dict):
+            raise TerminalProblem(409, "Stažení lze evidovat pouze u zneplatněného štítku (REVOKED).", error_code="NEPLATNY_STAV")
+        if len(str(disposal_note or "").strip()) < 5:
+            raise TerminalProblem(400, "Zadejte popis stažení/zničení starého štítku.", error_code="CHYBI_DUVOD")
+
+        now_ts = _now_iso()
+        job["recall"]["status"] = "REMOVED"
+        job["recall"]["removed_at"] = now_ts
+        job["recall"]["removed_by_person_no"] = person
+        job["recall"]["disposal_note"] = str(disposal_note).strip()
+        job["recall"]["photo_ref"] = str(photo_ref or "").strip()
+
+        old_id = job.get("label_id")
+        for collection in (unit.label_history, self.revoked_labels):
+            for entry in collection:
+                if entry.get("label_id") == old_id and isinstance(entry.get("recall"), dict):
+                    entry["recall"].update(job["recall"])
+        return dict(job["recall"])
+
+    def authorize_controlled_reprint(
+        self,
+        *,
+        unit_id: str,
+        label_type: str,
+        duvod: str,
+        autorizace: str,
+        authorized_by_person_no: int,
+        nahrazuje_stitek_id: str,
+    ) -> dict[str, Any]:
+        """Povolí řízený dotisk štítku po zneplatnění s povinným důvodem, autorizací a vazbou na starou verzi (Š2)."""
+        unit = self.units.get(unit_id)
+        if unit is None:
+            raise TerminalProblem(404, f"Rozváděč '{unit_id}' nenalezen.", error_code="ROZVADEC_NENALEZEN")
+        if authorized_by_person_no != 1001:
+            raise TerminalProblem(403, "Řízený dotisk smí autorizovat pouze 1001.", error_code="VYHRAZENO_1001")
+        if len(str(duvod or "").strip()) < 5:
+            raise TerminalProblem(400, "Řízený dotisk vyžaduje písemný důvod (duvod).", error_code="CHYBI_DUVOD")
+        if not str(autorizace or "").strip():
+            raise TerminalProblem(400, "Řízený dotisk vyžaduje referenci schválení (autorizace).", error_code="CHYBI_AUTORIZACE")
+
+        job = unit.label_jobs.get(label_type)
+        if job is None:
+            raise TerminalProblem(400, f"Neznámý typ štítku '{label_type}'.", error_code="NEPLATNY_STITEK")
+        if job.get("status") != "REVOKED":
+            raise TerminalProblem(409, "Řízený dotisk lze založit pouze pro zneplatněný štítek (REVOKED).", error_code="NEPLATNY_STAV")
+
+        expected_old_id = str(job.get("label_id") or "")
+        if not expected_old_id or str(nahrazuje_stitek_id or "").strip() != expected_old_id:
+            raise TerminalProblem(
+                422,
+                f"Dotisk musí mít přesnou vazbu nahrazuje_stitek_id='{expected_old_id}'.",
+                error_code="NEPLATNA_VAZBA_NA_STARY_STITEK",
+            )
+        if not self._has_valid_label_prerequisites(unit):
+            raise TerminalProblem(
+                422,
+                "Řízený dotisk nelze uvolnit před novým platným kusovým ověřením, pasem a podepsaným prohlášením 1001.",
+                error_code="TISK_ZABLOKOVAN",
+            )
+
+        next_version = int(job.get("version") or 1) + 1
+        unit.label_jobs[label_type] = {
+            "label_type": label_type,
+            "status": "READY",
+            "version": next_version,
+            "reprint_authorized": True,
+            "duvod": str(duvod).strip(),
+            "autorizace": str(autorizace).strip(),
+            "authorized_by_person_no": authorized_by_person_no,
+            "authorized_at": _now_iso(),
+            "nahrazuje_stitek_id": expected_old_id,
+        }
+        return unit.label_jobs[label_type]
 
 
 class RentalService:

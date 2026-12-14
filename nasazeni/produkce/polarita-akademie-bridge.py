@@ -1175,23 +1175,95 @@ def verify_frozen_arch_manifest(
     }
 
 
+def compute_offline_manifest_hashes(manifest: Mapping[str, Any]) -> dict[str, str]:
+    """Jednotný kanonický výpočet otisku variant A/B i celého manifestu (shodný pro import i čtení)."""
+    raw_a = manifest.get("variant_a") if isinstance(manifest.get("variant_a"), Sequence) else []
+    raw_b = manifest.get("variant_b") if isinstance(manifest.get("variant_b"), Sequence) else []
+    default_verze = str(manifest.get("catalog_version") or "2027-01-r2")
+    default_ucinnost = str(manifest.get("ucinnost_od") or "2027-01-01")
+
+    def _norm_rows(rows: Sequence[Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(rows, start=1):
+            if not isinstance(item, Mapping):
+                continue
+            entry_id = int(item.get("questionbankentryid", item.get("entryid", 0)) or 0)
+            version = int(item.get("version", item.get("moodle_version", 1)) or 1)
+            weight_f = round(float(item.get("weight", 1.0) or 1.0), 4)
+            if weight_f <= 0.0:
+                weight_f = 1.0
+            weight_val: int | float = int(weight_f) if weight_f.is_integer() else weight_f
+            out.append(
+                {
+                    "slot": idx,
+                    "code": str(item.get("code") or ""),
+                    "questionid": int(item.get("questionid", 0) or 0),
+                    "questionbankentryid": entry_id,
+                    "entryid": entry_id,
+                    "version": version,
+                    "moodle_version": version,
+                    "weight": weight_val,
+                    "verze": str(item.get("verze") or default_verze),
+                    "ucinnost_od": str(item.get("ucinnost_od") or default_ucinnost),
+                    "answer_key_hash": str(item.get("answer_key_hash") or ""),
+                }
+            )
+        return out
+
+    rows_a = _norm_rows(raw_a)
+    rows_b = _norm_rows(raw_b)
+    hash_a = hashlib.sha256(
+        json.dumps(rows_a, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    hash_b = hashlib.sha256(
+        json.dumps(rows_b, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    core = {
+        "schema": str(manifest.get("schema") or "polarita.offlinequiz-manifest.v2"),
+        "immutable": True,
+        "course_code": str(manifest.get("course_code") or ""),
+        "offlinequiz_id": int(manifest.get("offlinequiz_id", 0) or 0),
+        "group_a_id": int(manifest.get("group_a_id", 0) or 0),
+        "group_b_id": int(manifest.get("group_b_id", 0) or 0),
+        "term_codes": list(manifest.get("term_codes") or []),
+        "catalog_version": default_verze,
+        "ucinnost_od": default_ucinnost,
+        "schvalil_garant": str(manifest.get("schvalil_garant") or ""),
+        "posledni_kontrola_ticr": str(manifest.get("posledni_kontrola_ticr") or ""),
+        "overlap_count": int(manifest.get("overlap_count", 0) or 0),
+        "weights_a": [r["weight"] for r in rows_a],
+        "weights_b": [r["weight"] for r in rows_b],
+        "variant_a_hash": hash_a,
+        "variant_b_hash": hash_b,
+        "variant_a": rows_a,
+        "variant_b": rows_b,
+    }
+    manifest_sha = hashlib.sha256(
+        json.dumps(core, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {
+        "variant_a_hash": hash_a,
+        "variant_b_hash": hash_b,
+        "manifest_sha256": manifest_sha,
+    }
+
+
 class FrozenArchManifestRegistry:
-    """Neměnný (write-once) registr zmrazených manifestů zkušebních archů A/B pro historické zkoušky a termíny."""
+    """Neměnný registr manifestů zkušebních archů A/B pro historické zkoušky a termíny.
+
+    - Pro nevyužité termíny bez výsledků (`locked_by_results=False`) umožňuje synchronizaci na aktuální verze otázek.
+    - Po zahájení zkoušky (`locked_by_results=True`, výchozí write-once režim) zmrazený manifest ani vazby termínu nikdy nepřepíše.
+    """
 
     def __init__(self) -> None:
         self._by_arch_key: dict[str, dict[str, Any]] = {}
         self._by_term: dict[str, str] = {}
+        self._locked_keys: set[str] = set()
+        self._locked_terms: set[str] = set()
 
     @staticmethod
     def _canonical_sha(manifest: Mapping[str, Any]) -> str:
-        core = {
-            k: v
-            for k, v in manifest.items()
-            if k not in {"manifest_sha256", "manifest_id", "frozen_at", "locked_by_results"}
-        }
-        return hashlib.sha256(
-            json.dumps(core, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
+        return compute_offline_manifest_hashes(manifest)["manifest_sha256"]
 
     def freeze_manifest(
         self,
@@ -1199,25 +1271,44 @@ class FrozenArchManifestRegistry:
         manifest: Mapping[str, Any],
         *,
         term_codes: Sequence[str] = (),
+        locked_by_results: bool = True,
     ) -> dict[str, Any]:
-        """Uloží neměnný manifest pod `arch_key`; existující zmrazený manifest nikdy nepřepíše."""
+        """Uloží manifest pod `arch_key`; uzamčený (použitý) manifest nikdy nepřepíše."""
         clean_key = str(arch_key).strip()
         if not clean_key:
             raise ValueError("Klíč archu pro zmrazení manifestu nesmí být prázdný.")
-        if clean_key in self._by_arch_key:
+        if clean_key in self._by_arch_key and (clean_key in self._locked_keys or locked_by_results):
             existing = self._by_arch_key[clean_key]
             # Write-once záruka: existující zmrazený manifest se nikdy nemění novější verzí banky.
+            if locked_by_results:
+                self._locked_keys.add(clean_key)
+                for tc in term_codes:
+                    t_clean = str(tc).strip()
+                    if t_clean:
+                        self._locked_terms.add(t_clean)
             return json.loads(json.dumps(existing, ensure_ascii=False))
         snapshot = json.loads(json.dumps(dict(manifest), ensure_ascii=False))
-        sha = str(snapshot.get("manifest_sha256") or "") or self._canonical_sha(snapshot)
+        hashes = compute_offline_manifest_hashes(snapshot)
+        snapshot.setdefault("variant_a_hash", hashes["variant_a_hash"])
+        snapshot.setdefault("variant_b_hash", hashes["variant_b_hash"])
+        sha = str(snapshot.get("manifest_sha256") or "") or hashes["manifest_sha256"]
         snapshot["manifest_sha256"] = sha
         snapshot["immutable"] = True
         snapshot["frozen"] = True
+        snapshot["locked_by_results"] = bool(locked_by_results)
         self._by_arch_key[clean_key] = snapshot
+        if locked_by_results:
+            self._locked_keys.add(clean_key)
         for tc in term_codes:
             t_clean = str(tc).strip()
-            if t_clean and t_clean not in self._by_term:
+            if not t_clean:
+                continue
+            if t_clean in self._locked_terms:
+                continue
+            if not locked_by_results or t_clean not in self._by_term:
                 self._by_term[t_clean] = clean_key
+            if locked_by_results:
+                self._locked_terms.add(t_clean)
         return json.loads(json.dumps(snapshot, ensure_ascii=False))
 
     def get_by_arch_key(self, arch_key: str) -> dict[str, Any] | None:
@@ -1229,6 +1320,103 @@ class FrozenArchManifestRegistry:
         if not arch_key:
             return None
         return self.get_by_arch_key(arch_key)
+
+
+def evaluate_certificate_qr_status(
+    *,
+    code: str,
+    issued: bool,
+    datum_zkousky: str | date | None,
+    datum_vydani: str | date | None = None,
+    live_online_pct: float | None = None,
+    live_offline_pct: float | None = None,
+    requires_in_person: bool = True,
+    revoked: bool = False,
+    revoked_reason: str = "",
+    passing_pct: float = 80.0,
+    today: date | None = None,
+    course_code: str = "",
+    informative_only: bool = True,
+) -> dict[str, Any]:
+    """Vyhodnotí veřejné QR ověření s jasným oddělením pravosti vydání od aktuální platnosti (bez citlivých PII).
+
+    - Kontroluje aktuální živou známku v Moodle (>= 80 %), stav odvolání i 3letou platnost od `datum_zkousky`
+      (nikoli od `datum_vydani`) pro všechna stará i nově vydaná PDF.
+    - Při snížení známky (např. 80 -> 79) vrací `zneplatneno_odvolano` (`platne=False`).
+    - Po uplynutí 3 let od `datum_zkousky` vrací `platnost_vyprsela` (`platne=False`).
+    """
+    ref_day = today or datetime.now(PRAGUE_TZ).date()
+    clean_code = str(code or "").strip()
+
+    if not issued:
+        return {
+            "overeni_kod": clean_code,
+            "vydano": False,
+            "pravost_vydani": "nenalezeno",
+            "platne": False,
+            "aktualni_platnost": "nenalezeno",
+            "stitek": "DOKLAD NENALEZEN",
+            "duvod": "Zadaný ověřovací kód neodpovídá žádnému vydanému potvrzení.",
+            "kurz_kod": course_code,
+            "typ_vystupu": "informativni_nahled" if informative_only else "original_komise",
+            "upozorneni": "Stažené PDF z portálu Moodle je pouze informativní náhled a nenahrazuje podepsaný originál od zkušební komise.",
+        }
+
+    exam_day = akademie_doklady.parse_iso_date(datum_zkousky, "datum_zkousky") if datum_zkousky is not None else None
+    issue_day = akademie_doklady.parse_iso_date(datum_vydani, "datum_vydani") if datum_vydani is not None else None
+    validity_anchor = exam_day or issue_day
+    platnost_do = akademie_doklady.add_three_years(validity_anchor) if validity_anchor is not None else None
+
+    revocation_reasons: list[str] = []
+    if revoked:
+        revocation_reasons.append(revoked_reason.strip() or "Doklad byl odvolán / zneplatněn.")
+    if live_online_pct is not None and float(live_online_pct) < float(passing_pct):
+        revocation_reasons.append(
+            f"Aktuální známka z online testu v Moodle ({live_online_pct:.2f} %) je pod povinnou hranicí {passing_pct:.0f} %."
+        )
+    if requires_in_person and live_offline_pct is not None and float(live_offline_pct) < float(passing_pct):
+        revocation_reasons.append(
+            f"Aktuální známka z prezenční komisionální zkoušky v Moodle ({live_offline_pct:.2f} %) je pod povinnou hranicí {passing_pct:.0f} %."
+        )
+
+    is_expired = platnost_do is not None and ref_day > platnost_do
+    if revocation_reasons:
+        status_code = "zneplatneno_odvolano"
+        label = "ZNEPLATNĚNO / ODVOLÁNO"
+        is_valid = False
+        reason = " ".join(revocation_reasons)
+    elif is_expired:
+        status_code = "platnost_vyprsela"
+        label = "PLATNOST VYPRŠELA"
+        is_valid = False
+        reason = (
+            f"Tříletá platnost počítaná od data zkoušky ({validity_anchor.isoformat()}) "
+            f"uplynula dne {platnost_do.isoformat()}."
+        )
+    else:
+        status_code = "platne"
+        label = "PLATNÉ INFORMATIVNÍ POTVRZENÍ" if informative_only else "PLATNÉ OSVĚDČENÍ"
+        is_valid = True
+        reason = "Vydání potvrzeno a živé podmínky úspěšnosti i 3letá lhůta od data zkoušky jsou splněny."
+
+    return {
+        "overeni_kod": clean_code,
+        "vydano": True,
+        "pravost_vydani": "overeno_vydano",
+        "platne": is_valid,
+        "aktualni_platnost": status_code,
+        "stitek": label,
+        "duvod": reason,
+        "kurz_kod": course_code,
+        "datum_zkousky": exam_day.isoformat() if exam_day else None,
+        "datum_vydani": issue_day.isoformat() if issue_day else None,
+        "platnost_do": platnost_do.isoformat() if platnost_do else None,
+        "typ_vystupu": "informativni_nahled" if informative_only else "original_komise",
+        "upozorneni": (
+            "Toto PDF z Moodle je pouze informativní náhled a nenahrazuje podepsaný originál dokladu "
+            "vystavený zkušební komisí Polarita s.r.o. Veřejné QR ověření neuvádí citlivé osobní údaje."
+        ),
+    }
 
 
 def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:

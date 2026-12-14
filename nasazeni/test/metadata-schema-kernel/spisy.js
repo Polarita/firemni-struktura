@@ -736,6 +736,9 @@ async function ukazPrijem(kod, current) {
         list.append(li);
         if (r.dokument && ["ocr-hotovo", "ke-kontrole"].includes(r.stav)) {
             li.append(" · ", odkazNaDokument(res, r.dokument));
+        }
+        const druh = String(r.druh_dokumentu || "revizni-zprava").toLowerCase();
+        if (r.dokument && r.stav === "ocr-hotovo" && ["revizni-zprava", "revize"].includes(druh)) {
             doklad.add(new Option("Dokument " + r.dokument + " · " + when(r.prijato), r.priloha));
         }
     }

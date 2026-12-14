@@ -280,6 +280,78 @@ class TestDeepMonthlyTicrMonitor52(unittest.TestCase):
             self.assertEqual(rec_recovered["predchozi_datum"], "2026-12-11")
             self.assertEqual(rec_recovered["predchozi_otisk_sad_sha256"], baseline_sha)
 
+    def test_90_and_7_question_archives_under_changed_url_preserve_650_approved_set(self) -> None:
+        """Regrese P1-09 (Polarita-5.3): 90 (1 část) ani 7 (7×1 otázka) nesmí přepsat schválených 650 ani při změně URL téže edice."""
+        counts = {"EZ1": 90, "EZ2": 100, "EZ3": 140, "EZ4": 100, "EZ5": 100, "EZ6": 40, "EZ7": 80}
+        zip_650 = _make_zip_bytes(
+            {
+                f"1_{code.lower()}_2027.txt": (
+                    "\n".join([f"{code} sada"] + [f"{i}) Odborná otázka {code} č. {i}?" for i in range(1, n + 1)]) + "\n"
+                ).encode("utf-8")
+                for code, n in counts.items()
+            }
+        )
+        zip_90_only = _make_zip_bytes(
+            {
+                "1_ez1_2027.txt": (
+                    "\n".join(["EZ1 sada"] + [f"{i}) Odborná otázka EZ1 č. {i}?" for i in range(1, 91)]) + "\n"
+                ).encode("utf-8")
+            }
+        )
+        zip_7_stub = _make_zip_bytes(
+            {
+                f"1_{code.lower()}_2027.txt": f"{code} sada\n1) Jediná ukázková otázka {code}?\n".encode("utf-8")
+                for code in counts
+            }
+        )
+        html_v1 = (
+            "<html><body><p><a href=\"/soubor/ez-testove-otazky-od-2027-01-01-zip/\">Testy</a> - platné od 1.1.2027</p></body></html>"
+        )
+        html_changed_url = (
+            "<html><body><p><a href=\"/soubor/ez-testove-otazky-od-2027-01-01-v2-zip/\">Testy</a> - platné od 1.1.2027</p></body></html>"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            rec_ok = ticr.run_monthly_ticr_check(
+                state_dir=state_dir,
+                now_utc=datetime(2027, 1, 1, 7, 30, tzinfo=timezone.utc),
+                fetcher=lambda _u: {"ok": True, "http_status": 200, "html": html_v1, "error": ""},
+                archive_fetcher=lambda _u: {"ok": True, "http_status": 200, "content": zip_650, "error": ""},
+            )
+            self.assertTrue(rec_ok["ok"])
+            self.assertEqual(rec_ok["schvalena_sada"]["celkem_otazek"], 650)
+
+            # 1. Změna URL téže edice 2027 s pouze 1 částí (90 otázek) -> odmítnuto, schvalena_sada=650 zachována, otevřen úkol 3404!
+            rec_90 = ticr.run_monthly_ticr_check(
+                state_dir=state_dir,
+                now_utc=datetime(2027, 2, 1, 7, 30, tzinfo=timezone.utc),
+                fetcher=lambda _u: {"ok": True, "http_status": 200, "html": html_changed_url, "error": ""},
+                archive_fetcher=lambda _u: {"ok": True, "http_status": 200, "content": zip_90_only, "error": ""},
+            )
+            self.assertFalse(rec_90["ok"])
+            self.assertEqual(rec_90["stav_zmeny"], "incomplete_archive")
+            self.assertEqual(rec_90["schvalena_sada"]["celkem_otazek"], 650)
+            self.assertEqual(rec_90["nove_zjistena_sada"]["celkem_otazek"], 90)
+            self.assertGreaterEqual(len(rec_90["ukoly_pro_garanta"]), 1)
+            good_90 = json.loads((state_dir / "posledni-uspesna-kontrola.json").read_text(encoding="utf-8"))
+            self.assertEqual(good_90["detekovane_sady"][0]["celkem_otazek"], 650)
+
+            # 2. Změna URL téže edice 2027 se 7 jednopoložkovými částmi (7 otázek) -> odmítnuto, schvalena_sada=650 zachována!
+            rec_7 = ticr.run_monthly_ticr_check(
+                state_dir=state_dir,
+                now_utc=datetime(2027, 2, 1, 8, 30, tzinfo=timezone.utc),
+                fetcher=lambda _u: {"ok": True, "http_status": 200, "html": html_changed_url, "error": ""},
+                archive_fetcher=lambda _u: {"ok": True, "http_status": 200, "content": zip_7_stub, "error": ""},
+            )
+            self.assertFalse(rec_7["ok"])
+            self.assertEqual(rec_7["stav_zmeny"], "incomplete_archive")
+            self.assertEqual(rec_7["schvalena_sada"]["celkem_otazek"], 650)
+            self.assertEqual(rec_7["nove_zjistena_sada"]["celkem_otazek"], 7)
+            self.assertGreaterEqual(len(rec_7["ukoly_pro_garanta"]), 1)
+            good_7 = json.loads((state_dir / "posledni-uspesna-kontrola.json").read_text(encoding="utf-8"))
+            self.assertEqual(good_7["detekovane_sady"][0]["celkem_otazek"], 650)
+
     def test_repo_invariants_for_ticr_monitor(self) -> None:
         canon = json.loads((NASTROJE_DIR / "kanon.json").read_text(encoding="utf-8"))
         for path in (TICR_PATH, Path(__file__)):

@@ -10,8 +10,10 @@
 #hlavicka("Tisková předloha štítku CE")
 #block(stroke: 0.7pt, inset: 6mm)[
   *VZOREK · NEPOUŽÍT NA VÝROBEK* \
-  Polarita s.r.o. · #m.typ \
+  #m.vyrobce · #m.typ \
   #m.oznaceni · #m.cislo · #m.napeti · #m.proud · #m.kryti \
+  Datum výroby: #m.datum_vyroby · Výrobková norma: #m.vyrobkova_norma \
+  Verze šablony: #m.verze_sablony \
   #image(bytes(m.qr), format: "svg", width: 40mm) \
   Digitální kniha objektu · #m.spis
 ]
@@ -37,7 +39,7 @@ Hodnoty převzaté ze zkušebního kusového protokolu S1.
 #for r in m.kus [#parbreak() *#r.bod* · #r.zapis]
 #pagebreak()
 #hlavicka("Návrh EU prohlášení o shodě")
-Výrobce ve vzoru: Polarita s.r.o. \
+Výrobce ve vzoru: #m.vyrobce \
 Určené použití ve vzoru: #m.pouziti \
 Modelové podklady: #m.pravidla.join(", ") · #m.edice.
 #parbreak()

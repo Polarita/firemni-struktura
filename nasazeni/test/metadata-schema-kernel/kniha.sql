@@ -14,6 +14,9 @@ CREATE TABLE IF NOT EXISTS polarita_test_spisy.revize_objektu (
     PRIMARY KEY (spis,objekt,zarizeni,revize),
     CHECK (revize <= upozornit AND upozornit <= platnost)
 );
+ALTER TABLE polarita_test_spisy.prijem_sanonu
+    ADD COLUMN IF NOT EXISTS druh_dokumentu text NOT NULL DEFAULT 'revizni-zprava'
+        CHECK (druh_dokumentu IN ('revizni-zprava','revize','faktura','objednavka','priloha','neovereno','jiny'));
 CREATE OR REPLACE VIEW polarita_test_spisy.kniha_objektu AS
 SELECT DISTINCT ON (r.spis,r.objekt,r.zarizeni) k.case_id,r.objekt,r.zarizeni,r.revize,r.upozornit,
        r.platnost,r.priloha,p.dokument,r.zapsano,
@@ -23,6 +26,8 @@ SELECT DISTINCT ON (r.spis,r.objekt,r.zarizeni) k.case_id,r.objekt,r.zarizeni,r.
 FROM polarita_test_spisy.revize_objektu r
 JOIN polarita_test_spisy.karty k ON k.pozadavek=r.spis
 JOIN polarita_test_spisy.prijem_sanonu p ON p.priloha=r.priloha AND p.spis=r.spis
+WHERE p.stav='ocr-hotovo'
+  AND lower(coalesce(p.druh_dokumentu,'')) IN ('revizni-zprava','revize')
 ORDER BY r.spis,r.objekt,r.zarizeni,r.revize DESC;
 
 CREATE OR REPLACE FUNCTION polarita_test_spisy.zapis_revizi(kod text,ozn_objekt text,ozn_zarizeni text,
@@ -35,9 +40,16 @@ BEGIN
     IF provedena IS NULL OR pripomenout IS NULL OR do_dne IS NULL OR provedena > pripomenout
        OR pripomenout > do_dne OR provedena > (now() AT TIME ZONE 'Europe/Prague')::date
     THEN RETURN 'datum'; END IF;
+    -- R4: platný termín revize smí založit výhradně ověřená revizní zpráva se stavem 'ocr-hotovo'.
+    -- Příloha typu 'faktura' ani neověřené OCR ('ke-kontrole', 'neovereno', 'pending_ocr') nesmí projít.
     SELECT p.spis INTO spis_id FROM polarita_test_spisy.prijem_sanonu p
     JOIN polarita_test_spisy.karty k ON k.pozadavek=p.spis
-    WHERE k.case_id=kod AND p.priloha=zprava AND p.dokument IS NOT NULL AND p.stav IN ('ocr-hotovo','ke-kontrole');
+    WHERE k.case_id=kod
+      AND p.priloha=zprava
+      AND p.dokument IS NOT NULL
+      AND p.stav = 'ocr-hotovo'
+      AND lower(coalesce(p.druh_dokumentu,'')) IN ('revizni-zprava','revize')
+      AND lower(coalesce(p.druh_dokumentu,'')) NOT IN ('faktura','invoice','neovereno','pending_ocr','ke-kontrole');
     IF NOT FOUND THEN RETURN 'doklad'; END IF;
     INSERT INTO polarita_test_spisy.revize_objektu(spis,objekt,zarizeni,revize,upozornit,platnost,priloha)
     VALUES(spis_id,ozn_objekt,ozn_zarizeni,provedena,pripomenout,do_dne,zprava) ON CONFLICT DO NOTHING;

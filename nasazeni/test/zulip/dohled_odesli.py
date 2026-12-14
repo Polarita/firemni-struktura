@@ -1,10 +1,12 @@
 """Přijme stav Checkmk na privátním Unix socketu a zavolá nativní webhook Zulipu."""
 from datetime import datetime, timezone
+import errno
 from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import struct
 import sys
@@ -89,13 +91,60 @@ def send(
     raise last_error or RuntimeError("Doručení webhooku do Zulipu selhalo")
 
 
-if __name__ == "__main__":
-    with socket.fromfd(0,socket.AF_UNIX,socket.SOCK_STREAM) as peer:
-        _, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,struct.calcsize("3i")))
+def _redirect_stdout_to_devnull() -> None:
+    """Přesměruje FD 1 na /dev/null a vyprázdní buffer, aby Python při ukončení neskončil kódem 120."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(devnull, 1)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(devnull)
+        except OSError:
+            pass
+    try:
+        sys.stdout.flush()
+    except OSError:
+        pass
+
+
+def _write_client_ack(payload: str = "OK\n", *, stream=None) -> bool:
+    """Bezpečně zapíše potvrzení klientovi na socket; předčasné zavření socketu nezpůsobí exit 120."""
+    out = sys.stdout if stream is None else stream
+    try:
+        out.write(payload)
+        out.flush()
+        return True
+    except (BrokenPipeError, ConnectionResetError):
+        if stream is None:
+            _redirect_stdout_to_devnull()
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.EPIPE, errno.ECONNRESET, errno.ESHUTDOWN):
+            if stream is None:
+                _redirect_stdout_to_devnull()
+            return False
+        raise
+
+
+def main() -> int:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    with socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        _, uid, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
         if uid != int(os.environ["POLARITA_NOTIFY_UID"]):
             raise SystemExit("Oznámení nepochází od účtu lokality Checkmk")
     line = sys.stdin.buffer.readline(2049)
-    if not line.endswith(b"\n") or len(line)>2048:
+    if not line.endswith(b"\n") or len(line) > 2048:
         raise SystemExit("Neplatná délka oznámení")
     send(json.loads(line))
-    print("OK",flush=True)
+    _write_client_ack("OK\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

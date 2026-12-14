@@ -15,6 +15,8 @@ import sys
 STORE = Path("/var/lib/restic-test/data/polarita-test")
 DEFAULT_RETENTION_DAYS = 90
 LEGAL_HOLD_TAG = "legal-hold"
+LEGAL_HOLD_VOICE_TAG = "hovory-legal-hold"
+REGULAR_VOICE_TAG = "hovory-bezne"
 _DATE_TAG_RE = re.compile(r"^hovor-datum-(\d{4}-\d{2}-\d{2})$")
 _CALL_ID_TAG_RE = re.compile(r"^hovor-id-([A-Za-z0-9._-]+)$")
 
@@ -83,7 +85,7 @@ def extract_snapshot_retention_info(snapshot, *, legal_hold_call_ids=None):
             call_ids.add(cm.group(1))
 
     held_registry = set(legal_hold_call_ids or ())
-    has_hold_tag = LEGAL_HOLD_TAG in tag_set
+    has_hold_tag = (LEGAL_HOLD_TAG in tag_set) or (LEGAL_HOLD_VOICE_TAG in tag_set)
     has_hold_reg = bool(call_ids & held_registry)
     legal_hold = has_hold_tag or has_hold_reg
 

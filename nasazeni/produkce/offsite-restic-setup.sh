@@ -71,6 +71,44 @@ WantedBy=multi-user.target
 EOF
 
 # 4. Retence běží výhradně lokálně na záložním uzlu (klient polarita-hq nesmí mazat snímky)
+cat >/usr/local/bin/polarita-offsite-retence.sh <<EOF
+#!/bin/sh
+set -eu
+START_TS=\$(date -u +%s)
+DATA_ROOT="${DATA_ROOT}/data/polarita-hq"
+STATE_DIR="/var/lib/polarita-offsite-retence"
+mkdir -p "\${TMPDIR:-/var/cache/polarita-offsite-retence/tmp}" "\${XDG_CACHE_HOME:-/var/cache/polarita-offsite-retence}" "\$STATE_DIR"
+chmod 0700 "\${TMPDIR:-/var/cache/polarita-offsite-retence/tmp}" "\${XDG_CACHE_HOME:-/var/cache/polarita-offsite-retence}" "\$STATE_DIR"
+RESTIC_BIN=/usr/local/bin/restic
+[ -x "\$RESTIC_BIN" ] || RESTIC_BIN=/usr/bin/restic
+
+if [ -f "\$DATA_ROOT/firma/config" ]; then
+    "\$RESTIC_BIN" -r "\$DATA_ROOT/firma" forget --group-by host --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune
+    "\$RESTIC_BIN" -r "\$DATA_ROOT/firma" check --read-data-subset=5%
+elif [ -f "\$DATA_ROOT/config" ]; then
+    "\$RESTIC_BIN" -r "\$DATA_ROOT" forget --group-by host --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune
+    "\$RESTIC_BIN" -r "\$DATA_ROOT" check --read-data-subset=5%
+fi
+
+if [ -f "\$DATA_ROOT/wal-archiv/config" ]; then
+    "\$RESTIC_BIN" -r "\$DATA_ROOT/wal-archiv" forget --group-by host --keep-within 14d --prune
+    "\$RESTIC_BIN" -r "\$DATA_ROOT/wal-archiv" check --read-data-subset=5%
+fi
+
+if [ -f "\$DATA_ROOT/hovory-archiv/config" ]; then
+    "\$RESTIC_BIN" -r "\$DATA_ROOT/hovory-archiv" check --read-data-subset=5%
+fi
+
+END_TS=\$(date -u +%s)
+DUR=\$((END_TS - START_TS))
+NOW_UTC=\$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+TMP_PROOF="\$STATE_DIR/.posledni-tydenni-udrzba.json.next"
+printf '{"ok":true,"schema":"polarita.offsite-weekly-maintenance.v1","cas_utc":"%s","trvani_s":%d,"read_data_subset":"5%%"}\n' "\$NOW_UTC" "\$DUR" > "\$TMP_PROOF"
+chmod 0600 "\$TMP_PROOF"
+mv -f "\$TMP_PROOF" "\$STATE_DIR/posledni-tydenni-udrzba.json"
+EOF
+chmod 0755 /usr/local/bin/polarita-offsite-retence.sh
+
 cat >/etc/systemd/system/polarita-offsite-retence.service <<EOF
 [Unit]
 Description=Lokální retence off-site Restic repozitáře Polarity (3-2-1-1-0)
@@ -78,11 +116,23 @@ Description=Lokální retence off-site Restic repozitáře Polarity (3-2-1-1-0)
 [Service]
 Type=oneshot
 EnvironmentFile=${ETC}/sprava/repozitar.env
-ExecStart=/usr/bin/restic -r ${DATA_ROOT}/data/polarita-hq forget --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune
-ExecStartPost=/usr/bin/restic -r ${DATA_ROOT}/data/polarita-hq check --read-data-subset=5%
+StateDirectory=polarita-offsite-retence
+StateDirectoryMode=0700
+CacheDirectory=polarita-offsite-retence
+CacheDirectoryMode=0700
+RuntimeDirectory=polarita-offsite-retence
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=/var/cache/polarita-offsite-retence/tmp
+Environment=XDG_CACHE_HOME=/var/cache/polarita-offsite-retence
+Environment=GOMAXPROCS=2
+Environment=GOMEMLIMIT=256MiB
+ExecStart=/usr/local/bin/polarita-offsite-retence.sh
 ExecStopPost=/bin/chown -R ${USER_NAME}:${USER_NAME} ${DATA_ROOT}/data
 NoNewPrivileges=true
 ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+UMask=0077
 ReadWritePaths=${DATA_ROOT}/data
 EOF
 

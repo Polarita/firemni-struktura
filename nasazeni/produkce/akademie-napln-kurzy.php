@@ -490,23 +490,20 @@ function polarita_import_questions(stdClass $bankCm, array $categoryCodes, array
 
             $total++;
             $qVersionNum = (int)($DB->get_field('question_versions', 'version', ['questionid' => $qid]) ?: 1);
-            $answerKeyHash = hash(
-                'sha256',
-                json_encode(
-                    [
-                        'code' => $qCode,
-                        'name' => trim($expectedName),
-                        'text' => trim($expectedQuestionHtml),
-                        'answers' => $expectedAnswersSig,
-                    ],
-                    JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
-                )
+            $answerKeyHash = polarita_compute_question_answer_key_hash(
+                $qCode,
+                $expectedName,
+                $expectedQuestionHtml,
+                $expectedAnswersSig
             );
             $byCategory[$catCode][] = [
                 'entryid' => $entryId,
+                'questionbankentryid' => $entryId,
                 'questionid' => $qid,
                 'code' => $qCode,
+                'version' => $qVersionNum,
                 'moodle_version' => $qVersionNum,
+                'weight' => 1.0,
                 'verze' => (string)($q['verze'] ?? '2027-01-r2'),
                 'ucinnost_od' => (string)($q['ucinnost_od'] ?? '2027-01-01'),
                 'answer_key_hash' => $answerKeyHash,
@@ -650,6 +647,123 @@ function polarita_compute_question_answer_key_hash(string $qCode, string $name, 
 }
 
 /**
+ * Sestavi mapu katalogovych metadat otazek (verze, ucinnost_od) podle kodu otazky.
+ *
+ * @return array<string, array{verze: string, ucinnost_od: string}>
+ */
+function polarita_index_catalog_question_meta(array $categoriesByCode, array $catalogGovernance = []): array {
+    $defaultVerze = (string)($catalogGovernance['verze'] ?? '2027-01-r2');
+    $defaultUcinnost = (string)($catalogGovernance['ucinnost_od'] ?? '2027-01-01');
+    $metaByCode = [];
+    foreach ($categoriesByCode as $cat) {
+        foreach (($cat['questions'] ?? []) as $q) {
+            $code = trim((string)($q['code'] ?? ''));
+            if ($code === '') {
+                continue;
+            }
+            $metaByCode[$code] = [
+                'verze' => (string)($q['verze'] ?? $defaultVerze),
+                'ucinnost_od' => (string)($q['ucinnost_od'] ?? $defaultUcinnost),
+            ];
+        }
+    }
+    return $metaByCode;
+}
+
+/**
+ * Jednotny kanonicky vypocet polozky a SHA-256 otisku manifestu archu (sdileny pro import i cteni z DB).
+ *
+ * @return array{rows_a: list<array<string, mixed>>, rows_b: list<array<string, mixed>>, weights_a: list<float>, weights_b: list<float>, variant_a_hash: string, variant_b_hash: string, core: array<string, mixed>, manifest_sha256: string}
+ */
+function polarita_compute_offline_manifest_hashes(
+    string $shortname,
+    int $offlineQuizId,
+    array $variantAItems,
+    array $variantBItems,
+    int $overlapCount,
+    array $catalogGovernance,
+    array $meta = [],
+    array $catalogMetaByCode = []
+): array {
+    $defaultVerze = (string)($catalogGovernance['verze'] ?? '2027-01-r2');
+    $defaultUcinnost = (string)($catalogGovernance['ucinnost_od'] ?? '2027-01-01');
+
+    $mapItems = static function (array $items) use ($defaultVerze, $defaultUcinnost, $catalogMetaByCode): array {
+        $rows = [];
+        foreach (array_values($items) as $idx => $item) {
+            $qCode = (string)$item['code'];
+            $entryId = (int)($item['questionbankentryid'] ?? $item['entryid'] ?? 0);
+            $version = (int)($item['version'] ?? $item['moodle_version'] ?? 1);
+            $weight = round((float)($item['weight'] ?? 1.0), 4);
+            if ($weight <= 0.0) {
+                $weight = 1.0;
+            }
+            $catMeta = $catalogMetaByCode[$qCode] ?? null;
+            $itemVerze = is_array($catMeta) && !empty($catMeta['verze'])
+                ? (string)$catMeta['verze']
+                : (string)($item['verze'] ?? $defaultVerze);
+            $itemUcinnost = is_array($catMeta) && !empty($catMeta['ucinnost_od'])
+                ? (string)$catMeta['ucinnost_od']
+                : (string)($item['ucinnost_od'] ?? $defaultUcinnost);
+            $rows[] = [
+                'slot' => $idx + 1,
+                'code' => $qCode,
+                'questionid' => (int)$item['questionid'],
+                'questionbankentryid' => $entryId,
+                'entryid' => $entryId,
+                'version' => $version,
+                'moodle_version' => $version,
+                'weight' => $weight,
+                'verze' => $itemVerze,
+                'ucinnost_od' => $itemUcinnost,
+                'answer_key_hash' => (string)($item['answer_key_hash'] ?? ''),
+            ];
+        }
+        return $rows;
+    };
+
+    $rowsA = $mapItems($variantAItems);
+    $rowsB = $mapItems($variantBItems);
+    $weightsA = array_map(static fn(array $r): float => (float)$r['weight'], $rowsA);
+    $weightsB = array_map(static fn(array $r): float => (float)$r['weight'], $rowsB);
+    $hashA = hash('sha256', json_encode($rowsA, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+    $hashB = hash('sha256', json_encode($rowsB, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+
+    $core = [
+        'schema' => 'polarita.offlinequiz-manifest.v2',
+        'immutable' => true,
+        'course_code' => $shortname,
+        'offlinequiz_id' => $offlineQuizId,
+        'group_a_id' => (int)($meta['group_a_id'] ?? 0),
+        'group_b_id' => (int)($meta['group_b_id'] ?? 0),
+        'term_codes' => array_values($meta['term_codes'] ?? []),
+        'catalog_version' => $defaultVerze,
+        'ucinnost_od' => $defaultUcinnost,
+        'schvalil_garant' => (string)($catalogGovernance['schvalil_garant'] ?? ''),
+        'posledni_kontrola_ticr' => (string)($catalogGovernance['posledni_kontrola_ticr'] ?? ''),
+        'overlap_count' => $overlapCount,
+        'weights_a' => $weightsA,
+        'weights_b' => $weightsB,
+        'variant_a_hash' => $hashA,
+        'variant_b_hash' => $hashB,
+        'variant_a' => $rowsA,
+        'variant_b' => $rowsB,
+    ];
+    $manifestSha = hash('sha256', json_encode($core, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+
+    return [
+        'rows_a' => $rowsA,
+        'rows_b' => $rowsB,
+        'weights_a' => $weightsA,
+        'weights_b' => $weightsB,
+        'variant_a_hash' => $hashA,
+        'variant_b_hash' => $hashB,
+        'core' => $core,
+        'manifest_sha256' => $manifestSha,
+    ];
+}
+
+/**
  * Nacte presne zafixovane polozky konkretni varianty offlinequiz primo z Moodle DB (bez prepsani novejsi verzi v bance).
  *
  * @return list<array<string, mixed>>
@@ -657,7 +771,8 @@ function polarita_compute_question_answer_key_hash(string $qCode, string $name, 
 function polarita_load_offline_group_items_from_db(
     stdClass $quiz,
     stdClass $group,
-    array $catalogGovernance = []
+    array $catalogGovernance = [],
+    array $catalogMetaByCode = []
 ): array {
     global $DB;
 
@@ -715,6 +830,7 @@ function polarita_load_offline_group_items_from_db(
             (string)$row->questiontext,
             $ansSig
         );
+        $catMeta = $catalogMetaByCode[$qCode] ?? null;
 
         $items[] = [
             'slot' => $slotNum,
@@ -725,8 +841,12 @@ function polarita_load_offline_group_items_from_db(
             'version' => $qVersion,
             'moodle_version' => $qVersion,
             'weight' => $weight,
-            'verze' => (string)($catalogGovernance['verze'] ?? '2027-01-r2'),
-            'ucinnost_od' => (string)($catalogGovernance['ucinnost_od'] ?? '2027-01-01'),
+            'verze' => is_array($catMeta) && !empty($catMeta['verze'])
+                ? (string)$catMeta['verze']
+                : (string)($catalogGovernance['verze'] ?? '2027-01-r2'),
+            'ucinnost_od' => is_array($catMeta) && !empty($catMeta['ucinnost_od'])
+                ? (string)$catMeta['ucinnost_od']
+                : (string)($catalogGovernance['ucinnost_od'] ?? '2027-01-01'),
             'answer_key_hash' => $answerKeyHash,
         ];
     }
@@ -746,63 +866,21 @@ function polarita_build_offline_sheet_manifest(
     array $variantBItems,
     int $overlapCount,
     array $catalogGovernance,
-    array $meta = []
+    array $meta = [],
+    array $catalogMetaByCode = []
 ): array {
-    $mapItems = static function (array $items) use ($catalogGovernance): array {
-        $rows = [];
-        foreach (array_values($items) as $idx => $item) {
-            $entryId = (int)($item['questionbankentryid'] ?? $item['entryid'] ?? 0);
-            $version = (int)($item['version'] ?? $item['moodle_version'] ?? 1);
-            $weight = round((float)($item['weight'] ?? 1.0), 4);
-            if ($weight <= 0.0) {
-                $weight = 1.0;
-            }
-            $rows[] = [
-                'slot' => $idx + 1,
-                'code' => (string)$item['code'],
-                'questionid' => (int)$item['questionid'],
-                'questionbankentryid' => $entryId,
-                'entryid' => $entryId,
-                'version' => $version,
-                'moodle_version' => $version,
-                'weight' => $weight,
-                'verze' => (string)($item['verze'] ?? ($catalogGovernance['verze'] ?? '2027-01-r2')),
-                'ucinnost_od' => (string)($item['ucinnost_od'] ?? ($catalogGovernance['ucinnost_od'] ?? '2027-01-01')),
-                'answer_key_hash' => (string)($item['answer_key_hash'] ?? ''),
-            ];
-        }
-        return $rows;
-    };
-
-    $rowsA = $mapItems($variantAItems);
-    $rowsB = $mapItems($variantBItems);
-    $weightsA = array_map(static fn(array $r): float => (float)$r['weight'], $rowsA);
-    $weightsB = array_map(static fn(array $r): float => (float)$r['weight'], $rowsB);
-    $hashA = hash('sha256', json_encode($rowsA, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
-    $hashB = hash('sha256', json_encode($rowsB, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
-
-    $core = [
-        'schema' => 'polarita.offlinequiz-manifest.v2',
-        'immutable' => true,
-        'course_code' => $shortname,
-        'offlinequiz_id' => $offlineQuizId,
-        'group_a_id' => (int)($meta['group_a_id'] ?? 0),
-        'group_b_id' => (int)($meta['group_b_id'] ?? 0),
-        'term_codes' => array_values($meta['term_codes'] ?? []),
-        'catalog_version' => (string)($catalogGovernance['verze'] ?? '2027-01-r2'),
-        'ucinnost_od' => (string)($catalogGovernance['ucinnost_od'] ?? '2027-01-01'),
-        'schvalil_garant' => (string)($catalogGovernance['schvalil_garant'] ?? ''),
-        'posledni_kontrola_ticr' => (string)($catalogGovernance['posledni_kontrola_ticr'] ?? ''),
-        'overlap_count' => $overlapCount,
-        'weights_a' => $weightsA,
-        'weights_b' => $weightsB,
-        'variant_a_hash' => $hashA,
-        'variant_b_hash' => $hashB,
-        'variant_a' => $rowsA,
-        'variant_b' => $rowsB,
-    ];
-    $manifestSha = hash('sha256', json_encode($core, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
-    $manifest = $core;
+    $computed = polarita_compute_offline_manifest_hashes(
+        $shortname,
+        $offlineQuizId,
+        $variantAItems,
+        $variantBItems,
+        $overlapCount,
+        $catalogGovernance,
+        $meta,
+        $catalogMetaByCode
+    );
+    $manifestSha = (string)$computed['manifest_sha256'];
+    $manifest = $computed['core'];
     $manifest['manifest_sha256'] = $manifestSha;
     $manifest['manifest_id'] = "{$shortname}:oq{$offlineQuizId}:" . substr($manifestSha, 0, 12);
     $manifest['frozen'] = true;
@@ -877,6 +955,8 @@ function polarita_persist_frozen_manifest(
     $hashPrefix = substr($manifestHash, 0, 12);
     $manifestJson = json_encode($manifest, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
 
+    $isLocked = $preserveExistingActive || !empty($manifest['locked_by_results']);
+
     // 1. Nemenný (write-once) archiv podle konkretniho archu a otisku (nikdy se neprepise).
     $frozenKey = "offline_manifest_frozen_{$shortname}_{$hashPrefix}";
     if (!get_config('polarita_akademie', $frozenKey)) {
@@ -886,13 +966,24 @@ function polarita_persist_frozen_manifest(
     if (!get_config('polarita_akademie', $frozenOqKey)) {
         set_config($frozenOqKey, $manifestJson, 'polarita_akademie');
     }
-    // 2. Nemenná vazba ke konkretnim terminum (write-once pro dany termin).
+    // 2. Vazba ke konkretnim terminum:
+    //    - Dokud zkouska nezacala (0 vysledku, !$isLocked), udrzuj nevyuzite terminy v 100% souladu s aktualnimi archy A/B.
+    //    - Jakmile existuje vysledek ($isLocked), zmrazeny manifest terminu se NIKDY neprepise!
     foreach ($termCodes as $termCode) {
         $cleanTerm = preg_replace('/[^A-Za-z0-9._-]+/', '_', (string)$termCode);
         if ($cleanTerm !== '') {
             $termKey = "offline_manifest_term_{$cleanTerm}";
-            if (!get_config('polarita_akademie', $termKey)) {
-                set_config($termKey, $manifestJson, 'polarita_akademie');
+            $existingTerm = (string)(get_config('polarita_akademie', $termKey) ?: '');
+            if ($isLocked) {
+                if ($existingTerm === '') {
+                    set_config($termKey, $manifestJson, 'polarita_akademie');
+                }
+            } else {
+                $existingTermDec = $existingTerm !== '' ? json_decode($existingTerm, true) : null;
+                $existingTermSha = is_array($existingTermDec) ? (string)($existingTermDec['manifest_sha256'] ?? '') : '';
+                if ($existingTermSha !== $manifestHash) {
+                    set_config($termKey, $manifestJson, 'polarita_akademie');
+                }
             }
         }
     }
@@ -900,10 +991,17 @@ function polarita_persist_frozen_manifest(
     // 3. Aktivni odkaz pro offlinequiz a kurz — pri uzamceni vysledky NIKDY neprepise platny zmrazeny manifest.
     $byOqKey = "offline_manifest_by_oq_{$offlineQuizId}";
     $existingByOq = (string)(get_config('polarita_akademie', $byOqKey) ?: '');
-    if (!$preserveExistingActive || $existingByOq === '') {
-        set_config($byOqKey, $manifestJson, 'polarita_akademie');
-        set_config("offline_manifest_json_{$shortname}", $manifestJson, 'polarita_akademie');
-        set_config("offline_manifest_sha256_{$shortname}", $manifestHash, 'polarita_akademie');
+    $existingByOqDec = $existingByOq !== '' ? json_decode($existingByOq, true) : null;
+    $existingByOqSha = is_array($existingByOqDec) ? (string)($existingByOqDec['manifest_sha256'] ?? '') : '';
+    if (!$isLocked || $existingByOq === '') {
+        if ($existingByOqSha !== $manifestHash) {
+            set_config($byOqKey, $manifestJson, 'polarita_akademie');
+        }
+        $existingCourseSha = (string)(get_config('polarita_akademie', "offline_manifest_sha256_{$shortname}") ?: '');
+        if ($existingCourseSha !== $manifestHash) {
+            set_config("offline_manifest_json_{$shortname}", $manifestJson, 'polarita_akademie');
+            set_config("offline_manifest_sha256_{$shortname}", $manifestHash, 'polarita_akademie');
+        }
     }
 
     if (is_dir('/var/lib/polarita-vzory') && is_writable('/var/lib/polarita-vzory')) {
@@ -912,8 +1010,11 @@ function polarita_persist_frozen_manifest(
             @file_put_contents($immutableFile, $manifestJson . "\n");
         }
         $activeFile = "/var/lib/polarita-vzory/offlinequiz-manifest-{$shortname}.json";
-        if (!$preserveExistingActive || !file_exists($activeFile)) {
-            @file_put_contents($activeFile, $manifestJson . "\n");
+        if (!$isLocked || !file_exists($activeFile)) {
+            $desiredContent = $manifestJson . "\n";
+            if (!file_exists($activeFile) || @file_get_contents($activeFile) !== $desiredContent) {
+                @file_put_contents($activeFile, $desiredContent);
+            }
         }
     }
 }
@@ -1068,7 +1169,7 @@ function polarita_ensure_course_guidance(stdClass $course, array $courseData, ar
         3 => [
             'name' => 'Osvědčení',
             'summary' => $requiresInPerson
-                ? '<p>Po úspěšném online testu (&ge; 80 %) se odemkne <strong>Potvrzení o absolvování online přípravy a výběr termínu prezenční zkoušky</strong>. Konečný <strong>Doklad o složení zkoušky</strong> se zpřístupní výhradně až po zaznamenání vyhovující prezenční komisionální zkoušky.</p>'
+                ? '<p>Po úspěšném online testu (&ge; 80 %) se odemkne <strong>Potvrzení o absolvování online přípravy a výběr termínu prezenční zkoušky</strong>. Po zaznamenání vyhovující prezenční komisionální zkoušky (&ge; 80 %) se zde zpřístupní <strong>informativní PDF potvrzení</strong> (informativní náhled, nenahrazuje podepsaný originál od zkušební komise). Podepsaný originál osvědčení se všemi náležitostmi a přesným datem konce 3leté platnosti od <strong>data zkoušky</strong> vystavuje a předává zkušební komise / studijní oddělení Polarita s.r.o.</p>'
                 : '<p>Po úspěšném splnění online testu (&ge; 80 %) je zde připraveno potvrzení / osvědčení o absolvování programu.</p>',
         ],
     ];
@@ -1678,7 +1779,8 @@ function polarita_ensure_offlinequiz(
     array $byCategory,
     float $passingPct = 80.0,
     array $catalogGovernance = [],
-    array $termCodes = []
+    array $termCodes = [],
+    array $catalogMetaByCode = []
 ): stdClass {
     global $DB;
 
@@ -1802,19 +1904,21 @@ HTML;
             'group_b_id' => (int)$groupB->id,
             'term_codes' => $termCodes,
             'locked_by_results' => $hasResults,
-        ]
+        ],
+        $catalogMetaByCode
     );
     $candidateManifestHash = (string)$candidateManifest['manifest_sha256'];
-    $storedManifestHash = (string)(get_config('polarita_akademie', "offline_manifest_sha256_{$shortname}") ?: '');
 
+    // Idempotentni rozhodnuti o prestavbe archu: pri shode otazek A/B a hotovych PDF se radky v DB NIKDY neprepisuji!
     $needsSheetRebuild = (
         $existingA !== $variantA
         || $existingB !== $variantB
-        || $storedManifestHash !== $candidateManifestHash
         || !$quiz->docscreated
     );
+    $sheetsRebuilt = false;
 
     if ($needsSheetRebuild && !$hasResults) {
+        $sheetsRebuilt = true;
         // Bezpecne obnov obe varianty A/B na aktualni verze otazek a vygeneruj ciste PDF archy.
         get_file_storage()->delete_area_files($modulecontext->id, 'mod_offlinequiz', 'pdfs');
         $DB->delete_records('offlinequiz_group_questions', ['offlinequizid' => $quiz->id]);
@@ -1866,11 +1970,11 @@ HTML;
         ])->trigger();
     }
 
-    // Nacti skutecne zafixovane polozky obou variant A/B primo z Moodle DB.
+    // Nacti skutecne zafixovane polozky obou variant A/B primo z Moodle DB (se shodnym katalogovym indexem verzi).
     $groupA = offlinequiz_get_group($quiz, 1);
     $groupB = offlinequiz_get_group($quiz, 2);
-    $pinnedA = polarita_load_offline_group_items_from_db($quiz, $groupA, $catalogGovernance);
-    $pinnedB = polarita_load_offline_group_items_from_db($quiz, $groupB, $catalogGovernance);
+    $pinnedA = polarita_load_offline_group_items_from_db($quiz, $groupA, $catalogGovernance, $catalogMetaByCode);
+    $pinnedB = polarita_load_offline_group_items_from_db($quiz, $groupB, $catalogGovernance, $catalogMetaByCode);
     $pinnedAIds = array_map(static fn(array $r): int => (int)$r['questionid'], $pinnedA);
     $pinnedBIds = array_map(static fn(array $r): int => (int)$r['questionid'], $pinnedB);
     $pinnedOverlap = count(array_intersect($pinnedAIds, $pinnedBIds));
@@ -1906,7 +2010,9 @@ HTML;
     }
 
     if (!$preservedFrozen) {
-        $preservedFrozenAt = is_array($existingFrozen) && !empty($existingFrozen['frozen_at']) && $hasResults
+        $preservedFrozenAt = is_array($existingFrozen)
+            && !empty($existingFrozen['frozen_at'])
+            && (($hasResults) || ((string)($existingFrozen['manifest_sha256'] ?? '') === $candidateManifestHash))
             ? (string)$existingFrozen['frozen_at']
             : gmdate('Y-m-d\TH:i:s\Z');
         $manifest = polarita_build_offline_sheet_manifest(
@@ -1922,7 +2028,8 @@ HTML;
                 'term_codes' => $termCodes,
                 'frozen_at' => $preservedFrozenAt,
                 'locked_by_results' => $hasResults,
-            ]
+            ],
+            $catalogMetaByCode
         );
     }
 
@@ -1932,9 +2039,34 @@ HTML;
             "Nemenný manifest archu {$shortname} nesouhlasi s Moodle DB: " . implode('; ', $verifyFinal['mismatches'])
         );
     }
+    if (!$hasResults && (string)$manifest['manifest_sha256'] !== $candidateManifestHash) {
+        throw new RuntimeException(
+            "Jednotny vypocet otisku archu {$shortname} se rozchazi mezi importem ({$candidateManifestHash}) a ctenim z DB ({$manifest['manifest_sha256']})."
+        );
+    }
 
     $manifestHash = (string)$manifest['manifest_sha256'];
     polarita_persist_frozen_manifest($shortname, (int)$quiz->id, $manifest, $preservedFrozen, $termCodes);
+
+    if (!$hasResults) {
+        foreach ($termCodes as $termCode) {
+            $cleanTerm = preg_replace('/[^A-Za-z0-9._-]+/', '_', (string)$termCode);
+            if ($cleanTerm === '') {
+                continue;
+            }
+            $savedTermRaw = (string)(get_config('polarita_akademie', "offline_manifest_term_{$cleanTerm}") ?: '');
+            $savedTerm = $savedTermRaw !== '' ? json_decode($savedTermRaw, true) : null;
+            if (!is_array($savedTerm) || (string)($savedTerm['manifest_sha256'] ?? '') !== $manifestHash) {
+                throw new RuntimeException("Manifest nevyuziteho terminu {$cleanTerm} neodpovida aktualnimu archu {$shortname}.");
+            }
+            $termVerify = polarita_verify_frozen_manifest_matches_db($savedTerm, $pinnedA, $pinnedB);
+            if (!$termVerify['ok']) {
+                throw new RuntimeException(
+                    "Vazby nevyuziteho terminu {$cleanTerm} nesouhlasi s Moodle DB: " . implode('; ', $termVerify['mismatches'])
+                );
+            }
+        }
+    }
 
     if ($hasResults && $candidateManifestHash !== $manifestHash) {
         // Uloz informaci o novejsi kandidatni sade oddelene bez prepsani aktivniho zmrazeneho manifestu historicke zkousky.
@@ -2020,6 +2152,7 @@ HTML;
         'frozen' => true,
         'locked_by_results' => $hasResults,
         'preserved_frozen' => $preservedFrozen,
+        'sheets_rebuilt' => $sheetsRebuilt,
     ];
     return $resultQuiz;
 }
@@ -2275,7 +2408,7 @@ function polarita_ensure_online_prep_confirmation(stdClass $course, array $cours
     <li>Připravte si číslo své objednávky, doklad o ukončeném elektrotechnickém vzdělání, potvrzení o odborné praxi a platný lékařský posudek o zdravotní způsobilosti.</li>
     <li>Pro rezervaci vybraného termínu prezenční komisionální zkoušky (zahrnuté v ceně kurzu) kontaktujte studijní oddělení Akademie Polarita na telefonu <a href="tel:+420217217314">+420 217 217 314</a> nebo e-mailu <a href="mailto:info@polarita.cz">info@polarita.cz</a> (uveďte kód kurzu <code>{$shortname}</code>, kód termínu a číslo objednávky).</li>
     <li>Prezenční zkouška probíhá před 3člennou zkušební komisí (písemný test arch A/B + ústní přezkoušení).</li>
-    <li>Konečný <strong>„{$certTitle}“</strong> v sekci <em>Osvědčení</em> se odemkne výhradně až po zaznamenání vyhovujícího výsledku prezenční komisionální zkoušky (min. {$passingInt} % a splnění prezenčního modulu) a schválení zkušební komisí.</li>
+    <li>V sekci <em>Osvědčení</em> se po zaznamenání vyhovujícího výsledku prezenční komisionální zkoušky (min. {$passingInt} % a splnění prezenčního modulu) odemkne stažení PDF <strong>„{$certTitle}“</strong> — toto PDF slouží výhradně jako <strong>informativní náhled a potvrzení výsledku z e-learningu a nenahrazuje podepsaný originál osvědčení od zkušební komise</strong>. Podepsaný originál dokladu o odborné způsobilosti se všemi náležitostmi vystavuje a předává zkušební komise / studijní oddělení Polarita s.r.o.; tříletá platnost se počítá vždy od <strong>data složení zkoušky</strong> (nikoli od data vydání PDF) a veřejné QR ověření kontroluje aktuální platnost, případnou expiraci i živý výsledek v Moodle.</li>
   </ol>
 </div>
 HTML;
@@ -2304,6 +2437,12 @@ HTML;
 /**
  * Sestavi seznam prvku sablony customcert podle typu kurzu (E2A/Vedouci, Poucena, Trenazer RT).
  *
+ * U kurzu E2A/Vedouci je studentske PDF z Moodle vedome vydavano jako INFORMATIVNI potvrzeni bez
+ * prazdne podpisove linky a bez vagniho udaje o trvani platnosti; pole zakonnych nalezitosti
+ * (presne datum platnost_do, predseda_komise a kvalifikovany Podpis předsedy komise) nese
+ * vyhradne podepsany original osvedceni vystaveny zkusebni komisi / studijnim oddelenim Polarita s.r.o.
+ * Na verejnou QR overovaci stranku se nepridavaji zadne citlive osobni udaje.
+ *
  * @return list<array{0: string, 1: string, 2: string, 3: int, 4: int}>
  */
 function polarita_build_certificate_layout(array $courseData, string $shortname, string $certTitle, bool $requiresInPerson): array {
@@ -2316,22 +2455,21 @@ function polarita_build_certificate_layout(array $courseData, string $shortname,
             : 'Odborná kvalifikace: Elektrotechnik — rozsah E2A (zařízení do 1000 V AC / 1500 V DC bez nebezpečí výbuchu)';
 
         return [
-            ['Vydavatel', 'text', 'Polarita s.r.o. · IČO 14180324 · Elektro Akademie Polarita', 18, 11],
-            ['Název osvědčení', 'text', $certTitle, 32, 18],
-            ['Potvrzení', 'text', 'Toto osvědčení potvrzuje, že', 52, 11],
-            ['Jméno absolventa', 'studentname', '', 62, 17],
-            ['Kurz', 'text', 'úspěšně složil(a) komisionální zkoušku v programu: ' . $courseName, 78, 12],
-            ['Odborná kvalifikace', 'text', $qualDetail, 94, 10],
-            ['Kód programu', 'text', 'Kód programu: ' . $shortname . ' · Forma: online příprava + prezenční komisionální zkouška', 110, 10],
-            ['Popisek data vydání', 'text', 'Datum složení zkoušky / vydání dokladu:', 124, 10],
-            ['Datum vydání', 'date', '', 131, 11],
-            ['Platnost do', 'text', 'Platnost do (tříletá platnost — platnost_do): 3 roky ode dne složení zkoušky (uplynutím 3 let pozbývá doklad platnosti).', 145, 10],
-            ['Předseda komise', 'text', 'Předseda zkušební komise (predseda_komise): Václav Šercl (1001) — způsobilost k provádění revizí', 160, 10],
-            ['Členové komise', 'text', 'Členové zkušební komise: Martin Pokorný (3404); Lukáš Král (3403)', 170, 10],
-            ['Podpis předsedy komise', 'text', 'Podpis předsedy komise: ____________________________________   Razítko / QES: Polarita s.r.o.', 184, 10],
-            ['Popisek ověřovacího kódu', 'text', 'Ověřovací kód osvědčení:', 202, 10],
-            ['Ověřovací kód', 'code', '', 209, 10],
-            ['Ověření QR kódem', 'qrcode', '', 222, 0],
+            ['Vydavatel', 'text', 'Polarita s.r.o. · IČO 14180324 · Elektro Akademie Polarita', 16, 11],
+            ['Název osvědčení', 'text', 'INFORMATIVNÍ POTVRZENÍ O ABSOLVOVÁNÍ E-LEARNINGU A VÝSLEDKU PŘEZKOUŠENÍ (NENAHRAZUJE PODEPSANÝ ORIGINÁL OSVĚDČENÍ)', 28, 12],
+            ['Program', 'text', $certTitle, 48, 13],
+            ['Potvrzení', 'text', 'Toto informativní potvrzení dokládá, že', 60, 11],
+            ['Jméno absolventa', 'studentname', '', 70, 17],
+            ['Kurz', 'text', 'splnil(a) online přípravu a prezenční přezkoušení v programu: ' . $courseName, 86, 11],
+            ['Odborná kvalifikace', 'text', $qualDetail, 100, 10],
+            ['Kód programu', 'text', 'Kód programu: ' . $shortname . ' · Forma: online příprava + prezenční komisionální zkouška', 112, 10],
+            ['Popisek data vydání', 'text', 'Datum vydání informativního PDF (tříletá platnost se počítá od data zkoušky uvedeného na originálu a QR ověření):', 124, 9],
+            ['Datum vydání', 'date', '', 132, 11],
+            ['Upozornění k originálu', 'text', 'Upozornění: Tento výstup z portálu Elektro Akademie Polarita slouží výhradně jako informativní náhled a potvrzení z e-learningu a nenahrazuje podepsaný originál dokladu o odborné způsobilosti. Podepsaný originál osvědčení se všemi náležitostmi (včetně data zkoušky, přesného data konce platnosti a kvalifikovaného podpisu předsedy komise) vystavuje a předává zkušební komise / studijní oddělení Polarita s.r.o. (info@polarita.cz, +420 217 217 314).', 145, 9],
+            ['Zkušební komise', 'text', 'Zkušební komise Polarita s.r.o.: předseda Václav Šercl, členové Martin Pokorný a Lukáš Král', 179, 9],
+            ['Popisek ověřovacího kódu', 'text', 'Ověřovací kód informativního potvrzení (veřejné QR ověření bez citlivých osobních údajů):', 194, 9],
+            ['Ověřovací kód', 'code', '', 201, 10],
+            ['Ověření QR kódem', 'qrcode', '', 214, 0],
         ];
     }
 
@@ -2416,7 +2554,7 @@ function polarita_ensure_certificate(stdClass $course, array $courseData, stdCla
             ],
             'showc' => [true, true, true],
         ];
-        $certIntroHtml = '<p><strong>Podmínka zpřístupnění konečného dokladu:</strong> Tento doklad se zpřístupní výhradně po splnění obou částí programu — online přípravného testu (&ge; ' . (int)round($passingPct) . ' %) <strong>a zároveň</strong> vyhovující prezenční komisionální zkoušky (&ge; ' . (int)round($offlinePassingPct) . ' % a potvrzení splnění komisí). Automatické vydání bez schválení komise je vypnuto.</p>';
+        $certIntroHtml = '<p><strong>Podmínka zpřístupnění informativního potvrzení:</strong> Toto informativní PDF potvrzení o absolvování e-learningu a výsledku přezkoušení (nenahrazuje podepsaný originál osvědčení) se zpřístupní výhradně po splnění obou částí programu — online přípravného testu (&ge; ' . (int)round($passingPct) . ' %) <strong>a zároveň</strong> vyhovující prezenční komisionální zkoušky (&ge; ' . (int)round($offlinePassingPct) . ' % a potvrzení splnění komisí). Podepsaný originál dokladu o odborné způsobilosti se všemi náležitostmi vystavuje a předává zkušební komise / studijní oddělení Polarita s.r.o.</p>';
     } else {
         $condition = [
             'op' => '&',
@@ -2615,6 +2753,7 @@ polarita_configure_site();
 $studentRoleId = (int)$DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
 
 $catalogGovernance = is_array($payload['catalog_governance'] ?? null) ? $payload['catalog_governance'] : [];
+$catalogMetaByCode = polarita_index_catalog_question_meta($categoriesByCode, $catalogGovernance);
 
 $summary = [
     'courses_created_or_updated' => 0,
@@ -2678,7 +2817,7 @@ foreach ($payload['courses'] as $courseData) {
             static fn(array $slot): string => (string)($slot['code'] ?? ''),
             $examDatesForTerms
         )));
-        $offlineQuiz = polarita_ensure_offlinequiz($course, $shortname, $courseData['offline_quiz'], $qResult['by_category'], $offlinePassingPct, $catalogGovernance, $termCodes);
+        $offlineQuiz = polarita_ensure_offlinequiz($course, $shortname, $courseData['offline_quiz'], $qResult['by_category'], $offlinePassingPct, $catalogGovernance, $termCodes, $catalogMetaByCode);
         $offlineTx->allow_commit();
         $summary['offlinequizzes_ready']++;
         if (!empty($offlineQuiz->sheet_manifest)) {

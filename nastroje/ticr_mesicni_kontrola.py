@@ -533,6 +533,24 @@ def inspect_ticr_zip_bytes(zip_bytes: bytes) -> dict[str, Any]:
 
     files.sort(key=_ez_sort_key)
     total_questions = sum(int(f["otazky_pocet"]) for f in files)
+    ez_files = [f for f in files if re.fullmatch(r"EZ\d+", str(f.get("sada_kod") or ""))]
+    empty_ez_files = [str(f.get("sada_kod") or f.get("soubor")) for f in ez_files if int(f.get("otazky_pocet") or 0) <= 0]
+    ez_with_questions = [f for f in ez_files if int(f.get("otazky_pocet") or 0) > 0]
+
+    if total_questions <= 0:
+        raise ValueError(
+            "ZIP archiv TIČR neobsahuje žádné testové otázky (0 otázek — pravděpodobně pouze oznámení nebo neúplný archiv)."
+        )
+    if not ez_with_questions:
+        raise ValueError(
+            "ZIP archiv TIČR neobsahuje žádnou platnou část zkušební sady EZ s otázkami "
+            "(archiv obsahuje jen doprovodné/oznamovací soubory bez sady EZ)."
+        )
+    if empty_ez_files:
+        raise ValueError(
+            f"ZIP archiv TIČR obsahuje prázdné části sady bez otázek (0 otázek): {', '.join(empty_ez_files)}."
+        )
+
     return {
         "zip_sha256": zip_sha256,
         "velikost_b": len(zip_bytes),
@@ -950,6 +968,176 @@ def _render_markdown_record(record: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _load_open_garant_tasks(state_dir: Path, prev_good: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Načte všechny dosud neuzavřené úkoly pro garanta 3404, aby přežily opakované běhy téhož i dalších dnů."""
+    open_path = state_dir / "otevrene-ukoly-garanta.json"
+    raw = _load_json_file(open_path)
+    candidates: list[dict[str, Any]] = []
+    if raw and isinstance(raw.get("ukoly"), list):
+        candidates = [t for t in raw["ukoly"] if isinstance(t, dict)]
+    else:
+        for fallback_doc in (_load_json_file(state_dir / "posledni-kontrola.json"), prev_good):
+            if not isinstance(fallback_doc, dict):
+                continue
+            schv = fallback_doc.get("schvaleni_garant") if isinstance(fallback_doc.get("schvaleni_garant"), dict) else {}
+            if schv.get("stav") in {"schvaleno", "uzavreny"} or schv.get("schvaleno_dne"):
+                continue
+            raw_tasks = fallback_doc.get("otevrene_ukoly_garanta") or fallback_doc.get("ukoly_pro_garanta")
+            if isinstance(raw_tasks, list) and raw_tasks:
+                candidates = [t for t in raw_tasks if isinstance(t, dict)]
+                break
+    return [
+        dict(t)
+        for t in candidates
+        if str(t.get("stav") or "otevreny").strip().lower() not in {"uzavreny", "uzavreno", "schvaleno", "closed"}
+    ]
+
+
+def _task_fingerprint(task: dict[str, Any]) -> str:
+    if task.get("ukol_id"):
+        return str(task["ukol_id"])
+    core = {
+        "typ": str(task.get("typ") or ""),
+        "url": str(task.get("url") or ""),
+        "sada_kod": str(task.get("sada_kod") or ""),
+        "soubor": str(task.get("soubor") or ""),
+        "popis": str(task.get("popis") or ""),
+    }
+    return "TICR-" + hashlib.sha256(
+        json.dumps(core, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:12].upper()
+
+
+def _merge_open_garant_tasks(
+    existing_open: list[dict[str, Any]],
+    new_tasks: list[dict[str, Any]],
+    *,
+    check_date: str,
+    check_utc: str,
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for t in existing_open:
+        t_copy = dict(t)
+        tid = _task_fingerprint(t_copy)
+        t_copy["ukol_id"] = tid
+        t_copy.setdefault("stav", "otevreny")
+        if tid not in seen:
+            seen.add(tid)
+            merged.append(t_copy)
+    for t in new_tasks:
+        t_copy = dict(t)
+        tid = _task_fingerprint(t_copy)
+        t_copy["ukol_id"] = tid
+        t_copy["stav"] = "otevreny"
+        t_copy.setdefault("datum_detekce", check_date)
+        t_copy.setdefault("cas_detekce_utc", check_utc)
+        if tid not in seen:
+            seen.add(tid)
+            merged.append(t_copy)
+    return merged
+
+
+def close_garant_tasks(
+    state_dir: Path,
+    *,
+    task_ids: list[str] | None = None,
+    note: str = "",
+    approved_by: str = OWNER_META["id"],
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Explicitně uzavře schválené úkoly pro garanta 3404 v `otevrene-ukoly-garanta.json`."""
+    eff_now = (
+        now_utc.astimezone(timezone.utc)
+        if now_utc is not None and now_utc.tzinfo is not None
+        else (now_utc.replace(tzinfo=timezone.utc) if now_utc is not None else datetime.now(timezone.utc))
+    )
+    closed_utc = eff_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    out_dir = Path(state_dir)
+    open_path = out_dir / "otevrene-ukoly-garanta.json"
+    existing = _load_open_garant_tasks(out_dir)
+    target_set = {str(x).strip() for x in task_ids} if task_ids is not None else None
+    remaining: list[dict[str, Any]] = []
+    closed_count = 0
+    for t in existing:
+        tid = _task_fingerprint(t)
+        if target_set is None or tid in target_set:
+            closed_count += 1
+        else:
+            remaining.append(t)
+    payload = {
+        "schema": "polarita.ticr-otevrene-ukoly.v1",
+        "aktualizovano_utc": closed_utc,
+        "naposledy_uzavrel": approved_by,
+        "poznamka": note,
+        "otevrenych_celkem": len(remaining),
+        "ukoly": remaining,
+    }
+    _atomic_write_text(open_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return {"closed_count": closed_count, "remaining_count": len(remaining), "remaining": remaining}
+
+
+def _allocate_run_id(out_dir: Path, eff_now: datetime) -> str:
+    """Vygeneruje jedinečný identifikátor běhu s časovým razítkem (nikdy nepřepíše předchozí běh téhož dne)."""
+    base = eff_now.strftime("%Y-%m-%dT%H%M%SZ")
+    candidate = base
+    seq = 2
+    while (out_dir / f"{candidate}-ticr-kontrola.json").exists() or (out_dir / f"{candidate}-ticr-kontrola.md").exists():
+        candidate = f"{base}-{seq:02d}"
+        seq += 1
+    return candidate
+
+
+def _extract_ez_codes_from_pkg(pkg: dict[str, Any]) -> set[str]:
+    codes: set[str] = set()
+    for sf in pkg.get("soubory") or []:
+        if not isinstance(sf, dict):
+            continue
+        code = str(sf.get("sada_kod") or "")
+        if re.fullmatch(r"EZ\d+", code) and int(sf.get("otazky_pocet") or 0) > 0:
+            codes.add(code)
+    return codes
+
+
+def _extract_ez_counts_from_pkg(pkg: dict[str, Any]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for sf in pkg.get("soubory") or []:
+        if not isinstance(sf, dict):
+            continue
+        code = str(sf.get("sada_kod") or "")
+        if re.fullmatch(r"EZ\d+", code):
+            counts[code] = int(sf.get("otazky_pocet") or 0)
+    return counts
+
+
+def _match_prev_package_for_integrity(
+    curr_pkg: dict[str, Any],
+    prev_packages: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Najde odpovídající předchozí schválenou sadu podle URL, nebo podle edice (platnost_od/platnost_do) i po změně URL."""
+    curr_url = str(curr_pkg.get("url") or "")
+    for p in prev_packages:
+        if isinstance(p, dict) and str(p.get("url") or "") == curr_url:
+            return p
+    curr_from = curr_pkg.get("platnost_od")
+    curr_to = curr_pkg.get("platnost_do")
+    if curr_from or curr_to:
+        for p in prev_packages:
+            if not isinstance(p, dict):
+                continue
+            if curr_from and p.get("platnost_od") == curr_from:
+                return p
+            if curr_to and p.get("platnost_do") == curr_to:
+                return p
+    if len(prev_packages) == 1 and isinstance(prev_packages[0], dict):
+        return prev_packages[0]
+    return None
+
+
+MIN_QUESTIONS_PER_FULL_EZ_PART = 20
+MIN_TOTAL_RATIO_VS_APPROVED = 0.50
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
@@ -982,6 +1170,8 @@ def run_monthly_ticr_check(
     out_dir = Path(state_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     prev_good = _load_last_good_record(out_dir)
+    existing_open_tasks = _load_open_garant_tasks(out_dir, prev_good)
+    run_id = _allocate_run_id(out_dir, eff_now)
 
     fetched = fetcher(url)
     fetch_ok = bool(fetched.get("ok"))
@@ -1039,9 +1229,61 @@ def run_monthly_ticr_check(
             pkg_copy.update(inspection)
             enriched_packages.append(pkg_copy)
 
+        if not archive_errors and prev_good is not None:
+            prev_packages = [
+                p for p in (prev_good.get("detekovane_sady") or []) if isinstance(p, dict)
+            ]
+            for curr_pkg in enriched_packages:
+                curr_url = str(curr_pkg.get("url") or "")
+                prev_pkg = _match_prev_package_for_integrity(curr_pkg, prev_packages)
+                if prev_pkg is None:
+                    continue
+                prev_counts = _extract_ez_counts_from_pkg(prev_pkg)
+                curr_counts = _extract_ez_counts_from_pkg(curr_pkg)
+                prev_ez = set(prev_counts.keys())
+                curr_ez = set(curr_counts.keys())
+                prev_total = int(prev_pkg.get("celkem_otazek") or 0)
+                curr_total = int(curr_pkg.get("celkem_otazek") or 0)
+
+                missing_ez = sorted(prev_ez - curr_ez)
+                if missing_ez:
+                    archive_errors.append(
+                        f"{curr_url}: chybějící povinné části sady oproti schválené sadě "
+                        f"({', '.join(missing_ez)}; schváleno {len(prev_ez)} částí / "
+                        f"{prev_total} otázek, nyní {len(curr_ez)} částí / {curr_total} otázek)"
+                    )
+                    continue
+
+                if prev_total >= MIN_QUESTIONS_PER_FULL_EZ_PART and curr_total < int(prev_total * MIN_TOTAL_RATIO_VS_APPROVED):
+                    archive_errors.append(
+                        f"{curr_url}: podezřelý pokles počtu otázek oproti schválené sadě "
+                        f"({curr_total} otázek vs. schválených {prev_total} otázek, pod hranicí 50 %)"
+                    )
+                    continue
+
+                shrunk_parts = [
+                    f"{code} ({curr_counts.get(code, 0)} vs. {prev_cnt})"
+                    for code, prev_cnt in sorted(prev_counts.items())
+                    if prev_cnt >= MIN_QUESTIONS_PER_FULL_EZ_PART
+                    and curr_counts.get(code, 0) < MIN_QUESTIONS_PER_FULL_EZ_PART
+                ]
+                if shrunk_parts:
+                    archive_errors.append(
+                        f"{curr_url}: neúplné části sady (< {MIN_QUESTIONS_PER_FULL_EZ_PART} otázek oproti schválené sadě): "
+                        + ", ".join(shrunk_parts)
+                    )
+
         if archive_errors:
             check_ok = False
-            failure_kind = "archive_fetch_error"
+            failure_kind = (
+                "incomplete_archive"
+                if any(
+                    marker in e
+                    for e in archive_errors
+                    for marker in ("chybějící povinné části", "0 otázek", "podezřelý pokles", "neúplné části")
+                )
+                else "archive_fetch_error"
+            )
             fetch_error = "Selhalo stažení nebo kontrola ZIP archivů TIČR: " + "; ".join(archive_errors)
             extracted["packages"] = enriched_packages
             extracted["packages_sha256"] = ""
@@ -1057,6 +1299,20 @@ def run_monthly_ticr_check(
     if not check_ok:
         change_status = failure_kind or "chyba"
         changed = False
+        if failure_kind == "incomplete_archive":
+            garant_tasks.append(
+                {
+                    "garant_id": OWNER_META["id"],
+                    "garant_jmeno": OWNER_META["jmeno"],
+                    "typ": "neuplna_nebo_poskozena_sada",
+                    "url": url,
+                    "sada_kod": "EZ",
+                    "popis": (
+                        f"Dne {check_date} byl odmítnut neúplný nebo poškozený archiv TIČR ({fetch_error}). "
+                        "Schválená sada v posledni-uspesna-kontrola.json byla zachována; vyžaduje ruční ověření garantem 3404."
+                    ),
+                }
+            )
         summary = (
             f"Kontrola zdroje TIČR dne {check_date} selhala ({change_status}: "
             f"{fetch_error or 'HTTP ' + str(http_status)}). "
@@ -1092,6 +1348,20 @@ def run_monthly_ticr_check(
             "Nutná kontrola garantem 3404 a propis do webu, Moodle a prezenčních archů."
         )
 
+    # Sloučení nově vzniklých úkolů s dosud neuzavřenými úkoly pro garanta 3404 (opakovaný běh NIKDY nesmí vynulovat otevřený úkol!).
+    open_garant_tasks = _merge_open_garant_tasks(
+        existing_open_tasks,
+        garant_tasks,
+        check_date=check_date,
+        check_utc=check_utc,
+    )
+    has_open_tasks = len(open_garant_tasks) > 0
+    if check_ok and not changed and has_open_tasks:
+        summary += (
+            f" Pozor: zůstává {len(open_garant_tasks)} neuzavřený(ch) úkol(ů) pro garanta 3404 "
+            "z předchozí detekované změny (čeká na explicitní uzavření garantem)."
+        )
+
     last_good_summary: dict[str, Any] | None = None
     if check_ok:
         last_good_summary = {
@@ -1109,8 +1379,46 @@ def run_monthly_ticr_check(
             "detekovane_sady": prev_good.get("detekovane_sady") or [],
         }
 
+    approved_set_summary: dict[str, Any] | None = (
+        {
+            "datum_kontroly": prev_good.get("datum_kontroly"),
+            "cas_utc": prev_good.get("cas_utc"),
+            "otisk_sad_sha256": prev_sha,
+            "pocet_sad": prev_good.get("pocet_sad", len(prev_good.get("detekovane_sady") or [])),
+            "celkem_otazek": sum(int(p.get("celkem_otazek") or 0) for p in (prev_good.get("detekovane_sady") or []) if isinstance(p, dict)),
+            "detekovane_sady": prev_good.get("detekovane_sady") or [],
+        }
+        if prev_good is not None and (not check_ok or changed or has_open_tasks)
+        else (
+            {
+                "datum_kontroly": check_date,
+                "cas_utc": check_utc,
+                "otisk_sad_sha256": curr_sha,
+                "pocet_sad": len(extracted["packages"]),
+                "celkem_otazek": sum(int(p.get("celkem_otazek") or 0) for p in extracted["packages"] if isinstance(p, dict)),
+                "detekovane_sady": extracted["packages"],
+            }
+            if check_ok
+            else None
+        )
+    )
+    newly_detected_set: dict[str, Any] | None = (
+        {
+            "datum_kontroly": check_date,
+            "cas_utc": check_utc,
+            "stav": change_status,
+            "otisk_sad_sha256": curr_sha,
+            "pocet_sad": len(extracted["packages"]),
+            "celkem_otazek": sum(int(p.get("celkem_otazek") or 0) for p in extracted["packages"] if isinstance(p, dict)),
+            "detekovane_sady": extracted["packages"],
+        }
+        if (changed or failure_kind == "incomplete_archive")
+        else None
+    )
+
     record: dict[str, Any] = {
         "schema": "polarita.ticr-mesicni-kontrola.v2",
+        "beh_id": run_id,
         "ok": check_ok,
         "datum_kontroly": check_date,
         "cas_utc": check_utc,
@@ -1128,8 +1436,12 @@ def run_monthly_ticr_check(
         "otisk_stranky_sha256": extracted["page_sha256"],
         "pocet_sad": len(extracted["packages"]) if check_ok else 0,
         "detekovane_sady": extracted["packages"] if check_ok else [],
+        "schvalena_sada": approved_set_summary,
+        "nove_zjistena_sada": newly_detected_set,
         "zmeny_detail": diff_detail,
-        "ukoly_pro_garanta": garant_tasks,
+        "ukoly_pro_garanta": open_garant_tasks,
+        "nove_ukoly_pro_garanta": garant_tasks,
+        "otevrene_ukoly_garanta": open_garant_tasks,
         "posledni_uspesny_stav": last_good_summary,
         "dotcene_kurzy": list(AFFECTED_COURSES),
         "propis_cile": list(PROPAGATION_TARGETS),
@@ -1140,34 +1452,67 @@ def run_monthly_ticr_check(
             "stav": (
                 "vyzaduje_overeni_vypadku"
                 if not check_ok
-                else ("vyzaduje_schvaleni_zmeny" if changed else "ceka_na_overeni_garantem")
+                else ("vyzaduje_schvaleni_zmeny" if (changed or has_open_tasks) else "ceka_na_overeni_garantem")
             ),
             "schvaleno_dne": None,
             "poznamka": "",
         },
     }
 
+    run_json = out_dir / f"{run_id}-ticr-kontrola.json"
+    run_md = out_dir / f"{run_id}-ticr-kontrola.md"
     dated_json = out_dir / f"{check_date}-ticr-kontrola.json"
     dated_md = out_dir / f"{check_date}-ticr-kontrola.md"
     latest_json = out_dir / "posledni-kontrola.json"
     last_good_json = out_dir / "posledni-uspesna-kontrola.json"
+    open_tasks_json = out_dir / "otevrene-ukoly-garanta.json"
     history_md = out_dir / "HISTORIE-KONTROL.md"
 
-    record["zaznam_json"] = str(dated_json)
-    record["zaznam_md"] = str(dated_md)
+    record["zaznam_json"] = str(run_json)
+    record["zaznam_md"] = str(run_md)
+    record["zaznam_denni_json"] = str(dated_json)
     record["zaznam_posledni_uspesny_json"] = str(last_good_json)
+    record["zaznam_otevrene_ukoly_json"] = str(open_tasks_json)
 
     serialized = json.dumps(record, ensure_ascii=False, indent=2) + "\n"
-    _atomic_write_text(dated_json, serialized)
-    _atomic_write_text(dated_md, _render_markdown_record(record))
+    rendered_md = _render_markdown_record(record)
+    # 1. Každý běh se ukládá do vlastního neměnného záznamu s časovým razítkem (nikdy nepřepíše dřívější běh téhož dne).
+    _atomic_write_text(run_json, serialized)
+    _atomic_write_text(run_md, rendered_md)
+
+    # 2. Denní přehledový soubor pro zpětnou kompatibilitu: NIKDY nepřepíše dřívější změnu téhož dne záznamem bez změny.
+    existing_dated = _load_json_file(dated_json)
+    preserve_dated_change = (
+        isinstance(existing_dated, dict)
+        and bool(existing_dated.get("zmena_detekovana"))
+        and not changed
+    )
+    if not preserve_dated_change:
+        _atomic_write_text(dated_json, serialized)
+        _atomic_write_text(dated_md, rendered_md)
+
     _atomic_write_text(latest_json, serialized)
-    # Poslední úspěšný stav aktualizuj VÝHRADNĚ při plně úspěšné kontrole!
+    _atomic_write_text(
+        open_tasks_json,
+        json.dumps(
+            {
+                "schema": "polarita.ticr-otevrene-ukoly.v1",
+                "aktualizovano_utc": check_utc,
+                "otevrenych_celkem": len(open_garant_tasks),
+                "ukoly": open_garant_tasks,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+    )
+    # Poslední úspěšný stav aktualizuj VÝHRADNĚ při plně úspěšné kontrole s platnými otázkami!
     if check_ok:
         _atomic_write_text(last_good_json, serialized)
 
     history_line = (
-        f"| `{check_date}` | `{record['stav_zmeny']}` | `{record['pocet_sad']}` | "
-        f"`{record['otisk_sad_sha256'][:16] or '—'}` | `{OWNER_META['id']}` | `{dated_md.name}` |"
+        f"| `{check_date}` (`{check_utc}`) | `{record['stav_zmeny']}` | `{record['pocet_sad']}` | "
+        f"`{record['otisk_sad_sha256'][:16] or '—'}` | `{len(open_garant_tasks)}` | `{OWNER_META['id']}` | `{run_md.name}` |"
     )
     if history_md.is_file():
         existing_lines = history_md.read_text(encoding="utf-8").splitlines()
@@ -1175,12 +1520,12 @@ def run_monthly_ticr_check(
         existing_lines = [
             "# Historie měsíčních kontrol TIČR (EZ)",
             "",
-            "| Datum | Stav | Počet sad | Otisk sad (prefix) | Vlastník | Protokol |",
-            "|---|---|---|---|---|---|",
+            "| Datum a čas (UTC) | Stav | Počet sad | Otisk sad (prefix) | Otevřené úkoly | Vlastník | Protokol |",
+            "|---|---|---|---|---:|---|---|",
         ]
-    filtered = [ln for ln in existing_lines if not ln.startswith(f"| `{check_date}` |")]
-    filtered.append(history_line)
-    _atomic_write_text(history_md, "\n".join(filtered) + "\n")
+    # Každý běh přidáváme do historie zvlášť (nikdy nemažeme předchozí běhy téhož dne!).
+    existing_lines.append(history_line)
+    _atomic_write_text(history_md, "\n".join(existing_lines) + "\n")
 
     return record
 

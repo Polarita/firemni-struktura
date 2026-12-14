@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Veřejný asistent na `www.polarita.cz` a `www.polarita.eu` (krok M-17, Polarita-5.2).
+"""Veřejný asistent na `www.polarita.cz` a `www.polarita.eu` (krok M-17, Polarita-5.3).
 
 Implementuje dvoufázovou architekturu veřejné webové asistence z čistého Pythonu 3.10+ (stdlib):
 - Fáze A (povinný základ):

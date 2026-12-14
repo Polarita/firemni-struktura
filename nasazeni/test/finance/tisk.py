@@ -162,6 +162,71 @@ class VsEvidenceLedger:
         """Zaznamená a ověří autoritativní VS přidělený serverem (Medusa / PG public.polarita_vs_evidence)."""
         return self.verify_unique(order_ref, server_vs)
 
+    def register_historical_orders(self, orders: list[dict] | tuple[dict, ...]) -> dict[str, list[str]]:
+        """Zaregistruje jednoznačné historické VS objednávek a vrátí mapu zjištěných kolizí {vs: [order_ref, ...]}."""
+        by_vs: dict[str, list[str]] = {}
+        order_vs: list[tuple[str, str]] = []
+        for raw_order in orders:
+            if not isinstance(raw_order, dict):
+                continue
+            ref = str(raw_order.get("id") or raw_order.get("order_ref") or raw_order.get("display_id") or "").strip()
+            if not ref:
+                continue
+            hist_vs = _extract_historical_vs_from_order(raw_order)
+            if not hist_vs:
+                disp = raw_order.get("display_id")
+                if disp is not None:
+                    clean_disp = str(disp).strip()
+                    if re.fullmatch(r"[0-9]{1,10}", clean_disp) and int(clean_disp) > 0:
+                        hist_vs = clean_disp
+            if not hist_vs:
+                continue
+            by_vs.setdefault(hist_vs, [])
+            if ref not in by_vs[hist_vs]:
+                by_vs[hist_vs].append(ref)
+            order_vs.append((ref, hist_vs))
+
+        collisions: dict[str, list[str]] = {}
+        for vs_val, refs in by_vs.items():
+            existing_owner = self.owner_of(vs_val)
+            all_refs = list(refs)
+            if existing_owner and existing_owner not in all_refs:
+                all_refs.insert(0, existing_owner)
+            if len(all_refs) > 1:
+                collisions[vs_val] = all_refs
+
+        for ref, hist_vs in order_vs:
+            if hist_vs in collisions:
+                continue
+            if self.get(ref) is None and self.owner_of(hist_vs) is None:
+                self.verify_unique(ref, hist_vs)
+        return collisions
+
+
+def _extract_historical_vs_from_order(order_map: dict) -> str | None:
+    """Vyhodnotí historické VS z obou metadatových tvarů (variable_symbol, vs, payment_vs) a hlídá rozpory."""
+    meta = order_map.get("metadata") if isinstance(order_map.get("metadata"), dict) else {}
+    raw_candidates = (
+        order_map.get("variable_symbol"),
+        order_map.get("vs"),
+        order_map.get("payment_vs"),
+        meta.get("variable_symbol"),
+        meta.get("vs"),
+        meta.get("payment_vs"),
+    )
+    valid_unique: list[str] = []
+    for cand in raw_candidates:
+        clean = str(cand or "").strip()
+        if re.fullmatch(r"[0-9]{1,10}", clean) and int(clean) > 0:
+            if clean not in valid_unique:
+                valid_unique.append(clean)
+    if len(valid_unique) > 1:
+        ref = str(order_map.get("id") or order_map.get("display_id") or "").strip()
+        raise VsCollisionError(
+            f"Rozporné historické VS na objednávce {ref!r}: {valid_unique!r}."
+        )
+    return valid_unique[0] if valid_unique else None
+
 
 def resolve_authoritative_vs(
     order: dict | None = None,
@@ -169,26 +234,21 @@ def resolve_authoritative_vs(
     order_ref: str | None = None,
     vs_ledger: VsEvidenceLedger | None = None,
 ) -> str:
-    """Vyhodnotí autoritativní VS z objednávky (server metadata) a volitelně jej ověří v evidenci VS."""
+    """Vyhodnotí autoritativní/historický VS z objednávky (server metadata) a volitelně jej ověří v evidenci VS."""
     order_map = order if isinstance(order, dict) else {}
-    meta = order_map.get("metadata") if isinstance(order_map.get("metadata"), dict) else {}
     ref = str(order_ref or order_map.get("id") or order_map.get("display_id") or "").strip()
-    server_candidates = (
-        order_map.get("variable_symbol"),
-        order_map.get("vs"),
-        meta.get("variable_symbol"),
-        meta.get("vs"),
-    )
-    for cand in server_candidates:
-        clean = str(cand or "").strip()
-        if re.fullmatch(r"[0-9]{1,10}", clean) and int(clean) > 0:
-            if vs_ledger is not None and ref:
-                return vs_ledger.sync_server_allocation(ref, clean)
-            return clean
+    historical_vs = _extract_historical_vs_from_order(order_map)
+    if historical_vs:
+        if vs_ledger is not None and ref:
+            return vs_ledger.sync_server_allocation(ref, historical_vs)
+        return historical_vs
     if not ref:
         raise ValueError("Chybí identifikátor objednávky pro odvození VS.")
     display_ref = order_map.get("display_id")
     if vs_ledger is not None:
+        existing = vs_ledger.get(ref)
+        if existing is not None:
+            return existing
         return vs_ledger.allocate(ref, preferred_vs=display_ref)
     return odvod_unikatni_vs(display_ref if display_ref is not None else ref)
 
@@ -201,13 +261,17 @@ def spayd_pro_platbu(
     testovaci: bool = False,
     order_ref: str | None = None,
     vs_ledger: VsEvidenceLedger | None = None,
+    order: dict | None = None,
 ) -> str:
-    """Sestaví český platební řetězec SPAYD 1.0 (QR Platba) s ověřením jedinečnosti VS."""
+    """Sestaví český platební řetězec SPAYD 1.0 (QR Platba) se zachováním historického VS a detekcí kolizí."""
     if not re.fullmatch(r"[0-9]{1,7}\.[0-9]{2}", str(castka)):
         raise ValueError("Částku nelze zapsat do QR platby.")
-    if vs_ledger is not None:
-        ref = order_ref if order_ref is not None else str(vs or "")
-        vs_clean = vs_ledger.allocate(ref, preferred_vs=vs)
+    if order is not None:
+        vs_clean = resolve_authoritative_vs(order, order_ref=order_ref, vs_ledger=vs_ledger)
+    elif vs_ledger is not None:
+        candidate_vs = odvod_unikatni_vs(vs)
+        ref = str(order_ref).strip() if order_ref is not None and str(order_ref).strip() else candidate_vs
+        vs_clean = vs_ledger.verify_unique(ref, candidate_vs)
     else:
         vs_clean = odvod_unikatni_vs(vs)
     if testovaci:
@@ -227,7 +291,7 @@ def povinne(node, cesta):
     return text
 
 
-def model(xml, spis):
+def model(xml, spis, *, vs_ledger: VsEvidenceLedger | None = None):
     root = ET.fromstring(xml)
     cislo = povinne(root, "ID")
     shoda = re.fullmatch(r"FAK-([0-9]{4})-([0-9]{5})", cislo)
@@ -235,6 +299,8 @@ def model(xml, spis):
             povinne(root, "Note") != f"TEST – vzor bez požadavku na úhradu. Spis {spis}."):
         raise ValueError("Podklad neodpovídá korunové faktuře daného spisu.")
     vs = "".join(shoda.groups())
+    if vs_ledger is not None:
+        vs_ledger.verify_unique(f"{spis}:{cislo}", vs)
     castka = povinne(root, "LegalMonetaryTotal/PayableAmount")
     if not re.fullmatch(r"[0-9]{1,7}\.[0-9]{2}", castka):
         raise ValueError("Částku nelze zapsat do testovací QR platby.")
@@ -253,13 +319,13 @@ def model(xml, spis):
             "dan": povinne(root, "TaxTotal/TaxAmount"), "celkem": castka, "vs": vs, "radky": radky}, spayd
 
 
-def stejnopis(xml, spis):
+def stejnopis(xml, spis, *, vs_ledger: VsEvidenceLedger | None = None):
     parent_dir = str(Path(__file__).resolve().parents[1])
     if parent_dir not in sys.path:
         sys.path.insert(0, parent_dir)
     from pdf_qr import precti, vytiskni
 
-    data, payload = model(xml, spis)
+    data, payload = model(xml, spis, vs_ledger=vs_ledger)
     pdf = vytiskni(Path(__file__).with_name("faktura.typ"), data, payload)
     if precti(pdf) != payload:
         raise ValueError("QR přečtený z výtisku nesouhlasí s podkladem ISDOC.")

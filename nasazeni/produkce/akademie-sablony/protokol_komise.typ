@@ -78,9 +78,35 @@
 #let datum-narozeni = d.at("datum_narozeni", default: none)
 #let ucastnik-kod = val-or("ucastnik_kod", "—")
 
-#let predseda = val-or("predseda", "Václav Šercl (1001)")
-#let clen-1 = val-or("clen_1", "—")
-#let clen-2 = val-or("clen_2", "—")
+#let predseda = val-or("predseda", "")
+#let clen-1 = val-or("clen_1", "")
+#let clen-2 = val-or("clen_2", "")
+#let termin-kod = val-or("termin_kod", val-or("term_id", val-or("term_code", "")))
+#let termin-datum = val-or("termin_datum", val-or("term_date", ""))
+#let schvaleny-posun-datum = val-or("schvaleny_posun_datum", val-or("termin_posun_datum", ""))
+#let provedeno-iso = str(d.at("provedeno", default: "")).trim().split("T").at(0)
+
+// Deterministická pojistka komise a data termínu:
+#let _invalid-members = ("", "none", "null", "nil", "n/a", "-", "—", "--")
+#let _ = if lower(predseda.trim()) in _invalid-members or lower(clen-1.trim()) in _invalid-members or lower(clen-2.trim()) in _invalid-members {
+  panic("Všichni 3 členové zkušební komise (predseda, clen_1, clen_2) musí být platně vyplněni (nesmí být null/None ani prázdní).")
+}
+#let _ = if lower(predseda.trim()) == lower(clen-1.trim()) or lower(predseda.trim()) == lower(clen-2.trim()) or lower(clen-1.trim()) == lower(clen-2.trim()) {
+  panic("Všichni 3 členové zkušební komise musí být odlišné osoby.")
+}
+#let _term-code-date-match = if termin-kod != "" { termin-kod.match(regex("20[0-9]{2}-[0-9]{2}-[0-9]{2}")) } else { none }
+#let _expected-term-date = if schvaleny-posun-datum != "" {
+  schvaleny-posun-datum
+} else if termin-datum != "" {
+  termin-datum
+} else if _term-code-date-match != none {
+  _term-code-date-match.text
+} else {
+  ""
+}
+#let _ = if _expected-term-date != "" and provedeno-iso != _expected-term-date {
+  panic("Datum konání zkoušky 'provedeno' neodpovídá datu zkušebního termínu (bez schváleného posunu).")
+}
 
 #let kurz = val-or("kurz", "Elektro Akademie Polarita — Zkouška odborné způsobilosti")
 #let skore-raw = d.at("skore_pct", default: none)
@@ -90,13 +116,41 @@
 #let celkem-otazek = d.at("celkem_otazek", default: none)
 #let arch-vahy = d.at("arch_vahy", default: none)
 #let arch-verze = val-or("arch_verze", "")
-#let arch-varianta = val-or("arch_varianta", "")
+#let arch-varianta = upper(val-or("arch_varianta", ""))
+#let arch-varianta-hash = val-or("arch_varianta_hash", val-or("arch_klic_sha256", ""))
 #let arch-manifest-sha = val-or("arch_manifest_sha256", val-or("manifest_sha256", ""))
+#let arch-manifest-raw = d.at("arch_manifest", default: none)
 
 // Deterministická pojistka přímo v šabloně proti obcházení validátoru:
 // 1) Protokol komise nikdy nepřijme samotné procento bez doložených počtů bodů / odpovědí.
 #let _ = if body-dosazene == none or body-max == none {
   panic("Protokol komise vyžaduje doložené počty ze zkušebního archu (pisemna_body_dosazene / pisemna_body_max); samotné procento nelze přijmout.")
+}
+// 2) Ověření explicitní varianty A/B, počtu otázek a otisku proti přiloženému manifestu archu.
+#let _ = if arch-varianta != "" and arch-varianta not in ("A", "B") {
+  panic("Neplatná varianta zkušebního archu v protokolu komise (povoleno pouze A nebo B).")
+}
+#let _ = if (arch-manifest-sha != "" or arch-manifest-raw != none) and arch-varianta not in ("A", "B") {
+  panic("Protokol komise s manifestem nebo otiskem archu vyžaduje explicitní volbu varianty A nebo B.")
+}
+#let _ = if type(arch-manifest-raw) == dictionary {
+  let _m-sha = str(arch-manifest-raw.at("manifest_sha256", default: "")).trim()
+  let _ = if arch-manifest-sha != "" and _m-sha != "" and arch-manifest-sha != _m-sha {
+    panic("Otisk arch_manifest_sha256 neodpovídá připojenému arch_manifest.")
+  }
+  let _v-key = if arch-varianta == "B" { "variant_b" } else { "variant_a" }
+  let _v-hash-key = if arch-varianta == "B" { "variant_b_hash" } else { "variant_a_hash" }
+  let _v-rows = arch-manifest-raw.at(_v-key, default: none)
+  let _ = if type(_v-rows) != array or _v-rows.len() == 0 {
+    panic("Připojený arch_manifest neobsahuje platný seznam otázek pro zvolenou variantu.")
+  }
+  let _ = if celkem-otazek != none and int(celkem-otazek) != _v-rows.len() {
+    panic("Počet otázek v protokolu komise neodpovídá zvolené variantě v arch_manifest.")
+  }
+  let _expected-v-hash = str(arch-manifest-raw.at(_v-hash-key, default: "")).trim()
+  let _ = if arch-varianta-hash != "" and _expected-v-hash != "" and arch-varianta-hash != _expected-v-hash {
+    panic("Otisk varianty archu neodpovídá zvolené variantě v arch_manifest.")
+  }
 }
 #let _body-d-f = float(body-dosazene)
 #let _body-m-f = float(body-max)
@@ -118,7 +172,15 @@
   let _all-unit = arch-vahy.all(w => calc.abs(float(w) - 1.0) <= 0.0001)
   not _all-unit
 } else {
+  let _has-sheet-ref = arch-varianta != "" or arch-manifest-sha != "" or arch-varianta-hash != "" or val-or("termin_kod", "") != ""
+  let _expected-q = if druh == "vedouci" { 25 } else if druh == "elektrotechnik" { 20 } else { none }
+  let _ = if _has-sheet-ref and _expected-q != none and celkem-otazek != none and int(celkem-otazek) != _expected-q {
+    panic("Celkový počet otázek neodpovídá zkušebnímu archu termínu pro daný stupeň způsobilosti.")
+  }
   false
+}
+#let _ = if celkem-otazek != none and int(celkem-otazek) < 10 {
+  panic("Písemná část komisionální zkoušky musí obsahovat alespoň 10 otázek.")
 }
 #let _ = if spravne-odpovedi != none and celkem-otazek != none {
   let _spr-i = int(spravne-odpovedi)
@@ -170,19 +232,83 @@
   if arch-varianta != "" { "varianta " + arch-varianta } else { "" },
   if arch-verze != "" { "verze " + arch-verze } else { "" },
   if arch-manifest-sha != "" { "manifest " + arch-manifest-sha.slice(0, calc.min(12, arch-manifest-sha.len())) } else { "" },
+  if arch-varianta-hash != "" { "otisk varianty " + arch-varianta-hash.slice(0, calc.min(12, arch-varianta-hash.len())) } else { "" },
 ).filter(p => p != "")
 #let arch-info-str = arch-info-parts.join(" · ")
 
-#let ustni-okruhy = d.at("ustni_okruhy", default: (
-  "Právní předpisy a organizace bezpečné práce na elektrických zařízeních",
-  "Ochrana před úrazem elektrickým proudem a zajištění pracoviště",
-  "Technická opatření, měření a poskytování první pomoci při úrazu elektřinou",
-))
+#let ustni-okruhy = d.at("ustni_okruhy", default: none)
+#let _ = if type(ustni-okruhy) != array or ustni-okruhy.len() == 0 {
+  panic("Protokol komise vyžaduje neprázdný seznam ústních okruhů (ustni_okruhy).")
+}
+#let _oral-passed = 0
+#let _oral-rated = 0
+#for _item in ustni-okruhy {
+  if type(_item) == str {
+    let _s = _item.trim()
+    if lower(_s) in _invalid-members {
+      panic("Ústní okruh v 'ustni_okruhy' nesmí být prázdný.")
+    }
+  } else if type(_item) == dictionary {
+    let _topic = str(_item.at("okruh", default: _item.at("otazka", default: _item.at("tema", default: "")))).trim()
+    if lower(_topic) in _invalid-members {
+      panic("Položka v 'ustni_okruhy' musí obsahovat neprázdný název okruhu/otázky.")
+    }
+    let _ev-flag = _item.at("vyhovel", default: _item.at("prospel", default: _item.at("spravne", default: none)))
+    let _ev-txt = lower(str(_item.at("hodnoceni", default: _item.at("vysledek", default: ""))).trim())
+    if _ev-flag != none {
+      _oral-rated += 1
+      if _ev-flag == true { _oral-passed += 1 }
+    } else if _ev-txt != "" {
+      _oral-rated += 1
+      if not (_ev-txt.contains("nevyhov") or _ev-txt.contains("neprosp") or _ev-txt.contains("nespln") or _ev-txt == "ne" or _ev-txt.contains("fail")) {
+        _oral-passed += 1
+      }
+    } else {
+      panic("Položka v 'ustni_okruhy' postrádá jednoznačné hodnocení (vyhověl / nevyhověl).")
+    }
+  } else {
+    panic("Neplatná položka v 'ustni_okruhy'.")
+  }
+}
+#let _ustni-vyh-raw = d.at("ustni_vyhovujici", default: d.at("ustni_spravne", default: none))
+#let _ustni-cel-raw = d.at("ustni_celkem", default: d.at("ustni_otazek", default: none))
+#let _ustni-skore-raw = d.at("ustni_skore_pct", default: none)
+#let _oral-final-passed = if _ustni-vyh-raw != none { int(_ustni-vyh-raw) } else { _oral-passed }
+#let _oral-final-total = if _ustni-cel-raw != none { int(_ustni-cel-raw) } else { _oral-rated }
+#let _oral-pct = if _oral-final-total > 0 {
+  (float(_oral-final-passed) / float(_oral-final-total)) * 100.0
+} else if _ustni-skore-raw != none {
+  float(_ustni-skore-raw)
+} else {
+  none
+}
+
 #let ustni-hodnoceni = val-or("ustni_hodnoceni", val-or("ustni_vysledek", "Prokázal požadované znalosti a bezpečné pracovní postupy."))
+#let ustni-vysledek-raw = val-or("ustni_vysledek", "")
 #let celkovy-vyrok = upper(val-or("celkovy_vyrok", "PROSPĚL"))
 #let uspel = celkovy-vyrok == "PROSPĚL"
 #let _ = if uspel and _computed-pct < 80.0 {
   panic("Nelze vystavit kladný protokol komise (PROSPĚL) při písemném výsledku pod 80 %.")
+}
+#let _ = if uspel and _oral-pct != none and _oral-pct < 80.0 {
+  panic("Nelze vystavit kladný protokol komise (PROSPĚL) při ústním výsledku pod 80 %.")
+}
+#let _ = if uspel and _ustni-skore-raw != none and float(_ustni-skore-raw) < 80.0 {
+  panic("Nelze vystavit kladný protokol komise (PROSPĚL) při ustni_skore_pct pod 80 %.")
+}
+#let _oral-txt-combined = ustni-hodnoceni + " " + ustni-vysledek-raw
+#for _m in _oral-txt-combined.matches(regex("([0-9]{1,3})\\s*/\\s*([0-9]{1,3})")) {
+  let _n = int(_m.captures.at(0))
+  let _den = int(_m.captures.at(1))
+  if _den > 0 and _n <= _den and uspel and (float(_n) / float(_den)) * 100.0 < 80.0 {
+    panic("Nelze vystavit kladný protokol komise (PROSPĚL): text ústního hodnocení obsahuje poměr pod 80 %.")
+  }
+}
+#for _m in _oral-txt-combined.matches(regex("([0-9]{1,3}(?:[.,][0-9]{1,2})?)\\s*%")) {
+  let _p = float(_m.captures.at(0).replace(",", "."))
+  if _p <= 100.0 and uspel and _p < 80.0 {
+    panic("Nelze vystavit kladný protokol komise (PROSPĚL): text ústního hodnocení obsahuje procento pod 80 %.")
+  }
 }
 
 #let overeni-kod = val-or("overeni_kod", "—")
@@ -348,6 +474,9 @@
     ]
   ]
   #v(1.5mm)
+  #if _oral-pct != none [
+    *Výsledek ústní části:* #_oral-final-passed / #_oral-final-total (#calc.round(_oral-pct, digits: 2) %) \
+  ]
   *Hodnocení ústní části komisí:* #ustni-hodnoceni
 ]
 
@@ -384,27 +513,28 @@
 
 #v(3.5mm)
 
-#text(size: 9.5pt, weight: "bold", fill: navy)[7. Podpisy členů komise a ověření protokolu]
+#text(size: 9.5pt, weight: "bold", fill: navy)[7. Podpisy členů komise, zkoušené osoby a ověření protokolu]
 #v(1.5mm)
 #grid(
-  columns: (1fr, 1fr, 1fr),
-  gutter: 3mm,
+  columns: (1fr, 1fr, 1fr, 1fr),
+  gutter: 2.5mm,
   ..((
-    ("Předseda komise (QES)", predseda, "Kvalifikovaný elektronický podpis"),
+    ("Předseda komise (QES)", predseda, "Kvalifikovaný el. podpis"),
     ("Člen komise 1", clen-1, "Vlastnoruční / el. podpis"),
     ("Člen komise 2", clen-2, "Vlastnoruční / el. podpis"),
+    ("Podpis zkoušené osoby", cele-jmeno, "Vlastnoruční podpis uchazeče"),
   ).map(((role, osoba, note)) => box(
     width: 100%,
     height: 24mm,
     stroke: 0.5pt + border,
-    inset: 2.5mm,
+    inset: 2.2mm,
     fill: white,
   )[
-    #text(size: 7.5pt, weight: "bold", fill: navy)[#role] \
-    #text(size: 8pt, weight: "bold")[#osoba]
+    #text(size: 7.2pt, weight: "bold", fill: navy)[#role] \
+    #text(size: 7.8pt, weight: "bold")[#osoba]
     #v(1fr)
     #line(length: 100%, stroke: (dash: "dotted", paint: slate, thickness: 0.5pt))
-    #text(size: 6.8pt, fill: slate)[#note]
+    #text(size: 6.5pt, fill: slate)[#note]
   ]))
 )
 

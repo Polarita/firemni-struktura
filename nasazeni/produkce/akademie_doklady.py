@@ -204,27 +204,262 @@ def _is_authorized_examiner(examiner: str, authorized_people: Sequence[str]) -> 
     return bool(examiner_norm) and examiner_norm in allowed
 
 
+_INVALID_PERSON_TOKENS = frozenset({"none", "null", "nil", "nan", "n/a", "undefined", "-", "—", "--"})
+_ORAL_ITEM_PASS_RE = re.compile(r"\b(vyhovel|prospel|splneno|vyhovujici|ano|pass|passed|ok)\b")
+_ORAL_ITEM_FAIL_RE = re.compile(r"\b(nevyhovel|neprospel|nesplneno|nevyhovujici|ne|fail|failed)\b")
+_TERM_DATE_IN_CODE_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})")
+MIN_WRITTEN_QUESTIONS_COMMISSION = 10
+
+
+def _clean_commission_member(value: Any, field_label: str) -> str:
+    if not isinstance(value, str):
+        raise DocumentValidationError(
+            f"Člen komise '{field_label}' musí být neprázdný text (zjištěno {value!r})."
+        )
+    cleaned = value.strip()
+    if not cleaned or cleaned.casefold() in _INVALID_PERSON_TOKENS:
+        raise DocumentValidationError(
+            f"Člen komise '{field_label}' nesmí být prázdný ani zástupná hodnota ({value!r})."
+        )
+    return cleaned
+
+
 def _extract_commission(payload: Mapping[str, Any]) -> tuple[str, str, str]:
     raw_list = payload.get("komise")
     if raw_list is not None:
         if not isinstance(raw_list, Sequence) or isinstance(raw_list, (str, bytes)) or len(raw_list) != 3:
             raise DocumentValidationError("Pole 'komise' musí obsahovat přesně 3 odlišné členy.")
-        predseda = str(raw_list[0]).strip()
-        clen_1 = str(raw_list[1]).strip()
-        clen_2 = str(raw_list[2]).strip()
+        predseda = _clean_commission_member(raw_list[0], "komise[0]")
+        clen_1 = _clean_commission_member(raw_list[1], "komise[1]")
+        clen_2 = _clean_commission_member(raw_list[2], "komise[2]")
     else:
-        predseda = _optional_str(payload, "predseda") or DEFAULT_CHAIRPERSON
-        clen_1 = _optional_str(payload, "clen_1") or ""
-        clen_2 = _optional_str(payload, "clen_2") or ""
+        if "predseda" in payload:
+            predseda = _clean_commission_member(payload.get("predseda"), "predseda")
+        else:
+            predseda = DEFAULT_CHAIRPERSON
+        clen_1 = _clean_commission_member(payload.get("clen_1"), "clen_1")
+        clen_2 = _clean_commission_member(payload.get("clen_2"), "clen_2")
     members = [predseda, clen_1, clen_2]
-    if any(not m for m in members):
-        raise DocumentValidationError(
-            "Pro stupeň elektrotechnik/vedouci musí být uvedeni všichni 3 členové komise (predseda, clen_1, clen_2)."
-        )
     identities = [_normalize_person_identity(m) for m in members]
     if len(set(identities)) != 3:
         raise DocumentValidationError("Všichni 3 členové zkušební komise musí být odlišné osoby.")
     return predseda, clen_1, clen_2
+
+
+def _parse_oral_item_verdict(raw_eval: Any, field_label: str) -> bool:
+    if isinstance(raw_eval, bool):
+        return raw_eval
+    if isinstance(raw_eval, str):
+        folded = _strip_diacritics_lower(raw_eval.strip())
+        if not folded or folded in _INVALID_PERSON_TOKENS:
+            raise DocumentValidationError(f"Chybí jednoznačné hodnocení v '{field_label}'.")
+        if _ORAL_ITEM_FAIL_RE.search(folded):
+            return False
+        if _ORAL_ITEM_PASS_RE.search(folded):
+            return True
+    raise DocumentValidationError(
+        f"Hodnocení ústní položky '{field_label}' musí být jednoznačně vyhověl/nevyhověl nebo bool (zjištěno {raw_eval!r})."
+    )
+
+
+_ORAL_FRACTION_RE = re.compile(r"(?<![\d./-])(\d{1,3})\s*/\s*(\d{1,3})(?![\d./-])")
+_ORAL_PERCENT_RE = re.compile(r"(?<![\d.,-])(\d{1,3}(?:[.,]\d{1,2})?)\s*%")
+
+
+def _extract_oral_scores_from_text(*texts: str | None) -> list[tuple[str, float]]:
+    """Vytáhne všechny zlomky (např. '3/5') a procenta (např. '60 %') z textového hodnocení ústní části."""
+    found: list[tuple[str, float]] = []
+    for raw in texts:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        for m_frac in _ORAL_FRACTION_RE.finditer(raw):
+            num = int(m_frac.group(1))
+            den = int(m_frac.group(2))
+            if den > 0 and num <= den:
+                found.append((f"{num}/{den}", (num / den) * 100.0))
+        for m_pct in _ORAL_PERCENT_RE.finditer(raw):
+            val = float(m_pct.group(1).replace(",", "."))
+            if 0.0 <= val <= 100.0:
+                found.append((f"{m_pct.group(1)} %", val))
+    return found
+
+
+def _validate_oral_section(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Ověří neprázdnost všech ústních okruhů a vypočte poměr vyhovujících ústních odpovědí (>= 80 %)."""
+    okruhy = payload.get("ustni_okruhy")
+    if not isinstance(okruhy, list) or not okruhy:
+        raise DocumentValidationError("Pro protokol komise musí být vyplněn neprázdný seznam 'ustni_okruhy'.")
+
+    normalized_okruhy: list[Any] = []
+    rated_passed = 0
+    rated_total = 0
+
+    for idx, item in enumerate(okruhy, start=1):
+        if isinstance(item, str):
+            text = item.strip()
+            if not text or text.casefold() in _INVALID_PERSON_TOKENS:
+                raise DocumentValidationError(f"Ústní okruh č. {idx} v 'ustni_okruhy' nesmí být prázdný.")
+            normalized_okruhy.append(text)
+        elif isinstance(item, Mapping):
+            raw_topic = item.get("okruh")
+            if raw_topic is None:
+                raw_topic = item.get("otazka")
+            if raw_topic is None:
+                raw_topic = item.get("tema")
+            if not isinstance(raw_topic, str) or not raw_topic.strip() or raw_topic.strip().casefold() in _INVALID_PERSON_TOKENS:
+                raise DocumentValidationError(f"Ústní okruh č. {idx} v 'ustni_okruhy' musí mít neprázdný text okruhu/otázky.")
+            topic_clean = raw_topic.strip()
+
+            raw_eval = None
+            for eval_key in ("vyhovel", "prospel", "spravne", "hodnoceni", "vysledek"):
+                if eval_key in item and item.get(eval_key) is not None:
+                    raw_eval = item.get(eval_key)
+                    break
+            if raw_eval is None:
+                raise DocumentValidationError(
+                    f"Ústní okruh č. {idx} ('{topic_clean}') postrádá jednoznačné hodnocení (vyhověl / nevyhověl)."
+                )
+            passed = _parse_oral_item_verdict(raw_eval, f"ustni_okruhy[{idx}]")
+            rated_total += 1
+            if passed:
+                rated_passed += 1
+            normalized_okruhy.append(
+                {
+                    "okruh": topic_clean,
+                    "vyhovel": passed,
+                    "hodnoceni": "Vyhověl" if passed else "Nevyhověl",
+                }
+            )
+        else:
+            raise DocumentValidationError(
+                f"Položka č. {idx} v 'ustni_okruhy' musí být neprázdný text nebo objekt s 'okruh' a hodnocením."
+            )
+
+    raw_oral_answers = payload.get("ustni_odpovedi")
+    if raw_oral_answers is not None:
+        if not isinstance(raw_oral_answers, list) or not raw_oral_answers:
+            raise DocumentValidationError("Pole 'ustni_odpovedi' musí být neprázdný seznam hodnocení ústních otázek.")
+        ans_passed = 0
+        for idx, ans in enumerate(raw_oral_answers, start=1):
+            if isinstance(ans, Mapping):
+                ev = None
+                for k in ("vyhovel", "prospel", "spravne", "hodnoceni", "vysledek"):
+                    if k in ans and ans.get(k) is not None:
+                        ev = ans.get(k)
+                        break
+                if _parse_oral_item_verdict(ev, f"ustni_odpovedi[{idx}]"):
+                    ans_passed += 1
+            else:
+                if _parse_oral_item_verdict(ans, f"ustni_odpovedi[{idx}]"):
+                    ans_passed += 1
+        ans_total = len(raw_oral_answers)
+        if rated_total > 0 and (ans_passed != rated_passed or ans_total != rated_total):
+            raise DocumentValidationError(
+                f"Rozpor mezi 'ustni_okruhy' ({rated_passed}/{rated_total}) a 'ustni_odpovedi' ({ans_passed}/{ans_total})."
+            )
+        rated_passed = ans_passed
+        rated_total = ans_total
+
+    raw_passed = payload.get("ustni_vyhovujici", payload.get("ustni_spravne"))
+    raw_total = payload.get("ustni_celkem", payload.get("ustni_otazek"))
+    if (raw_passed is None) != (raw_total is None):
+        raise DocumentValidationError("Pole 'ustni_vyhovujici' a 'ustni_celkem' musí být zadána společně.")
+    if raw_passed is not None and raw_total is not None:
+        exp_passed = _parse_non_negative_int(raw_passed, "ustni_vyhovujici", allow_zero=True)
+        exp_total = _parse_non_negative_int(raw_total, "ustni_celkem", allow_zero=False)
+        if exp_passed > exp_total:
+            raise DocumentValidationError(
+                f"Počet vyhovujících ústních odpovědí ({exp_passed}) nesmí překročit celkový počet ({exp_total})."
+            )
+        if rated_total > 0 and (exp_passed != rated_passed or exp_total != rated_total):
+            raise DocumentValidationError(
+                f"Rozpor mezi počty ústní zkoušky ({exp_passed}/{exp_total}) a vyhodnocenými položkami ({rated_passed}/{rated_total})."
+            )
+        rated_passed = exp_passed
+        rated_total = exp_total
+
+    oral_pct: int | float | None = None
+    if rated_total > 0:
+        oral_pct = _normalize_number((rated_passed / rated_total) * 100.0)
+
+    manual_oral_pct: int | float | None = None
+    if payload.get("ustni_skore_pct") is not None:
+        manual_oral_pct = _parse_score_pct(payload.get("ustni_skore_pct"), "ustni_skore_pct")
+        if oral_pct is not None and abs(float(manual_oral_pct) - float(oral_pct)) > SCORE_PCT_TOLERANCE:
+            raise DocumentValidationError(
+                f"Rozporné pole 'ustni_skore_pct' ({manual_oral_pct} %) vůči vypočtenému ústnímu výsledku "
+                f"{rated_passed}/{rated_total} ({oral_pct} %)."
+            )
+        if oral_pct is None:
+            oral_pct = manual_oral_pct
+
+    return {
+        "ustni_okruhy": normalized_okruhy,
+        "ustni_vyhovujici": rated_passed if rated_total > 0 else None,
+        "ustni_celkem": rated_total if rated_total > 0 else None,
+        "ustni_skore_pct": oral_pct,
+    }
+
+
+def _validate_exam_date_against_term(
+    payload: Mapping[str, Any],
+    exam_date: date,
+    arch_meta: Mapping[str, Any],
+) -> dict[str, str]:
+    """Ověří shodu data 'provedeno' proti datu zkušebního termínu (včetně případného schváleného posunu)."""
+    term_code = (
+        arch_meta.get("termin_kod")
+        or _optional_str(payload, "termin_kod")
+        or _optional_str(payload, "term_id")
+        or _optional_str(payload, "term_code")
+    )
+    manifest = payload.get("arch_manifest") if isinstance(payload.get("arch_manifest"), Mapping) else None
+
+    explicit_term_date_raw = (
+        payload.get("termin_datum")
+        or payload.get("term_date")
+        or payload.get("planovane_datum")
+        or (manifest.get("term_date") if manifest else None)
+    )
+    approved_reschedule_raw = (
+        payload.get("schvaleny_posun_datum")
+        or payload.get("termin_posun_datum")
+    )
+
+    code_date: date | None = None
+    if term_code:
+        m_code_date = _TERM_DATE_IN_CODE_RE.search(str(term_code))
+        if m_code_date:
+            code_date = parse_iso_date(m_code_date.group(1), "termin_kod")
+
+    explicit_term_date: date | None = (
+        parse_iso_date(explicit_term_date_raw, "termin_datum") if explicit_term_date_raw is not None else None
+    )
+    reschedule_date: date | None = (
+        parse_iso_date(approved_reschedule_raw, "schvaleny_posun_datum") if approved_reschedule_raw is not None else None
+    )
+
+    if code_date is not None and explicit_term_date is not None and reschedule_date is None and code_date != explicit_term_date:
+        raise DocumentValidationError(
+            f"Datum v kódu termínu '{term_code}' ({code_date.isoformat()}) neodpovídá poli 'termin_datum' ({explicit_term_date.isoformat()})."
+        )
+
+    expected_term_date = reschedule_date or explicit_term_date or code_date
+    if expected_term_date is not None and exam_date != expected_term_date:
+        raise DocumentValidationError(
+            f"Datum skutečného konání zkoušky 'provedeno' ({exam_date.isoformat()}) neodpovídá datu zkušebního termínu "
+            f"({expected_term_date.isoformat()}{', kód ' + str(term_code) if term_code else ''}). "
+            "Bez schváleného posunu termínu nelze protokol vystavit."
+        )
+
+    out: dict[str, str] = {}
+    if term_code:
+        out["termin_kod"] = str(term_code)
+    if expected_term_date is not None:
+        out["termin_datum"] = expected_term_date.isoformat()
+    if reschedule_date is not None:
+        out["schvaleny_posun_datum"] = reschedule_date.isoformat()
+    return out
 
 
 def _parse_bool_flag(value: Any, field_name: str) -> bool:
@@ -297,20 +532,70 @@ def _parse_positive_weight(value: Any, field_name: str) -> float:
     return round(parsed, 4)
 
 
-def _extract_arch_weights(payload: Mapping[str, Any]) -> tuple[list[float] | None, dict[str, Any]]:
-    """Načte explicitní váhy otázek a vazbu na konkrétní verzi zkušebního archu."""
+EXPECTED_OFFLINE_QUESTION_COUNT: dict[str, int] = {
+    "elektrotechnik": 20,
+    "vedouci": 25,
+}
+COURSE_CODE_BY_DRUH: dict[str, str] = {
+    "elektrotechnik": "AKAD-E2A-ELEKTRO",
+    "vedouci": "AKAD-E2A-VEDOUCI",
+}
+
+
+def _normalize_arch_variant(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip().upper()
+    if not val:
+        return None
+    if val in {"A", "VARIANT_A", "ARCH_A"}:
+        return "A"
+    if val in {"B", "VARIANT_B", "ARCH_B"}:
+        return "B"
+    raise DocumentValidationError(
+        f"Neplatná varianta zkušebního archu '{raw}'. Povolena je výhradně varianta 'A' nebo 'B'."
+    )
+
+
+def _extract_arch_weights(
+    payload: Mapping[str, Any],
+    *,
+    template_kind: str = "osvedceni",
+    druh: str | None = None,
+) -> tuple[list[float] | None, dict[str, Any]]:
+    """Načte explicitní váhy otázek a vazbu na konkrétní variantu a verzi zkušebního archu."""
     arch_meta: dict[str, Any] = {}
     for meta_key in (
         "arch_verze",
         "arch_id",
         "arch_varianta",
+        "arch_varianta_hash",
         "arch_manifest_sha256",
         "manifest_sha256",
         "arch_klic_sha256",
+        "termin_kod",
+        "term_id",
+        "term_code",
     ):
         val = _optional_str(payload, meta_key)
         if val is not None:
-            arch_meta[meta_key] = val
+            if meta_key in ("term_id", "term_code"):
+                arch_meta.setdefault("termin_kod", val)
+            else:
+                arch_meta[meta_key] = val
+
+    selected_variant = _normalize_arch_variant(arch_meta.get("arch_varianta"))
+    if selected_variant is not None:
+        arch_meta["arch_varianta"] = selected_variant
+
+    if (
+        "arch_manifest_sha256" in arch_meta
+        and "manifest_sha256" in arch_meta
+        and arch_meta["arch_manifest_sha256"] != arch_meta["manifest_sha256"]
+    ):
+        raise DocumentValidationError(
+            "Otisk 'arch_manifest_sha256' neodpovídá poli 'manifest_sha256'."
+        )
 
     weights: list[float] | None = None
     raw_weights = None
@@ -339,42 +624,107 @@ def _extract_arch_weights(payload: Mapping[str, Any]) -> tuple[list[float] | Non
             raise DocumentValidationError("Pole 'arch_manifest' musí být JSON objekt.")
         manifest_sha = _optional_str(manifest, "manifest_sha256")
         if manifest_sha:
-            if "arch_manifest_sha256" in arch_meta and arch_meta["arch_manifest_sha256"] != manifest_sha:
-                raise DocumentValidationError(
-                    "Otisk 'arch_manifest_sha256' neodpovídá otisku připojeného 'arch_manifest'."
-                )
+            for sha_key in ("arch_manifest_sha256", "manifest_sha256"):
+                if sha_key in arch_meta and arch_meta[sha_key] != manifest_sha:
+                    raise DocumentValidationError(
+                        f"Otisk '{sha_key}' neodpovídá otisku připojeného 'arch_manifest'."
+                    )
             arch_meta["arch_manifest_sha256"] = manifest_sha
-        variant_raw = (_optional_str(payload, "arch_varianta") or _optional_str(manifest, "varianta") or "").upper()
-        rows = None
-        if variant_raw in {"A", "VARIANT_A", "ARCH_A"} and isinstance(manifest.get("variant_a"), list):
-            rows = manifest["variant_a"]
-            arch_meta["arch_varianta"] = "A"
-        elif variant_raw in {"B", "VARIANT_B", "ARCH_B"} and isinstance(manifest.get("variant_b"), list):
-            rows = manifest["variant_b"]
-            arch_meta["arch_varianta"] = "B"
-        elif isinstance(manifest.get("otazky"), list):
-            rows = manifest["otazky"]
-        elif isinstance(manifest.get("variant_a"), list) and not isinstance(manifest.get("variant_b"), list):
-            rows = manifest["variant_a"]
-            arch_meta.setdefault("arch_varianta", "A")
-        if rows is not None:
-            if not rows:
-                raise DocumentValidationError("Manifest zkušebního archu neobsahuje žádné otázky.")
-            manifest_weights = [
-                _parse_positive_weight(
-                    item.get("weight", item.get("vaha", item.get("maxmark", 1.0)))
-                    if isinstance(item, Mapping)
-                    else 1.0,
-                    f"arch_manifest[{idx}].weight",
+
+        manifest_course = _optional_str(manifest, "course_code")
+        if manifest_course and druh in COURSE_CODE_BY_DRUH:
+            if manifest_course.upper() != COURSE_CODE_BY_DRUH[druh]:
+                raise DocumentValidationError(
+                    f"Manifest archu patří ke kurzu '{manifest_course}', nikoli ke stupni '{druh}' "
+                    f"(očekáváno '{COURSE_CODE_BY_DRUH[druh]}')."
                 )
-                for idx, item in enumerate(rows)
-            ]
-            if weights is not None and (
-                len(weights) != len(manifest_weights)
-                or any(abs(a - b) > 1e-6 for a, b in zip(weights, manifest_weights))
-            ):
-                raise DocumentValidationError("Předané váhy otázek neodpovídají manifestu zkušebního archu.")
-            weights = manifest_weights
+
+        term_code = arch_meta.get("termin_kod")
+        manifest_terms = manifest.get("term_codes")
+        if term_code and isinstance(manifest_terms, Sequence) and not isinstance(manifest_terms, (str, bytes)) and manifest_terms:
+            allowed_terms = {str(t).strip() for t in manifest_terms if str(t).strip()}
+            if term_code not in allowed_terms:
+                raise DocumentValidationError(
+                    f"Termín '{term_code}' není uveden v připojeném manifestu zkušebního archu ({sorted(allowed_terms)})."
+                )
+
+        manifest_variant = _normalize_arch_variant(_optional_str(manifest, "varianta"))
+        if selected_variant is not None and manifest_variant is not None and selected_variant != manifest_variant:
+            raise DocumentValidationError(
+                f"Varianta archu '{selected_variant}' neodpovídá variantě v manifestu ('{manifest_variant}')."
+            )
+        effective_variant = selected_variant or manifest_variant
+
+        has_var_a = isinstance(manifest.get("variant_a"), list)
+        has_var_b = isinstance(manifest.get("variant_b"), list)
+        rows = None
+        expected_variant_hash: str | None = None
+
+        if has_var_a or has_var_b:
+            if effective_variant is None:
+                raise DocumentValidationError(
+                    "Pro protokol komise s manifestem zkušebních archů je povinný explicitní výběr varianty "
+                    "('arch_varianta': 'A' nebo 'B'). Bez volby varianty nelze doklad vystavit."
+                )
+            if effective_variant == "A":
+                if not has_var_a:
+                    raise DocumentValidationError("Připojený manifest neobsahuje seznam otázek pro variantu 'A'.")
+                rows = manifest["variant_a"]
+                expected_variant_hash = _optional_str(manifest, "variant_a_hash")
+            else:
+                if not has_var_b:
+                    raise DocumentValidationError("Připojený manifest neobsahuje seznam otázek pro variantu 'B'.")
+                rows = manifest["variant_b"]
+                expected_variant_hash = _optional_str(manifest, "variant_b_hash")
+            arch_meta["arch_varianta"] = effective_variant
+        elif isinstance(manifest.get("otazky"), list):
+            if template_kind == "protokol" and effective_variant is None:
+                raise DocumentValidationError(
+                    "Pro protokol komise s manifestem zkušebního archu je povinný explicitní výběr varianty ('arch_varianta': 'A' nebo 'B')."
+                )
+            rows = manifest["otazky"]
+            if effective_variant is not None:
+                arch_meta["arch_varianta"] = effective_variant
+        else:
+            raise DocumentValidationError(
+                "Připojený 'arch_manifest' neobsahuje platný seznam otázek ('variant_a'/'variant_b' ani 'otazky')."
+            )
+
+        if not rows:
+            raise DocumentValidationError("Manifest zkušebního archu neobsahuje žádné otázky.")
+
+        if expected_variant_hash:
+            for vh_key in ("arch_varianta_hash", "arch_klic_sha256"):
+                if vh_key in arch_meta and arch_meta[vh_key] != expected_variant_hash:
+                    raise DocumentValidationError(
+                        f"Otisk varianty '{vh_key}' neodpovídá variantě {arch_meta.get('arch_varianta')} v manifestu."
+                    )
+            arch_meta["arch_varianta_hash"] = expected_variant_hash
+
+        manifest_weights = [
+            _parse_positive_weight(
+                item.get("weight", item.get("vaha", item.get("maxmark", 1.0)))
+                if isinstance(item, Mapping)
+                else 1.0,
+                f"arch_manifest[{idx}].weight",
+            )
+            for idx, item in enumerate(rows)
+        ]
+        if weights is not None and (
+            len(weights) != len(manifest_weights)
+            or any(abs(a - b) > 1e-6 for a, b in zip(weights, manifest_weights))
+        ):
+            raise DocumentValidationError("Předané váhy otázek neodpovídají manifestu zkušebního archu.")
+        weights = manifest_weights
+    elif template_kind == "protokol":
+        has_manifest_ref = any(
+            k in arch_meta for k in ("arch_manifest_sha256", "manifest_sha256", "arch_klic_sha256", "termin_kod")
+        )
+        if has_manifest_ref and selected_variant is None:
+            raise DocumentValidationError(
+                "Pro protokol komise s odkazem na manifest nebo termín je povinný explicitní výběr varianty "
+                "('arch_varianta': 'A' nebo 'B')."
+            )
 
     return weights, arch_meta
 
@@ -476,7 +826,12 @@ def _is_weighted_score_achievable(weights: Sequence[float], correct_count: int, 
     return True, min_pts, max_pts
 
 
-def _resolve_written_score(payload: Mapping[str, Any], *, template_kind: str = "osvedceni") -> dict[str, Any]:
+def _resolve_written_score(
+    payload: Mapping[str, Any],
+    *,
+    template_kind: str = "osvedceni",
+    druh: str | None = None,
+) -> dict[str, Any]:
     """Vypočte a striktně ověří výsledek písemného testu vázaný na konkrétní arch a jeho váhy."""
     raw_achieved = payload.get("pisemna_body_dosazene")
     if raw_achieved is None and "body_dosazene" in payload:
@@ -521,7 +876,7 @@ def _resolve_written_score(payload: Mapping[str, Any], *, template_kind: str = "
                 f"Počet správných odpovědí ({correct_count}) nesmí překročit celkový počet otázek ({total_count})."
             )
 
-    weights, arch_meta = _extract_arch_weights(payload)
+    weights, arch_meta = _extract_arch_weights(payload, template_kind=template_kind, druh=druh)
     sheet_eval = _extract_arch_answers(payload, weights)
     if sheet_eval is not None:
         s_correct, s_total, s_points, s_max, s_weights = sheet_eval
@@ -651,6 +1006,29 @@ def _resolve_written_score(payload: Mapping[str, Any], *, template_kind: str = "
             assert correct_count is not None and total_count is not None
             points_achieved = correct_count
             points_max = total_count
+
+        has_paper_sheet_ref = any(
+            k in arch_meta
+            for k in ("arch_varianta", "arch_manifest_sha256", "manifest_sha256", "arch_klic_sha256", "termin_kod")
+        )
+        if (
+            template_kind == "protokol"
+            and has_paper_sheet_ref
+            and druh in EXPECTED_OFFLINE_QUESTION_COUNT
+            and total_count is not None
+            and total_count != EXPECTED_OFFLINE_QUESTION_COUNT[druh]
+        ):
+            expected_q = EXPECTED_OFFLINE_QUESTION_COUNT[druh]
+            raise DocumentValidationError(
+                f"Celkový počet otázek ({total_count}) neodpovídá zkušebnímu archu termínu pro '{druh}' "
+                f"({expected_q} otázek). Nelze vystavit protokol proti odlišnému počtu otázek."
+            )
+
+    if template_kind == "protokol" and total_count is not None and total_count < MIN_WRITTEN_QUESTIONS_COMMISSION:
+        raise DocumentValidationError(
+            f"Písemná část komisionální zkoušky musí obsahovat alespoň {MIN_WRITTEN_QUESTIONS_COMMISSION} otázek "
+            f"(zjištěno {total_count})."
+        )
 
     assert points_achieved is not None and points_max is not None
     computed_pct = (float(points_achieved) / float(points_max)) * 100.0
@@ -1072,7 +1450,8 @@ def build_document_context(
     provedeno_iso = exam_date.isoformat()
     expected_expiry = add_three_years(exam_date)
 
-    score_info = _resolve_written_score(payload, template_kind=kind)
+    score_info = _resolve_written_score(payload, template_kind=kind, druh=druh)
+    term_date_info = _validate_exam_date_against_term(payload, exam_date, score_info)
     skore_pct = score_info["skore_pct"]
     druh_cfg = DRUH_CONFIG[druh]
     druh_nazev = _optional_str(payload, "druh_nazev") or druh_cfg["nazev"]
@@ -1101,12 +1480,16 @@ def build_document_context(
         "arch_verze",
         "arch_id",
         "arch_varianta",
+        "arch_varianta_hash",
         "arch_manifest_sha256",
         "manifest_sha256",
         "arch_klic_sha256",
+        "termin_kod",
     ):
         if score_key in score_info:
             ctx[score_key] = score_info[score_key]
+    for tk, tv in term_date_info.items():
+        ctx[tk] = tv
     for opt_key in (
         "titul_pred",
         "titul_za",
@@ -1212,10 +1595,14 @@ def build_document_context(
         ctx["predpoklad_zdravotni"] = _parse_bool_flag(payload.get("predpoklad_zdravotni"), "predpoklad_zdravotni")
         ctx["kurz"] = _require_non_empty_str(payload, "kurz")
 
-        okruhy = payload.get("ustni_okruhy")
-        if not isinstance(okruhy, list) or not okruhy:
-            raise DocumentValidationError("Pro protokol komise musí být vyplněn seznam 'ustni_okruhy'.")
-        ctx["ustni_okruhy"] = okruhy
+        oral_section = _validate_oral_section(payload)
+        ctx["ustni_okruhy"] = oral_section["ustni_okruhy"]
+        if oral_section["ustni_vyhovujici"] is not None and oral_section["ustni_celkem"] is not None:
+            ctx["ustni_vyhovujici"] = oral_section["ustni_vyhovujici"]
+            ctx["ustni_celkem"] = oral_section["ustni_celkem"]
+        if oral_section["ustni_skore_pct"] is not None:
+            ctx["ustni_skore_pct"] = oral_section["ustni_skore_pct"]
+
         oral_vysledek = _optional_str(payload, "ustni_vysledek")
         oral_hodnoceni = _optional_str(payload, "ustni_hodnoceni")
         ctx["ustni_hodnoceni"] = oral_hodnoceni or _require_non_empty_str(payload, "ustni_vysledek")
@@ -1225,6 +1612,34 @@ def build_document_context(
         ctx["celkovy_vyrok"] = vyrok
 
         oral_status = _classify_oral_result(oral_vysledek, oral_hodnoceni)
+        oral_pct = oral_section["ustni_skore_pct"]
+        text_oral_scores = _extract_oral_scores_from_text(oral_vysledek, oral_hodnoceni)
+        for label_txt, txt_pct in text_oral_scores:
+            if oral_pct is not None and abs(txt_pct - float(oral_pct)) > SCORE_PCT_TOLERANCE:
+                raise DocumentValidationError(
+                    f"Rozporný údaj '{label_txt}' ({_normalize_number(txt_pct)} %) v textovém hodnocení ústní části "
+                    f"vůči doloženému ústnímu výsledku ({oral_pct} %)."
+                )
+            if txt_pct < PASSING_SCORE_PCT:
+                if oral_status == "passed" or vyrok == "PROSPĚL":
+                    raise DocumentValidationError(
+                        f"Rozporný výsledek ústní části zkoušky: textové hodnocení obsahuje '{label_txt}' "
+                        f"({_normalize_number(txt_pct)} % < {PASSING_SCORE_PCT:.0f} %); nelze vydat kladný protokol ani přes 'Prospěl'."
+                    )
+                oral_status = "failed"
+        if oral_pct is not None and float(oral_pct) < PASSING_SCORE_PCT:
+            if oral_status == "passed" or vyrok == "PROSPĚL":
+                detail_str = (
+                    f"{oral_section['ustni_vyhovujici']}/{oral_section['ustni_celkem']} ({oral_pct} %)"
+                    if oral_section["ustni_vyhovujici"] is not None
+                    else f"{oral_pct} %"
+                )
+                raise DocumentValidationError(
+                    f"Rozporný výsledek ústní části zkoušky: {detail_str} nesplňuje povinnou hranici "
+                    f"{PASSING_SCORE_PCT:.0f} %; nelze vydat kladný protokol ani při textovém hodnocení 'Prospěl'."
+                )
+            oral_status = "failed"
+
         nesplnene_podminky: list[str] = []
         chybejici_podklady: list[str] = []
         if float(skore_pct) < PASSING_SCORE_PCT:
