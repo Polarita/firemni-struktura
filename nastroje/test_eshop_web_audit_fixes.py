@@ -1652,7 +1652,7 @@ class TestWaveFAudit51Fixes(unittest.TestCase):
         obchod_src = (self.PAGES_DIR / "obchod.astro").read_text(encoding="utf-8")
         self.assertIn("Objednat s povinností platby", obchod_src)
         self.assertNotIn("Dokončit objednávku", obchod_src)
-        self.assertIn('src="./nakup.js?v=20261211f1"', obchod_src)
+        self.assertIn('src="./nakup.js?v=20261211g1"', obchod_src)
 
         vedouci_src = (self.PAGES_DIR / "akademie" / "vedouci-elektrotechnik.astro").read_text(encoding="utf-8")
         akademie_src = (self.PAGES_DIR / "akademie.astro").read_text(encoding="utf-8")

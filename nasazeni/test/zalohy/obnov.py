@@ -16,27 +16,263 @@ import subprocess
 import sys
 
 from sber import CA,WORK,TEST,pg,provoz,rest,rest_env
+import hashlib
+from tempfile import TemporaryDirectory
 
 _SNAP_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 RTO_TARGET_SECONDS = 3600
 RPO_TARGET_SECONDS = 900
+OFFSITE_CONFIG_PATH = Path("/etc/polarita/restic-offsite/config.json")
+REMOTE_VERIFY_PROOF_PATH = WORK / "posledni-vzdalena-obnova-overeni.json"
 
 
-def evaluate_dr_slos(rto_s, rpo_s, *, rto_target_s=RTO_TARGET_SECONDS, rpo_target_s=RPO_TARGET_SECONDS):
-    """Vyhodnotí odděleně RTO a RPO vůči projektovým limitům (<= 60 min / <= 15 min)."""
+def evaluate_dr_slos(
+    rto_s,
+    rpo_s,
+    *,
+    offsite_rpo_s=None,
+    rto_target_s=RTO_TARGET_SECONDS,
+    rpo_target_s=RPO_TARGET_SECONDS,
+):
+    """Vyhodnotí odděleně RTO, RPO vůči snímku i off-site RPO vůči limitům (<= 60 min / <= 15 min)."""
     rto_val = round(float(rto_s), 3)
     rpo_val = round(float(rpo_s), 3)
     rto_ok = 0.0 <= rto_val <= float(rto_target_s)
     rpo_ok = 0.0 <= rpo_val <= float(rpo_target_s)
-    return {
+    result = {
         "rto_s": rto_val,
         "rto_cil_s": int(rto_target_s),
         "rto_ok": rto_ok,
         "rpo_s": rpo_val,
+        "rpo_vs_snimek_s": rpo_val,
         "rpo_cil_s": int(rpo_target_s),
         "rpo_ok": rpo_ok,
         "rto_rpo_ok": rto_ok and rpo_ok,
     }
+    if offsite_rpo_s is not None:
+        offsite_val = round(float(offsite_rpo_s), 3)
+        offsite_ok = 0.0 <= offsite_val <= float(rpo_target_s)
+        result["offsite_rpo_s"] = offsite_val
+        result["offsite_rpo_ok"] = offsite_ok
+        result["rto_rpo_ok"] = rto_ok and rpo_ok and offsite_ok
+    return result
+
+
+def compute_offsite_rpo(
+    reference_utc,
+    *,
+    wal_receipt_path=WORK / "posledni-offsite-wal.json",
+    offsite_receipt_path=WORK / "posledni-offsite-zaloha.json",
+    rpo_target_s=RPO_TARGET_SECONDS,
+):
+    """Spočítá stáří nejčerstvějšího obnovitelného off-site záznamu (WAL nebo snapshot) vůči okamžiku výpadku."""
+    ref_dt = parse_utc_iso(reference_utc)
+    if ref_dt is None:
+        ref_dt = datetime.now(timezone.utc)
+
+    candidates = []
+    wal_lag = None
+    wal_snap = ""
+    wal_path = Path(wal_receipt_path)
+    if wal_path.is_file():
+        try:
+            wdata = json.loads(wal_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            wdata = None
+        if isinstance(wdata, dict) and wdata.get("ok") and wdata.get("vzdaleny_wal_overen"):
+            wal_dt = parse_utc_iso(wdata.get("flush_utc")) or parse_utc_iso(wdata.get("vzdaleny_snimek_cas_utc"))
+            if wal_dt is not None:
+                wal_lag = wdata.get("offsite_wal_lag_s")
+                wal_snap = str(wdata.get("vzdaleny_snimek_id") or "")
+                candidates.append(("offsite_wal_archiv", wal_dt, wal_snap))
+
+    off_path = Path(offsite_receipt_path)
+    if off_path.is_file():
+        try:
+            odata = json.loads(off_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            odata = None
+        if isinstance(odata, dict) and odata.get("ok"):
+            off_dt = parse_utc_iso(odata.get("posledni_snimek_cas")) or parse_utc_iso(odata.get("cas_utc"))
+            if off_dt is not None:
+                candidates.append(("offsite_firma_snapshot", off_dt, str(odata.get("posledni_snimek_id") or "")))
+
+    if not candidates:
+        return {
+            "offsite_rpo_s": None,
+            "offsite_rpo_ok": False,
+            "offsite_rpo_zdroj": "",
+            "offsite_rpo_cas_utc": "",
+            "offsite_wal_lag_s": wal_lag,
+            "offsite_wal_snimek_id": wal_snap,
+            "rpo_cil_s": int(rpo_target_s),
+        }
+
+    chosen_src, chosen_dt, chosen_snap = max(candidates, key=lambda row: row[1])
+    offsite_rpo_s = round(max(0.0, (ref_dt - chosen_dt).total_seconds()), 3)
+    return {
+        "offsite_rpo_s": offsite_rpo_s,
+        "offsite_rpo_ok": 0.0 <= offsite_rpo_s <= float(rpo_target_s),
+        "offsite_rpo_zdroj": chosen_src,
+        "offsite_rpo_cas_utc": chosen_dt.isoformat(),
+        "offsite_rpo_snimek_id": chosen_snap,
+        "offsite_wal_lag_s": wal_lag,
+        "offsite_wal_snimek_id": wal_snap,
+        "rpo_cil_s": int(rpo_target_s),
+    }
+
+
+def load_remote_offsite_env(cfg_path=OFFSITE_CONFIG_PATH, repo_override=None):
+    """Načte přihlašovací údaje vzdáleného off-site Restic repozitáře z TPM systemd-creds."""
+    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    remote_http = subprocess.check_output(
+        ["systemd-creds", "decrypt", "--name=offsite-http", str(cfg["http_cred"]), "-"],
+        text=True,
+    ).strip()
+    remote_pass = subprocess.check_output(
+        ["systemd-creds", "decrypt", "--name=offsite-repo", str(cfg["repo_cred"]), "-"],
+        text=True,
+    ).strip()
+    repo_url = repo_override or cfg["repo_url"]
+    env = {
+        **os.environ,
+        "RESTIC_REPOSITORY": repo_url,
+        "RESTIC_REST_USERNAME": cfg["username"],
+        "RESTIC_REST_PASSWORD": remote_http,
+        "RESTIC_PASSWORD": remote_pass,
+        "GOMAXPROCS": "2",
+        "GOMEMLIMIT": "256MiB",
+    }
+    return cfg, env
+
+
+def _sha256_path(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_remote_repo_restore_proof(
+    *,
+    remote_firma_env,
+    remote_ca,
+    remote_snap_id=None,
+    remote_wal_env=None,
+    wal_receipt_path=WORK / "posledni-offsite-wal.json",
+    offsite_receipt_path=WORK / "posledni-offsite-zaloha.json",
+    proof_path=REMOTE_VERIFY_PROOF_PATH,
+    work_dir=None,
+    now_utc=None,
+    restic_runner=None,
+):
+    """Provede přímé čtení a obnovu kritických dat z VZDÁLENÉHO off-site repozitáře (firma + wal-archiv)."""
+    def _default_runner(ca_file, env, args, check=True):
+        cmd = ["restic", "--cacert", str(ca_file), "--no-cache", "-o", "rest.connections=2", *args]
+        return subprocess.run(cmd, env=env, text=True, capture_output=True, check=check)
+
+    runner = restic_runner or _default_runner
+    eff_now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+
+    snaps_res = runner(remote_ca, remote_firma_env, ["snapshots", "--no-lock", "--json"], check=True)
+    snaps = json.loads(snaps_res.stdout or "[]")
+    if not snaps:
+        raise RuntimeError("Vzdálený off-site repozitář firma neobsahuje žádný snímek")
+    if remote_snap_id:
+        chosen = next((s for s in snaps if str(s.get("id") or "") == remote_snap_id), None)
+        if chosen is None:
+            raise RuntimeError(f"Vzdálený snímek {remote_snap_id} nebyl nalezen na off-site cíli")
+    else:
+        chosen = sorted(snaps, key=lambda s: str(s.get("time") or ""))[-1]
+    snap_id = str(chosen["id"])
+
+    with TemporaryDirectory(prefix="polarita-remote-dr-verify-", dir=work_dir) as tmp:
+        target = Path(tmp)
+        runner(
+            remote_ca,
+            remote_firma_env,
+            [
+                "restore",
+                "--no-lock",
+                snap_id,
+                "--target",
+                str(target),
+                "--include",
+                "/soubory.sha256.json",
+                "--include",
+                "/muj-profil",
+                "--include",
+                "/pitr-cil.txt",
+                "--include",
+                "/postgres.sha256",
+            ],
+            check=True,
+        )
+        sums_file = target / "soubory.sha256.json"
+        if not sums_file.is_file():
+            raise RuntimeError("Ve vzdáleně obnoveném snímku chybí soubory.sha256.json")
+        sums = json.loads(sums_file.read_text(encoding="utf-8"))
+        for rel_check in ("muj-profil/state.db", "muj-profil/audit.jsonl", "pitr-cil.txt", "postgres.sha256"):
+            restored_file = target / rel_check
+            if not restored_file.is_file() or restored_file.stat().st_size <= 0:
+                raise RuntimeError(f"Ve vzdáleně obnoveném snímku chybí {rel_check}")
+            if rel_check in sums and _sha256_path(restored_file) != sums[rel_check]:
+                raise RuntimeError(f"SHA-256 nesouhlasí po vzdálené obnově pro {rel_check}")
+        profil_info = verify_restored_muj_profil(target / "muj-profil")
+        pitr_line = (target / "pitr-cil.txt").read_text(encoding="utf-8").strip()
+
+    wal_remote_info = None
+    wal_path = Path(wal_receipt_path)
+    if remote_wal_env is not None and wal_path.is_file():
+        wdata = json.loads(wal_path.read_text(encoding="utf-8"))
+        wal_snap_id = str(wdata.get("vzdaleny_snimek_id") or "").strip()
+        wal_seg = str(wdata.get("wal_segment") or "").strip()
+        if wal_snap_id and wal_seg:
+            import wal_offsite_sync
+            wal_remote_info = wal_offsite_sync.verify_remote_wal_restore(
+                remote_env=remote_wal_env,
+                combined_ca=remote_ca,
+                remote_snap_id=wal_snap_id,
+                expected_wal_segment=wal_seg,
+                expected_pitr_target=wdata.get("pitr_target"),
+                work_dir=work_dir,
+                restic_runner=runner,
+            )
+
+    offsite_rpo = compute_offsite_rpo(
+        eff_now,
+        wal_receipt_path=wal_receipt_path,
+        offsite_receipt_path=offsite_receipt_path,
+    )
+    proof = {
+        "ok": bool(profil_info.get("muj_profil_overeno")) and bool(offsite_rpo.get("offsite_rpo_ok")),
+        "schema": "polarita.remote-dr-restore-proof.v1",
+        "cas_utc": eff_now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "zdroj_obnovy": "remote-offsite-restic",
+        "vzdaleny_zdroj_overen": True,
+        "vzdaleny_firma_snimek_id": snap_id,
+        "vzdaleny_firma_snimek_cas": str(chosen.get("time") or ""),
+        "pitr_cil_vzdaleny": pitr_line,
+        "muj_profil_overeno": bool(profil_info.get("muj_profil_overeno")),
+        "muj_profil_souhlasy_pocet": profil_info.get("muj_profil_souhlasy_pocet", 0),
+        "muj_profil_audit_zaznamu": profil_info.get("muj_profil_audit_zaznamu", 0),
+        "vzdaleny_wal_obnova": wal_remote_info,
+        "offsite_rpo_s": offsite_rpo["offsite_rpo_s"],
+        "offsite_rpo_ok": offsite_rpo["offsite_rpo_ok"],
+        "offsite_rpo_zdroj": offsite_rpo["offsite_rpo_zdroj"],
+        "offsite_rpo_cas_utc": offsite_rpo["offsite_rpo_cas_utc"],
+        "offsite_wal_lag_s": offsite_rpo["offsite_wal_lag_s"],
+        "rpo_cil_s": RPO_TARGET_SECONDS,
+    }
+    if proof_path is not None:
+        dest = Path(proof_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_mark = dest.parent / f".{dest.name}.next"
+        tmp_mark.write_text(json.dumps(proof, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp_mark, 0o600)
+        tmp_mark.replace(dest)
+    return proof
 
 _IN_CONTAINER_MUJ_PROFIL_VERIFY = r"""
 import json, sqlite3, sys
@@ -279,9 +515,43 @@ def main():
         raise RuntimeError("Obnova patří do firemní VM")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     os.umask(0o077)
-    snap=(WORK/"posledni-otisk").read_text().strip()
-    if not _SNAP_HEX_RE.fullmatch(snap):
-        raise RuntimeError("Chybí dokončená testovací záloha")
+    args = sys.argv[1:]
+    if "--overit-vzdaleny-zdroj" in args:
+        import wal_offsite_sync
+        cfg, remote_firma_env = load_remote_offsite_env()
+        remote_wal_repo = wal_offsite_sync.derive_wal_repo_url(cfg["repo_url"])
+        _, remote_wal_env = load_remote_offsite_env(repo_override=remote_wal_repo)
+        proof = verify_remote_repo_restore_proof(
+            remote_firma_env=remote_firma_env,
+            remote_ca=cfg["ca_file"],
+            remote_wal_env=remote_wal_env,
+        )
+        print(json.dumps(proof, ensure_ascii=False, indent=2))
+        if not proof.get("ok"):
+            raise SystemExit(1)
+        return
+
+    use_remote = "--zdroj-vzdaleny" in args
+    if use_remote:
+        cfg, active_env = load_remote_offsite_env()
+        active_ca = str(cfg["ca_file"])
+        snaps_raw = subprocess.run(
+            ["restic", "--cacert", active_ca, "--no-cache", "-o", "rest.connections=4", "snapshots", "--json", "--no-lock"],
+            env=active_env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        all_remote = json.loads(snaps_raw or "[]")
+        if not all_remote:
+            raise RuntimeError("Vzdálený off-site repozitář neobsahuje žádný snímek")
+        snap = str(sorted(all_remote, key=lambda r: str(r.get("time") or ""))[-1]["id"])
+    else:
+        active_env = rest_env()
+        active_ca = CA
+        snap=(WORK/"posledni-otisk").read_text().strip()
+        if not _SNAP_HEX_RE.fullmatch(snap):
+            raise RuntimeError("Chybí dokončená testovací záloha")
     base,prepared = (WORK/"obraz-otisky").read_text().split()
     if not all(re.fullmatch(r"[a-f0-9]{64}",value) for value in (base,prepared)):
         raise RuntimeError("Chybějí platné otisky místního obnovovacího obrazu")
@@ -294,15 +564,31 @@ def main():
         started = time.monotonic()
         phases = {}
         phase_t0 = started
-        records = json.loads(rest(rest_env(),"snapshots","--json","--no-lock",snap,capture_output=True).stdout)
+        records = json.loads(
+            subprocess.run(
+                ["restic", "--cacert", active_ca, "--no-cache", "-o", "rest.connections=4", "snapshots", "--json", "--no-lock", snap],
+                env=active_env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
         if len(records)!=1 or records[0]["id"]!=snap:
             raise RuntimeError("Nejednoznačný snímek pro zkoušku")
         snap_dt = parse_utc_iso(records[0]["time"])
         if snap_dt is None:
             raise RuntimeError("Snímek neobsahuje platnou časovou značku")
         age = (datetime.now(timezone.utc) - snap_dt).total_seconds()
+        def _cleanup_container(ct_name: str = name) -> None:
+            subprocess.run(
+                ["incus", "delete", "--force", ct_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=120,
+            )
+        stack.callback(_cleanup_container)
         pg.run("incus","init",prepared,name,"-p","default","-p","sandbox_airgap","-c","limits.memory=1536MiB")
-        stack.callback(pg.run,"incus","delete","--force",name)
         pg.run("incus","start",name)
         pg.start_restore_cluster(name)
         # Dočasný ověřovací cluster v izolované instanci může vypnout fsync a navýšit paměť pro rychlý import.
@@ -320,7 +606,7 @@ def main():
         pg.inside(name,"install","-d","-m","0700","/var/tmp/obnova-polarita")
         phases["incus_init_s"] = round(time.monotonic() - phase_t0, 2)
         phase_t0 = time.monotonic()
-        with subprocess.Popen(["restic","--cacert",CA,"--no-cache","-o","rest.connections=4","dump",snap,"/"],env=rest_env(),
+        with subprocess.Popen(["restic","--cacert",active_ca,"--no-cache","-o","rest.connections=4","dump",snap,"/"],env=active_env,
                               stdin=subprocess.DEVNULL,stdout=subprocess.PIPE) as dump:
             with dump.stdout:
                 subprocess.run(["incus","exec","-T",name,"--","tar","-xf","-","--no-same-owner",
@@ -379,18 +665,55 @@ gzip -dc /var/tmp/obnova-polarita/cluster.sql.gz |
                 pitr_meta = json.loads(pg.inside(name,"cat","/var/tmp/obnova-polarita/pitr-meta.json").decode())
         phases["pitr_wal_s"] = round(time.monotonic() - phase_t0, 2)
         tx_info = select_last_recovered_tx(snap_dt, pitr_meta=pitr_meta, cluster_max_tx_utc=cluster_max_tx_utc)
-        remote_link = resolve_remote_snapshot_linkage(snap, WORK / "posledni-offsite-zaloha.json")
+        remote_link = (
+            {"vzdaleny_snimek_id": snap, "vzdaleny_zdroj_id": snap}
+            if use_remote
+            else resolve_remote_snapshot_linkage(snap, WORK / "posledni-offsite-zaloha.json")
+        )
+        remote_verified = bool(use_remote)
+        if not use_remote and OFFSITE_CONFIG_PATH.is_file():
+            try:
+                import wal_offsite_sync
+                rcfg, rfirma_env = load_remote_offsite_env()
+                rwal_repo = wal_offsite_sync.derive_wal_repo_url(rcfg["repo_url"])
+                _, rwal_env = load_remote_offsite_env(repo_override=rwal_repo)
+                rproof = verify_remote_repo_restore_proof(
+                    remote_firma_env=rfirma_env,
+                    remote_ca=rcfg["ca_file"],
+                    remote_snap_id=remote_link["vzdaleny_snimek_id"] or None,
+                    remote_wal_env=rwal_env,
+                )
+                remote_verified = bool(rproof.get("vzdaleny_zdroj_overen"))
+            except Exception:
+                remote_verified = False
+        now_done = datetime.now(timezone.utc)
+        offsite_rpo_info = compute_offsite_rpo(now_done)
         rto_elapsed = round(time.monotonic() - started)
-        slo_eval = evaluate_dr_slos(rto_elapsed, tx_info["rpo_transakce_s"])
+        slo_eval = evaluate_dr_slos(
+            rto_elapsed,
+            tx_info["rpo_transakce_s"],
+            offsite_rpo_s=offsite_rpo_info["offsite_rpo_s"],
+        )
         evidence = {
             "restic_snapshot": snap,
+            "zdroj_obnovy": "remote-offsite-restic" if use_remote else (
+                "local-restic+remote-verified" if remote_verified else "local-restic"
+            ),
+            "vzdaleny_zdroj_overen": remote_verified,
             "snimek_cas_utc": tx_info["snimek_cas_utc"],
             "posledni_transakce_utc": tx_info["posledni_transakce_utc"],
             "posledni_transakce_zdroj": tx_info["posledni_transakce_zdroj"],
             "rpo_transakce_s": tx_info["rpo_transakce_s"],
+            "rpo_vs_snimek_s": slo_eval["rpo_vs_snimek_s"],
             "rpo_s": slo_eval["rpo_s"],
             "rpo_cil_s": slo_eval["rpo_cil_s"],
             "rpo_ok": slo_eval["rpo_ok"],
+            "offsite_rpo_s": offsite_rpo_info["offsite_rpo_s"],
+            "offsite_rpo_ok": offsite_rpo_info["offsite_rpo_ok"],
+            "offsite_rpo_zdroj": offsite_rpo_info["offsite_rpo_zdroj"],
+            "offsite_rpo_cas_utc": offsite_rpo_info["offsite_rpo_cas_utc"],
+            "offsite_wal_lag_s": offsite_rpo_info["offsite_wal_lag_s"],
+            "offsite_wal_snimek_id": offsite_rpo_info["offsite_wal_snimek_id"],
             "pitr_replay_lsn": tx_info["pitr_replay_lsn"],
             "vzdaleny_snimek_id": remote_link["vzdaleny_snimek_id"],
             "vzdaleny_zdroj_id": remote_link["vzdaleny_zdroj_id"],
@@ -405,15 +728,17 @@ gzip -dc /var/tmp/obnova-polarita/cluster.sql.gz |
             "rto_ok": slo_eval["rto_ok"],
             "rto_rpo_ok": slo_eval["rto_rpo_ok"],
             "faze_s": phases,
-            "dokonceno_utc": datetime.now(timezone.utc).isoformat(),
+            "dokonceno_utc": now_done.isoformat(),
         }
         mark = WORK/".overena-obnova-next"
         mark.write_text(json.dumps(evidence, ensure_ascii=False)+"\n")
         mark.replace(WORK/"posledni-overena-obnova.json")
         print(
-            f"Z testovacího Restic snapshotu {snap} bylo v izolované instanci obnoveno všech 15 databází "
+            f"Z Restic snapshotu {snap} ({evidence['zdroj_obnovy']}) bylo v izolované instanci obnoveno všech 15 databází "
             f"(RTO={slo_eval['rto_s']} s/{slo_eval['rto_cil_s']} s [{'OK' if slo_eval['rto_ok'] else 'FAIL'}], "
-            f"RPO={slo_eval['rpo_s']} s/{slo_eval['rpo_cil_s']} s [{'OK' if slo_eval['rpo_ok'] else 'FAIL'}])."
+            f"RPO_snimek={slo_eval['rpo_vs_snimek_s']} s, "
+            f"offsite_RPO={offsite_rpo_info['offsite_rpo_s']} s/{slo_eval['rpo_cil_s']} s "
+            f"[{'OK' if offsite_rpo_info['offsite_rpo_ok'] else 'FAIL'}])."
         )
 
 

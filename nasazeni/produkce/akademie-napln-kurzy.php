@@ -632,7 +632,110 @@ function polarita_select_offline_variants(
 }
 
 /**
- * Sestavi podpisovy manifest obou prezencnich variant A/B pro kontrolu garanta ke zkouskovemu terminu.
+ * Vypocte kanonicky SHA-256 otisk konkretni verze otazky a jejich odpovedi z Moodle DB.
+ */
+function polarita_compute_question_answer_key_hash(string $qCode, string $name, string $questionText, array $answersSig): string {
+    return hash(
+        'sha256',
+        json_encode(
+            [
+                'code' => $qCode,
+                'name' => trim($name),
+                'text' => trim($questionText),
+                'answers' => $answersSig,
+            ],
+            JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
+        )
+    );
+}
+
+/**
+ * Nacte presne zafixovane polozky konkretni varianty offlinequiz primo z Moodle DB (bez prepsani novejsi verzi v bance).
+ *
+ * @return list<array<string, mixed>>
+ */
+function polarita_load_offline_group_items_from_db(
+    stdClass $quiz,
+    stdClass $group,
+    array $catalogGovernance = []
+): array {
+    global $DB;
+
+    $rows = $DB->get_records_sql(
+        "SELECT ogq.id AS ogqid,
+                ogq.slot,
+                ogq.position,
+                ogq.maxmark,
+                ogq.questionid,
+                q.name AS qname,
+                q.questiontext,
+                q.defaultmark,
+                qv.questionbankentryid,
+                qv.version AS qversion,
+                qbe.idnumber AS qcode
+           FROM {offlinequiz_group_questions} ogq
+           JOIN {question} q ON q.id = ogq.questionid
+           LEFT JOIN {question_versions} qv ON qv.questionid = ogq.questionid
+           LEFT JOIN {question_bank_entries} qbe ON qbe.id = qv.questionbankentryid
+          WHERE ogq.offlinequizid = :oqid
+            AND ogq.offlinegroupid = :gid
+          ORDER BY ogq.slot ASC, ogq.position ASC, ogq.id ASC",
+        ['oqid' => (int)$quiz->id, 'gid' => (int)$group->id]
+    );
+
+    $items = [];
+    $slotNum = 0;
+    foreach ($rows as $row) {
+        $slotNum++;
+        $qid = (int)$row->questionid;
+        $entryId = (int)($row->questionbankentryid ?? 0);
+        $qVersion = (int)($row->qversion ?? 1);
+        $qCode = trim((string)($row->qcode ?? ''));
+        if ($qCode === '') {
+            $qCode = 'Q-' . $qid;
+        }
+        $weight = (float)$row->maxmark;
+        if ($weight <= 0.0) {
+            $weight = (float)($row->defaultmark ?: 1.0);
+        }
+        $weight = round($weight, 4);
+
+        $ansRows = array_values($DB->get_records('question_answers', ['question' => $qid], 'id ASC'));
+        $ansSig = [];
+        foreach ($ansRows as $ea) {
+            $ansSig[] = [
+                'answer' => trim((string)$ea->answer),
+                'feedback' => trim((string)$ea->feedback),
+                'fraction' => round((float)$ea->fraction, 4),
+            ];
+        }
+        $answerKeyHash = polarita_compute_question_answer_key_hash(
+            $qCode,
+            (string)$row->qname,
+            (string)$row->questiontext,
+            $ansSig
+        );
+
+        $items[] = [
+            'slot' => $slotNum,
+            'code' => $qCode,
+            'questionid' => $qid,
+            'questionbankentryid' => $entryId,
+            'entryid' => $entryId,
+            'version' => $qVersion,
+            'moodle_version' => $qVersion,
+            'weight' => $weight,
+            'verze' => (string)($catalogGovernance['verze'] ?? '2027-01-r2'),
+            'ucinnost_od' => (string)($catalogGovernance['ucinnost_od'] ?? '2027-01-01'),
+            'answer_key_hash' => $answerKeyHash,
+        ];
+    }
+
+    return $items;
+}
+
+/**
+ * Sestavi nemenný (frozen) manifest obou prezencnich variant A/B pro kontrolu garanta ke zkouskovemu terminu.
  *
  * @return array<string, mixed>
  */
@@ -642,19 +745,29 @@ function polarita_build_offline_sheet_manifest(
     array $variantAItems,
     array $variantBItems,
     int $overlapCount,
-    array $catalogGovernance
+    array $catalogGovernance,
+    array $meta = []
 ): array {
-    $mapItems = static function (array $items): array {
+    $mapItems = static function (array $items) use ($catalogGovernance): array {
         $rows = [];
         foreach (array_values($items) as $idx => $item) {
+            $entryId = (int)($item['questionbankentryid'] ?? $item['entryid'] ?? 0);
+            $version = (int)($item['version'] ?? $item['moodle_version'] ?? 1);
+            $weight = round((float)($item['weight'] ?? 1.0), 4);
+            if ($weight <= 0.0) {
+                $weight = 1.0;
+            }
             $rows[] = [
                 'slot' => $idx + 1,
                 'code' => (string)$item['code'],
                 'questionid' => (int)$item['questionid'],
-                'entryid' => (int)$item['entryid'],
-                'moodle_version' => (int)($item['moodle_version'] ?? 1),
-                'verze' => (string)($item['verze'] ?? '2027-01-r2'),
-                'ucinnost_od' => (string)($item['ucinnost_od'] ?? '2027-01-01'),
+                'questionbankentryid' => $entryId,
+                'entryid' => $entryId,
+                'version' => $version,
+                'moodle_version' => $version,
+                'weight' => $weight,
+                'verze' => (string)($item['verze'] ?? ($catalogGovernance['verze'] ?? '2027-01-r2')),
+                'ucinnost_od' => (string)($item['ucinnost_od'] ?? ($catalogGovernance['ucinnost_od'] ?? '2027-01-01')),
                 'answer_key_hash' => (string)($item['answer_key_hash'] ?? ''),
             ];
         }
@@ -663,24 +776,146 @@ function polarita_build_offline_sheet_manifest(
 
     $rowsA = $mapItems($variantAItems);
     $rowsB = $mapItems($variantBItems);
+    $weightsA = array_map(static fn(array $r): float => (float)$r['weight'], $rowsA);
+    $weightsB = array_map(static fn(array $r): float => (float)$r['weight'], $rowsB);
     $hashA = hash('sha256', json_encode($rowsA, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
     $hashB = hash('sha256', json_encode($rowsB, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
 
-    $manifest = [
+    $core = [
+        'schema' => 'polarita.offlinequiz-manifest.v2',
+        'immutable' => true,
         'course_code' => $shortname,
         'offlinequiz_id' => $offlineQuizId,
+        'group_a_id' => (int)($meta['group_a_id'] ?? 0),
+        'group_b_id' => (int)($meta['group_b_id'] ?? 0),
+        'term_codes' => array_values($meta['term_codes'] ?? []),
         'catalog_version' => (string)($catalogGovernance['verze'] ?? '2027-01-r2'),
         'ucinnost_od' => (string)($catalogGovernance['ucinnost_od'] ?? '2027-01-01'),
         'schvalil_garant' => (string)($catalogGovernance['schvalil_garant'] ?? ''),
         'posledni_kontrola_ticr' => (string)($catalogGovernance['posledni_kontrola_ticr'] ?? ''),
         'overlap_count' => $overlapCount,
+        'weights_a' => $weightsA,
+        'weights_b' => $weightsB,
         'variant_a_hash' => $hashA,
         'variant_b_hash' => $hashB,
         'variant_a' => $rowsA,
         'variant_b' => $rowsB,
     ];
-    $manifest['manifest_sha256'] = hash('sha256', json_encode($manifest, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+    $manifestSha = hash('sha256', json_encode($core, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+    $manifest = $core;
+    $manifest['manifest_sha256'] = $manifestSha;
+    $manifest['manifest_id'] = "{$shortname}:oq{$offlineQuizId}:" . substr($manifestSha, 0, 12);
+    $manifest['frozen'] = true;
+    $manifest['frozen_at'] = (string)($meta['frozen_at'] ?? gmdate('Y-m-d\TH:i:s\Z'));
+    $manifest['locked_by_results'] = (bool)($meta['locked_by_results'] ?? false);
     return $manifest;
+}
+
+/**
+ * Overi, ze kazda pozice (slot, questionid, questionbankentryid, version, weight, answer_key_hash)
+ * ulozeneho nemenneho manifestu presne souhlasi se skutecne pouzitym archem v Moodle DB.
+ *
+ * @return array{ok: bool, total: int, mismatches: list<string>}
+ */
+function polarita_verify_frozen_manifest_matches_db(array $manifest, array $pinnedA, array $pinnedB): array {
+    $mismatches = [];
+    $total = 0;
+    foreach (['variant_a' => $pinnedA, 'variant_b' => $pinnedB] as $vKey => $expectedRows) {
+        $manifestRows = is_array($manifest[$vKey] ?? null) ? array_values($manifest[$vKey]) : [];
+        if (count($manifestRows) !== count($expectedRows)) {
+            $mismatches[] = "{$vKey}: pocet polozek v manifestu (" . count($manifestRows) . ") != DB (" . count($expectedRows) . ")";
+            continue;
+        }
+        foreach ($expectedRows as $idx => $dbRow) {
+            $total++;
+            $mRow = $manifestRows[$idx] ?? null;
+            if (!is_array($mRow)) {
+                $mismatches[] = "{$vKey}[{$idx}]: chybi polozka";
+                continue;
+            }
+            $mEntryId = (int)($mRow['questionbankentryid'] ?? $mRow['entryid'] ?? 0);
+            $mVersion = (int)($mRow['version'] ?? $mRow['moodle_version'] ?? 0);
+            $mWeight = round((float)($mRow['weight'] ?? 1.0), 4);
+            if ((int)($mRow['slot'] ?? 0) !== (int)$dbRow['slot']
+                    || (int)($mRow['questionid'] ?? 0) !== (int)$dbRow['questionid']
+                    || $mEntryId !== (int)$dbRow['questionbankentryid']
+                    || $mVersion !== (int)$dbRow['version']
+                    || abs($mWeight - (float)$dbRow['weight']) > 1e-6
+                    || (string)($mRow['answer_key_hash'] ?? '') !== (string)$dbRow['answer_key_hash']) {
+                $mismatches[] = sprintf(
+                    '%s slot %d: manifest(qid=%d,entry=%d,v=%d) != db(qid=%d,entry=%d,v=%d)',
+                    $vKey,
+                    (int)$dbRow['slot'],
+                    (int)($mRow['questionid'] ?? 0),
+                    $mEntryId,
+                    $mVersion,
+                    (int)$dbRow['questionid'],
+                    (int)$dbRow['questionbankentryid'],
+                    (int)$dbRow['version']
+                );
+            }
+        }
+    }
+    return [
+        'ok' => empty($mismatches),
+        'total' => $total,
+        'mismatches' => $mismatches,
+    ];
+}
+
+/**
+ * Ulozi nemenný manifest ke konkretnimu archu a terminu (write-once pro historicke verze; pri vysledcich nikdy neprepise zmrazeny manifest).
+ */
+function polarita_persist_frozen_manifest(
+    string $shortname,
+    int $offlineQuizId,
+    array $manifest,
+    bool $preserveExistingActive = false,
+    array $termCodes = []
+): void {
+    $manifestHash = (string)$manifest['manifest_sha256'];
+    $hashPrefix = substr($manifestHash, 0, 12);
+    $manifestJson = json_encode($manifest, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
+
+    // 1. Nemenný (write-once) archiv podle konkretniho archu a otisku (nikdy se neprepise).
+    $frozenKey = "offline_manifest_frozen_{$shortname}_{$hashPrefix}";
+    if (!get_config('polarita_akademie', $frozenKey)) {
+        set_config($frozenKey, $manifestJson, 'polarita_akademie');
+    }
+    $frozenOqKey = "offline_manifest_frozen_oq_{$offlineQuizId}_{$hashPrefix}";
+    if (!get_config('polarita_akademie', $frozenOqKey)) {
+        set_config($frozenOqKey, $manifestJson, 'polarita_akademie');
+    }
+    // 2. Nemenná vazba ke konkretnim terminum (write-once pro dany termin).
+    foreach ($termCodes as $termCode) {
+        $cleanTerm = preg_replace('/[^A-Za-z0-9._-]+/', '_', (string)$termCode);
+        if ($cleanTerm !== '') {
+            $termKey = "offline_manifest_term_{$cleanTerm}";
+            if (!get_config('polarita_akademie', $termKey)) {
+                set_config($termKey, $manifestJson, 'polarita_akademie');
+            }
+        }
+    }
+
+    // 3. Aktivni odkaz pro offlinequiz a kurz — pri uzamceni vysledky NIKDY neprepise platny zmrazeny manifest.
+    $byOqKey = "offline_manifest_by_oq_{$offlineQuizId}";
+    $existingByOq = (string)(get_config('polarita_akademie', $byOqKey) ?: '');
+    if (!$preserveExistingActive || $existingByOq === '') {
+        set_config($byOqKey, $manifestJson, 'polarita_akademie');
+        set_config("offline_manifest_json_{$shortname}", $manifestJson, 'polarita_akademie');
+        set_config("offline_manifest_sha256_{$shortname}", $manifestHash, 'polarita_akademie');
+    }
+
+    if (is_dir('/var/lib/polarita-vzory') && is_writable('/var/lib/polarita-vzory')) {
+        $immutableFile = "/var/lib/polarita-vzory/offlinequiz-manifest-{$shortname}-oq{$offlineQuizId}-{$hashPrefix}.json";
+        if (!file_exists($immutableFile)) {
+            @file_put_contents($immutableFile, $manifestJson . "\n");
+        }
+        $activeFile = "/var/lib/polarita-vzory/offlinequiz-manifest-{$shortname}.json";
+        if (!$preserveExistingActive || !file_exists($activeFile)) {
+            @file_put_contents($activeFile, $manifestJson . "\n");
+        }
+    }
 }
 
 /**
@@ -1442,7 +1677,8 @@ function polarita_ensure_offlinequiz(
     array $offlineData,
     array $byCategory,
     float $passingPct = 80.0,
-    array $catalogGovernance = []
+    array $catalogGovernance = [],
+    array $termCodes = []
 ): stdClass {
     global $DB;
 
@@ -1548,27 +1784,33 @@ HTML;
     $quiz->cmid = (int)$cm->id;
     $modulecontext = context_module::instance($cm->id);
 
-    $manifest = polarita_build_offline_sheet_manifest(
-        $shortname,
-        (int)$quiz->id,
-        $variantAItems,
-        $variantBItems,
-        $overlapCount,
-        $catalogGovernance
-    );
-    $manifestHash = (string)$manifest['manifest_sha256'];
-    $storedManifestHash = (string)(get_config('polarita_akademie', "offline_manifest_sha256_{$shortname}") ?: '');
-
     $groupA = offlinequiz_get_group($quiz, 1);
     $groupB = offlinequiz_get_group($quiz, 2);
     $existingA = array_map('intval', offlinequiz_get_group_question_ids($quiz, $groupA->id));
     $existingB = array_map('intval', offlinequiz_get_group_question_ids($quiz, $groupB->id));
     $hasResults = $DB->record_exists('offlinequiz_results', ['offlinequizid' => $quiz->id]);
 
+    $candidateManifest = polarita_build_offline_sheet_manifest(
+        $shortname,
+        (int)$quiz->id,
+        $variantAItems,
+        $variantBItems,
+        $overlapCount,
+        $catalogGovernance,
+        [
+            'group_a_id' => (int)$groupA->id,
+            'group_b_id' => (int)$groupB->id,
+            'term_codes' => $termCodes,
+            'locked_by_results' => $hasResults,
+        ]
+    );
+    $candidateManifestHash = (string)$candidateManifest['manifest_sha256'];
+    $storedManifestHash = (string)(get_config('polarita_akademie', "offline_manifest_sha256_{$shortname}") ?: '');
+
     $needsSheetRebuild = (
         $existingA !== $variantA
         || $existingB !== $variantB
-        || $storedManifestHash !== $manifestHash
+        || $storedManifestHash !== $candidateManifestHash
         || !$quiz->docscreated
     );
 
@@ -1624,21 +1866,83 @@ HTML;
         ])->trigger();
     }
 
-    // Post-condition overeni: A a B jsou odlisne a bez zastaralych verzi otazek (pokud jeste neexistuji odevzdane vysledky).
+    // Nacti skutecne zafixovane polozky obou variant A/B primo z Moodle DB.
+    $groupA = offlinequiz_get_group($quiz, 1);
+    $groupB = offlinequiz_get_group($quiz, 2);
+    $pinnedA = polarita_load_offline_group_items_from_db($quiz, $groupA, $catalogGovernance);
+    $pinnedB = polarita_load_offline_group_items_from_db($quiz, $groupB, $catalogGovernance);
+    $pinnedAIds = array_map(static fn(array $r): int => (int)$r['questionid'], $pinnedA);
+    $pinnedBIds = array_map(static fn(array $r): int => (int)$r['questionid'], $pinnedB);
+    $pinnedOverlap = count(array_intersect($pinnedAIds, $pinnedBIds));
+
+    // Post-condition overeni: A a B jsou odlisne a bez zastaralych verzi otazek (pokud jeste neexistuji odevzdane/rozpracovane vysledky).
     if (!$hasResults) {
-        $finalA = array_map('intval', offlinequiz_get_group_question_ids($quiz, offlinequiz_get_group($quiz, 1)->id));
-        $finalB = array_map('intval', offlinequiz_get_group_question_ids($quiz, offlinequiz_get_group($quiz, 2)->id));
-        if ($finalA !== $variantA || $finalB !== $variantB || $finalA === $finalB) {
+        if ($pinnedAIds !== $variantA || $pinnedBIds !== $variantB || $pinnedAIds === $pinnedBIds) {
             throw new RuntimeException("Prezencni archy A/B pro {$shortname} neodpovidaji aktualni odlisne sade otazek.");
         }
     }
 
-    // Uloz podpisovy manifest archu (ID otazek, verze, hash klice) pro revizi garanta ke zkouskovemu terminu.
-    $manifestJson = json_encode($manifest, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR);
-    set_config("offline_manifest_json_{$shortname}", $manifestJson, 'polarita_akademie');
-    set_config("offline_manifest_sha256_{$shortname}", $manifestHash, 'polarita_akademie');
-    if (is_dir('/var/lib/polarita-vzory') && is_writable('/var/lib/polarita-vzory')) {
-        @file_put_contents("/var/lib/polarita-vzory/offlinequiz-manifest-{$shortname}.json", $manifestJson . "\n");
+    // Nemenný (frozen) manifest: pokud jiz existuji vysledky (i rozpracovane), NIKDY neprepisuj puvodni zmrazeny manifest novejsi verzi z banky!
+    $existingFrozenRaw = (string)(get_config('polarita_akademie', "offline_manifest_by_oq_{$quiz->id}") ?: '');
+    if ($existingFrozenRaw === '') {
+        $existingFrozenRaw = (string)(get_config('polarita_akademie', "offline_manifest_json_{$shortname}") ?: '');
+    }
+    $existingFrozen = null;
+    if ($existingFrozenRaw !== '') {
+        $decoded = json_decode($existingFrozenRaw, true);
+        if (is_array($decoded) && (int)($decoded['offlinequiz_id'] ?? 0) === (int)$quiz->id) {
+            $existingFrozen = $decoded;
+        }
+    }
+
+    $preservedFrozen = false;
+    if ($hasResults && is_array($existingFrozen)) {
+        $checkExisting = polarita_verify_frozen_manifest_matches_db($existingFrozen, $pinnedA, $pinnedB);
+        if ($checkExisting['ok']) {
+            // Zachovej puvodni nemenný manifest 1:1 bez jedine zmeny pozice/verze/hashe!
+            $manifest = $existingFrozen;
+            $preservedFrozen = true;
+        }
+    }
+
+    if (!$preservedFrozen) {
+        $preservedFrozenAt = is_array($existingFrozen) && !empty($existingFrozen['frozen_at']) && $hasResults
+            ? (string)$existingFrozen['frozen_at']
+            : gmdate('Y-m-d\TH:i:s\Z');
+        $manifest = polarita_build_offline_sheet_manifest(
+            $shortname,
+            (int)$quiz->id,
+            $pinnedA,
+            $pinnedB,
+            $pinnedOverlap,
+            $catalogGovernance,
+            [
+                'group_a_id' => (int)$groupA->id,
+                'group_b_id' => (int)$groupB->id,
+                'term_codes' => $termCodes,
+                'frozen_at' => $preservedFrozenAt,
+                'locked_by_results' => $hasResults,
+            ]
+        );
+    }
+
+    $verifyFinal = polarita_verify_frozen_manifest_matches_db($manifest, $pinnedA, $pinnedB);
+    if (!$verifyFinal['ok']) {
+        throw new RuntimeException(
+            "Nemenný manifest archu {$shortname} nesouhlasi s Moodle DB: " . implode('; ', $verifyFinal['mismatches'])
+        );
+    }
+
+    $manifestHash = (string)$manifest['manifest_sha256'];
+    polarita_persist_frozen_manifest($shortname, (int)$quiz->id, $manifest, $preservedFrozen, $termCodes);
+
+    if ($hasResults && $candidateManifestHash !== $manifestHash) {
+        // Uloz informaci o novejsi kandidatni sade oddelene bez prepsani aktivniho zmrazeneho manifestu historicke zkousky.
+        set_config(
+            "offline_manifest_pending_next_{$shortname}",
+            json_encode($candidateManifest, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR),
+            'polarita_akademie'
+        );
     }
 
     if ((float)$quiz->grade <= 0.0) {
@@ -1704,13 +2008,18 @@ HTML;
     $resultQuiz->gradeitemid = (int)$gradeItem->id;
     $resultQuiz->sheet_manifest = [
         'course_code' => $shortname,
-        'catalog_version' => $catalogVersion,
-        'overlap_count' => $overlapCount,
-        'variant_a_count' => count($variantA),
-        'variant_b_count' => count($variantB),
+        'catalog_version' => (string)($manifest['catalog_version'] ?? $catalogVersion),
+        'overlap_count' => (int)($manifest['overlap_count'] ?? $pinnedOverlap),
+        'variant_a_count' => count($manifest['variant_a'] ?? []),
+        'variant_b_count' => count($manifest['variant_b'] ?? []),
         'variant_a_hash' => (string)$manifest['variant_a_hash'],
         'variant_b_hash' => (string)$manifest['variant_b_hash'],
         'manifest_sha256' => $manifestHash,
+        'manifest_id' => (string)($manifest['manifest_id'] ?? ''),
+        'immutable' => true,
+        'frozen' => true,
+        'locked_by_results' => $hasResults,
+        'preserved_frozen' => $preservedFrozen,
     ];
     return $resultQuiz;
 }
@@ -2362,7 +2671,14 @@ foreach ($payload['courses'] as $courseData) {
     if (!empty($courseData['offline_quiz'])) {
         $offlineTx = $DB->start_delegated_transaction();
         $offlinePassingPct = (float)($courseData['offline_quiz']['passing_grade_pct'] ?? $courseData['passing_grade_pct'] ?? 80.0);
-        $offlineQuiz = polarita_ensure_offlinequiz($course, $shortname, $courseData['offline_quiz'], $qResult['by_category'], $offlinePassingPct, $catalogGovernance);
+        $examDatesForTerms = !empty($courseData['exam_dates']) && is_array($courseData['exam_dates'])
+            ? array_values($courseData['exam_dates'])
+            : polarita_default_exam_dates_2027($shortname);
+        $termCodes = array_values(array_filter(array_map(
+            static fn(array $slot): string => (string)($slot['code'] ?? ''),
+            $examDatesForTerms
+        )));
+        $offlineQuiz = polarita_ensure_offlinequiz($course, $shortname, $courseData['offline_quiz'], $qResult['by_category'], $offlinePassingPct, $catalogGovernance, $termCodes);
         $offlineTx->allow_commit();
         $summary['offlinequizzes_ready']++;
         if (!empty($offlineQuiz->sheet_manifest)) {

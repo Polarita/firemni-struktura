@@ -563,6 +563,8 @@ class TestAkademieProtocolDraftN32(unittest.TestCase):
     def test_complete_examiner_verified_exam_succeeds_in_dry_run(self) -> None:
         args = akademie_bridge.build_parser().parse_args(
             self._base_cli_args(
+                "--spravne-odpovedi", "23",
+                "--celkem-otazek", "25",
                 "--predpoklad-vzdelani", "ANO",
                 "--predpoklad-praxe", "ANO",
                 "--predpoklad-zdravotni", "ANO",
@@ -632,6 +634,8 @@ class TestAkademieProtocolDraftN32(unittest.TestCase):
             "ucastnik_kod": "UC-2026-299",
             "provedeno": "2026-06-15",
             "skore_pct": 90,
+            "spravne_odpovedi": 18,
+            "celkem_otazek": 20,
             "predseda": "Václav Šercl (1001)",
             "clen_1": "Martin Pokorný (3404)",
             "clen_2": "Lukáš Král (3403)",
@@ -649,7 +653,7 @@ class TestAkademieProtocolDraftN32(unittest.TestCase):
             ("failed_education", {"predpoklad_vzdelani": False}),
             ("failed_experience", {"predpoklad_praxe": False}),
             ("failed_health", {"predpoklad_zdravotni": False}),
-            ("failed_written_score", {"skore_pct": 74}),
+            ("failed_written_score", {"skore_pct": 75, "spravne_odpovedi": 15, "celkem_otazek": 20}),
             ("failed_oral_verdict", {"ustni_vysledek": "Neprospěl", "ustni_hodnoceni": "Neprospěl z ochrany NN."}),
             ("missing_examiner_proof", {"overil_komisar": None}),
             ("unauthorized_examiner", {"overil_komisar": "Cizí Hodnotitel (9999)"}),

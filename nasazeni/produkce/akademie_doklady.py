@@ -285,8 +285,199 @@ def _parse_non_negative_int(value: Any, field_name: str, *, allow_zero: bool = T
     return parsed
 
 
-def _resolve_written_score(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Vypočte a ověří konzistenci procentního výsledku písemného testu z bodů / správných odpovědí."""
+def _parse_positive_weight(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or value is None:
+        raise DocumentValidationError(f"Neplatná váha otázky v poli '{field_name}': {value!r}.")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as err:
+        raise DocumentValidationError(f"Neplatná váha otázky v poli '{field_name}': {value!r}.") from err
+    if parsed <= 0 or parsed != parsed or parsed == float("inf"):
+        raise DocumentValidationError(f"Váha otázky v poli '{field_name}' musí být kladné konečné číslo (zjištěno {value!r}).")
+    return round(parsed, 4)
+
+
+def _extract_arch_weights(payload: Mapping[str, Any]) -> tuple[list[float] | None, dict[str, Any]]:
+    """Načte explicitní váhy otázek a vazbu na konkrétní verzi zkušebního archu."""
+    arch_meta: dict[str, Any] = {}
+    for meta_key in (
+        "arch_verze",
+        "arch_id",
+        "arch_varianta",
+        "arch_manifest_sha256",
+        "manifest_sha256",
+        "arch_klic_sha256",
+    ):
+        val = _optional_str(payload, meta_key)
+        if val is not None:
+            arch_meta[meta_key] = val
+
+    weights: list[float] | None = None
+    raw_weights = None
+    raw_weights_key = ""
+    for w_key in ("arch_vahy", "otazky_vahy", "vahy_otazek"):
+        if payload.get(w_key) is not None:
+            raw_weights = payload.get(w_key)
+            raw_weights_key = w_key
+            break
+
+    if raw_weights is not None:
+        if isinstance(raw_weights, Mapping):
+            if not raw_weights:
+                raise DocumentValidationError(f"Pole '{raw_weights_key}' nesmí být prázdné.")
+            weights = [_parse_positive_weight(v, f"{raw_weights_key}[{k}]") for k, v in raw_weights.items()]
+        elif isinstance(raw_weights, Sequence) and not isinstance(raw_weights, (str, bytes)):
+            if not raw_weights:
+                raise DocumentValidationError(f"Pole '{raw_weights_key}' nesmí být prázdné.")
+            weights = [_parse_positive_weight(v, f"{raw_weights_key}[{idx}]") for idx, v in enumerate(raw_weights)]
+        else:
+            raise DocumentValidationError(f"Pole '{raw_weights_key}' musí být seznam nebo mapa kladných vah otázek.")
+
+    manifest = payload.get("arch_manifest")
+    if manifest is not None:
+        if not isinstance(manifest, Mapping):
+            raise DocumentValidationError("Pole 'arch_manifest' musí být JSON objekt.")
+        manifest_sha = _optional_str(manifest, "manifest_sha256")
+        if manifest_sha:
+            if "arch_manifest_sha256" in arch_meta and arch_meta["arch_manifest_sha256"] != manifest_sha:
+                raise DocumentValidationError(
+                    "Otisk 'arch_manifest_sha256' neodpovídá otisku připojeného 'arch_manifest'."
+                )
+            arch_meta["arch_manifest_sha256"] = manifest_sha
+        variant_raw = (_optional_str(payload, "arch_varianta") or _optional_str(manifest, "varianta") or "").upper()
+        rows = None
+        if variant_raw in {"A", "VARIANT_A", "ARCH_A"} and isinstance(manifest.get("variant_a"), list):
+            rows = manifest["variant_a"]
+            arch_meta["arch_varianta"] = "A"
+        elif variant_raw in {"B", "VARIANT_B", "ARCH_B"} and isinstance(manifest.get("variant_b"), list):
+            rows = manifest["variant_b"]
+            arch_meta["arch_varianta"] = "B"
+        elif isinstance(manifest.get("otazky"), list):
+            rows = manifest["otazky"]
+        elif isinstance(manifest.get("variant_a"), list) and not isinstance(manifest.get("variant_b"), list):
+            rows = manifest["variant_a"]
+            arch_meta.setdefault("arch_varianta", "A")
+        if rows is not None:
+            if not rows:
+                raise DocumentValidationError("Manifest zkušebního archu neobsahuje žádné otázky.")
+            manifest_weights = [
+                _parse_positive_weight(
+                    item.get("weight", item.get("vaha", item.get("maxmark", 1.0)))
+                    if isinstance(item, Mapping)
+                    else 1.0,
+                    f"arch_manifest[{idx}].weight",
+                )
+                for idx, item in enumerate(rows)
+            ]
+            if weights is not None and (
+                len(weights) != len(manifest_weights)
+                or any(abs(a - b) > 1e-6 for a, b in zip(weights, manifest_weights))
+            ):
+                raise DocumentValidationError("Předané váhy otázek neodpovídají manifestu zkušebního archu.")
+            weights = manifest_weights
+
+    return weights, arch_meta
+
+
+def _extract_arch_answers(
+    payload: Mapping[str, Any],
+    weights: list[float] | None,
+) -> tuple[int, int, int | float, int | float, list[float]] | None:
+    """Vyhodnotí konkrétní odpovědní arch ('arch_odpovedi' / 'vyhodnoceni_otazek') proti vahám otázek."""
+    raw_answers = payload.get("arch_odpovedi")
+    raw_key = "arch_odpovedi"
+    if raw_answers is None and payload.get("vyhodnoceni_otazek") is not None:
+        raw_answers = payload.get("vyhodnoceni_otazek")
+        raw_key = "vyhodnoceni_otazek"
+    if raw_answers is None:
+        return None
+    if not isinstance(raw_answers, Sequence) or isinstance(raw_answers, (str, bytes)) or not raw_answers:
+        raise DocumentValidationError(f"Pole '{raw_key}' musí být neprázdný seznam vyhodnocených otázek archu.")
+    if weights is not None and len(raw_answers) != len(weights):
+        raise DocumentValidationError(
+            f"Počet položek v '{raw_key}' ({len(raw_answers)}) neodpovídá počtu vah archu ({len(weights)})."
+        )
+
+    effective_weights: list[float] = []
+    correct_count = 0
+    achieved_points = 0.0
+    for idx, entry in enumerate(raw_answers):
+        w_expected = weights[idx] if weights is not None else None
+        if isinstance(entry, bool):
+            is_correct = entry
+            w_val = w_expected if w_expected is not None else 1.0
+            earned = w_val if is_correct else 0.0
+        elif isinstance(entry, Mapping):
+            raw_flag = entry.get("spravne")
+            if raw_flag is None:
+                raw_flag = entry.get("correct")
+            is_correct = _parse_bool_flag(raw_flag, f"{raw_key}[{idx}].spravne")
+            raw_w = entry.get("vaha", entry.get("weight", entry.get("maxmark")))
+            if raw_w is not None:
+                w_val = _parse_positive_weight(raw_w, f"{raw_key}[{idx}].vaha")
+                if w_expected is not None and abs(w_val - w_expected) > 1e-6:
+                    raise DocumentValidationError(
+                        f"Váha položky {idx + 1} v '{raw_key}' ({w_val}) neodpovídá váze archu ({w_expected})."
+                    )
+            else:
+                w_val = w_expected if w_expected is not None else 1.0
+            earned = w_val if is_correct else 0.0
+            if entry.get("body") is not None:
+                given_pts = _parse_non_negative_float(entry.get("body"), f"{raw_key}[{idx}].body", allow_zero=True)
+                if abs(float(given_pts) - earned) > 1e-6:
+                    raise DocumentValidationError(
+                        f"Body položky {idx + 1} v '{raw_key}' ({given_pts}) neodpovídají vyhodnocení "
+                        f"({'správně' if is_correct else 'špatně'}, očekáváno {_normalize_number(earned)})."
+                    )
+        else:
+            raise DocumentValidationError(
+                f"Položka {idx + 1} v '{raw_key}' musí být bool nebo objekt s polem 'spravne'."
+            )
+        effective_weights.append(w_val)
+        if is_correct:
+            correct_count += 1
+            achieved_points += earned
+
+    total_count = len(effective_weights)
+    max_points = _normalize_number(sum(effective_weights))
+    achieved_norm = _normalize_number(achieved_points)
+    return correct_count, total_count, achieved_norm, max_points, effective_weights
+
+
+def _is_weighted_score_achievable(weights: Sequence[float], correct_count: int, points_achieved: float) -> tuple[bool, float, float]:
+    """Ověří, zda lze z daných vah archu dosáhnout přesně 'points_achieved' při 'correct_count' správných odpovědích."""
+    n = len(weights)
+    sorted_w = sorted(weights)
+    min_pts = round(sum(sorted_w[:correct_count]), 4) if correct_count > 0 else 0.0
+    max_pts = round(sum(sorted_w[n - correct_count :]), 4) if correct_count > 0 else 0.0
+    if points_achieved < min_pts - 1e-6 or points_achieved > max_pts + 1e-6:
+        return False, min_pts, max_pts
+    if correct_count == 0:
+        return abs(points_achieved) <= 1e-6, min_pts, max_pts
+    if correct_count == n:
+        return abs(points_achieved - max_pts) <= 1e-6, min_pts, max_pts
+    # Přesná kontrola dosažitelnosti součtu podmnožiny pro běžné délky archů (<= 100 otázek).
+    if n <= 100:
+        scaled_target = int(round(points_achieved * 100))
+        scaled_weights = [int(round(w * 100)) for w in weights]
+        reachable: list[set[int]] = [set() for _ in range(correct_count + 1)]
+        reachable[0].add(0)
+        for sw in scaled_weights:
+            for cnt in range(correct_count - 1, -1, -1):
+                if not reachable[cnt]:
+                    continue
+                nxt = reachable[cnt + 1]
+                for prev_sum in reachable[cnt]:
+                    cand = prev_sum + sw
+                    if cand <= scaled_target + 1:
+                        nxt.add(cand)
+        if scaled_target not in reachable[correct_count]:
+            return False, min_pts, max_pts
+    return True, min_pts, max_pts
+
+
+def _resolve_written_score(payload: Mapping[str, Any], *, template_kind: str = "osvedceni") -> dict[str, Any]:
+    """Vypočte a striktně ověří výsledek písemného testu vázaný na konkrétní arch a jeho váhy."""
     raw_achieved = payload.get("pisemna_body_dosazene")
     if raw_achieved is None and "body_dosazene" in payload:
         raw_achieved = payload.get("body_dosazene")
@@ -330,6 +521,29 @@ def _resolve_written_score(payload: Mapping[str, Any]) -> dict[str, Any]:
                 f"Počet správných odpovědí ({correct_count}) nesmí překročit celkový počet otázek ({total_count})."
             )
 
+    weights, arch_meta = _extract_arch_weights(payload)
+    sheet_eval = _extract_arch_answers(payload, weights)
+    if sheet_eval is not None:
+        s_correct, s_total, s_points, s_max, s_weights = sheet_eval
+        if correct_count is not None and (correct_count != s_correct or total_count != s_total):
+            raise DocumentValidationError(
+                f"Zadaný počet správných odpovědí ({correct_count}/{total_count}) neodpovídá "
+                f"vyhodnocení konkrétního archu ({s_correct}/{s_total})."
+            )
+        if points_achieved is not None and (
+            abs(float(points_achieved) - float(s_points)) > 1e-6
+            or abs(float(points_max or 0) - float(s_max)) > 1e-6
+        ):
+            raise DocumentValidationError(
+                f"Zadané body ({points_achieved}/{points_max}) neodpovídají vyhodnocení "
+                f"konkrétního archu ({s_points}/{s_max})."
+            )
+        correct_count = s_correct
+        total_count = s_total
+        points_achieved = s_points
+        points_max = s_max
+        weights = s_weights
+
     manual_scores: list[tuple[str, float | int]] = []
     if payload.get("skore_pct") is not None:
         manual_scores.append(("skore_pct", _parse_score_pct(payload.get("skore_pct"), "skore_pct")))
@@ -343,45 +557,132 @@ def _resolve_written_score(payload: Mapping[str, Any]) -> dict[str, Any]:
             f"'pisemna_skore_pct' ({manual_scores[1][1]} %)."
         )
 
-    computed_pct: float | None = None
-    basis_label = ""
-    if points_achieved is not None and points_max is not None:
-        computed_pct = (float(points_achieved) / float(points_max)) * 100.0
-        basis_label = f"{points_achieved}/{points_max} bodů"
-    elif correct_count is not None and total_count is not None:
-        computed_pct = (correct_count / total_count) * 100.0
-        points_achieved = correct_count
-        points_max = total_count
-        basis_label = f"{correct_count}/{total_count} správných odpovědí"
+    has_counts = (points_achieved is not None and points_max is not None) or (
+        correct_count is not None and total_count is not None
+    )
+    if not has_counts:
+        if template_kind == "protokol" or weights is not None or bool(payload.get("vyzadovat_pocty")):
+            raise DocumentValidationError(
+                "Protokol komise vyžaduje konkrétní počty ze zkušebního archu "
+                "('spravne_odpovedi'/'celkem_otazek', 'pisemna_body_dosazene'/'pisemna_body_max' nebo 'arch_odpovedi'); "
+                "samotné procento bez počtů nelze přijmout."
+            )
+        if not manual_scores:
+            raise DocumentValidationError(
+                "Chybí platný výsledek testu ('pisemna_body_dosazene'/'pisemna_body_max', "
+                "'spravne_odpovedi'/'celkem_otazek' nebo 'skore_pct')."
+            )
+        effective_pct: int | float = manual_scores[0][1]
+        return {
+            "skore_pct": effective_pct,
+            "pisemna_skore_pct": effective_pct,
+            **arch_meta,
+        }
 
-    if computed_pct is not None:
-        normalized_pct = _normalize_number(computed_pct)
-        for field_name, manual_val in manual_scores:
-            if abs(float(manual_val) - computed_pct) > SCORE_PCT_TOLERANCE:
+    arch_rezim = "jednobodovy"
+    if weights is not None:
+        arch_total = len(weights)
+        arch_max = _normalize_number(sum(weights))
+        if total_count is not None and total_count != arch_total:
+            raise DocumentValidationError(
+                f"Celkový počet otázek ({total_count}) neodpovídá zkušebnímu archu ({arch_total} otázek)."
+            )
+        if points_max is not None and abs(float(points_max) - float(arch_max)) > 1e-6:
+            raise DocumentValidationError(
+                f"Maximum bodů ({points_max}) neodpovídá součtu vah zkušebního archu ({arch_max} bodů)."
+            )
+        total_count = arch_total
+        points_max = arch_max
+        is_unit_weight = all(abs(w - 1.0) <= 1e-9 for w in weights)
+        if is_unit_weight:
+            arch_rezim = "jednobodovy"
+            if points_achieved is not None and correct_count is not None:
+                if abs(float(points_achieved) - float(correct_count)) > 1e-9:
+                    raise DocumentValidationError(
+                        f"Rozporný výsledek jednobodového archu: dosažené body ({points_achieved}/{points_max}) "
+                        f"neodpovídají počtu správných odpovědí ({correct_count}/{total_count})."
+                    )
+            elif points_achieved is not None:
+                if not float(points_achieved).is_integer():
+                    raise DocumentValidationError(
+                        f"Jednobodový arch vyžaduje celočíselné body (zjištěno {points_achieved})."
+                    )
+                correct_count = int(points_achieved)
+            else:
+                assert correct_count is not None
+                points_achieved = correct_count
+        else:
+            arch_rezim = "vazeny"
+            if points_achieved is None:
                 raise DocumentValidationError(
-                    f"Rozporný výsledek písemného testu: zadané '{field_name}' ({manual_val} %) "
-                    f"neodpovídá vypočtenému výsledku {normalized_pct} % ({basis_label}). "
-                    "Vydání dokladu je zablokováno."
+                    "Pro vážený zkušební arch je nutné doložit dosažené body ('pisemna_body_dosazene') "
+                    "nebo konkrétní vyhodnocení otázek ('arch_odpovedi')."
                 )
-        effective_pct: int | float = normalized_pct
-    elif manual_scores:
-        effective_pct = manual_scores[0][1]
+            if correct_count is not None:
+                achievable, min_pts, max_pts = _is_weighted_score_achievable(
+                    weights, correct_count, float(points_achieved)
+                )
+                if not achievable:
+                    raise DocumentValidationError(
+                        f"Rozporný výsledek váženého archu: pro {correct_count}/{total_count} správných odpovědí "
+                        f"nelze z vah archu dosáhnout {points_achieved}/{points_max} bodů "
+                        f"(přípustný rozsah pro {correct_count} správných odpovědí: "
+                        f"{_normalize_number(min_pts)} až {_normalize_number(max_pts)} bodů)."
+                    )
     else:
-        raise DocumentValidationError(
-            "Chybí platný výsledek testu ('pisemna_body_dosazene'/'pisemna_body_max', "
-            "'spravne_odpovedi'/'celkem_otazek' nebo 'skore_pct')."
-        )
+        # Výchozí arch Akademie Polarita: jednobodové otázky (1 bod za každou správnou odpověď).
+        arch_rezim = "jednobodovy"
+        if points_achieved is not None and points_max is not None and correct_count is not None and total_count is not None:
+            if abs(float(points_achieved) - float(correct_count)) > 1e-9 or abs(float(points_max) - float(total_count)) > 1e-9:
+                raise DocumentValidationError(
+                    f"Rozporný výsledek jednobodového archu: zadané body ({points_achieved}/{points_max}) "
+                    f"neodpovídají počtu správných odpovědí ({correct_count}/{total_count}). "
+                    "Vážený test vyžaduje explicitní váhy otázek archu ('arch_vahy' nebo 'arch_odpovedi')."
+                )
+        elif points_achieved is not None and points_max is not None:
+            if not float(points_achieved).is_integer() or not float(points_max).is_integer():
+                raise DocumentValidationError(
+                    f"Jednobodový arch vyžaduje celočíselné počty bodů a otázek (zjištěno {points_achieved}/{points_max}). "
+                    "Pro vážený test doložte 'arch_vahy' nebo 'arch_odpovedi'."
+                )
+            correct_count = int(points_achieved)
+            total_count = int(points_max)
+        else:
+            assert correct_count is not None and total_count is not None
+            points_achieved = correct_count
+            points_max = total_count
+
+    assert points_achieved is not None and points_max is not None
+    computed_pct = (float(points_achieved) / float(points_max)) * 100.0
+    basis_label = (
+        f"{points_achieved}/{points_max} bodů ({arch_rezim} arch)"
+        if correct_count is None
+        else f"{points_achieved}/{points_max} bodů, {correct_count}/{total_count} správných odpovědí ({arch_rezim} arch)"
+    )
+
+    normalized_pct = _normalize_number(computed_pct)
+    for field_name, manual_val in manual_scores:
+        if abs(float(manual_val) - computed_pct) > SCORE_PCT_TOLERANCE:
+            raise DocumentValidationError(
+                f"Rozporný výsledek písemného testu: zadané '{field_name}' ({manual_val} %) "
+                f"neodpovídá vypočtenému výsledku {normalized_pct} % ({basis_label}). "
+                "Vydání dokladu je zablokováno."
+            )
+    effective_pct = normalized_pct
 
     resolved: dict[str, Any] = {
         "skore_pct": effective_pct,
         "pisemna_skore_pct": effective_pct,
+        "pisemna_body_dosazene": points_achieved,
+        "pisemna_body_max": points_max,
+        "arch_rezim": arch_rezim,
+        **arch_meta,
     }
-    if points_achieved is not None and points_max is not None:
-        resolved["pisemna_body_dosazene"] = points_achieved
-        resolved["pisemna_body_max"] = points_max
     if correct_count is not None and total_count is not None:
         resolved["spravne_odpovedi"] = correct_count
         resolved["celkem_otazek"] = total_count
+    if weights is not None:
+        resolved["arch_vahy"] = [_normalize_number(w) for w in weights]
     return resolved
 
 
@@ -771,7 +1072,7 @@ def build_document_context(
     provedeno_iso = exam_date.isoformat()
     expected_expiry = add_three_years(exam_date)
 
-    score_info = _resolve_written_score(payload)
+    score_info = _resolve_written_score(payload, template_kind=kind)
     skore_pct = score_info["skore_pct"]
     druh_cfg = DRUH_CONFIG[druh]
     druh_nazev = _optional_str(payload, "druh_nazev") or druh_cfg["nazev"]
@@ -790,7 +1091,20 @@ def build_document_context(
         "pisemna_skore_pct": score_info["pisemna_skore_pct"],
         "misto_zkousky": _optional_str(payload, "misto_zkousky") or "Praha · Elektro Akademie Polarita",
     }
-    for score_key in ("pisemna_body_dosazene", "pisemna_body_max", "spravne_odpovedi", "celkem_otazek"):
+    for score_key in (
+        "pisemna_body_dosazene",
+        "pisemna_body_max",
+        "spravne_odpovedi",
+        "celkem_otazek",
+        "arch_rezim",
+        "arch_vahy",
+        "arch_verze",
+        "arch_id",
+        "arch_varianta",
+        "arch_manifest_sha256",
+        "manifest_sha256",
+        "arch_klic_sha256",
+    ):
         if score_key in score_info:
             ctx[score_key] = score_info[score_key]
     for opt_key in (

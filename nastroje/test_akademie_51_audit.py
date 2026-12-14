@@ -139,12 +139,46 @@ class TestAuditItem06CommissionProtocolMath(unittest.TestCase):
         self.assertEqual(ctx_pass["platnost_do"], "2030-01-14")
 
     def test_weighted_points_support_and_mismatch_blocking(self) -> None:
-        """Vážený test počítá procenta z pisemna_body_dosazene / pisemna_body_max a blokuje rozpor."""
+        """Vážený test počítá procenta z ověřených vah archu a blokuje jednobodový i vážený rozpor."""
+        # 1. Jednobodový arch (bez explicitních vah): 16/20 bodů + 15/20 správných MUSÍ být zablokováno!
+        unit_contradiction = self._base_protocol_payload(
+            pisemna_body_dosazene=16,
+            pisemna_body_max=20,
+            spravne_odpovedi=15,
+            celkem_otazek=20,
+            skore_pct=80,
+        )
+        with self.assertRaises(akademie_doklady.DocumentValidationError) as ctx_unit:
+            akademie_doklady.build_document_context(unit_contradiction, template_kind="protokol")
+        self.assertIn("jednobodového archu", str(ctx_unit.exception))
+
+        # 2. Samotné procento bez počtů na protokolu komise MUSÍ být zablokováno!
+        bare_pct = self._base_protocol_payload(skore_pct=80)
+        with self.assertRaises(akademie_doklady.DocumentValidationError) as ctx_bare:
+            akademie_doklady.build_document_context(bare_pct, template_kind="protokol")
+        self.assertIn("samotné procento bez počtů", str(ctx_bare.exception))
+
+        # 3. Vážený test bez předaných vah archu (24/30 bodů vs 15/20 správných) MUSÍ být zablokován!
+        unverified_weighted = self._base_protocol_payload(
+            pisemna_body_dosazene=24,
+            pisemna_body_max=30,
+            spravne_odpovedi=15,
+            celkem_otazek=20,
+            skore_pct=80,
+        )
+        with self.assertRaises(akademie_doklady.DocumentValidationError):
+            akademie_doklady.build_document_context(unverified_weighted, template_kind="protokol")
+
+        # 4. Vážený test S konkrétními vahami archu (10x2 b. + 10x1 b. = 30 b.; pro 15/20 je rozsah 20..25 b.) -> 24/30 projde!
+        weights_30 = [2] * 10 + [1] * 10
         weighted_ok = self._base_protocol_payload(
             pisemna_body_dosazene=24,
             pisemna_body_max=30,
             spravne_odpovedi=15,
             celkem_otazek=20,
+            arch_vahy=weights_30,
+            arch_verze="2027-01-r2",
+            arch_varianta="A",
             skore_pct=80,
         )
         ctx_w = akademie_doklady.build_document_context(weighted_ok, template_kind="protokol")
@@ -153,24 +187,69 @@ class TestAuditItem06CommissionProtocolMath(unittest.TestCase):
         self.assertEqual(ctx_w["pisemna_body_max"], 30)
         self.assertEqual(ctx_w["spravne_odpovedi"], 15)
         self.assertEqual(ctx_w["celkem_otazek"], 20)
+        self.assertEqual(ctx_w["arch_rezim"], "vazeny")
         self.assertEqual(ctx_w["platnost_do"], "2030-01-14")
 
-        # Rozpor u váženého testu: 23/30 = 76.67 %, ručně zadaných 80 % -> blok!
+        # 5. Nemožný součet u váženého archu: 15/20 nemůže dát 28/30 (max pro 15 správných je 25) ani 18/30 (min 20) ani 24.5!
+        for bad_pts, bad_pct in ((28, 93.33), (18, 60), (24.5, 81.67)):
+            with self.subTest(impossible_weighted_points=bad_pts):
+                imp = self._base_protocol_payload(
+                    pisemna_body_dosazene=bad_pts,
+                    pisemna_body_max=30,
+                    spravne_odpovedi=15,
+                    celkem_otazek=20,
+                    arch_vahy=weights_30,
+                    skore_pct=bad_pct,
+                    celkovy_vyrok="PROSPĚL" if bad_pct >= 80 else "NEPROSPĚL",
+                )
+                with self.assertRaises(akademie_doklady.DocumentValidationError):
+                    akademie_doklady.build_document_context(imp, template_kind="protokol")
+
+        # 6. Vyhodnocení přímo z odpovědního archu (arch_odpovedi) s přesnými vahami projde a blokuje jakýkoli rozpor.
+        sheet_ok = self._base_protocol_payload(
+            arch_odpovedi=[{"spravne": True, "vaha": 2}] * 9
+            + [{"spravne": False, "vaha": 2}]
+            + [{"spravne": True, "vaha": 1}] * 6
+            + [{"spravne": False, "vaha": 1}] * 4,
+        )
+        ctx_sheet = akademie_doklady.build_document_context(sheet_ok, template_kind="protokol")
+        self.assertEqual(ctx_sheet["pisemna_body_dosazene"], 24)
+        self.assertEqual(ctx_sheet["pisemna_body_max"], 30)
+        self.assertEqual(ctx_sheet["spravne_odpovedi"], 15)
+        self.assertEqual(ctx_sheet["celkem_otazek"], 20)
+        self.assertEqual(ctx_sheet["skore_pct"], 80)
+
+        sheet_mismatch = dict(sheet_ok, pisemna_body_dosazene=25, pisemna_body_max=30)
+        with self.assertRaises(akademie_doklady.DocumentValidationError):
+            akademie_doklady.build_document_context(sheet_mismatch, template_kind="protokol")
+
+        # 7. Rozpor u váženého testu: 23/30 = 76.67 %, ručně zadaných 80 % -> blok!
         weighted_mismatch = self._base_protocol_payload(
             pisemna_body_dosazene=23,
             pisemna_body_max=30,
+            arch_vahy=weights_30,
             skore_pct=80,
         )
         with self.assertRaises(akademie_doklady.DocumentValidationError):
             akademie_doklady.build_document_context(weighted_mismatch, template_kind="protokol")
 
-        # Tolerance 0.05 % pro zaokrouhlení: 25/30 = 83.3333 % -> 83.33 projde, 83.45 selže.
-        tol_ok = self._base_protocol_payload(pisemna_body_dosazene=25, pisemna_body_max=30, skore_pct=83.33)
+        # 8. Tolerance 0.05 % pro zaokrouhlení: 25/30 = 83.3333 % -> 83.33 projde, 83.45 selže.
+        tol_ok = self._base_protocol_payload(
+            pisemna_body_dosazene=25,
+            pisemna_body_max=30,
+            arch_vahy=weights_30,
+            skore_pct=83.33,
+        )
         self.assertEqual(
             akademie_doklady.build_document_context(tol_ok, template_kind="protokol")["skore_pct"],
             83.33,
         )
-        tol_bad = self._base_protocol_payload(pisemna_body_dosazene=25, pisemna_body_max=30, skore_pct=83.45)
+        tol_bad = self._base_protocol_payload(
+            pisemna_body_dosazene=25,
+            pisemna_body_max=30,
+            arch_vahy=weights_30,
+            skore_pct=83.45,
+        )
         with self.assertRaises(akademie_doklady.DocumentValidationError):
             akademie_doklady.build_document_context(tol_bad, template_kind="protokol")
 
@@ -320,8 +399,15 @@ class TestAuditItem10And12MoodleProvisioning(unittest.TestCase):
         self.assertNotIn("$variantB = array_reverse($variantA);", self.php)
         self.assertIn("function polarita_select_offline_variants(", self.php)
         self.assertIn("function polarita_build_offline_sheet_manifest(", self.php)
+        self.assertIn("function polarita_load_offline_group_items_from_db(", self.php)
+        self.assertIn("function polarita_verify_frozen_manifest_matches_db(", self.php)
+        self.assertIn("function polarita_persist_frozen_manifest(", self.php)
         self.assertIn("offline_manifest_json_", self.php)
         self.assertIn("offline_manifest_sha256_", self.php)
+        self.assertIn("offline_manifest_by_oq_", self.php)
+        self.assertIn("offline_manifest_frozen_", self.php)
+        self.assertIn("offline_manifest_pending_next_", self.php)
+        self.assertIn("questionbankentryid", self.php)
         self.assertIn("answer_key_hash", self.php)
 
         # Oba prezenční kurzy mají dostatečný fond (>= 2 * question_count) pro zcela disjunktní varianty A a B.
@@ -333,6 +419,92 @@ class TestAuditItem10And12MoodleProvisioning(unittest.TestCase):
                 2 * int(oq["question_count"]),
                 f"{code} nemá dostatek otázek ({pool}) pro 100 % disjunktní varianty A a B (2 * {oq['question_count']}).",
             )
+
+    def test_frozen_manifest_never_mutated_after_question_bank_version_bump(self) -> None:
+        """Audit 5.2 (str. 5): aktualizace otázky v bance nesmí přepsat zmrazený manifest použitého archu (40/40 E2A)."""
+        bridge_mod = _load_module("polarita_akademie_bridge_52", PROD_DIR / "polarita-akademie-bridge.py")
+        reg = bridge_mod.FrozenArchManifestRegistry()
+
+        variant_a_v1 = [
+            {
+                "slot": i,
+                "code": f"E2A-A-{i:02d}",
+                "questionid": 1000 + i,
+                "questionbankentryid": 500 + i,
+                "version": 1,
+                "weight": 1.0,
+                "answer_key_hash": f"hash-a-{i:02d}-v1",
+            }
+            for i in range(1, 21)
+        ]
+        variant_b_v1 = [
+            {
+                "slot": i,
+                "code": f"E2A-B-{i:02d}",
+                "questionid": 2000 + i,
+                "questionbankentryid": 600 + i,
+                "version": 1,
+                "weight": 1.0,
+                "answer_key_hash": f"hash-b-{i:02d}-v1",
+            }
+            for i in range(1, 21)
+        ]
+        manifest_v1 = {
+            "course_code": "AKAD-E2A-ELEKTRO",
+            "offlinequiz_id": 2,
+            "variant_a": variant_a_v1,
+            "variant_b": variant_b_v1,
+        }
+        frozen = reg.freeze_manifest(
+            "AKAD-E2A-ELEKTRO:oq2",
+            manifest_v1,
+            term_codes=["TERM-E2A-EL-2027-01-14"],
+        )
+        self.assertTrue(frozen["immutable"])
+        self.assertTrue(frozen["frozen"])
+
+        # Simuluj vydání v2 jedné otázky v bance a pokus o přepsání téhož klíče archu.
+        variant_a_v2 = [dict(row) for row in variant_a_v1]
+        variant_a_v2[0]["questionid"] = 9999
+        variant_a_v2[0]["version"] = 2
+        variant_a_v2[0]["answer_key_hash"] = "hash-a-01-v2"
+        after_attempt = reg.freeze_manifest(
+            "AKAD-E2A-ELEKTRO:oq2",
+            {
+                "course_code": "AKAD-E2A-ELEKTRO",
+                "offlinequiz_id": 2,
+                "variant_a": variant_a_v2,
+                "variant_b": variant_b_v1,
+            },
+            term_codes=["TERM-E2A-EL-2027-01-14"],
+        )
+
+        # Zmrazený manifest zůstává 100% totožný (40/40) s původním klíčem v1!
+        self.assertEqual(after_attempt["manifest_sha256"], frozen["manifest_sha256"])
+        check_orig = bridge_mod.verify_frozen_arch_manifest(after_attempt, variant_a_v1, variant_b_v1)
+        self.assertTrue(check_orig["ok"])
+        self.assertEqual(check_orig["checked_positions"], 40)
+        self.assertEqual(check_orig["mismatch_count"], 0)
+
+        # Kontrola proti zmutované v2 musí přesně nahlásit nesoulad 1/40.
+        check_drifted = bridge_mod.verify_frozen_arch_manifest(after_attempt, variant_a_v2, variant_b_v1)
+        self.assertFalse(check_drifted["ok"])
+        self.assertEqual(check_drifted["mismatch_count"], 1)
+        self.assertEqual(reg.get_by_term("TERM-E2A-EL-2027-01-14")["manifest_sha256"], frozen["manifest_sha256"])
+
+        # komise.php musí ověřovat váhy archu i vazbu na frozen manifest.
+        komise_php = KOMISE_PHP_PATH.read_text(encoding="utf-8")
+        self.assertIn("offlinequiz_group_questions", komise_php)
+        self.assertIn("offline_manifest_by_oq_", komise_php)
+        self.assertIn("arch_vahy", komise_php)
+        self.assertIn("spravne_odpovedi", komise_php)
+        self.assertIn("celkem_otazek", komise_php)
+
+        # protokol_komise.typ musí obsahovat přímou pojistku proti rozporu jednobodového archu a holému procentu.
+        protokol_typ = PROTOKOL_TYP_PATH.read_text(encoding="utf-8")
+        self.assertIn("panic(", protokol_typ)
+        self.assertIn("jednobodového archu", protokol_typ)
+        self.assertIn("arch_vahy", protokol_typ)
 
     def test_student_percentage_visibility_practice_quiz_and_public_qr_verify(self) -> None:
         # 1. Moodle 4.3+/5.x reviewmaxmarks + reviewmarks + reviewoverallfeedback + zobrazení procent v kurzu.

@@ -1,0 +1,12 @@
+[Unit]
+Description=Časovač 10minutové off-site replikace PostgreSQL WAL (RPO <= 15 min)
+
+[Timer]
+OnBootSec=2min
+OnActiveSec=1min
+OnUnitActiveSec=10min
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -821,6 +821,7 @@ def build_forpsi_smtp_sender(
             "ok": True,
             "accepted": True,
             "sent": True,
+            "delivered": True,
             "transport_confirmed": True,
             "transport": "forpsi_smtp_starttls" if use_starttls else "forpsi_smtp_ssl",
             "host": host,
@@ -829,6 +830,8 @@ def build_forpsi_smtp_sender(
             "to": to_addr,
             "accepted_recipients": [to_addr],
             "refused_recipients": [],
+            "error": None,
+            "smtp_code": 250,
             "smtp_response": smtp_response,
             "message_id": msg_id,
         }
@@ -881,17 +884,85 @@ _UNCONFIRMED_STATUSES = frozenset({
 })
 
 
+_FAILED_DELIVERY_STATUSES = frozenset({
+    "failed",
+    "send_failed",
+    "error",
+    "rejected",
+    "refused",
+    "deferred",
+    "bounced",
+    "tempfail",
+    "permfail",
+    "undelivered",
+    "not_delivered",
+    "cancelled",
+    "canceled",
+    "timeout",
+})
+_SMTP_LINE_CODE_RE = re.compile(r"^\s*([1-5]\d{2})(?:[\s\-]|$)")
+_SMTP_EMBEDDED_NEG_CODE_RE = re.compile(r"(?:^|[\s(,;:/=-])([45]\d{2})(?:[\s\-),;:.]|$)")
+_SMTP_ENHANCED_CODE_RE = re.compile(r"\b([245])\.(\d{1,3})\.(\d{1,3})\b")
+_SMTP_NEGATIVE_TEXT_RE = re.compile(
+    r"\b(?:user\s+unknown|mailbox\s+unavailable|try\s+again|temp(?:orary)?\s+fail(?:ure)?|"
+    r"perm(?:anent)?\s+fail(?:ure)?|rejected|refused|deferred|bounced|greylist(?:ed)?|"
+    r"relay\s+access\s+denied|undeliverable|not\s+delivered|delivery\s+failed|denied)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_smtp_int_code(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if re.fullmatch(r"\d{3}", text):
+            return int(text)
+    return None
+
+
+def _inspect_smtp_response_text(text: str) -> tuple[int | None, list[int], str | None]:
+    """Analyzuje text odpovědi vzdáleného SMTP serveru a vrátí (finální_kód, všechny_kódy, důvod_odmítnutí)."""
+    lines = [ln.strip() for ln in re.split(r"[\r\n]+", text) if ln.strip()]
+    if not lines:
+        return None, [], "Prázdná odpověď vzdáleného SMTP serveru."
+
+    line_codes: list[int] = []
+    for ln in lines:
+        m_line = _SMTP_LINE_CODE_RE.match(ln)
+        if m_line:
+            code_val = int(m_line.group(1))
+            line_codes.append(code_val)
+            if not (200 <= code_val <= 299):
+                return code_val, line_codes, f"SMTP odpověď obsahuje záporný nebo nefinální kód {code_val}: {ln!r}"
+        for m_neg in _SMTP_EMBEDDED_NEG_CODE_RE.finditer(ln):
+            neg_code = int(m_neg.group(1))
+            return neg_code, [*line_codes, neg_code], f"SMTP odpověď obsahuje chybový kód {neg_code}: {ln!r}"
+        for m_enh in _SMTP_ENHANCED_CODE_RE.finditer(ln):
+            if m_enh.group(1) in {"4", "5"}:
+                enh = f"{m_enh.group(1)}.{m_enh.group(2)}.{m_enh.group(3)}"
+                return None, line_codes, f"SMTP odpověď obsahuje chybový rozšířený kód {enh}: {ln!r}"
+        if _SMTP_NEGATIVE_TEXT_RE.search(ln):
+            return None, line_codes, f"SMTP odpověď hlásí odmítnutí nebo selhání doručení: {ln!r}"
+
+    final_match = _SMTP_LINE_CODE_RE.match(lines[-1])
+    final_code = int(final_match.group(1)) if final_match else None
+    if final_code is not None and not (200 <= final_code <= 299):
+        return final_code, line_codes, f"Finální SMTP kód není kladný 2xx ({final_code}): {lines[-1]!r}"
+    return final_code, line_codes, None
+
+
 def _evaluate_sender_confirmation(
     sender_res: Any,
     *,
     expected_recipient: str | None = None,
 ) -> tuple[bool, str, str]:
-    """Fail-closed ověření skutečného vzdáleného SMTP/API doručení.
+    """Fail-closed ověření skutečného vzdáleného SMTP/API doručení pro libovolný (i výměnný) adaptér.
 
-    Nikdy nepřijímá pouhé lokální přidělení ``message_id`` ani lokální spool/frontu.
-    Vyžaduje výslovné potvrzení vzdáleného přenosu (``transport_confirmed=True``,
-    ``sent=True``, ``accepted=True``, nevypuštěný ne-lokální ``transport``,
-    potvrzeného příjemce v ``accepted_recipients`` a odpověď vzdáleného serveru).
+    Nikdy nepřijímá pouhé lokální přidělení ``message_id``, lokální spool/frontu,
+    libovolný neprázdný text odpovědi bez kladného SMTP kódu ``200..299`` ani protichůdné příznaky.
     """
     if not isinstance(sender_res, Mapping):
         return False, "send_failed", "Přepravce nevrátil strukturované potvrzení převzetí zprávy."
@@ -900,16 +971,36 @@ def _evaluate_sender_confirmation(
         sender_res.get("ok") is False
         or sender_res.get("sent") is False
         or sender_res.get("accepted") is False
+        or ("delivered" in sender_res and sender_res.get("delivered") is not True)
     ):
-        return False, "send_failed", "Přepravce výslovně nepotvrdil odeslání zprávy."
+        return False, "send_failed", "Přepravce výslovně nepotvrdil odeslání nebo doručení zprávy."
 
-    for refused_key in ("refused", "refused_recipients", "rejected_recipients"):
+    for neg_flag in ("failed", "rejected", "refused", "deferred", "bounced", "partial_failure", "error_flag", "timeout"):
+        if sender_res.get(neg_flag) is True:
+            return False, "send_failed", f"Přepravce hlásí protichůdný chybový příznak ({neg_flag}=True)."
+
+    for err_key in ("error", "errors", "smtp_error", "error_message", "exception", "failure_reason", "last_error"):
+        err_val = sender_res.get(err_key)
+        if err_val not in (None, "", [], {}, False):
+            return False, "send_failed", f"Přepravce vrátil chybu v poli '{err_key}': {err_val!r}"
+
+    for refused_key in (
+        "refused",
+        "refused_recipients",
+        "rejected_recipients",
+        "failed_recipients",
+        "deferred_recipients",
+        "bounced_recipients",
+    ):
         refused_val = sender_res.get(refused_key)
         if refused_val:
-            return False, "send_failed", f"Přepravce odmítl příjemce ({refused_key})."
+            return False, "send_failed", f"Přepravce odmítl nebo odložil příjemce ({refused_key})."
 
     raw_status = str(sender_res.get("status") or "").strip().lower()
     raw_transport = str(sender_res.get("transport") or sender_res.get("mode") or "").strip().lower()
+
+    if raw_status in _FAILED_DELIVERY_STATUSES:
+        return False, "send_failed", f"Přepravce hlásí neúspěšný stav doručení ({raw_status})."
 
     if (
         sender_res.get("local_only") is True
@@ -924,7 +1015,7 @@ def _evaluate_sender_confirmation(
             "Adaptér zprávu pouze zařadil lokálně/do spoolu bez potvrzeného vzdáleného SMTP přenosu.",
         )
 
-    if sender_res.get("transport_confirmed") is False or raw_status in _UNCONFIRMED_STATUSES:
+    if sender_res.get("dry_run") is True or sender_res.get("transport_confirmed") is False or raw_status in _UNCONFIRMED_STATUSES:
         return (
             False,
             "not_sent_unconfirmed_transport",
@@ -942,11 +1033,12 @@ def _evaluate_sender_confirmation(
         sender_res.get("transport_confirmed") is not True
         or sender_res.get("accepted") is not True
         or sender_res.get("sent") is not True
+        or ("ok" in sender_res and sender_res.get("ok") is not True)
     ):
         return (
             False,
             "not_sent_unconfirmed_transport",
-            "Chybí výslovné potvrzení vzdáleného přenosu (transport_confirmed=True, accepted=True, sent=True).",
+            "Chybí konzistentní kladné potvrzení vzdáleného přenosu (ok=True, transport_confirmed=True, accepted=True, sent=True).",
         )
 
     accepted_rcpts = sender_res.get("accepted_recipients")
@@ -963,24 +1055,112 @@ def _evaluate_sender_confirmation(
             "not_sent_unconfirmed_transport",
             "Seznam přijatých příjemců (accepted_recipients) je prázdný.",
         )
-    if expected_recipient is not None and expected_recipient.strip().lower() not in norm_rcpts:
+    expected_norm = expected_recipient.strip().lower() if expected_recipient is not None else None
+    if expected_norm is not None:
+        if expected_norm not in norm_rcpts:
+            return (
+                False,
+                "send_failed",
+                f"Vzdálený server nepotvrdil cílového příjemce {expected_recipient}.",
+            )
+        for to_key in ("to", "recipient"):
+            raw_to = sender_res.get(to_key)
+            if isinstance(raw_to, str) and raw_to.strip() and raw_to.strip().lower() != expected_norm:
+                return (
+                    False,
+                    "send_failed",
+                    f"Potvrzený příjemce v poli '{to_key}' ({raw_to}) neodpovídá cílovému příjemci {expected_recipient}.",
+                )
+
+    # Kontrola případné per-recipient mapy odpovědí (pokud ji výměnný adaptér předal).
+    for per_rcpt_key in ("recipient_responses", "per_recipient_status", "rcpt_responses"):
+        per_map = sender_res.get(per_rcpt_key)
+        if isinstance(per_map, Mapping):
+            norm_map = {str(k).strip().lower(): v for k, v in per_map.items()}
+            targets = [expected_norm] if expected_norm is not None else list(norm_rcpts)
+            for target in targets:
+                if target not in norm_map:
+                    return False, "send_failed", f"V poli '{per_rcpt_key}' chybí potvrzení pro příjemce {target}."
+                entry = norm_map[target]
+                if isinstance(entry, (tuple, list)) and entry:
+                    r_code = _parse_smtp_int_code(entry[0])
+                    if r_code is None or not (200 <= r_code <= 299):
+                        return False, "send_failed", f"Příjemce {target} nemá kladný SMTP kód 2xx ({entry!r})."
+                elif isinstance(entry, int) and not isinstance(entry, bool):
+                    if not (200 <= entry <= 299):
+                        return False, "send_failed", f"Příjemce {target} nemá kladný SMTP kód 2xx ({entry})."
+                elif isinstance(entry, str):
+                    r_final, _, r_err = _inspect_smtp_response_text(entry)
+                    if r_err or r_final is None or not (200 <= r_final <= 299):
+                        return False, "send_failed", f"Příjemce {target} nemá kladnou SMTP 2xx odpověď: {r_err or entry!r}"
+
+    # Kontrola všech explicitních číselných polí SMTP kódu (musí být v 200..299 a bez rozporu).
+    explicit_codes: list[tuple[str, int]] = []
+    for code_key in ("smtp_code", "smtp_status", "status_code", "response_code", "code"):
+        if code_key in sender_res and sender_res.get(code_key) not in (None, ""):
+            parsed_code = _parse_smtp_int_code(sender_res.get(code_key))
+            if parsed_code is None:
+                return (
+                    False,
+                    "send_failed",
+                    f"Neplatný SMTP kód v poli '{code_key}': {sender_res.get(code_key)!r}",
+                )
+            if not (200 <= parsed_code <= 299):
+                return (
+                    False,
+                    "send_failed",
+                    f"Vzdálený SMTP server vrátil záporný/nekladný kód {parsed_code} v poli '{code_key}'.",
+                )
+            explicit_codes.append((code_key, parsed_code))
+    if len({c for _, c in explicit_codes}) > 1:
         return (
             False,
             "send_failed",
-            f"Vzdálený server nepotvrdil cílového příjemce {expected_recipient}.",
+            f"Rozporné SMTP kódy v odpovědi adaptéru: {explicit_codes!r}",
         )
+    explicit_code: int | None = explicit_codes[0][1] if explicit_codes else None
 
-    remote_resp = (
-        str(sender_res.get("smtp_response") or "").strip()
-        or str(sender_res.get("server_response") or "").strip()
-        or str(sender_res.get("remote_response") or "").strip()
-        or str(sender_res.get("provider_receipt") or "").strip()
-    )
-    if not remote_resp:
+    # Kontrola všech textových odpovědí vzdáleného serveru (odmítne 4xx/5xx i prostý text bez 2xx důkazu).
+    response_fields: list[tuple[str, str]] = []
+    for resp_key in ("smtp_response", "server_response", "remote_response", "provider_receipt"):
+        val = str(sender_res.get(resp_key) or "").strip()
+        if val:
+            response_fields.append((resp_key, val))
+
+    if not response_fields:
         return (
             False,
             "not_sent_unconfirmed_transport",
             "Chybí odpověď vzdáleného SMTP/API serveru (smtp_response / server_response).",
+        )
+
+    text_final_codes: list[int] = []
+    for resp_key, resp_text in response_fields:
+        final_code, _all_codes, err_reason = _inspect_smtp_response_text(resp_text)
+        if err_reason is not None:
+            return False, "send_failed", f"Neplatná odpověď v poli '{resp_key}': {err_reason}"
+        if final_code is not None:
+            if explicit_code is not None and final_code != explicit_code:
+                return (
+                    False,
+                    "send_failed",
+                    f"Rozpor mezi explicitním SMTP kódem ({explicit_code}) a kódem v '{resp_key}' ({final_code}).",
+                )
+            text_final_codes.append(final_code)
+
+    if len(set(text_final_codes)) > 1:
+        return (
+            False,
+            "send_failed",
+            f"Rozporné finální SMTP kódy v polích odpovědi: {text_final_codes!r}",
+        )
+
+    verified_code = explicit_code if explicit_code is not None else (text_final_codes[0] if text_final_codes else None)
+    if verified_code is None or not (200 <= verified_code <= 299):
+        return (
+            False,
+            "send_failed",
+            "Chybí ověřený finální kladný SMTP stavový kód 2xx (200..299); libovolný neprázdný text nestačí.",
         )
 
     return True, "access_resent", ""
@@ -1007,12 +1187,23 @@ def classify_mail_delivery_result(
         expected_recipient=expected_recipient,
     )
     if confirmed:
+        resolved_code = _parse_smtp_int_code(sender_res.get("smtp_code"))
+        if resolved_code is None:
+            for resp_key in ("smtp_response", "server_response", "remote_response", "provider_receipt"):
+                val = str(sender_res.get(resp_key) or "").strip()
+                if val:
+                    fc, _, _ = _inspect_smtp_response_text(val)
+                    if fc is not None:
+                        resolved_code = fc
+                        break
         return {
             "ok": True,
             "sent": True,
+            "delivered": True,
             "accepted": True,
             "transport_confirmed": True,
             "status": "sent",
+            "smtp_code": resolved_code,
             "accepted_recipients": list(sender_res.get("accepted_recipients") or []),
             "message_id": str(sender_res.get("message_id") or "").strip(),
             "result": dict(sender_res),
@@ -1020,6 +1211,7 @@ def classify_mail_delivery_result(
     return {
         "ok": False,
         "sent": False,
+        "delivered": False,
         "accepted": False,
         "transport_confirmed": False,
         "status": status,

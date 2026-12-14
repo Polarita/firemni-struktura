@@ -158,6 +158,40 @@ class VsEvidenceLedger:
                 return self.verify_unique(ref, cand)
         raise VsCollisionError(f"Nepodařilo se alokovat jedinečný VS pro objednávku {ref!r}.")
 
+    def sync_server_allocation(self, order_ref: str, server_vs: str) -> str:
+        """Zaznamená a ověří autoritativní VS přidělený serverem (Medusa / PG public.polarita_vs_evidence)."""
+        return self.verify_unique(order_ref, server_vs)
+
+
+def resolve_authoritative_vs(
+    order: dict | None = None,
+    *,
+    order_ref: str | None = None,
+    vs_ledger: VsEvidenceLedger | None = None,
+) -> str:
+    """Vyhodnotí autoritativní VS z objednávky (server metadata) a volitelně jej ověří v evidenci VS."""
+    order_map = order if isinstance(order, dict) else {}
+    meta = order_map.get("metadata") if isinstance(order_map.get("metadata"), dict) else {}
+    ref = str(order_ref or order_map.get("id") or order_map.get("display_id") or "").strip()
+    server_candidates = (
+        order_map.get("variable_symbol"),
+        order_map.get("vs"),
+        meta.get("variable_symbol"),
+        meta.get("vs"),
+    )
+    for cand in server_candidates:
+        clean = str(cand or "").strip()
+        if re.fullmatch(r"[0-9]{1,10}", clean) and int(clean) > 0:
+            if vs_ledger is not None and ref:
+                return vs_ledger.sync_server_allocation(ref, clean)
+            return clean
+    if not ref:
+        raise ValueError("Chybí identifikátor objednávky pro odvození VS.")
+    display_ref = order_map.get("display_id")
+    if vs_ledger is not None:
+        return vs_ledger.allocate(ref, preferred_vs=display_ref)
+    return odvod_unikatni_vs(display_ref if display_ref is not None else ref)
+
 
 def spayd_pro_platbu(
     castka: str,

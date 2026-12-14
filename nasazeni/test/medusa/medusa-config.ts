@@ -25,7 +25,7 @@ module.exports = defineConfig({
     sessionOptions: { name: "pol_medusa_sid", resave: false, saveUninitialized: false },
     databaseDriverOptions: {
       connection: pgConnection,
-      pool: { min: 0, max: 4 },
+      pool: { min: 2, max: 16, idleTimeoutMillis: 30_000, acquireTimeoutMillis: 30_000 },
     },
     http: { storeCors: origin, adminCors: origin, authCors: origin,
       jwtSecret: secret("medusa-jwt"), cookieSecret: secret("medusa-cookie") },

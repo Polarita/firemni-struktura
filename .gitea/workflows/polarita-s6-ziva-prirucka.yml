@@ -1,4 +1,4 @@
-# Gitea Actions pipeline pro Blok 18 / Balíček S6 — Samo-dokumentující E2E testy a živá příručka (Polarita-5.1).
+# Gitea Actions pipeline pro Blok 18 / Balíček S6 — Samo-dokumentující E2E testy a živá příručka (Polarita-5.2).
 # Běží v režimu host v kontejneru polarita-incus bez Dockeru, bez akcí z tržiště a bez přístupu k produkčním tajemstvím.
 name: polarita-s6-ziva-prirucka
 
@@ -13,7 +13,9 @@ jobs:
     runs-on: polarita-incus
     env:
       PYTHONDONTWRITEBYTECODE: "1"
-      POLARITA_E2E_BASE_URL: ${{ vars.POLARITA_E2E_BASE_URL }}
+      # Cílové testovací prostředí S6: prioritu má Gitea proměnná vars.POLARITA_E2E_BASE_URL,
+      # výchozí bezpečná lokální adresa v Incus odpovídá e2e/playwright.config.mjs (bez tajemství, bez produkce).
+      POLARITA_E2E_BASE_URL: ${{ vars.POLARITA_E2E_BASE_URL || 'http://127.0.0.1:18180' }}
     steps:
       - name: Checkout místním gitem (bez akce z tržiště)
         env:

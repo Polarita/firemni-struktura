@@ -21,11 +21,111 @@ if (!$result->timefinish || (int)$result->timefinish > (int)$issue->timecreated)
     throw new RuntimeException('Vydání osvědčení musí následovat po vyhodnocení zkoušky.');
 }
 $group = $DB->get_record('offlinequiz_groups', ['id' => $result->offlinegroupid], '*', MUST_EXIST);
-$maxPoints = (float)$group->sumgrades;
-if ($maxPoints <= 0.0) {
-    throw new RuntimeException('Cvičná zkouška nemá platné maximum bodů.');
+$groupQuestions = array_values($DB->get_records(
+    'offlinequiz_group_questions',
+    ['offlinequizid' => $quizcm->instance, 'offlinegroupid' => $group->id],
+    'slot ASC, position ASC, id ASC'
+));
+if (!$groupQuestions) {
+    throw new RuntimeException('Konkrétní zkušební arch nemá přiřazené žádné otázky.');
 }
-$computedPct = round(((float)$result->sumgrades / $maxPoints) * 100.0, 2);
+$archWeights = [];
+$weightsSum = 0.0;
+$isUnitWeightArch = true;
+foreach ($groupQuestions as $gq) {
+    $w = (float)$gq->maxmark;
+    if ($w <= 0.0) {
+        $qMark = $DB->get_field('question', 'defaultmark', ['id' => (int)$gq->questionid]);
+        $w = (float)($qMark ?: 1.0);
+    }
+    if ($w <= 0.0) {
+        throw new RuntimeException('Otázka v archu má neplatnou váhu (<= 0).');
+    }
+    $archWeights[] = round($w, 4);
+    $weightsSum += $w;
+    if (abs($w - 1.0) > 1e-6) {
+        $isUnitWeightArch = false;
+    }
+}
+$totalQuestions = count($archWeights);
+$maxPoints = round($weightsSum, 4);
+if ($maxPoints <= 0.0 || abs((float)$group->sumgrades - $maxPoints) > 0.01) {
+    throw new RuntimeException('Součet vah otázek zkušebního archu neodpovídá maximu bodů v Moodle.');
+}
+
+// Ověř vazbu na neměnný (frozen) manifest konkrétního archu, pokud je pro tento offlinequiz uložen.
+$variantLetter = ((int)$group->groupnumber === 2) ? 'B' : 'A';
+$manifestVariantKey = ($variantLetter === 'B') ? 'variant_b' : 'variant_a';
+$frozenManifestSha = null;
+$frozenManifestJson = (string)(get_config('polarita_akademie', 'offline_manifest_by_oq_' . (int)$quizcm->instance) ?: '');
+if ($frozenManifestJson === '' && !empty($course->shortname)) {
+    $frozenManifestJson = (string)(get_config('polarita_akademie', 'offline_manifest_json_' . (string)$course->shortname) ?: '');
+}
+if ($frozenManifestJson !== '') {
+    $frozenManifest = json_decode($frozenManifestJson, true, 64, JSON_THROW_ON_ERROR);
+    if (is_array($frozenManifest) && !empty($frozenManifest[$manifestVariantKey]) && is_array($frozenManifest[$manifestVariantKey])) {
+        $manifestRows = array_values($frozenManifest[$manifestVariantKey]);
+        if (count($manifestRows) !== $totalQuestions) {
+            throw new RuntimeException('Počet otázek v neměnném manifestu neodpovídá použitému zkušebnímu archu.');
+        }
+        foreach ($groupQuestions as $idx => $gq) {
+            $mRow = $manifestRows[$idx] ?? null;
+            if (!is_array($mRow) || (int)($mRow['questionid'] ?? 0) !== (int)$gq->questionid) {
+                throw new RuntimeException('Neměnný manifest archu nesouhlasí s použitou verzí otázky na pozici ' . ($idx + 1) . '.');
+            }
+        }
+        $frozenManifestSha = (string)($frozenManifest['manifest_sha256'] ?? '');
+    }
+}
+
+$achievedPoints = round((float)$result->sumgrades, 4);
+if ($achievedPoints < 0.0 || $achievedPoints > $maxPoints + 1e-6) {
+    throw new RuntimeException('Dosažené body přesahují přípustný rozsah zkušebního archu.');
+}
+$correctCount = null;
+if (!empty($result->usageid)) {
+    $qaRows = $DB->get_records('question_attempts', ['questionusageid' => (int)$result->usageid], 'slot ASC');
+    if (count($qaRows) === $totalQuestions) {
+        $correctFromUsage = 0;
+        $pointsFromUsage = 0.0;
+        $idx = 0;
+        foreach ($qaRows as $qa) {
+            $steps = $DB->get_records(
+                'question_attempt_steps',
+                ['questionattemptid' => (int)$qa->id],
+                'sequencenumber DESC',
+                'id, fraction',
+                0,
+                1
+            );
+            $lastStep = $steps ? reset($steps) : null;
+            $frac = ($lastStep && $lastStep->fraction !== null) ? (float)$lastStep->fraction : 0.0;
+            $w = $archWeights[$idx];
+            if ($frac >= 0.9999) {
+                $correctFromUsage++;
+            }
+            $pointsFromUsage += ($frac * $w);
+            $idx++;
+        }
+        if (abs($pointsFromUsage - $achievedPoints) <= 0.01) {
+            $correctCount = $correctFromUsage;
+        }
+    }
+}
+if ($correctCount === null) {
+    if ($isUnitWeightArch) {
+        if (abs($achievedPoints - round($achievedPoints)) > 1e-6) {
+            throw new RuntimeException('Jednobodový arch vyžaduje celočíselný počet dosažených bodů.');
+        }
+        $correctCount = (int)round($achievedPoints);
+    } else {
+        throw new RuntimeException('Vážený zkušební arch vyžaduje doložený počet správných odpovědí z konkrétního vyhodnocení.');
+    }
+}
+if ($isUnitWeightArch && (abs($achievedPoints - (float)$correctCount) > 1e-6 || abs($maxPoints - (float)$totalQuestions) > 1e-6)) {
+    throw new RuntimeException('Rozporný výsledek jednobodového archu: dosažené body neodpovídají počtu správných odpovědí.');
+}
+$computedPct = round(($achievedPoints / $maxPoints) * 100.0, 2);
 if (abs($computedPct - (float)$data['znamky']['a']['procent']) > 0.05 || $computedPct < 80.0) {
     throw new RuntimeException('Vypočtené procento z dosažených bodů neodpovídá předanému výsledku.');
 }
@@ -37,8 +137,12 @@ if ($exam->format('m') !== $end->format('m')) {
 $source = hash('sha256', $CFG->wwwroot . ':' . $issue->id . ':' . $issue->code);
 $record = ['rezim' => 'TEST', 'druh' => 'elektrotechnik', 'zkouska' => (int)$result->id,
     'vydani' => $source, 'osvedceni_sha256' => $data['osvedceni'], 'osoba' => $recipient->username,
-    'procent' => (int)round($computedPct), 'pisemna_body_dosazene' => (float)$result->sumgrades,
-    'pisemna_body_max' => $maxPoints, 'provedeno' => $exam->format(DATE_ATOM),
+    'procent' => (int)round($computedPct), 'pisemna_body_dosazene' => $achievedPoints,
+    'pisemna_body_max' => $maxPoints, 'spravne_odpovedi' => $correctCount,
+    'celkem_otazek' => $totalQuestions, 'arch_varianta' => $variantLetter,
+    'arch_rezim' => $isUnitWeightArch ? 'jednobodovy' : 'vazeny',
+    'arch_vahy' => $archWeights, 'arch_manifest_sha256' => $frozenManifestSha,
+    'provedeno' => $exam->format(DATE_ATOM),
     'platnost_do' => $end->format('Y-m-d'), 'komise' => ['TEST-PREDS-1001', 'TEST-CLEN-02', 'TEST-CLEN-03']];
 $pdf = new pdf();
 $pdf->setPrintHeader(false);

@@ -2273,6 +2273,11 @@ class GeminiLiveWebSocketClient:
             if mask:
                 data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
             if op == 0x08:  # Close
+                if len(data) >= 2:
+                    close_code = struct.unpack("!H", data[:2])[0]
+                    close_reason = data[2:].decode("utf-8", errors="replace").strip()
+                    detail = f" (kód {close_code}: {close_reason})" if close_reason else f" (kód {close_code})"
+                    raise _LiveWsClosed(f"Server uzavřel WebSocket{detail}.")
                 raise _LiveWsClosed("Server uzavřel WebSocket.")
             if op == 0x09:  # Ping -> Pong
                 await self._send_frame(0x0A, data)
@@ -2509,8 +2514,32 @@ class VoiceAgentServer:
         tx_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=400)
         stop_ev = asyncio.Event()
         frame_bytes = PSTN_FRAME_SAMPLES * 2
+        silence_frame = b"\x00" * frame_bytes
         tx_remainder = bytearray()
         decided = False
+
+        async def _tx_loop() -> None:
+            frame_sec = FRAME_DURATION_MS / 1000.0
+            next_tick = time.monotonic()
+            while not stop_ev.is_set():
+                now = time.monotonic()
+                if next_tick > now:
+                    await asyncio.sleep(next_tick - now)
+                else:
+                    next_tick = now
+                try:
+                    fr = tx_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    fr = silence_frame
+                try:
+                    writer.write(encode_audio_frame(fr))
+                    await writer.drain()
+                except Exception:
+                    stop_ev.set()
+                    return
+                next_tick += frame_sec
+
+        tx_task = asyncio.create_task(_tx_loop())
 
         try:
             await client.connect(
@@ -2523,6 +2552,9 @@ class VoiceAgentServer:
             await client.send_greeting_trigger(anna, override_text=greeting)
         except Exception as exc:
             print(f"owner_screen connect error: {exc}", file=sys.stderr, flush=True)
+            stop_ev.set()
+            tx_task.cancel()
+            await asyncio.gather(tx_task, return_exceptions=True)
             state["accepted"] = False
             state["owner_message"] = "Jednatel je momentálně nedostupný."
             state["decision_event"].set()
@@ -2557,28 +2589,6 @@ class VoiceAgentServer:
                 state["accepted"] = False
                 state["owner_message"] = msg_for_caller or "Pan jednatel je nyní zaneprázdněn a ozve se vám později."
             state["decision_event"].set()
-
-        async def _tx_loop() -> None:
-            frame_sec = FRAME_DURATION_MS / 1000.0
-            next_tick = time.monotonic()
-            while not stop_ev.is_set():
-                try:
-                    fr = await asyncio.wait_for(tx_queue.get(), timeout=0.1)
-                except asyncio.TimeoutError:
-                    next_tick = time.monotonic()
-                    continue
-                now = time.monotonic()
-                if next_tick > now:
-                    await asyncio.sleep(next_tick - now)
-                else:
-                    next_tick = now
-                try:
-                    writer.write(encode_audio_frame(fr))
-                    await writer.drain()
-                except Exception:
-                    stop_ev.set()
-                    return
-                next_tick += frame_sec
 
         async def _rx_as_loop() -> None:
             rx_buf = bytearray()
@@ -2670,7 +2680,7 @@ class VoiceAgentServer:
                             await tx_queue.put(ch)
 
         tasks = [
-            asyncio.create_task(_tx_loop()),
+            tx_task,
             asyncio.create_task(_rx_as_loop()),
             asyncio.create_task(_rx_gem_loop()),
         ]
@@ -2718,21 +2728,25 @@ class VoiceAgentServer:
 
         async def _tx_pacing_loop() -> None:
             frame_sec = FRAME_DURATION_MS / 1000.0
+            silence_frame = b"\x00" * (PSTN_FRAME_SAMPLES * 2)
             next_tick = time.monotonic()
             while not call_stop.is_set():
-                try:
-                    frame = await asyncio.wait_for(tx_queue.get(), timeout=0.1)
-                except asyncio.TimeoutError:
-                    echo_guard.mark_tx_idle()
-                    next_tick = time.monotonic()
-                    continue
                 now = time.monotonic()
                 if next_tick > now:
                     await asyncio.sleep(next_tick - now)
                 else:
                     next_tick = now
                 try:
-                    echo_guard.register_tx_audio(frame)
+                    frame = tx_queue.get_nowait()
+                    has_speech = True
+                except asyncio.QueueEmpty:
+                    frame = silence_frame
+                    has_speech = False
+                try:
+                    if has_speech:
+                        echo_guard.register_tx_audio(frame)
+                    else:
+                        echo_guard.mark_tx_idle()
                     writer.write(encode_audio_frame(frame))
                     await writer.drain()
                 except Exception:
@@ -2845,13 +2859,15 @@ class VoiceAgentServer:
                     active_client_box[0] = client
                     await client.send_greeting_trigger(current_persona, override_text=greeting_text)
                 except Exception as exc:
+                    err_text = str(exc).strip() or repr(exc)
                     print(
                         json.dumps(
                             {
                                 "event": "gemini_live_connect_failed",
                                 "call_id": call_uuid,
                                 "agent_id": current_persona["agent_id"],
-                                "error": str(exc),
+                                "error_type": type(exc).__name__,
+                                "error": err_text,
                             },
                             ensure_ascii=False,
                         ),
@@ -2861,6 +2877,10 @@ class VoiceAgentServer:
                     await client.close()
                     if transfer_count == 0:
                         try:
+                            # Krátký srozumitelný výstražný tón před ukončením, aby volající neslyšel jen ticho
+                            fallback_pcm = synthesize_pcm_tone(sample_rate=8000, duration_ms=320, freq_hz=425.0, amplitude=0.18)
+                            for frame in chunk_pcm_frames(fallback_pcm):
+                                writer.write(encode_tlv_frame(MSG_AUDIO, frame))
                             writer.write(encode_tlv_frame(MSG_ERROR, b"\x01"))
                             await writer.drain()
                         except Exception:

@@ -382,13 +382,13 @@ def create_paperclip_directive(assignee_pid: str, title: str, description: str, 
     }
 
 OFFICE_UI_APPS: dict[str, list[str]] = {
-    "11": ["paperclip", "zulip", "vikunja", "vault", "paperless", "moodle", "chatwoot", "medusa", "umami", "traccar", "gitea", "hesla"],
+    "11": ["paperclip", "zulip", "vikunja", "vault", "paperless", "moodle", "chatwoot", "medusa", "umami", "traccar", "gitea", "hesla", "planovac"],
     "12": ["zulip", "vikunja", "vault", "umami", "moodle", "hesla"],
     "13": ["zulip", "vikunja", "vault", "medusa", "chatwoot", "moodle", "hesla"],
     "14": ["zulip", "vikunja", "vault", "paperless", "traccar", "moodle", "hesla"],
     "15": ["zulip", "vikunja", "vault", "paperless", "moodle", "hesla"],
     "16": ["zulip", "vikunja", "vault", "paperless", "chatwoot", "moodle", "hesla"],
-    "17": ["zulip", "vikunja", "vault", "gitea", "moodle", "hesla"],
+    "17": ["zulip", "vikunja", "vault", "gitea", "planovac", "moodle", "hesla"],
     "18": ["zulip", "vikunja", "vault", "moodle", "traccar", "hesla"],
 }
 
@@ -1093,16 +1093,29 @@ details.acc > .acc-body { padding:16px 20px 18px; }
 """
 
 
+_IT_PLANOVAC_IDS: frozenset[str] = frozenset({"3701", "3702", "3703", "3704", "3705"})
+
+
+def _can_access_planovac(profile: dict[str, Any]) -> bool:
+    return bool(
+        profile.get("is_executive")
+        or "17" in (profile.get("offices") or [])
+        or str(profile.get("employee_id") or "").strip() in _IT_PLANOVAC_IDS
+    )
+
+
 def visible_apps_for(profile: dict[str, Any]) -> list[str]:
     if profile["is_partner"]:
         return ["moodle"]
     if profile["is_executive"]:
-        return OFFICE_UI_APPS["11"]
+        return list(OFFICE_UI_APPS["11"])
     seen: list[str] = []
     for off in profile["offices"]:
         for k in OFFICE_UI_APPS.get(off, []):
             if k not in seen:
                 seen.append(k)
+    if _can_access_planovac(profile) and "planovac" not in seen:
+        seen.append("planovac")
     if not seen:
         seen = ["zulip", "vikunja", "moodle", "hesla"]
     return seen
@@ -1137,9 +1150,22 @@ def render_profile_page(
     bom_ce_url = f"{p}/bom-ce" if p else "/bom-ce"
     signout_url = f"{p}/oauth2/sign_out?rd=/odhlaseno"
     consent_ts = get_consent(emp_id) if emp_id != "—" else None
+    route_overrides = {
+        "reditelstvi": prehled_url,
+        "telefon_web": phone_web_url,
+        "dohled": dohled_url,
+        "planovac": planovac_url,
+        "posta": posta_url,
+        "hovory": hovory_url,
+        "ocr_faktur": ocr_faktur_url,
+        "cashflow": cashflow_url,
+        "svj": svj_url,
+        "van_wms": van_wms_url,
+        "bom_ce": bom_ce_url,
+    }
     app_keys = visible_apps_for(profile)
     app_tiles = "".join(
-        f'<a class="app-tile" href="{esc(APPS_CATALOG[k]["url"])}" target="_blank" rel="noopener noreferrer">'
+        f'<a class="app-tile" href="{esc(route_overrides.get(k, APPS_CATALOG[k]["url"]))}" target="_blank" rel="noopener noreferrer">'
         f'<strong>{esc(APPS_CATALOG[k]["title"])}</strong><span>{esc(APPS_CATALOG[k]["desc"])}</span></a>'
         for k in app_keys if k in APPS_CATALOG
     )
@@ -1417,19 +1443,6 @@ def render_profile_page(
         </div>
         """
 
-        route_overrides = {
-            "reditelstvi": prehled_url,
-            "telefon_web": phone_web_url,
-            "dohled": dohled_url,
-            "planovac": planovac_url,
-            "posta": posta_url,
-            "hovory": hovory_url,
-            "ocr_faktur": ocr_faktur_url,
-            "cashflow": cashflow_url,
-            "svj": svj_url,
-            "van_wms": van_wms_url,
-            "bom_ce": bom_ce_url,
-        }
         grouped_sections = []
         for dept_code, g_title, keys in EXEC_APP_GROUPS:
             g_tiles = []
@@ -2010,25 +2023,78 @@ WATCHED_PORTALS_FILE = Path(
 )
 
 
-def load_watched_external_portals() -> list[dict[str, str]]:
-    """Načte živý seznam sledovaných externích webů z úložiště (při prvním spuštění jej naplní z kanonu)."""
+_STOCK_CONTAINER_OS_TIMERS: frozenset[str] = frozenset({
+    "apt-daily.timer",
+    "apt-daily-upgrade.timer",
+    "dpkg-db-backup.timer",
+    "e2scrub_all.timer",
+    "fstrim.timer",
+    "logrotate.timer",
+    "man-db.timer",
+    "motd-news.timer",
+    "systemd-tmpfiles-clean.timer",
+    "ua-timer.timer",
+})
+
+_STOCK_CONTAINER_CRON_FILES: frozenset[str] = frozenset({
+    "0anacron",
+    "apt-compat",
+    "bsdmainutils",
+    "dpkg",
+    "e2scrub_all",
+    "logrotate",
+    "man-db",
+    "passwd",
+    "popularity-contest",
+    "shadow",
+})
+
+_CRON_SPECIAL_SCHEDULES: frozenset[str] = frozenset({
+    "@reboot",
+    "@yearly",
+    "@annually",
+    "@monthly",
+    "@weekly",
+    "@daily",
+    "@midnight",
+    "@hourly",
+})
+
+
+def load_watched_external_portals_status() -> tuple[list[dict[str, str]], bool, str]:
+    """Načte živý seznam sledovaných externích webů z úložiště.
+
+    Rozlišuje:
+      - soubor ještě neexistuje -> jednorázově zaseeduje výchozích 11 kanonických portálů,
+      - soubor existuje a obsahuje `[]` -> respektuje prázdný seznam uživatele (nikdy nevrací 11 výchozích!),
+      - soubor existuje, ale je nečitelný/poškozený -> vrátí `ok=False` + detail chyby bez přepsání souboru.
+    """
     with _WATCHED_PORTALS_LOCK:
-        if WATCHED_PORTALS_FILE.is_file():
+        if WATCHED_PORTALS_FILE.exists():
             try:
                 raw = json.loads(WATCHED_PORTALS_FILE.read_text(encoding="utf-8"))
-                if isinstance(raw, list) and all(isinstance(item, dict) and item.get("url") for item in raw):
-                    return raw
-            except Exception:
-                pass
+                if not isinstance(raw, list):
+                    return [], False, f"Soubor {WATCHED_PORTALS_FILE.name} neobsahuje JSON pole."
+                if not all(isinstance(item, dict) and item.get("url") for item in raw):
+                    return [], False, f"Soubor {WATCHED_PORTALS_FILE.name} obsahuje neplatnou položku bez URL."
+                return raw, True, ""
+            except Exception as exc:
+                return [], False, f"Chyba čtení {WATCHED_PORTALS_FILE.name}: {str(exc)[:180]}"
         seeded = [dict(item) for item in WATCHED_EXTERNAL_PORTALS]
         try:
             WATCHED_PORTALS_FILE.parent.mkdir(parents=True, exist_ok=True)
             tmp = WATCHED_PORTALS_FILE.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(seeded, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             tmp.replace(WATCHED_PORTALS_FILE)
-        except Exception:
-            pass
-        return seeded
+        except Exception as exc:
+            return seeded, False, f"Nepodařilo se inicializovat {WATCHED_PORTALS_FILE.name}: {str(exc)[:180]}"
+        return seeded, True, ""
+
+
+def load_watched_external_portals() -> list[dict[str, str]]:
+    """Načte živý seznam sledovaných externích webů z úložiště (bez tichého přepisování prázdného seznamu)."""
+    items, _ok, _err = load_watched_external_portals_status()
+    return items
 
 
 def save_watched_external_portals(items: list[dict[str, str]]) -> None:
@@ -2052,171 +2118,362 @@ def _load_latest_ticr_receipt() -> dict[str, Any] | None:
     return None
 
 
-def _discover_running_containers() -> list[str]:
-    """Dynamicky zjistí všechny aktuálně běžící kontejnery na polarita-hq."""
+def _discover_running_containers_checked() -> tuple[list[str], bool, str]:
+    """Dynamicky zjistí všechny aktuálně běžící kontejnery na polarita-hq včetně stavu zdroje."""
     try:
         out = subprocess.check_output(
             ["incus", "list", "-c", "n", "status=running", "--format", "csv"],
             text=True,
-            timeout=10,
-            stderr=subprocess.DEVNULL,
+            timeout=20,
+            stderr=subprocess.PIPE,
         )
-        return [ln.strip() for ln in out.splitlines() if ln.strip() and re.fullmatch(r"[A-Za-z0-9._-]+", ln.strip())]
-    except Exception:
-        return []
+        cts = [ln.strip() for ln in out.splitlines() if ln.strip() and re.fullmatch(r"[A-Za-z0-9._-]+", ln.strip())]
+        return cts, True, ""
+    except Exception as exc:
+        return [], False, f"Incus list selhal: {str(exc)[:180]}"
 
 
-def _container_has_polarita_timers(cname: str) -> bool:
-    """Rychlý lokální filtr: kontroluje, zda má kontejner v rootfs definované polarita-*.timer nebo cron."""
-    rootfs = Path(f"/var/lib/incus/storage-pools/default/containers/{cname}/rootfs")
-    if not rootfs.is_dir():
+def _discover_running_containers() -> list[str]:
+    """Dynamicky zjistí všechny aktuálně běžící kontejnery na polarita-hq."""
+    cts, _ok, _err = _discover_running_containers_checked()
+    return cts
+
+
+def _parse_cron_line(line: str, *, has_user_col: bool) -> tuple[str, str, str] | None:
+    """Rozparsuje 1 řádek cronu (5polový plán i @hourly/@daily/@reboot). Vrací (schedule, user, command)."""
+    s = line.strip()
+    if not s or s.startswith("#"):
+        return None
+    first_tok = s.split(None, 1)[0]
+    if "=" in first_tok and not first_tok.startswith("@"):
+        return None
+    if first_tok.lower() in _CRON_SPECIAL_SCHEDULES:
+        if has_user_col:
+            parts = s.split(None, 2)
+            if len(parts) < 3:
+                return None
+            return parts[0], parts[1], parts[2].strip()
+        parts = s.split(None, 1)
+        if len(parts) < 2:
+            return None
+        return parts[0], "", parts[1].strip()
+    if has_user_col:
+        parts = s.split(None, 6)
+        if len(parts) < 7:
+            return None
+        return " ".join(parts[:5]), parts[5], parts[6].strip()
+    parts = s.split(None, 5)
+    if len(parts) < 6:
+        return None
+    return " ".join(parts[:5]), "", parts[5].strip()
+
+
+def _is_skippable_cron_filename(name: str) -> bool:
+    return (
+        not name
+        or name.startswith(".")
+        or name.endswith("~")
+        or ".dpkg-" in name
+        or name.endswith(".rpmsave")
+        or name.endswith(".rpmnew")
+    )
+
+
+def _collect_cron_jobs(
+    root: Path = Path("/"),
+    *,
+    host_label: str = "polarita-hq",
+    skip_stock_os: bool = False,
+) -> tuple[list[dict[str, str]], list[str]]:
+    """Kompletně prohledá `/etc/crontab`, `/etc/cron.d/*`, `/etc/cron.{hourly,daily,weekly,monthly}/*`
+    a všechny uživatelské crontaby v `/var/spool/cron/crontabs/*` (i `/etc/crontabs/*`)."""
+    rows: list[dict[str, str]] = []
+    errors: list[str] = []
+
+    # 1. /etc/crontab
+    etc_crontab = root / "etc" / "crontab"
+    if etc_crontab.is_file():
+        try:
+            for ln in etc_crontab.read_text(encoding="utf-8", errors="replace").splitlines():
+                parsed = _parse_cron_line(ln, has_user_col=True)
+                if not parsed:
+                    continue
+                sched, user, cmd = parsed
+                if skip_stock_os and "run-parts --report /etc/cron." in cmd:
+                    continue
+                rows.append({
+                    "host": host_label,
+                    "unit": "cron:/etc/crontab",
+                    "activates": cmd[:80],
+                    "schedule": sched,
+                    "active": "active",
+                    "result": "cron",
+                    "next_run": "dle cronu",
+                    "last_run": "—",
+                    "desc": f"/etc/crontab ({user}): {cmd[:95]}",
+                })
+        except Exception as exc:
+            errors.append(f"{host_label}: /etc/crontab: {exc}")
+
+    # 2. /etc/cron.d/*
+    cron_d = root / "etc" / "cron.d"
+    if cron_d.is_dir():
+        try:
+            for p_file in sorted(cron_d.iterdir(), key=lambda x: x.name):
+                if not p_file.is_file() or _is_skippable_cron_filename(p_file.name):
+                    continue
+                if skip_stock_os and p_file.name in _STOCK_CONTAINER_CRON_FILES:
+                    continue
+                try:
+                    for ln in p_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                        parsed = _parse_cron_line(ln, has_user_col=True)
+                        if not parsed:
+                            continue
+                        sched, user, cmd = parsed
+                        rows.append({
+                            "host": host_label,
+                            "unit": f"cron.d:{p_file.name}",
+                            "activates": cmd[:80],
+                            "schedule": sched,
+                            "active": "active",
+                            "result": "cron",
+                            "next_run": "dle cronu",
+                            "last_run": "—",
+                            "desc": f"/etc/cron.d/{p_file.name} ({user}): {cmd[:95]}",
+                        })
+                except Exception as exc:
+                    errors.append(f"{host_label}: /etc/cron.d/{p_file.name}: {exc}")
+        except Exception as exc:
+            errors.append(f"{host_label}: /etc/cron.d: {exc}")
+
+    # 3. /etc/cron.{hourly,daily,weekly,monthly}/*
+    for period, sched_label in (
+        ("hourly", "@hourly"),
+        ("daily", "@daily"),
+        ("weekly", "@weekly"),
+        ("monthly", "@monthly"),
+    ):
+        p_dir = root / "etc" / f"cron.{period}"
+        if not p_dir.is_dir():
+            continue
+        try:
+            for script in sorted(p_dir.iterdir(), key=lambda x: x.name):
+                if not script.is_file() or _is_skippable_cron_filename(script.name):
+                    continue
+                if skip_stock_os and script.name in _STOCK_CONTAINER_CRON_FILES:
+                    continue
+                rows.append({
+                    "host": host_label,
+                    "unit": f"cron.{period}:{script.name}",
+                    "activates": f"/etc/cron.{period}/{script.name}",
+                    "schedule": sched_label,
+                    "active": "active",
+                    "result": "cron",
+                    "next_run": "dle cronu",
+                    "last_run": "—",
+                    "desc": f"/etc/cron.{period}/{script.name}",
+                })
+        except Exception as exc:
+            errors.append(f"{host_label}: /etc/cron.{period}: {exc}")
+
+    # 4. Všechny uživatelské crontaby (/var/spool/cron/crontabs/* i Alpine /etc/crontabs/*)
+    seen_spool_dirs: set[Path] = set()
+    for spool_rel in (Path("var/spool/cron/crontabs"), Path("etc/crontabs")):
+        spool_dir = root / spool_rel
+        if not spool_dir.is_dir():
+            continue
+        try:
+            resolved_spool = spool_dir.resolve()
+        except Exception:
+            resolved_spool = spool_dir
+        if resolved_spool in seen_spool_dirs:
+            continue
+        seen_spool_dirs.add(resolved_spool)
+        try:
+            for tab_file in sorted(spool_dir.iterdir(), key=lambda x: x.name):
+                if not tab_file.is_file() or _is_skippable_cron_filename(tab_file.name):
+                    continue
+                try:
+                    for ln in tab_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                        parsed = _parse_cron_line(ln, has_user_col=False)
+                        if not parsed:
+                            continue
+                        sched, _user, cmd = parsed
+                        if skip_stock_os and cmd.startswith("run-parts /etc/periodic/"):
+                            continue
+                        rows.append({
+                            "host": host_label,
+                            "unit": f"crontab:{tab_file.name}",
+                            "activates": cmd[:80],
+                            "schedule": sched,
+                            "active": "active",
+                            "result": "cron",
+                            "next_run": "dle cronu",
+                            "last_run": "—",
+                            "desc": f"crontab ({tab_file.name}): {cmd[:95]}",
+                        })
+                except Exception as exc:
+                    errors.append(f"{host_label}: crontab {tab_file.name}: {exc}")
+        except Exception as exc:
+            errors.append(f"{host_label}: {spool_rel}: {exc}")
+
+    return rows, errors
+
+
+def _container_rootfs_path(cname: str) -> Path:
+    return Path(f"/var/lib/incus/storage-pools/default/containers/{cname}/rootfs")
+
+
+def _container_has_nonstock_systemd_timers(cname: str, *, rootfs: Path | None = None) -> bool:
+    """Kontroluje všechny systemd timer adresáře v rootfs (/etc/systemd/system, /usr/lib/systemd/system, /lib/systemd/system)."""
+    rf = rootfs if rootfs is not None else _container_rootfs_path(cname)
+    if not rf.is_dir():
         return True
     try:
-        sys_dir = rootfs / "etc" / "systemd" / "system"
-        if sys_dir.is_dir() and any(sys_dir.glob("polarita-*.timer")):
-            return True
-        cron_dir = rootfs / "etc" / "cron.d"
-        if cron_dir.is_dir() and any(cron_dir.glob("*polarita*")):
-            return True
+        etc_sys = rf / "etc" / "systemd" / "system"
+        if etc_sys.is_dir():
+            if any(p.name not in _STOCK_CONTAINER_OS_TIMERS for p in etc_sys.glob("*.timer")):
+                return True
+            wants_dir = etc_sys / "timers.target.wants"
+            if wants_dir.is_dir() and any(p.name not in _STOCK_CONTAINER_OS_TIMERS for p in wants_dir.glob("*.timer")):
+                return True
+        for lib_rel in (Path("usr/lib/systemd/system"), Path("lib/systemd/system")):
+            lib_dir = rf / lib_rel
+            if not lib_dir.is_dir():
+                continue
+            if any(lib_dir.glob("polarita-*.timer")):
+                return True
+            wants_dir = lib_dir / "timers.target.wants"
+            if wants_dir.is_dir() and any(p.name not in _STOCK_CONTAINER_OS_TIMERS for p in wants_dir.glob("*.timer")):
+                return True
         return False
     except Exception:
         return True
 
 
-def _collect_container_timers(cname: str) -> list[dict[str, str]]:
-    """Načte aktivní polarita-* časovače uvnitř kontejneru (jen pro CT, které mají polarita-*.timer)."""
-    if not _container_has_polarita_timers(cname):
-        return []
-    found: list[dict[str, str]] = []
+def _container_has_polarita_timers(cname: str, *, rootfs: Path | None = None) -> bool:
+    """Rychlý lokální filtr: kontroluje systemd timers (/etc, /usr/lib, /lib) i cron adresáře v rootfs kontejneru."""
+    rf = rootfs if rootfs is not None else _container_rootfs_path(cname)
+    if _container_has_nonstock_systemd_timers(cname, rootfs=rf):
+        return True
+    if not rf.is_dir():
+        return True
     try:
-        cout = subprocess.check_output(
-            [
-                "incus", "exec", "-T", cname, "--",
-                "systemctl", "list-timers", "--all", "--no-pager", "--no-legend",
-            ],
-            text=True,
-            timeout=12,
-            stderr=subprocess.DEVNULL,
-        )
-        crows = _parse_systemd_timers_output(cout, source_host=cname)
-        crows = [r for r in crows if r["unit"].startswith("polarita-")]
-        if crows:
-            units = [r["unit"] for r in crows]
-            try:
-                meta_raw = subprocess.check_output(
-                    [
-                        "incus", "exec", "-T", cname, "--",
-                        "systemctl", "show", "--no-pager",
-                        "-p", "Id", "-p", "Description", "-p", "ActiveState", "-p", "TimersCalendar", "-p", "TimersMonotonic",
-                        *units,
-                    ],
-                    text=True,
-                    timeout=12,
-                    stderr=subprocess.DEVNULL,
-                )
-                meta_by_id: dict[str, dict[str, str]] = {}
-                for block in meta_raw.strip().split("\n\n"):
-                    info: dict[str, str] = {}
-                    for ln in block.splitlines():
-                        if "=" in ln:
-                            k, v = ln.split("=", 1)
-                            info[k] = v
-                    if info.get("Id"):
-                        meta_by_id[info["Id"]] = info
-                for r in crows:
-                    info = meta_by_id.get(r["unit"], {})
-                    if info.get("Description"):
-                        r["desc"] = info["Description"]
-                    r["active"] = info.get("ActiveState") or r["active"]
-                    cal = info.get("TimersCalendar", "")
-                    mono = info.get("TimersMonotonic", "")
-                    m_cal = re.search(r"OnCalendar=([^;\}]+)", cal)
-                    m_mono = re.search(r"(OnUnit(?:Active|Inactive)USec=[^;\}]+)", mono)
-                    if m_cal:
-                        r["schedule"] = m_cal.group(1).strip()
-                    elif m_mono:
-                        r["schedule"] = m_mono.group(1).replace("OnUnitActiveUSec=", "každých ").replace("OnUnitInactiveUSec=", "po dokončení +").strip()
-                    r["result"] = "success"
-            except Exception:
-                pass
-        found.extend(crows)
+        cron_rows, _errs = _collect_cron_jobs(root=rf, host_label=cname, skip_stock_os=True)
+        return bool(cron_rows)
     except Exception:
-        pass
+        return True
+
+
+def _collect_container_timers(
+    cname: str,
+    *,
+    rootfs: Path | None = None,
+    errors_out: list[str] | None = None,
+) -> list[dict[str, str]]:
+    """Načte aktivní systemd časovače i cron úlohy uvnitř kontejneru bez tichého přeskakování."""
+    rf = rootfs if rootfs is not None else _container_rootfs_path(cname)
+    found: list[dict[str, str]] = []
+
+    if _container_has_nonstock_systemd_timers(cname, rootfs=rf):
+        try:
+            cout = subprocess.check_output(
+                [
+                    "incus", "exec", "-T", cname, "--",
+                    "systemctl", "list-timers", "--all", "--full", "--no-pager", "--no-legend",
+                ],
+                text=True,
+                timeout=20,
+                stderr=subprocess.PIPE,
+            )
+            crows = _parse_systemd_timers_output(cout, source_host=cname, include_all=True)
+            crows = [r for r in crows if r["unit"] not in _STOCK_CONTAINER_OS_TIMERS]
+            if crows:
+                units = [r["unit"] for r in crows]
+                try:
+                    meta_raw = subprocess.check_output(
+                        [
+                            "incus", "exec", "-T", cname, "--",
+                            "systemctl", "show", "--no-pager",
+                            "-p", "Id", "-p", "Description", "-p", "ActiveState", "-p", "TimersCalendar", "-p", "TimersMonotonic",
+                            *units,
+                        ],
+                        text=True,
+                        timeout=20,
+                        stderr=subprocess.PIPE,
+                    )
+                    meta_by_id: dict[str, dict[str, str]] = {}
+                    for block in meta_raw.strip().split("\n\n"):
+                        info: dict[str, str] = {}
+                        for ln in block.splitlines():
+                            if "=" in ln:
+                                k, v = ln.split("=", 1)
+                                info[k] = v
+                        if info.get("Id"):
+                            meta_by_id[info["Id"]] = info
+                    for r in crows:
+                        info = meta_by_id.get(r["unit"], {})
+                        if info.get("Description"):
+                            r["desc"] = info["Description"]
+                        r["active"] = info.get("ActiveState") or r["active"]
+                        cal = info.get("TimersCalendar", "")
+                        mono = info.get("TimersMonotonic", "")
+                        m_cal = re.search(r"OnCalendar=([^;\}]+)", cal)
+                        m_mono = re.search(r"(OnUnit(?:Active|Inactive)USec=[^;\}]+)", mono)
+                        if m_cal:
+                            r["schedule"] = m_cal.group(1).strip()
+                        elif m_mono:
+                            r["schedule"] = m_mono.group(1).replace("OnUnitActiveUSec=", "každých ").replace("OnUnitInactiveUSec=", "po dokončení +").strip()
+                        r["result"] = "success" if r["active"] == "active" else r["active"]
+                except Exception as exc:
+                    if errors_out is not None:
+                        errors_out.append(f"{cname} (systemctl show): {str(exc)[:120]}")
+            found.extend(crows)
+        except Exception as exc:
+            if errors_out is not None:
+                errors_out.append(f"{cname} (systemctl): {str(exc)[:140]}")
+
+    if rf.is_dir():
+        cron_rows, cron_errs = _collect_cron_jobs(root=rf, host_label=cname, skip_stock_os=True)
+        found.extend(cron_rows)
+        if errors_out is not None and cron_errs:
+            errors_out.extend(cron_errs)
+
     return found
 
 
-def _collect_host_cron_jobs() -> list[dict[str, str]]:
-    """Dynamicky dohledá případné klasické cron úlohy Polarity (/etc/cron.d/polarita* a root crontab)."""
-    rows: list[dict[str, str]] = []
-    try:
-        cron_dir = Path("/etc/cron.d")
-        if cron_dir.is_dir():
-            for p_file in sorted(cron_dir.glob("*polarita*")):
-                for ln in p_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                    s = ln.strip()
-                    if not s or s.startswith("#") or "=" in s.split()[0]:
-                        continue
-                    parts = s.split(None, 6)
-                    if len(parts) >= 7:
-                        rows.append({
-                            "host": "polarita-hq",
-                            "unit": f"cron:{p_file.name}",
-                            "activates": parts[6][:80],
-                            "schedule": " ".join(parts[:5]),
-                            "active": "active",
-                            "result": "cron",
-                            "next_run": "dle cronu",
-                            "last_run": "—",
-                            "desc": f"/etc/cron.d/{p_file.name} ({parts[5]}): {parts[6][:90]}",
-                        })
-    except Exception:
-        pass
-    try:
-        raw_tab = subprocess.check_output(["crontab", "-l"], text=True, timeout=5, stderr=subprocess.DEVNULL)
-        for ln in raw_tab.splitlines():
-            s = ln.strip()
-            if not s or s.startswith("#") or "=" in s.split()[0]:
-                continue
-            parts = s.split(None, 5)
-            if len(parts) >= 6:
-                rows.append({
-                    "host": "polarita-hq",
-                    "unit": "crontab:root",
-                    "activates": parts[5][:80],
-                    "schedule": " ".join(parts[:5]),
-                    "active": "active",
-                    "result": "cron",
-                    "next_run": "dle cronu",
-                    "last_run": "—",
-                    "desc": f"root crontab: {parts[5][:90]}",
-                })
-    except Exception:
-        pass
+def _collect_host_cron_jobs(root: Path = Path("/")) -> list[dict[str, str]]:
+    """Dynamicky dohledá všechny cron úlohy na hostu (`/etc/crontab`, `/etc/cron.d/*`, `cron.{hourly,daily,weekly,monthly}`, `/var/spool/cron/crontabs/*`)."""
+    rows, _errs = _collect_cron_jobs(root=root, host_label="polarita-hq", skip_stock_os=False)
     return rows
 
 
-def _parse_systemd_timers_output(raw_timers: str, *, source_host: str) -> list[dict[str, str]]:
-    """Zpracuje řádky z `systemctl list-timers --all --no-pager --no-legend`."""
+def _parse_systemd_timers_output(
+    raw_timers: str,
+    *,
+    source_host: str,
+    include_all: bool = True,
+) -> list[dict[str, str]]:
+    """Zpracuje řádky z `systemctl list-timers --all --full --no-pager --no-legend` bez přeskakování časovačů."""
     rows: list[dict[str, str]] = []
     for line in raw_timers.splitlines():
         line = line.strip()
         if not line:
             continue
-        m = re.search(r"([A-Za-z0-9_.@-]+\.timer)\s+([A-Za-z0-9_.@-]+\.service)\s*$", line)
+        m = re.search(r"([A-Za-z0-9_.@-]+\.timer)\s+([A-Za-z0-9_.@-]+\.(?:service|target|mount)|-)\s*$", line)
         if not m:
             continue
         unit, activates = m.group(1), m.group(2)
-        if not (
+        if not include_all and not (
             unit.startswith("polarita-")
-            or unit in ("certbot.timer", "zfs-scrub-monthly@polarita_zfs.timer", "dpkg-db-backup.timer")
+            or unit in ("certbot.timer", "zfs-scrub-monthly@polarita_zfs.timer", "dpkg-db-backup.timer", "sanoid.timer")
         ):
             continue
         prefix_part = line[: m.start()].strip()
-        # Extrakce příštího a posledního běhu (ISO/systemd datum nebo '-')
-        dates = re.findall(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+[A-Z]+", prefix_part)
+        dates = re.findall(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+[A-Z0-9+-]+", prefix_part)
         next_run = dates[0] if len(dates) >= 1 else "—"
-        last_run = dates[1] if len(dates) >= 2 else (dates[0] if prefix_part.startswith("-") and len(dates) == 1 else "—")
-        if prefix_part.startswith("-"):
+        last_run = dates[1] if len(dates) >= 2 else (dates[0] if (prefix_part.startswith("-") or prefix_part.lower().startswith("n/a")) and len(dates) == 1 else "—")
+        if prefix_part.startswith("-") or prefix_part.lower().startswith("n/a"):
             next_run = "—"
         rows.append(
             {
@@ -2234,8 +2491,67 @@ def _parse_systemd_timers_output(raw_timers: str, *, source_host: str) -> list[d
     return rows
 
 
+def summarize_paperclip_routines(
+    routines: list[dict[str, Any]],
+) -> tuple[int, int, list[dict[str, str]]]:
+    """Deduplikuje rutiny Paperclip podle ID/názvu a přesně spočítá aktivní vs. celkový počet."""
+    by_key: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for raw in routines:
+        if not isinstance(raw, dict):
+            continue
+        rid = str(raw.get("id") or "").strip()
+        title = str(raw.get("title") or "").strip()
+        key = rid or title
+        if not key:
+            continue
+        status = str(raw.get("status") or "").strip()
+        cron_val = str(raw.get("cron") or "ručně").strip() or "ručně"
+        last_run = str(raw.get("last_run") or "—").strip() or "—"
+        has_enabled_key = "enabled" in raw and raw.get("enabled") is not None and str(raw.get("enabled")).strip() != ""
+        enabled_bool = str(raw.get("enabled")).strip().lower() in ("true", "t", "1", "yes") if has_enabled_key else (status.lower() == "active")
+        if key not in by_key:
+            order.append(key)
+            by_key[key] = {
+                "id": rid,
+                "title": title or key,
+                "status": status or "unknown",
+                "crons": [cron_val],
+                "enabled_bool": enabled_bool,
+                "last_run": last_run,
+            }
+        else:
+            rec = by_key[key]
+            if cron_val and cron_val not in rec["crons"]:
+                rec["crons"].append(cron_val)
+            rec["enabled_bool"] = bool(rec["enabled_bool"] or enabled_bool)
+            if rec["last_run"] == "—" and last_run != "—":
+                rec["last_run"] = last_run
+
+    normalized: list[dict[str, str]] = []
+    active_cnt = 0
+    for key in order:
+        rec = by_key[key]
+        is_active = rec["status"].lower() == "active" and bool(rec["enabled_bool"])
+        if is_active:
+            active_cnt += 1
+        normalized.append({
+            "id": rec["id"],
+            "title": rec["title"],
+            "status": rec["status"],
+            "cron": " ; ".join(rec["crons"]),
+            "enabled": "true" if rec["enabled_bool"] else "false",
+            "last_run": rec["last_run"],
+            "is_active": "true" if is_active else "false",
+        })
+    return active_cnt, len(normalized), normalized
+
+
 def get_scheduled_tasks_snapshot(*, force: bool = False) -> dict[str, Any]:
-    """Načte vždy živý přehled všech pravidelných úloh (systemd, cron, všechny běžící kontejnery, Paperclip, TIČR)."""
+    """Načte vždy živý přehled všech pravidelných úloh (systemd, cron, všechny běžící kontejnery, Paperclip, TIČR).
+
+    Sleduje dostupnost každého zdroje zvlášť (`sources`), aby při výpadku nikdy tiše nezobrazoval `0 / 0`.
+    """
     from concurrent.futures import ThreadPoolExecutor
 
     now = time.monotonic()
@@ -2247,18 +2563,25 @@ def get_scheduled_tasks_snapshot(*, force: bool = False) -> dict[str, Any]:
     host_timers: list[dict[str, str]] = []
     container_timers: list[dict[str, str]] = []
     paperclip_routines: list[dict[str, str]] = []
+    sources: dict[str, dict[str, Any]] = {
+        "host_systemd": {"ok": True, "error": ""},
+        "host_cron": {"ok": True, "error": ""},
+        "containers": {"ok": True, "error": "", "failed_containers": []},
+        "paperclip": {"ok": True, "error": ""},
+        "watched_portals": {"ok": True, "error": ""},
+    }
 
     try:
         out = subprocess.check_output(
-            ["systemctl", "list-timers", "--all", "--no-pager", "--no-legend"],
+            ["systemctl", "list-timers", "--all", "--full", "--no-pager", "--no-legend"],
             text=True,
-            timeout=10,
-            stderr=subprocess.DEVNULL,
+            timeout=20,
+            stderr=subprocess.PIPE,
         )
-        host_timers = _parse_systemd_timers_output(out, source_host="polarita-hq")
+        host_timers = _parse_systemd_timers_output(out, source_host="polarita-hq", include_all=True)
         if host_timers:
             units = [r["unit"] for r in host_timers]
-            svcs = [r["activates"] for r in host_timers]
+            svcs = [r["activates"] for r in host_timers if r["activates"] and r["activates"] != "-"]
             meta_raw = subprocess.check_output(
                 [
                     "systemctl",
@@ -2277,8 +2600,8 @@ def get_scheduled_tasks_snapshot(*, force: bool = False) -> dict[str, Any]:
                     *units,
                 ],
                 text=True,
-                timeout=10,
-                stderr=subprocess.DEVNULL,
+                timeout=20,
+                stderr=subprocess.PIPE,
             )
             meta_by_id: dict[str, dict[str, str]] = {}
             for block in meta_raw.strip().split("\n\n"):
@@ -2290,21 +2613,22 @@ def get_scheduled_tasks_snapshot(*, force: bool = False) -> dict[str, Any]:
                 if info.get("Id"):
                     meta_by_id[info["Id"]] = info
 
-            svc_raw = subprocess.check_output(
-                ["systemctl", "show", "--no-pager", "-p", "Id", "-p", "Result", *svcs],
-                text=True,
-                timeout=10,
-                stderr=subprocess.DEVNULL,
-            )
             res_by_id: dict[str, str] = {}
-            for block in svc_raw.strip().split("\n\n"):
-                info = {}
-                for ln in block.splitlines():
-                    if "=" in ln:
-                        k, v = ln.split("=", 1)
-                        info[k] = v
-                if info.get("Id"):
-                    res_by_id[info["Id"]] = info.get("Result", "—")
+            if svcs:
+                svc_raw = subprocess.check_output(
+                    ["systemctl", "show", "--no-pager", "-p", "Id", "-p", "Result", *svcs],
+                    text=True,
+                    timeout=20,
+                    stderr=subprocess.PIPE,
+                )
+                for block in svc_raw.strip().split("\n\n"):
+                    info = {}
+                    for ln in block.splitlines():
+                        if "=" in ln:
+                            k, v = ln.split("=", 1)
+                            info[k] = v
+                    if info.get("Id"):
+                        res_by_id[info["Id"]] = info.get("Result", "—")
 
             for row in host_timers:
                 info = meta_by_id.get(row["unit"], {})
@@ -2319,48 +2643,80 @@ def get_scheduled_tasks_snapshot(*, force: bool = False) -> dict[str, Any]:
                     row["schedule"] = m_cal.group(1).strip()
                 elif m_mono:
                     row["schedule"] = m_mono.group(1).replace("OnUnitActiveUSec=", "každých ").replace("OnUnitInactiveUSec=", "po dokončení +").strip()
-    except Exception:
-        pass
+    except Exception as exc:
+        sources["host_systemd"] = {"ok": False, "error": f"systemd (polarita-hq): {str(exc)[:180]}"}
 
-    host_timers.extend(_collect_host_cron_jobs())
+    try:
+        host_cron_rows, host_cron_errs = _collect_cron_jobs(root=Path("/"), host_label="polarita-hq", skip_stock_os=False)
+        host_timers.extend(host_cron_rows)
+        if host_cron_errs:
+            sources["host_cron"] = {"ok": False, "error": "; ".join(host_cron_errs)[:220]}
+    except Exception as exc:
+        sources["host_cron"] = {"ok": False, "error": f"cron (polarita-hq): {str(exc)[:180]}"}
 
     # Dynamické paralelní zjištění všech pravidelných úloh napříč VŠEMI běžícími kontejnery
-    containers = _discover_running_containers()
-    timer_containers = [c for c in containers if _container_has_polarita_timers(c)]
-    if timer_containers:
-        with ThreadPoolExecutor(max_workers=min(4, len(timer_containers))) as pool:
-            for crows in pool.map(_collect_container_timers, timer_containers):
-                container_timers.extend(crows)
+    containers, cts_ok, cts_err = _discover_running_containers_checked()
+    if not cts_ok:
+        sources["containers"] = {"ok": False, "error": cts_err, "failed_containers": []}
+    else:
+        ct_errors: list[str] = []
+        ct_errors_lock = threading.Lock()
+        timer_containers = [c for c in containers if _container_has_polarita_timers(c)]
+        if timer_containers:
+            def _scan_ct(cname: str) -> list[dict[str, str]]:
+                local_errs: list[str] = []
+                rows = _collect_container_timers(cname, errors_out=local_errs)
+                if local_errs:
+                    with ct_errors_lock:
+                        ct_errors.extend(local_errs)
+                return rows
+
+            with ThreadPoolExecutor(max_workers=min(4, len(timer_containers))) as pool:
+                for crows in pool.map(_scan_ct, timer_containers):
+                    container_timers.extend(crows)
+        if ct_errors:
+            sources["containers"] = {
+                "ok": False,
+                "error": "; ".join(ct_errors)[:220],
+                "failed_containers": ct_errors,
+            }
     container_timers.sort(key=lambda r: (r["host"], r["unit"]))
 
     try:
         sql = (
-            "SELECT r.title, r.status, COALESCE(t.cron_expression, t.kind, 'ručně'), "
-            "COALESCE(t.enabled::text, 'false'), "
+            "SELECT r.id::text, r.title, r.status, "
+            "COALESCE(NULLIF(string_agg(DISTINCT COALESCE(t.cron_expression, t.kind), ' ; ' ORDER BY COALESCE(t.cron_expression, t.kind)), ''), 'ručně'), "
+            "COALESCE(bool_or(COALESCE(t.enabled, false))::text, 'false'), "
             "COALESCE(to_char((SELECT max(rr.created_at) AT TIME ZONE 'Europe/Prague' FROM routine_runs rr WHERE rr.routine_id = r.id), 'YYYY-MM-DD HH24:MI'), '—') "
             "FROM routines r LEFT JOIN routine_triggers t ON t.routine_id = r.id "
-            "ORDER BY r.title, t.cron_expression;"
+            "GROUP BY r.id, r.title, r.status "
+            "ORDER BY r.title;"
         )
         pout = subprocess.check_output(
             ["incus", "exec", "-T", "postgres-test", "--", "runuser", "-u", "postgres", "--", "psql", "-d", "db_paperclip", "-At", "-F", "\t", "-c", sql],
             text=True,
-            timeout=10,
-            stderr=subprocess.DEVNULL,
+            timeout=20,
+            stderr=subprocess.PIPE,
         )
         for line in pout.splitlines():
             parts = line.split("\t")
-            if len(parts) >= 4:
+            if len(parts) >= 5:
                 paperclip_routines.append(
                     {
-                        "title": parts[0].strip(),
-                        "status": parts[1].strip(),
-                        "cron": parts[2].strip(),
-                        "enabled": parts[3].strip(),
-                        "last_run": parts[4].strip() if len(parts) >= 5 else "—",
+                        "id": parts[0].strip(),
+                        "title": parts[1].strip(),
+                        "status": parts[2].strip(),
+                        "cron": parts[3].strip(),
+                        "enabled": parts[4].strip(),
+                        "last_run": parts[5].strip() if len(parts) >= 6 else "—",
                     }
                 )
-    except Exception:
-        pass
+    except Exception as exc:
+        sources["paperclip"] = {"ok": False, "error": f"db_paperclip nedostupná: {str(exc)[:180]}"}
+
+    watched_items, wp_ok, wp_err = load_watched_external_portals_status()
+    if not wp_ok:
+        sources["watched_portals"] = {"ok": False, "error": wp_err}
 
     host_timers.sort(key=lambda r: (0 if r["active"] == "active" else 1, r["unit"]))
     snapshot = {
@@ -2370,11 +2726,17 @@ def get_scheduled_tasks_snapshot(*, force: bool = False) -> dict[str, Any]:
         "containers_scanned": len(containers),
         "paperclip_routines": paperclip_routines,
         "ticr_receipt": _load_latest_ticr_receipt(),
-        "watched_portals": load_watched_external_portals(),
+        "watched_portals": watched_items,
+        "sources": sources,
     }
+    all_sources_ok = all(bool(meta.get("ok", True)) for meta in sources.values())
     with _PLANOVAC_CACHE_LOCK:
-        _PLANOVAC_CACHE["ts"] = now
-        _PLANOVAC_CACHE["data"] = snapshot
+        if all_sources_ok:
+            _PLANOVAC_CACHE["ts"] = now
+            _PLANOVAC_CACHE["data"] = snapshot
+        else:
+            _PLANOVAC_CACHE["ts"] = 0.0
+            _PLANOVAC_CACHE["data"] = None
     return snapshot
 
 
@@ -2395,6 +2757,7 @@ def render_planovac_page(
     self_url = f"{p}/planovac?obnovit=1" if p else "/planovac?obnovit=1"
     add_portal_url = f"{p}/planovac/web-pridat" if p else "/planovac/web-pridat"
     del_portal_url = f"{p}/planovac/web-smazat" if p else "/planovac/web-smazat"
+    restore_portals_url = f"{p}/planovac/web-obnovit" if p else "/planovac/web-obnovit"
     snap = get_scheduled_tasks_snapshot(force=force)
     tz_prg = ZoneInfo("Europe/Prague")
     refreshed = datetime.now(timezone.utc).astimezone(tz_prg).strftime("%Y-%m-%d %H:%M:%S CET")
@@ -2402,24 +2765,134 @@ def render_planovac_page(
     host_timers = snap.get("host_timers") or []
     container_timers = snap.get("container_timers") or []
     containers_scanned = int(snap.get("containers_scanned") or 0)
-    routines = snap.get("paperclip_routines") or []
+    raw_routines = snap.get("paperclip_routines") or []
     ticr_receipt = snap.get("ticr_receipt")
-    watched_portals = snap.get("watched_portals") or WATCHED_EXTERNAL_PORTALS
+    if "watched_portals" in snap and snap.get("watched_portals") is not None:
+        watched_portals = list(snap["watched_portals"])
+    else:
+        watched_portals = list(WATCHED_EXTERNAL_PORTALS)
+
+    raw_sources = snap.get("sources") if isinstance(snap.get("sources"), dict) else {}
+    def _src(name: str) -> dict[str, Any]:
+        meta = raw_sources.get(name)
+        return meta if isinstance(meta, dict) else {"ok": True, "error": ""}
+
+    src_host_sys = _src("host_systemd")
+    src_host_cron = _src("host_cron")
+    src_containers = _src("containers")
+    src_paperclip = _src("paperclip")
+    src_portals = _src("watched_portals")
+
+    failed_banners: list[str] = []
+    for label, meta in (
+        ("Systémové časovače (polarita-hq)", src_host_sys),
+        ("Cron úlohy (polarita-hq)", src_host_cron),
+        ("Kontejnerové úlohy (Incus)", src_containers),
+        ("ai hlídky Paperclip (db_paperclip)", src_paperclip),
+        ("Sledované externí weby", src_portals),
+    ):
+        if not meta.get("ok", True):
+            detail = str(meta.get("error") or "neznámá chyba")
+            failed_banners.append(f"<li><strong>{esc(label)}:</strong> {esc(detail)}</li>")
+
+    source_error_banner = (
+        "<div class='source-error-banner' role='alert' style='background:#fef2f2;border:1px solid #fca5a5;color:#991b1b;padding:12px 16px;border-radius:10px;margin-bottom:16px'>"
+        "<strong>Zdroj nedostupný — zobrazená data jsou neúplná:</strong>"
+        f"<ul style='margin:6px 0 0 18px;padding:0'>{''.join(failed_banners)}</ul>"
+        "</div>"
+        if failed_banners
+        else ""
+    )
 
     timer_by_unit = {r.get("unit", ""): r for r in host_timers}
     active_host_cnt = sum(1 for r in host_timers if r.get("active") == "active")
-    active_routines_cnt = sum(1 for r in routines if r.get("enabled") == "true")
+    active_routines_cnt, total_routines_cnt, routines = summarize_paperclip_routines(raw_routines)
+
+    host_ok = bool(src_host_sys.get("ok", True)) and bool(src_host_cron.get("ok", True))
+    containers_ok = bool(src_containers.get("ok", True))
+    paperclip_ok = bool(src_paperclip.get("ok", True))
+    portals_ok = bool(src_portals.get("ok", True))
+
+    if not src_host_sys.get("ok", True):
+        kpi_host_html = (
+            "<div class='kpi kpi-err' style='border-color:#fca5a5;background:#fef2f2'>"
+            "<span>Systémové úlohy (polarita-hq)</span>"
+            "<strong style='color:#991b1b'>N/A</strong>"
+            "<div class='sub' style='color:#991b1b'>Chyba načtení zdroje</div></div>"
+        )
+    elif not src_host_cron.get("ok", True):
+        kpi_host_html = (
+            "<div class='kpi kpi-err' style='border-color:#fcd34d;background:#fffbeb'>"
+            "<span>Systémové úlohy (polarita-hq)</span>"
+            f"<strong style='color:#92400e'>{active_host_cnt} / {len(host_timers)}</strong>"
+            "<div class='sub' style='color:#92400e'>Chyba načtení cronu</div></div>"
+        )
+    else:
+        kpi_host_html = (
+            "<div class='kpi' style='border-color:#86efac;background:#f0fdf4'>"
+            "<span>Systémové úlohy (polarita-hq)</span>"
+            f"<strong style='color:#166534'>{active_host_cnt} / {len(host_timers)}</strong></div>"
+        )
+
+    if not containers_ok and containers_scanned == 0:
+        kpi_ct_html = (
+            "<div class='kpi kpi-err' style='border-color:#fca5a5;background:#fef2f2'>"
+            "<span>Kontejnerové úlohy (Incus)</span>"
+            "<strong style='color:#991b1b'>N/A</strong>"
+            "<div class='sub' style='color:#991b1b'>Chyba načtení zdroje</div></div>"
+        )
+    elif not containers_ok:
+        kpi_ct_html = (
+            "<div class='kpi kpi-err' style='border-color:#fcd34d;background:#fffbeb'>"
+            f"<span>Kontejnerové úlohy ({containers_scanned} běžících CT)</span>"
+            f"<strong style='color:#92400e'>{len(container_timers)}</strong>"
+            "<div class='sub' style='color:#92400e'>Částečná chyba načtení</div></div>"
+        )
+    else:
+        kpi_ct_html = (
+            f"<div class='kpi'><span>Kontejnerové úlohy ({containers_scanned} běžících CT)</span>"
+            f"<strong>{len(container_timers)}</strong></div>"
+        )
+
+    if not paperclip_ok:
+        kpi_pc_html = (
+            "<div class='kpi kpi-err' style='border-color:#fca5a5;background:#fef2f2'>"
+            "<span>ai hlídky Paperclip</span>"
+            "<strong style='color:#991b1b'>N/A</strong>"
+            "<div class='sub' style='color:#991b1b'>Chyba načtení db_paperclip</div></div>"
+        )
+    else:
+        kpi_pc_html = (
+            "<div class='kpi' style='border-color:#93c5fd;background:#eff6ff'>"
+            "<span>ai hlídky Paperclip</span>"
+            f"<strong style='color:#1d4ed8'>{active_routines_cnt} / {total_routines_cnt}</strong></div>"
+        )
+
+    if not portals_ok:
+        kpi_wp_html = (
+            "<div class='kpi kpi-err' style='border-color:#fca5a5;background:#fef2f2'>"
+            "<span>Sledované externí weby</span>"
+            "<strong style='color:#991b1b'>N/A</strong>"
+            "<div class='sub' style='color:#991b1b'>Chyba načtení úložiště</div></div>"
+        )
+    else:
+        kpi_wp_html = f"<div class='kpi'><span>Sledované externí weby</span><strong>{len(watched_portals)}</strong></div>"
 
     def _badge(val: str) -> str:
         low = val.lower()
         if low in ("active", "success", "true", "cron"):
             return f"<span class='badge' style='background:#dcfce7;color:#166534'>{esc(val)}</span>"
-        if low in ("inactive", "false", "dead"):
+        if low in ("inactive", "false", "dead", "paused", "disabled"):
             return f"<span class='badge' style='background:#e2e8f0;color:#334155'>{esc(val)}</span>"
-        if low in ("failed", "exit-code", "timeout"):
+        if low in ("failed", "exit-code", "timeout", "error"):
             return f"<span class='badge' style='background:#fee2e2;color:#991b1b'>{esc(val)}</span>"
         return f"<span class='badge' style='background:#fef3c7;color:#92400e'>{esc(val)}</span>"
 
+    host_empty_msg = (
+        f"<tr><td colspan='5' style='color:#991b1b;font-weight:600'>Chyba načtení systémových úloh: {esc(str(src_host_sys.get('error') or src_host_cron.get('error') or 'Zdroj nedostupný'))}</td></tr>"
+        if not host_ok
+        else "<tr><td colspan='5'>Žádné aktivní systemd časovače nebyly načteny.</td></tr>"
+    )
     host_rows_html = "".join(
         f"<tr>"
         f"<td><strong><code>{esc(r['unit'])}</code></strong><div class='sub'>{esc(r['desc'])}</div></td>"
@@ -2429,8 +2902,13 @@ def render_planovac_page(
         f"<td><code>{esc(r['last_run'])}</code></td>"
         f"</tr>"
         for r in host_timers
-    ) or "<tr><td colspan='5'>Žádné aktivní systemd časovače nebyly načteny.</td></tr>"
+    ) or host_empty_msg
 
+    ct_empty_msg = (
+        f"<tr><td colspan='5' style='color:#991b1b;font-weight:600'>Chyba načtení kontejnerových úloh: {esc(str(src_containers.get('error') or 'Zdroj nedostupný'))}</td></tr>"
+        if not containers_ok
+        else "<tr><td colspan='5'>Žádné kontejnerové časovače ani cron úlohy nebyly načteny.</td></tr>"
+    )
     container_rows_html = "".join(
         f"<tr>"
         f"<td><code>{esc(r['host'])}</code></td>"
@@ -2440,8 +2918,13 @@ def render_planovac_page(
         f"<td><code>{esc(r['last_run'])}</code></td>"
         f"</tr>"
         for r in container_timers
-    ) or "<tr><td colspan='5'>Žádné kontejnerové časovače nebyly načteny.</td></tr>"
+    ) or ct_empty_msg
 
+    routine_empty_msg = (
+        f"<tr><td colspan='4' style='color:#991b1b;font-weight:600'>Chyba načtení hlídek Paperclip: {esc(str(src_paperclip.get('error') or 'Zdroj nedostupný'))}</td></tr>"
+        if not paperclip_ok
+        else "<tr><td colspan='4'>Žádné pravidelné hlídky Paperclip nebyly nalezeny.</td></tr>"
+    )
     routine_rows_html = "".join(
         f"<tr>"
         f"<td><strong>{esc(r['title'])}</strong></td>"
@@ -2450,7 +2933,7 @@ def render_planovac_page(
         f"<td>{_badge(r['status'])} {_badge(r['enabled'])}</td>"
         f"</tr>"
         for r in routines
-    ) or "<tr><td colspan='4'>Žádné pravidelné hlídky Paperclip nebyly načteny.</td></tr>"
+    ) or routine_empty_msg
 
     def _live_portal_status(w: dict[str, str]) -> str:
         url_l = str(w.get("url") or "").lower()
@@ -2466,6 +2949,12 @@ def render_planovac_page(
             return f"{_badge(t['result'])}<div class='sub'>poslední: {esc(t['last_run'])}</div>"
         return "<span class='badge' style='background:#eff6ff;color:#1e3a8a'>řízená hlídka</span>"
 
+    portal_colspan = 5 if profile.get("is_executive") else 4
+    portal_empty_msg = (
+        f"<tr><td colspan='{portal_colspan}' style='color:#991b1b;font-weight:600'>Chyba načtení sledovaných webů: {esc(str(src_portals.get('error') or 'Zdroj nedostupný'))}</td></tr>"
+        if not portals_ok
+        else f"<tr><td colspan='{portal_colspan}'>Seznam sledovaných webů je prázdný.</td></tr>"
+    )
     portal_rows_html = "".join(
         f"<tr>"
         f"<td><a href='{esc(w['url'])}' target='_blank' rel='noopener noreferrer'><strong>{esc(w['name'])}</strong></a>"
@@ -2482,7 +2971,7 @@ def render_planovac_page(
         )
         + "</tr>"
         for w in watched_portals
-    )
+    ) or portal_empty_msg
 
     flash_banner = (
         f"<div style='background:#dcfce7;border:1px solid #86efac;color:#166534;padding:10px 14px;border-radius:10px;margin-bottom:16px;font-weight:600'>{esc(flash)}</div>"
@@ -2490,8 +2979,18 @@ def render_planovac_page(
         else ""
     )
 
+    restore_defaults_html = (
+        f"""
+        <form method="post" action="{esc(restore_portals_url)}" style="margin-top:10px" onsubmit="return confirm('Obnovit výchozí kanonický seznam sledovaných webů?');">
+          <button class="btn btn-sec" type="submit">Obnovit výchozí seznam ({len(WATCHED_EXTERNAL_PORTALS)} portálů)</button>
+        </form>"""
+        if profile.get("is_executive") and not watched_portals
+        else ""
+    )
+
     add_form_html = (
         f"""
+        {restore_defaults_html}
         <details style="margin-top:14px;border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:#f8fafc">
           <summary style="cursor:pointer;font-weight:700;color:var(--ink)">+ Přidat nový sledovaný web / úřední portál</summary>
           <form method="post" action="{esc(add_portal_url)}" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-top:12px">
@@ -2557,11 +3056,12 @@ def render_planovac_page(
 </header>
 <main>
   {flash_banner}
+  {source_error_banner}
   <div class="grid">
-    <div class="kpi" style="border-color:#86efac;background:#f0fdf4"><span>Systémové úlohy (polarita-hq)</span><strong style="color:#166534">{active_host_cnt} / {len(host_timers)}</strong></div>
-    <div class="kpi"><span>Kontejnerové úlohy ({containers_scanned} běžících CT)</span><strong>{len(container_timers)}</strong></div>
-    <div class="kpi" style="border-color:#93c5fd;background:#eff6ff"><span>ai hlídky Paperclip</span><strong style="color:#1d4ed8">{active_routines_cnt} / {len(routines)}</strong></div>
-    <div class="kpi"><span>Sledované externí weby</span><strong>{len(watched_portals)}</strong></div>
+    {kpi_host_html}
+    {kpi_ct_html}
+    {kpi_pc_html}
+    {kpi_wp_html}
   </div>
 
   <div class="card">
@@ -2584,7 +3084,7 @@ def render_planovac_page(
 
   <div class="card">
     <h2>2. Pravidelné systémové úlohy (systemd timers + cron · polarita-hq)</h2>
-    <div class="sub">Živý výpis načítaný přímo z <code>systemctl list-timers</code>, <code>/etc/cron.d</code> a <code>crontab</code> — každá nová úloha se objeví automaticky.</div>
+    <div class="sub">Živý výpis načítaný přímo z <code>systemctl list-timers --full</code>, <code>/etc/crontab</code>, <code>/etc/cron.d/*</code>, <code>/etc/cron.{{hourly,daily,weekly,monthly}}/*</code> a <code>/var/spool/cron/crontabs/*</code>.</div>
     <table style="margin-top:10px">
       <thead><tr><th>Úloha a popis</th><th>Plán / interval</th><th>Stav / poslední výsledek</th><th>Příští běh</th><th>Poslední běh</th></tr></thead>
       <tbody>{host_rows_html}</tbody>
@@ -2593,7 +3093,7 @@ def render_planovac_page(
 
   <div class="card">
     <h2>3. Pravidelné úlohy napříč všemi běžícími kontejnery ({containers_scanned} CT prohledáno živě)</h2>
-    <div class="sub">Automaticky prohledává všechny běžící Incus kontejnery (např. Moodle cron, Decisions a každý budoucí kontejner).</div>
+    <div class="sub">Automaticky prohledává systemd časovače (<code>/etc</code>, <code>/usr/lib</code>, <code>/lib</code>) i cron úlohy všech běžících Incus kontejnerů.</div>
     <table style="margin-top:10px">
       <thead><tr><th>Kontejner</th><th>Úloha a popis</th><th>Plán</th><th>Příští běh</th><th>Poslední běh</th></tr></thead>
       <tbody>{container_rows_html}</tbody>
@@ -2970,7 +3470,7 @@ class ProfilHandler(BaseHTTPRequestHandler):
         if path == "/planovac":
             try:
                 profile = self.current_profile()
-                if not (profile["is_executive"] or "17" in profile["offices"]):
+                if not _can_access_planovac(profile):
                     self.send_html("<h1>Přístup odepřen</h1><p>Plánovač pravidelných úloh je dostupný vedení a IT.</p>", status=403)
                     return
                 q_params = parse_qs(parsed.query)
@@ -3273,6 +3773,16 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 save_watched_external_portals(remaining)
                 audit_log({"event": "planovac_portal_removed", "email": profile["email"], "url": w_url})
                 self.send_html(render_planovac_page(profile, prefix=prefix, force=True, flash="Sledovaný web byl odebrán ze seznamu."))
+                return
+
+            if path == "/planovac/web-obnovit":
+                if not profile["is_executive"]:
+                    self.send_html("<h1>Přístup odepřen</h1><p>Upravovat seznam sledovaných webů může pouze jednatel.</p>", status=403)
+                    return
+                seeded = [dict(item) for item in WATCHED_EXTERNAL_PORTALS]
+                save_watched_external_portals(seeded)
+                audit_log({"event": "planovac_portals_restored", "email": profile["email"], "count": len(seeded)})
+                self.send_html(render_planovac_page(profile, prefix=prefix, force=True, flash=f"Výchozí seznam {len(seeded)} sledovaných webů byl obnoven."))
                 return
 
             if path == "/vedeni/ukol":

@@ -898,7 +898,17 @@ def build_commission_protocol_draft(
     prijmeni: str,
     ucastnik_kod: str,
     provedeno: str,
-    skore_pct: float,
+    skore_pct: float | None = None,
+    pisemna_body_dosazene: float | int | None = None,
+    pisemna_body_max: float | int | None = None,
+    spravne_odpovedi: int | None = None,
+    celkem_otazek: int | None = None,
+    arch_vahy: Sequence[float] | Mapping[str, float] | None = None,
+    arch_odpovedi: Sequence[Any] | None = None,
+    arch_manifest: Mapping[str, Any] | None = None,
+    arch_verze: str | None = None,
+    arch_varianta: str | None = None,
+    arch_manifest_sha256: str | None = None,
     predseda: str | None = None,
     clen_1: str | None = None,
     clen_2: str | None = None,
@@ -946,12 +956,47 @@ def build_commission_protocol_draft(
     exam_date = akademie_doklady.parse_iso_date(provedeno, "provedeno")
     provedeno_iso = exam_date.isoformat()
 
-    try:
-        raw_score = float(skore_pct)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Neplatné skóre '{skore_pct}'.") from exc
-    if raw_score < 0.0 or raw_score > 100.0:
-        raise ValueError(f"Skóre musí být v rozsahu 0 až 100 % (zjištěno {raw_score}).")
+    score_payload: dict[str, Any] = {}
+    if skore_pct is not None:
+        score_payload["skore_pct"] = skore_pct
+    if pisemna_body_dosazene is not None:
+        score_payload["pisemna_body_dosazene"] = pisemna_body_dosazene
+    if pisemna_body_max is not None:
+        score_payload["pisemna_body_max"] = pisemna_body_max
+    if spravne_odpovedi is not None:
+        score_payload["spravne_odpovedi"] = spravne_odpovedi
+    if celkem_otazek is not None:
+        score_payload["celkem_otazek"] = celkem_otazek
+    if arch_vahy is not None:
+        score_payload["arch_vahy"] = arch_vahy
+    if arch_odpovedi is not None:
+        score_payload["arch_odpovedi"] = arch_odpovedi
+    if arch_manifest is not None:
+        score_payload["arch_manifest"] = arch_manifest
+    if _normalize_optional_text(arch_verze):
+        score_payload["arch_verze"] = _normalize_optional_text(arch_verze)
+    if _normalize_optional_text(arch_varianta):
+        score_payload["arch_varianta"] = _normalize_optional_text(arch_varianta)
+    if _normalize_optional_text(arch_manifest_sha256):
+        score_payload["arch_manifest_sha256"] = _normalize_optional_text(arch_manifest_sha256)
+
+    has_arch_counts = any(
+        score_payload.get(k) is not None
+        for k in ("pisemna_body_dosazene", "pisemna_body_max", "spravne_odpovedi", "celkem_otazek", "arch_odpovedi")
+    )
+    if has_arch_counts:
+        resolved_score = akademie_doklady._resolve_written_score(score_payload, template_kind="protokol")
+        raw_score = float(resolved_score["skore_pct"])
+    else:
+        if skore_pct is None:
+            raise ValueError("Chybí výsledek písemného testu (počty ze zkušebního archu nebo skore_pct).")
+        try:
+            raw_score = float(skore_pct)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Neplatné skóre '{skore_pct}'.") from exc
+        if raw_score < 0.0 or raw_score > 100.0:
+            raise ValueError(f"Skóre musí být v rozsahu 0 až 100 % (zjištěno {raw_score}).")
+        resolved_score = {"skore_pct": raw_score, "pisemna_skore_pct": raw_score}
 
     predseda_val = _normalize_optional_text(predseda) or DEFAULT_PREDS
     clen_1_val = _normalize_optional_text(clen_1) or DEFAULT_CLEN_1
@@ -1063,11 +1108,127 @@ def build_commission_protocol_draft(
         "chybejici_podklady": chybejici_podklady,
         "nesplnene_podminky": nesplnene_podminky,
     }
+    for s_key in (
+        "pisemna_body_dosazene",
+        "pisemna_body_max",
+        "spravne_odpovedi",
+        "celkem_otazek",
+        "arch_rezim",
+        "arch_vahy",
+        "arch_verze",
+        "arch_varianta",
+        "arch_manifest_sha256",
+    ):
+        if s_key in resolved_score:
+            draft[s_key] = resolved_score[s_key]
     if _normalize_optional_text(misto_zkousky):
         draft["misto_zkousky"] = _normalize_optional_text(misto_zkousky)
     if _normalize_optional_text(datum_narozeni):
         draft["datum_narozeni"] = akademie_doklady.parse_iso_date(datum_narozeni, "datum_narozeni").isoformat()
     return draft
+
+
+def verify_frozen_arch_manifest(
+    frozen_manifest: Mapping[str, Any],
+    actual_variant_a: Sequence[Mapping[str, Any]],
+    actual_variant_b: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Ověří 1:1 shodu každé pozice neměnného manifestu archu A/B proti zafixovaným položkám zkoušky."""
+    mismatches: list[str] = []
+    checked = 0
+    for variant_key, actual_rows in (("variant_a", actual_variant_a), ("variant_b", actual_variant_b)):
+        manifest_rows = frozen_manifest.get(variant_key)
+        if not isinstance(manifest_rows, Sequence) or isinstance(manifest_rows, (str, bytes)):
+            mismatches.append(f"{variant_key}: chybí seznam položek v manifestu")
+            continue
+        if len(manifest_rows) != len(actual_rows):
+            mismatches.append(f"{variant_key}: počet položek {len(manifest_rows)} != {len(actual_rows)}")
+            continue
+        for idx, (m_item, a_item) in enumerate(zip(manifest_rows, actual_rows), start=1):
+            checked += 1
+            if not isinstance(m_item, Mapping) or not isinstance(a_item, Mapping):
+                mismatches.append(f"{variant_key} slot {idx}: neplatný formát položky")
+                continue
+            m_entry = int(m_item.get("questionbankentryid", m_item.get("entryid", 0)) or 0)
+            a_entry = int(a_item.get("questionbankentryid", a_item.get("entryid", 0)) or 0)
+            m_ver = int(m_item.get("version", m_item.get("moodle_version", 0)) or 0)
+            a_ver = int(a_item.get("version", a_item.get("moodle_version", 0)) or 0)
+            m_weight = round(float(m_item.get("weight", 1.0)), 4)
+            a_weight = round(float(a_item.get("weight", 1.0)), 4)
+            if (
+                int(m_item.get("slot", idx)) != int(a_item.get("slot", idx))
+                or int(m_item.get("questionid", 0)) != int(a_item.get("questionid", 0))
+                or m_entry != a_entry
+                or m_ver != a_ver
+                or abs(m_weight - a_weight) > 1e-6
+                or str(m_item.get("answer_key_hash") or "") != str(a_item.get("answer_key_hash") or "")
+            ):
+                mismatches.append(
+                    f"{variant_key} slot {idx}: manifest(qid={m_item.get('questionid')},entry={m_entry},v={m_ver}) "
+                    f"!= actual(qid={a_item.get('questionid')},entry={a_entry},v={a_ver})"
+                )
+    return {
+        "ok": len(mismatches) == 0,
+        "checked_positions": checked,
+        "mismatch_count": len(mismatches),
+        "mismatches": mismatches,
+    }
+
+
+class FrozenArchManifestRegistry:
+    """Neměnný (write-once) registr zmrazených manifestů zkušebních archů A/B pro historické zkoušky a termíny."""
+
+    def __init__(self) -> None:
+        self._by_arch_key: dict[str, dict[str, Any]] = {}
+        self._by_term: dict[str, str] = {}
+
+    @staticmethod
+    def _canonical_sha(manifest: Mapping[str, Any]) -> str:
+        core = {
+            k: v
+            for k, v in manifest.items()
+            if k not in {"manifest_sha256", "manifest_id", "frozen_at", "locked_by_results"}
+        }
+        return hashlib.sha256(
+            json.dumps(core, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def freeze_manifest(
+        self,
+        arch_key: str,
+        manifest: Mapping[str, Any],
+        *,
+        term_codes: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Uloží neměnný manifest pod `arch_key`; existující zmrazený manifest nikdy nepřepíše."""
+        clean_key = str(arch_key).strip()
+        if not clean_key:
+            raise ValueError("Klíč archu pro zmrazení manifestu nesmí být prázdný.")
+        if clean_key in self._by_arch_key:
+            existing = self._by_arch_key[clean_key]
+            # Write-once záruka: existující zmrazený manifest se nikdy nemění novější verzí banky.
+            return json.loads(json.dumps(existing, ensure_ascii=False))
+        snapshot = json.loads(json.dumps(dict(manifest), ensure_ascii=False))
+        sha = str(snapshot.get("manifest_sha256") or "") or self._canonical_sha(snapshot)
+        snapshot["manifest_sha256"] = sha
+        snapshot["immutable"] = True
+        snapshot["frozen"] = True
+        self._by_arch_key[clean_key] = snapshot
+        for tc in term_codes:
+            t_clean = str(tc).strip()
+            if t_clean and t_clean not in self._by_term:
+                self._by_term[t_clean] = clean_key
+        return json.loads(json.dumps(snapshot, ensure_ascii=False))
+
+    def get_by_arch_key(self, arch_key: str) -> dict[str, Any] | None:
+        item = self._by_arch_key.get(str(arch_key).strip())
+        return json.loads(json.dumps(item, ensure_ascii=False)) if item is not None else None
+
+    def get_by_term(self, term_code: str) -> dict[str, Any] | None:
+        arch_key = self._by_term.get(str(term_code).strip())
+        if not arch_key:
+            return None
+        return self.get_by_arch_key(arch_key)
 
 
 def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
@@ -1140,6 +1301,13 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
             ucastnik_kod=ucastnik_kod,
             provedeno=provedeno_iso,
             skore_pct=raw_score,
+            pisemna_body_dosazene=getattr(args, "body_dosazene", None),
+            pisemna_body_max=getattr(args, "body_max", None),
+            spravne_odpovedi=getattr(args, "spravne_odpovedi", None),
+            celkem_otazek=getattr(args, "celkem_otazek", None),
+            arch_verze=getattr(args, "arch_verze", None),
+            arch_varianta=getattr(args, "arch_varianta", None),
+            arch_manifest_sha256=getattr(args, "arch_manifest_sha256", None),
             predseda=getattr(args, "predseda", None),
             clen_1=getattr(args, "clen_1", None),
             clen_2=getattr(args, "clen_2", None),
@@ -1225,8 +1393,20 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
             "ustni_hodnoceni": verified_oral_detail,
             "celkovy_vyrok": draft_protocol["celkovy_vyrok"],
         }
-        for evidence_key in ("doklad_vzdelani", "delka_praxe", "lekar_posudek"):
-            if draft_protocol.get(evidence_key):
+        for evidence_key in (
+            "doklad_vzdelani",
+            "delka_praxe",
+            "lekar_posudek",
+            "pisemna_body_dosazene",
+            "pisemna_body_max",
+            "spravne_odpovedi",
+            "celkem_otazek",
+            "arch_vahy",
+            "arch_verze",
+            "arch_varianta",
+            "arch_manifest_sha256",
+        ):
+            if draft_protocol.get(evidence_key) is not None:
                 prot_payload[evidence_key] = draft_protocol[evidence_key]
         prot_ctx = akademie_doklady.build_document_context(
             prot_payload,
@@ -2151,6 +2331,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_prop.add_argument("--ucastnik-kod", required=True, help="Pseudonymní kód účastníka (GDPR-safe).")
     p_prop.add_argument("--provedeno", required=True, help="Datum zkoušky/poučení YYYY-MM-DD.")
     p_prop.add_argument("--skore-pct", required=True, type=float, help="Procentuální výsledek testu (0-100, min. 80).")
+    p_prop.add_argument("--body-dosazene", type=float, default=None, help="Dosažené body z písemného archu.")
+    p_prop.add_argument("--body-max", type=float, default=None, help="Maximum bodů z písemného archu.")
+    p_prop.add_argument("--spravne-odpovedi", type=int, default=None, help="Počet správných odpovědí ze zkušebního archu.")
+    p_prop.add_argument("--celkem-otazek", type=int, default=None, help="Celkový počet otázek zkušebního archu.")
+    p_prop.add_argument("--arch-verze", default=None, help="Verze použitého zkušebního archu.")
+    p_prop.add_argument("--arch-varianta", default=None, help="Varianta zkušebního archu (A / B).")
+    p_prop.add_argument("--arch-manifest-sha256", default=None, help="SHA-256 otisk neměnného manifestu archu.")
     p_prop.add_argument("--predseda", default=None)
     p_prop.add_argument("--clen-1", default=None)
     p_prop.add_argument("--clen-2", default=None)

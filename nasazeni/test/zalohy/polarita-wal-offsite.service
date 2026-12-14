@@ -1,0 +1,14 @@
+[Unit]
+Description=Průběžná 10minutová off-site replikace PostgreSQL WAL (RPO <= 15 min)
+After=network-online.target tailscaled.service incus.service
+Wants=network-online.target
+RequiresMountsFor=/srv/polarita/backups/restic-test /srv/polarita/infra/restic-test
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/polarita-zalohy/wal_offsite_sync.py
+TimeoutStartSec=8min
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=4
+UMask=0077

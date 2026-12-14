@@ -107,4 +107,12 @@ if __name__ == "__main__":
     if not line.endswith(b"\n") or len(line) > 2048:
         raise SystemExit("Neplatná délka oznámení")
     send(json.loads(line.decode("utf-8")))
-    print("OK", flush=True)
+    try:
+        sys.stdout.write("OK\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, 1)
+        finally:
+            os.close(devnull)

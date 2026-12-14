@@ -3,6 +3,10 @@
   "private": true,
   "version": "1.0.0",
   "dependencies": {
-    "@paperclipai/server": "2026.1117.0"
+    "@paperclipai/server": "2026.1207.0"
+  },
+  "overrides": {
+    "uuid": "^11.1.1",
+    "zod": "^4.6.6"
   }
 }

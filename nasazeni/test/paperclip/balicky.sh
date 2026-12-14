@@ -15,7 +15,7 @@ if [[ ! -d $publish/$hash ]]; then
     python3 -c '
 import json,sys
 p=json.load(sys.stdin)["packages"]["node_modules/@paperclipai/server"]
-if p["version"]!="2026.1117.0" or p["integrity"]!="sha512-Aw5uIQjP0E78k1oCPI5B6706MYh20xMkg0nq8i9rMXD8eqbH1gzl2JBQynM/3jL91zx0rr1Csz0TUaLhcnpBjA==":
+if p["version"]!="2026.1207.0" or p["integrity"]!="sha512-c+jVyRTRAffVDZyeYFRhvRq5OJgUG80FsR2zJYMed+O2PKSww57QoXWocfKuUuawn5gX2KSCWXnwQZdWH/2wcg==":
     sys.exit("Uzamčené vydání Paperclipu nesouhlasí")' <"$lockfile"
     systemd-run --quiet --wait --collect \
         -p DynamicUser=yes -p CacheDirectory=polarita-paperclip-sestaveni -p PrivateTmp=yes \

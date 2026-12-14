@@ -791,6 +791,77 @@ class TestM10VoiceAgent(unittest.TestCase):
         self.assertEqual(r_err["status"], "error")
         self.assertIn("ERP", r_err["message"])
 
+    def test_audiosocket_sends_20ms_silence_keepalive_during_slow_gemini_connect(self) -> None:
+        """Během pomalého startu Gemini Live (> 200 ms) musí _tx_pacing_loop odesílat 20ms tiché PCM rámce, aby Asterisk AudioSocket nevypršel po 2000 ms a otevřel se symetrický RTP NAT."""
+        written_frames: list[tuple[int, bytes]] = []
+        frames_before_connect_done: list[int] = []
+
+        class _FakeWriter:
+            def write(self, data: bytes) -> None:
+                if len(data) >= 3:
+                    mtype = data[0]
+                    mlen = int.from_bytes(data[1:3], "big")
+                    written_frames.append((mtype, data[3 : 3 + mlen]))
+
+            async def drain(self) -> None:
+                return None
+
+        class _FakeReader:
+            def __init__(self) -> None:
+                self._ev = asyncio.Event()
+
+            async def readexactly(self, n: int) -> bytes:
+                await self._ev.wait()
+                raise EOFError("closed")
+
+        class _SlowFakeGeminiClient:
+            def __init__(self, *, api_key: str, model: str) -> None:
+                self.api_key = api_key
+                self.model = model
+
+            async def connect(self, persona, *, system_prompt=None, enable_tools=True, timeout=10.0) -> None:
+                await asyncio.sleep(0.26)
+                frames_before_connect_done.append(len(written_frames))
+                raise voice_agent._LiveWsClosed("Server uzavřel WebSocket (kód 1011: test).")
+
+            async def close(self) -> None:
+                return None
+
+        async def _run() -> None:
+            srv = voice_agent.VoiceAgentServer(host="127.0.0.1", port=0, health_port=0)
+            reader = _FakeReader()
+            writer = _FakeWriter()
+            resampler = voice_agent.StatefulPcmResampler()
+            echo_guard = voice_agent.PstnEchoGuard()
+            session = voice_agent.VoiceCallSession(call_id="00003602-0000-4000-8001-000792779534")
+            orig_cls = voice_agent.GeminiLiveWebSocketClient
+            voice_agent.GeminiLiveWebSocketClient = _SlowFakeGeminiClient
+            try:
+                await srv._run_gemini_live_bridge(
+                    call_uuid="00003602-0000-4000-8001-000792779534",
+                    api_key="test-key",
+                    reader=reader,
+                    writer=writer,
+                    resampler=resampler,
+                    echo_guard=echo_guard,
+                    session=session,
+                )
+            finally:
+                voice_agent.GeminiLiveWebSocketClient = orig_cls
+
+        asyncio.run(_run())
+        self.assertTrue(frames_before_connect_done, "Slow connect hook must run")
+        self.assertGreaterEqual(
+            frames_before_connect_done[0],
+            8,
+            f"Očekáváno >= 8 tichých 20ms keepalive rámců před dokončením connect(), přišlo {frames_before_connect_done[0]}",
+        )
+        silence_frames = [
+            payload for mtype, payload in written_frames
+            if mtype == voice_agent.MSG_AUDIO_8K and payload == b"\x00" * (voice_agent.PSTN_FRAME_SAMPLES * 2)
+        ]
+        self.assertGreaterEqual(len(silence_frames), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

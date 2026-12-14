@@ -27,6 +27,7 @@ PG_DB = "db_erp_lhutnik"
 HEALTH_URL = "http://127.0.0.1:18203/health"
 
 VLNA34_MODULES: tuple[str, ...] = (
+    "polarita_terminy_sluzba.py",
     "polarita_vlna34_portal.py",
     "polarita_terenni_pwa.py",
     "polarita_van_wms.py",

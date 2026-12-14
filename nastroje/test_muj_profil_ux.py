@@ -365,6 +365,36 @@ class TestExecutiveProfileUx(unittest.TestCase):
         self.assertIn("https://www.agentura-cas.cz/", html_out)
         self.assertIn("initial_baseline", html_out)
 
+    def test_it_3701_card_includes_planovac_tile_without_duplicates(self) -> None:
+        it_profile = {
+            "uid": "uid-3701",
+            "email": "ondrej.nemec@polarita.cz",
+            "username": "ondrej.nemec",
+            "full_name": "Ondřej Němec",
+            "employee_id": "3701",
+            "branch_id": "CZ-101",
+            "employment_type": "EMP",
+            "groups": ["/kancelare/17-it-secops"],
+            "offices": ["17"],
+            "is_partner": False,
+            "is_executive": False,
+            "has_webauthn": True,
+        }
+        for prefix, expected_href in (("", "/planovac"), ("/muj-profil", "/muj-profil/planovac")):
+            with self.subTest(prefix=prefix):
+                html_out = _render_mocked(it_profile, prefix=prefix)
+                parser = _LinkAndDetailsParser()
+                parser.feed(html_out)
+                hrefs = [lnk.get("href", "") for lnk in parser.links]
+                dups = {u: c for u, c in Counter(hrefs).items() if c > 1}
+                self.assertEqual(dups, {}, f"Duplicitní URL na IT kartě 3701: {dups}")
+                plan_links = [lnk for lnk in parser.links if lnk.get("href") == expected_href]
+                self.assertEqual(len(plan_links), 1, f"Chybí odkaz {expected_href} na kartě IT 3701")
+                self.assertEqual(plan_links[0].get("target"), "_blank")
+                rel_tokens = set((plan_links[0].get("rel") or "").split())
+                self.assertIn("noopener", rel_tokens)
+                self.assertIn("noreferrer", rel_tokens)
+
 
 if __name__ == "__main__":
     unittest.main()

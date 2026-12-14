@@ -35,7 +35,7 @@ elif plugin=="polarita_telegram":
             raise RuntimeError("Testovací pager nepotvrdil příjem")
 elif plugin=="polarita_zulip":
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
-        conn.settimeout(22)
+        conn.settimeout(42)
         conn.connect("/opt/omd/sites/.zulip-webhook.sock")
         conn.sendall(event.encode()+b"\n")
         with conn.makefile("rb") as response:

@@ -83,35 +83,95 @@
 #let clen-2 = val-or("clen_2", "—")
 
 #let kurz = val-or("kurz", "Elektro Akademie Polarita — Zkouška odborné způsobilosti")
-#let skore-pct = val-or("skore_pct", "—")
+#let skore-raw = d.at("skore_pct", default: none)
 #let body-dosazene = d.at("pisemna_body_dosazene", default: none)
 #let body-max = d.at("pisemna_body_max", default: none)
-#let body-str = if body-dosazene != none and body-max != none {
-  str(body-dosazene) + " / " + str(body-max) + " b."
-} else {
-  "—"
-}
 #let spravne-odpovedi = d.at("spravne_odpovedi", default: none)
 #let celkem-otazek = d.at("celkem_otazek", default: none)
+#let arch-vahy = d.at("arch_vahy", default: none)
+#let arch-verze = val-or("arch_verze", "")
+#let arch-varianta = val-or("arch_varianta", "")
+#let arch-manifest-sha = val-or("arch_manifest_sha256", val-or("manifest_sha256", ""))
+
+// Deterministická pojistka přímo v šabloně proti obcházení validátoru:
+// 1) Protokol komise nikdy nepřijme samotné procento bez doložených počtů bodů / odpovědí.
+#let _ = if body-dosazene == none or body-max == none {
+  panic("Protokol komise vyžaduje doložené počty ze zkušebního archu (pisemna_body_dosazene / pisemna_body_max); samotné procento nelze přijmout.")
+}
+#let _body-d-f = float(body-dosazene)
+#let _body-m-f = float(body-max)
+#let _ = if _body-m-f <= 0 or _body-d-f < 0 or _body-d-f > _body-m-f {
+  panic("Neplatný rozsah dosažených bodů v protokolu komise.")
+}
+#let _computed-pct = (_body-d-f / _body-m-f) * 100.0
+#let _ = if skore-raw != none and calc.abs(float(skore-raw) - _computed-pct) > 0.05 {
+  panic("Rozporné procento skore_pct vůči dosaženým bodům ze zkušebního archu.")
+}
+#let _is-weighted-arch = if type(arch-vahy) == array and arch-vahy.len() > 0 {
+  let _w-sum = arch-vahy.map(w => float(w)).sum()
+  let _ = if calc.abs(_w-sum - _body-m-f) > 0.001 {
+    panic("Maximum bodů neodpovídá součtu vah konkrétního zkušebního archu.")
+  }
+  let _ = if celkem-otazek != none and int(celkem-otazek) != arch-vahy.len() {
+    panic("Počet otázek neodpovídá zkušebnímu archu.")
+  }
+  let _all-unit = arch-vahy.all(w => calc.abs(float(w) - 1.0) <= 0.0001)
+  not _all-unit
+} else {
+  false
+}
+#let _ = if spravne-odpovedi != none and celkem-otazek != none {
+  let _spr-i = int(spravne-odpovedi)
+  let _cel-i = int(celkem-otazek)
+  let _ = if _cel-i <= 0 or _spr-i < 0 or _spr-i > _cel-i {
+    panic("Neplatný rozsah správných odpovědí v protokolu komise.")
+  }
+  if not _is-weighted-arch {
+    if calc.abs(_body-d-f - float(_spr-i)) > 0.0001 or calc.abs(_body-m-f - float(_cel-i)) > 0.0001 {
+      panic("Rozporný výsledek jednobodového archu: body neodpovídají počtu správných odpovědí.")
+    }
+  } else {
+    let _sorted-w = arch-vahy.map(w => float(w)).sorted()
+    let _min-w = if _spr-i > 0 { _sorted-w.slice(0, _spr-i).sum() } else { 0.0 }
+    let _max-w = if _spr-i > 0 { _sorted-w.slice(_sorted-w.len() - _spr-i).sum() } else { 0.0 }
+    if _body-d-f < _min-w - 0.0001 or _body-d-f > _max-w + 0.0001 {
+      panic("Rozporný výsledek váženého archu: dosažené body nejsou dosažitelné z vah archu.")
+    }
+  }
+} else if not _is-weighted-arch {
+  let _ = if calc.abs(_body-d-f - calc.round(_body-d-f)) > 0.0001 or calc.abs(_body-m-f - calc.round(_body-m-f)) > 0.0001 {
+    panic("Jednobodový arch vyžaduje celočíselné body a počty otázek.")
+  }
+}
+
+#let skore-pct = if skore-raw != none { str(skore-raw) } else { str(calc.round(_computed-pct, digits: 2)) }
+#let body-str = str(body-dosazene) + " / " + str(body-max) + " b."
 #let pocet-str = if spravne-odpovedi != none and celkem-otazek != none {
   str(spravne-odpovedi) + " / " + str(celkem-otazek)
-} else if spravne-odpovedi != none {
-  str(spravne-odpovedi)
+} else if not _is-weighted-arch {
+  str(int(calc.round(_body-d-f))) + " / " + str(int(calc.round(_body-m-f)))
 } else {
   "—"
 }
-#let pisemna-detail-label = if body-dosazene != none and body-max != none and (spravne-odpovedi == none or str(body-dosazene) != str(spravne-odpovedi) or str(body-max) != str(celkem-otazek)) {
-  "Dosažené body (vážený test)"
+#let pisemna-detail-label = if _is-weighted-arch {
+  "Dosažené body (vážený arch)"
 } else {
-  "Počet správných odpovědí / bodů"
+  "Počet správných odpovědí / bodů (jednobodový arch)"
 }
-#let pisemna-detail-val = if body-dosazene != none and body-max != none and pocet-str != "—" and (str(body-dosazene) != str(spravne-odpovedi) or str(body-max) != str(celkem-otazek)) {
+#let pisemna-detail-val = if _is-weighted-arch and pocet-str != "—" {
   body-str + " (" + pocet-str + " otázek)"
-} else if pocet-str != "—" {
-  pocet-str
-} else {
+} else if _is-weighted-arch {
   body-str
+} else {
+  pocet-str + " (" + body-str + ")"
 }
+#let arch-info-parts = (
+  if _is-weighted-arch { "Vážený arch" } else { "Jednobodový arch (1 b./otázka)" },
+  if arch-varianta != "" { "varianta " + arch-varianta } else { "" },
+  if arch-verze != "" { "verze " + arch-verze } else { "" },
+  if arch-manifest-sha != "" { "manifest " + arch-manifest-sha.slice(0, calc.min(12, arch-manifest-sha.len())) } else { "" },
+).filter(p => p != "")
+#let arch-info-str = arch-info-parts.join(" · ")
 
 #let ustni-okruhy = d.at("ustni_okruhy", default: (
   "Právní předpisy a organizace bezpečné práce na elektrických zařízeních",
@@ -121,6 +181,9 @@
 #let ustni-hodnoceni = val-or("ustni_hodnoceni", val-or("ustni_vysledek", "Prokázal požadované znalosti a bezpečné pracovní postupy."))
 #let celkovy-vyrok = upper(val-or("celkovy_vyrok", "PROSPĚL"))
 #let uspel = celkovy-vyrok == "PROSPĚL"
+#let _ = if uspel and _computed-pct < 80.0 {
+  panic("Nelze vystavit kladný protokol komise (PROSPĚL) při písemném výsledku pod 80 %.")
+}
 
 #let overeni-kod = val-or("overeni_kod", "—")
 #let overeni-url = val-or("overeni_url", "")
@@ -261,6 +324,7 @@
   stroke: 0.5pt + border,
   fill: (x, _) => if x == 0 or x == 2 { surface } else { white },
   [*Kurz / zkušební test*], table.cell(colspan: 3)[#kurz],
+  [*Zkušební arch a váhy*], table.cell(colspan: 3)[#arch-info-str],
   [*Procentní výsledek*], [#text(weight: "bold")[#skore-pct %]], [*#pisemna-detail-label*], [#pisemna-detail-val],
 )
 
