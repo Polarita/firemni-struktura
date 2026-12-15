@@ -315,6 +315,15 @@ class RuleTests(unittest.TestCase):
 
     # --- versions / verze ---
 
+    def test_only_original_s6_header_is_historical(self) -> None:
+        path = cc.ROOT / cc.S6_WORKFLOW
+        header = cc.S6_ORIGINAL_HEADER
+        self.assertEqual(self.errors(cc.check_versions, header, path=path), [])
+        self.assertTrue(self.errors(cc.check_versions, header))
+        for text in ("\n" + header, header.replace("5.4", "0.9"),
+                     header + "\nrun: echo Polarita-0.9", "run: echo Polarita-0.9"):
+            self.assertTrue(self.errors(cc.check_versions, text, path=path), text)
+
     def test_foreign_version_is_caught_in_every_written_form(self) -> None:
         current = self.canon["version"]
         for planted in ("# Dokument · Verze 0.9", f"# Dokument · Verze {current}.1", "ve verzi 0.9", "od Verzi 0.9", "s verzí 0.9",

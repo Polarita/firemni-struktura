@@ -55,6 +55,9 @@ NO_GIT_ENV = "POLARITA_CHECK_NO_GIT"  # set to 1 to force the file-system walk /
 SELF_FILES = {"nastroje/check_consistency.py", "nastroje/test_check_consistency.py"}
 CANON_FILE = "nastroje/kanon.json"
 VERSION_EXEMPT_FILES = SELF_FILES | {CANON_FILE, "nastroje/bump_version.py"}
+# Historický nadpis chráněného workflow popisuje jeho původ, nikoli vydávaný tag.
+S6_WORKFLOW = ".gitea/workflows/polarita-s6-ziva-prirucka.yml"
+S6_ORIGINAL_HEADER = "# Gitea Actions pipeline pro Blok 18 / Balíček S6 — Samo-dokumentující E2E testy a živá příručka (Polarita-5.4)."
 BUILDERS = ("nastroje/build_org_pdfs.py", "nastroje/build_software_pdfs.py")
 # EN: Zone names look like code identifiers ("data_dir"), so outside Markdown they are checked only on
 #     lines that speak about a zone or a network.
@@ -339,6 +342,8 @@ def check_versions(path: Path, text: str, canon: dict, report: Report) -> None:
     if where in canon["version_allowlist_files"] or where in VERSION_EXEMPT_FILES:
         return
     for number, line in enumerate(normalize(text).split("\n"), 1):
+        if where == S6_WORKFLOW and number == 1 and line == S6_ORIGINAL_HEADER:
+            continue
         for match in version_mentions(line):
             found = match.group("number")
             if found != canon["version"]:
