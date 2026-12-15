@@ -20,12 +20,27 @@ import hashlib
 from tempfile import TemporaryDirectory
 
 _SNAP_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_PITR_TARGET_RE = re.compile(r"^polarita_[0-9a-f]{32}$")
+_PG_LSN_RE = re.compile(r"^([0-9A-Fa-f]{1,8})/([0-9A-Fa-f]{1,8})$")
+_WAL_SEG_RE = re.compile(r"^[0-9A-F]{24}$")
+
+
+def parse_pg_lsn(raw_lsn):
+    """Převede nenulové PostgreSQL LSN (např. 'A/6BBAF60') na 64bitové celé číslo pro přesné číselné porovnání."""
+    if not isinstance(raw_lsn, str):
+        return None
+    m = _PG_LSN_RE.fullmatch(raw_lsn.strip())
+    if not m:
+        return None
+    val = (int(m.group(1), 16) << 32) | int(m.group(2), 16)
+    return val if val > 0 else None
 RTO_TARGET_SECONDS = 3600
 RPO_TARGET_SECONDS = 900
 INCUS_INIT_TIMEOUT_SECONDS = 600
 INCUS_START_TIMEOUT_SECONDS = 300
 OFFSITE_CONFIG_PATH = Path("/etc/polarita/restic-offsite/config.json")
 REMOTE_VERIFY_PROOF_PATH = WORK / "posledni-vzdalena-obnova-overeni.json"
+REMOTE_RESTORE_EVIDENCE_PATH = WORK / "posledni-vzdalena-obnova.json"
 
 
 _UNSET = object()
@@ -93,6 +108,374 @@ def evaluate_dr_slos(
     return result
 
 
+def resolve_pre_outage_wal_receipt(
+    outage_start_utc,
+    *,
+    wal_receipt_path=WORK / "posledni-offsite-wal.json",
+):
+    """Načte předstartovní potvrzení vzdáleného WAL dostupného prokazatelně před výpadkem (`completed_utc <= outage_start_utc`)."""
+    outage_dt = parse_utc_iso(outage_start_utc)
+    path = Path(wal_receipt_path)
+    if outage_dt is None or not path.is_file():
+        return None
+    try:
+        wdata = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(wdata, dict) or wdata.get("ok") is not True or wdata.get("vzdaleny_wal_overen") is not True:
+        return None
+    snap_id = str(wdata.get("vzdaleny_snimek_id") or "").strip()
+    if not _SNAP_HEX_RE.fullmatch(snap_id):
+        return None
+    # Vyžadujeme výslovný čas dokončení uploadu na vzdálený server (`completed_utc`), flush_utc, pitr_target i wal_segment!
+    completed_dt = parse_utc_iso(wdata.get("completed_utc"))
+    flush_dt = parse_utc_iso(wdata.get("flush_utc"))
+    pitr_target = str(wdata.get("pitr_target") or "").strip()
+    wal_segment = str(wdata.get("wal_segment") or "").strip()
+    pitr_before_lsn = str(wdata.get("pitr_before_lsn") or "").strip()
+    pitr_after_lsn = str(wdata.get("pitr_after_lsn") or "").strip()
+    before_int = parse_pg_lsn(pitr_before_lsn)
+    after_int = parse_pg_lsn(pitr_after_lsn)
+    if completed_dt is None or completed_dt > outage_dt:
+        return None
+    if flush_dt is None or flush_dt > completed_dt or flush_dt > outage_dt:
+        return None
+    if not _PITR_TARGET_RE.fullmatch(pitr_target) or not _WAL_SEG_RE.fullmatch(wal_segment):
+        return None
+    if before_int is None or after_int is None or before_int >= after_int:
+        return None
+    return {
+        "vzdaleny_snimek_id": snap_id,
+        "flush_utc": flush_dt.isoformat(),
+        "completed_utc": completed_dt.isoformat(),
+        "pitr_target": pitr_target,
+        "pitr_before_lsn": pitr_before_lsn,
+        "pitr_after_lsn": pitr_after_lsn,
+        "wal_segment": wal_segment,
+    }
+
+
+def evaluate_recovery_point_vs_outage(
+    outage_start_utc,
+    *,
+    recovered_tx_utc,
+    rto_s,
+    recovered_tx_source="pg_last_xact_replay_timestamp",
+    wal_flush_utc=None,
+    wal_completed_utc=None,
+    wal_snap_id="",
+    remote_verified=True,
+    require_offsite=True,
+    require_exact_pitr_tx=True,
+    require_wal_completion_proof=False,
+    replication_freshness_info=None,
+    rto_target_s=RTO_TARGET_SECONDS,
+    rpo_target_s=RPO_TARGET_SECONDS,
+):
+    """Vyhodnotí skutečné RPO obnoveného bodu vůči okamžiku výpadku (`outage_start_utc`) odděleně od následné replikace.
+
+    Pravidla průkaznosti:
+    1. Novější WAL potvrzení zapsané až během běhu obnovy (`replication_freshness_info`) NIKDY nepřekryje skutečné RPO výpadku.
+    2. Bod dostupný až po výpadku (`recovered_tx_utc > outage_start_utc`, `wal_flush_utc > outage_start_utc` nebo
+       `wal_completed_utc > outage_start_utc`) se NIKDY neořezává na 0 s OK — je označen `bod_po_vypadku=True` a FAIL.
+    3. Při `require_wal_completion_proof=True` vyžaduje výslovný doklad dokončení přenosu konkrétního WAL snímku před výpadkem
+       (`wal_completed_utc <= outage_start_utc`); chybějící `wal_completed_utc` se NIKDY nenahrazuje časem snímku.
+    4. Při `require_exact_pitr_tx=True` vyžaduje skutečný důkaz poslední přehrané transakce (`pg_last_xact_replay_timestamp`);
+       náhradní údaj (`pg_control_checkpoint_time`, `restored_cluster_max_tx`) se nikdy neprohlásí za `rpo_ok=True`.
+    """
+    outage_dt = parse_utc_iso(outage_start_utc)
+    tx_dt = parse_utc_iso(recovered_tx_utc)
+    wal_dt = parse_utc_iso(wal_flush_utc) if wal_flush_utc else None
+    wal_comp_dt = parse_utc_iso(wal_completed_utc) if wal_completed_utc else None
+
+    src_norm = str(recovered_tx_source or "").strip()
+    exact_tx_proof = src_norm == "pg_last_xact_replay_timestamp"
+    tx_proof_ok = exact_tx_proof if require_exact_pitr_tx else bool(src_norm)
+    wal_completion_verified = bool(
+        outage_dt is not None and wal_comp_dt is not None and wal_comp_dt <= outage_dt
+    )
+    wal_completion_ok = wal_completion_verified if require_wal_completion_proof else True
+
+    after_outage = False
+    if outage_dt is None or tx_dt is None:
+        rpo_outage_s = None
+        offsite_point_rpo_s = None
+    else:
+        raw_tx_gap = round((outage_dt - tx_dt).total_seconds(), 3)
+        if raw_tx_gap < 0.0:
+            after_outage = True
+        if wal_dt is not None and (outage_dt - wal_dt).total_seconds() < 0.0:
+            after_outage = True
+        if wal_comp_dt is not None and (outage_dt - wal_comp_dt).total_seconds() < 0.0:
+            after_outage = True
+
+        rpo_outage_s = raw_tx_gap
+        if wal_dt is not None:
+            raw_wal_gap = round((outage_dt - wal_dt).total_seconds(), 3)
+            offsite_point_rpo_s = min(raw_tx_gap, raw_wal_gap) if after_outage else max(raw_tx_gap, raw_wal_gap)
+        else:
+            offsite_point_rpo_s = rpo_outage_s
+
+    if rpo_outage_s is None:
+        slo = evaluate_dr_slos(
+            rto_s,
+            float(rpo_target_s) + 1.0,
+            offsite_rpo_s=None,
+            offsite_rpo_ok=False,
+            vzdaleny_zdroj_overen=remote_verified,
+            require_offsite=require_offsite,
+            rto_target_s=rto_target_s,
+            rpo_target_s=rpo_target_s,
+        )
+    else:
+        point_valid = (not after_outage) and tx_proof_ok and wal_completion_ok
+        eff_rpo_for_slo = rpo_outage_s if point_valid else -1.0
+        eff_offsite_ok = bool(
+            point_valid
+            and offsite_point_rpo_s is not None
+            and 0.0 <= offsite_point_rpo_s <= float(rpo_target_s)
+        )
+        slo = evaluate_dr_slos(
+            rto_s,
+            eff_rpo_for_slo,
+            offsite_rpo_s=offsite_point_rpo_s,
+            offsite_rpo_ok=eff_offsite_ok,
+            vzdaleny_zdroj_overen=remote_verified,
+            require_offsite=require_offsite,
+            rto_target_s=rto_target_s,
+            rpo_target_s=rpo_target_s,
+        )
+        # Zachovat skutečnou naměřenou hodnotu rpo_s (nikoli syntetickou -1.0), přičemž boolean brány zůstávají False
+        slo["rpo_s"] = rpo_outage_s
+        slo["rpo_vs_snimek_s"] = rpo_outage_s
+
+    fresh = dict(replication_freshness_info) if isinstance(replication_freshness_info, dict) else {}
+    slo.update(
+        {
+            "zahajeno_utc": outage_dt.isoformat() if outage_dt is not None else "",
+            "rpo_vypadek_s": rpo_outage_s,
+            "offsite_rpo_vypadek_s": offsite_point_rpo_s,
+            "bod_po_vypadku": after_outage,
+            "posledni_transakce_zdroj": src_norm,
+            "posledni_transakce_presny_dukaz": exact_tx_proof,
+            "wal_dostupnost_pred_vypadkem_overena": wal_completion_verified,
+            "obnoveny_wal_snimek_id": str(wal_snap_id or ""),
+            "obnoveny_wal_flush_utc": wal_dt.isoformat() if wal_dt is not None else "",
+            "obnoveny_wal_completed_utc": wal_comp_dt.isoformat() if wal_comp_dt is not None else "",
+            "offsite_replikace_cerstvost_s": fresh.get("offsite_rpo_s"),
+            "offsite_replikace_cerstvost_ok": fresh.get("offsite_rpo_ok"),
+            "offsite_replikace_cas_utc": fresh.get("offsite_rpo_cas_utc", ""),
+            "offsite_replikace_snimek_id": fresh.get("offsite_wal_snimek_id", ""),
+        }
+    )
+    return slo
+
+
+def verify_remote_pitr_meta(pitr_meta, remote_wal_staged, *, pre_outage_wal=None):
+    """Fail-closed ověření, že vzdálený PITR skutečně použil remote-offsite-wal-archiv, cílový pitr_target, LSN a předstartovní WAL doklad."""
+    if remote_wal_staged is None:
+        return {
+            "pitr_zdroj_overen": True,
+            "pitr_source": str((pitr_meta or {}).get("pitr_source") or "snapshot-pgbackrest"),
+            "pitr_target": str((pitr_meta or {}).get("pitr_target") or ""),
+            "expected_pitr_target": "",
+            "chyba": "",
+        }
+    expected_target = str(remote_wal_staged.get("remote_wal_pitr_target") or "").strip()
+    staged_snap_id = str(remote_wal_staged.get("remote_wal_snapshot_id") or "").strip()
+    staged_segment = str(remote_wal_staged.get("remote_wal_segment") or "").strip()
+    if not isinstance(pitr_meta, dict):
+        return {
+            "pitr_zdroj_overen": False,
+            "pitr_source": "",
+            "pitr_target": "",
+            "expected_pitr_target": expected_target,
+            "chyba": "Chybí pitr-meta.json po vzdálené PITR obnově",
+        }
+    actual_src = str(pitr_meta.get("pitr_source") or "").strip()
+    actual_target = str(pitr_meta.get("pitr_target") or "").strip()
+    actual_lsn = str(pitr_meta.get("replay_lsn") or "").strip()
+    actual_before = str(pitr_meta.get("pitr_before_lsn") or "").strip()
+    actual_after = str(pitr_meta.get("pitr_after_lsn") or "").strip()
+    replay_int = parse_pg_lsn(actual_lsn)
+    before_int = parse_pg_lsn(actual_before)
+    after_int = parse_pg_lsn(actual_after)
+    if actual_src != "remote-offsite-wal-archiv":
+        return {
+            "pitr_zdroj_overen": False,
+            "pitr_source": actual_src,
+            "pitr_target": actual_target,
+            "expected_pitr_target": expected_target,
+            "chyba": (
+                f"Vzdálená PITR obnova nepoužila 'remote-offsite-wal-archiv' "
+                f"(skutečný pitr_source={actual_src!r}; pravděpodobný pád na starou kopii ze snapshotu)"
+            ),
+        }
+    if not _PITR_TARGET_RE.fullmatch(expected_target) or actual_target != expected_target:
+        return {
+            "pitr_zdroj_overen": False,
+            "pitr_source": actual_src,
+            "pitr_target": actual_target,
+            "expected_pitr_target": expected_target,
+            "chyba": (
+                f"Obnovený PITR target ({actual_target!r}) neodpovídá vybranému vzdálenému WAL bodu "
+                f"({expected_target!r})"
+            ),
+        }
+    if replay_int is None:
+        return {
+            "pitr_zdroj_overen": False,
+            "pitr_source": actual_src,
+            "pitr_target": actual_target,
+            "expected_pitr_target": expected_target,
+            "chyba": f"Chybí nebo je neplatné pitr_replay_lsn ({actual_lsn!r}) po vzdálené PITR obnově",
+        }
+    if before_int is None or after_int is None or before_int >= after_int or not (before_int <= replay_int < after_int):
+        return {
+            "pitr_zdroj_overen": False,
+            "pitr_source": actual_src,
+            "pitr_target": actual_target,
+            "expected_pitr_target": expected_target,
+            "chyba": (
+                f"Obnovené LSN ({actual_lsn!r}) neleží v platném intervalu "
+                f"[{actual_before!r}, {actual_after!r}) z pitr-meta.json"
+            ),
+        }
+    if not _WAL_SEG_RE.fullmatch(staged_segment):
+        return {
+            "pitr_zdroj_overen": False,
+            "pitr_source": actual_src,
+            "pitr_target": actual_target,
+            "expected_pitr_target": expected_target,
+            "chyba": f"Chybí nebo je neplatný vzdálený WAL segment ({staged_segment!r}) v metadatech snímku",
+        }
+    if isinstance(pre_outage_wal, dict):
+        pre_id = str(pre_outage_wal.get("vzdaleny_snimek_id") or "").strip()
+        pre_target = str(pre_outage_wal.get("pitr_target") or "").strip()
+        pre_seg = str(pre_outage_wal.get("wal_segment") or "").strip()
+        pre_before = str(pre_outage_wal.get("pitr_before_lsn") or "").strip()
+        pre_after = str(pre_outage_wal.get("pitr_after_lsn") or "").strip()
+        pre_before_int = parse_pg_lsn(pre_before)
+        pre_after_int = parse_pg_lsn(pre_after)
+        if not _SNAP_HEX_RE.fullmatch(pre_id) or pre_id != staged_snap_id:
+            return {
+                "pitr_zdroj_overen": False,
+                "pitr_source": actual_src,
+                "pitr_target": actual_target,
+                "expected_pitr_target": expected_target,
+                "chyba": f"Rozpor ID WAL snímku vůči předstartovnímu potvrzení ({staged_snap_id} != {pre_id})",
+            }
+        if not _PITR_TARGET_RE.fullmatch(pre_target) or actual_target != pre_target:
+            return {
+                "pitr_zdroj_overen": False,
+                "pitr_source": actual_src,
+                "pitr_target": actual_target,
+                "expected_pitr_target": expected_target,
+                "chyba": f"Rozpor pitr_target vůči předstartovnímu potvrzení ({actual_target} != {pre_target})",
+            }
+        if not _WAL_SEG_RE.fullmatch(pre_seg) or staged_segment != pre_seg:
+            return {
+                "pitr_zdroj_overen": False,
+                "pitr_source": actual_src,
+                "pitr_target": actual_target,
+                "expected_pitr_target": expected_target,
+                "chyba": f"Rozpor WAL segmentu vůči předstartovnímu potvrzení ({staged_segment} != {pre_seg})",
+            }
+        if (
+            pre_before_int is None
+            or pre_after_int is None
+            or pre_before_int >= pre_after_int
+            or pre_before_int != before_int
+            or pre_after_int != after_int
+            or not (pre_before_int <= replay_int < pre_after_int)
+        ):
+            return {
+                "pitr_zdroj_overen": False,
+                "pitr_source": actual_src,
+                "pitr_target": actual_target,
+                "expected_pitr_target": expected_target,
+                "chyba": (
+                    f"Rozpor LSN mezí nebo replay_lsn ({actual_lsn!r}) vůči předstartovnímu potvrzení "
+                    f"[{pre_before!r}, {pre_after!r}) vs pitr-meta [{actual_before!r}, {actual_after!r})"
+                ),
+            }
+        pre_flush_dt = parse_utc_iso(pre_outage_wal.get("flush_utc"))
+        staged_flush_dt = parse_utc_iso(remote_wal_staged.get("remote_wal_flush_utc"))
+        if pre_flush_dt is None or staged_flush_dt is None or abs((staged_flush_dt - pre_flush_dt).total_seconds()) > 5.0:
+            return {
+                "pitr_zdroj_overen": False,
+                "pitr_source": actual_src,
+                "pitr_target": actual_target,
+                "expected_pitr_target": expected_target,
+                "chyba": (
+                    f"Rozpor flush_utc vůči předstartovnímu potvrzení "
+                    f"({remote_wal_staged.get('remote_wal_flush_utc')!r} != {pre_outage_wal.get('flush_utc')!r})"
+                ),
+            }
+    return {
+        "pitr_zdroj_overen": True,
+        "pitr_source": actual_src,
+        "pitr_target": actual_target,
+        "expected_pitr_target": expected_target,
+        "chyba": "",
+    }
+
+
+def evaluate_remote_restore_chain(
+    outage_start_utc,
+    *,
+    pre_outage_wal,
+    remote_wal_staged,
+    tx_info,
+    rto_s,
+    pitr_meta=None,
+    remote_verified=True,
+    replication_freshness=None,
+    rto_target_s=RTO_TARGET_SECONDS,
+    rpo_target_s=RPO_TARGET_SECONDS,
+):
+    """Jednotná rozhodovací funkce řetězce `main()` pro vzdálenou obnovu (striktní vazba WAL ID + completed_utc <= outage + pitr_source/target)."""
+    staged_id = str((remote_wal_staged or {}).get("remote_wal_snapshot_id") or "").strip()
+    pre_id = str((pre_outage_wal or {}).get("vzdaleny_snimek_id") or "").strip()
+    # Čas dokončení přenosu smí pocházet VÝHRADNĚ z ověřeného předstartovního potvrzení téhož ID — nikdy ze snapshot.time!
+    wal_completed_utc = (
+        str((pre_outage_wal or {}).get("completed_utc") or "").strip()
+        if (pre_outage_wal and staged_id and pre_id == staged_id)
+        else ""
+    )
+    wal_point_utc = (
+        (remote_wal_staged or {}).get("remote_wal_flush_utc")
+        or (remote_wal_staged or {}).get("remote_wal_snapshot_time")
+        or tx_info["snimek_cas_utc"]
+    )
+    result = evaluate_recovery_point_vs_outage(
+        outage_start_utc,
+        recovered_tx_utc=tx_info["posledni_transakce_utc"],
+        recovered_tx_source=tx_info["posledni_transakce_zdroj"],
+        rto_s=rto_s,
+        wal_flush_utc=wal_point_utc,
+        wal_completed_utc=wal_completed_utc,
+        wal_snap_id=staged_id,
+        remote_verified=remote_verified,
+        require_offsite=True,
+        require_exact_pitr_tx=remote_wal_staged is not None,
+        require_wal_completion_proof=remote_wal_staged is not None,
+        replication_freshness_info=replication_freshness,
+        rto_target_s=rto_target_s,
+        rpo_target_s=rpo_target_s,
+    )
+    if pitr_meta is not None and remote_wal_staged is not None:
+        pitr_chk = verify_remote_pitr_meta(pitr_meta, remote_wal_staged, pre_outage_wal=pre_outage_wal)
+        result["pitr_zdroj_overen"] = pitr_chk["pitr_zdroj_overen"]
+        if not pitr_chk["pitr_zdroj_overen"]:
+            result["offsite_rpo_ok"] = False
+            result["vzdalena_rto_rpo_ok"] = False
+            result["rto_rpo_ok"] = False
+    else:
+        result["pitr_zdroj_overen"] = True
+    return result
+
+
 def compute_offsite_rpo(
     reference_utc,
     *,
@@ -114,9 +497,10 @@ def compute_offsite_rpo(
             wdata = json.loads(wal_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             wdata = None
-        if isinstance(wdata, dict) and wdata.get("ok") and wdata.get("vzdaleny_wal_overen"):
+        if isinstance(wdata, dict) and wdata.get("ok") is True and wdata.get("vzdaleny_wal_overen") is True:
             wal_dt = parse_utc_iso(wdata.get("flush_utc")) or parse_utc_iso(wdata.get("vzdaleny_snimek_cas_utc"))
-            if wal_dt is not None:
+            wal_comp_dt = parse_utc_iso(wdata.get("completed_utc"))
+            if wal_dt is not None and (wal_comp_dt is None or wal_comp_dt <= ref_dt) and wal_dt <= ref_dt:
                 wal_lag = wdata.get("offsite_wal_lag_s")
                 wal_snap = str(wdata.get("vzdaleny_snimek_id") or "")
                 candidates.append(("offsite_wal_archiv", wal_dt, wal_snap))
@@ -127,7 +511,7 @@ def compute_offsite_rpo(
             odata = json.loads(off_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             odata = None
-        if isinstance(odata, dict) and odata.get("ok"):
+        if isinstance(odata, dict) and odata.get("ok") is True:
             off_dt = parse_utc_iso(odata.get("posledni_snimek_cas")) or parse_utc_iso(odata.get("cas_utc"))
             if off_dt is not None:
                 candidates.append(("offsite_firma_snapshot", off_dt, str(odata.get("posledni_snimek_id") or "")))
@@ -528,6 +912,9 @@ def init_restore_container(
     prepared,
     name,
     *,
+    stage_host_dir=None,
+    container_stage_path="/var/tmp/obnova-polarita",
+    shift=True,
     runner=None,
     init_timeout_s=INCUS_INIT_TIMEOUT_SECONDS,
     start_timeout_s=INCUS_START_TIMEOUT_SECONDS,
@@ -547,6 +934,21 @@ def init_restore_container(
         "limits.memory=1536MiB",
         timeout=int(init_timeout_s),
     )
+    if stage_host_dir is not None:
+        dev_args = [
+            "incus",
+            "config",
+            "device",
+            "add",
+            name,
+            "obnova-stage",
+            "disk",
+            f"source={str(stage_host_dir)}",
+            f"path={container_stage_path}",
+        ]
+        if shift:
+            dev_args.append("shift=true")
+        run_fn(*dev_args, timeout=60)
     run_fn("incus", "start", name, timeout=int(start_timeout_s))
 
 
@@ -565,6 +967,40 @@ def cleanup_restore_container(ct_name, *, subprocess_run=None, timeout_s=120):
         pass
 
 
+def stage_restic_snapshot_to_host_dir(
+    snap_id,
+    target_dir,
+    *,
+    ca_file,
+    env,
+    timeout_s=1200,
+    subprocess_run=None,
+):
+    """Obnoví Restic snapshot přímo do privátního adresáře na ext4 (/var/tmp) bez tmpfs/swapu a bez dvojího tar/ZFS zápisu."""
+    dest = Path(target_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    run_fn = subprocess_run or subprocess.run
+    run_fn(
+        [
+            "restic",
+            "--cacert",
+            str(ca_file),
+            "--no-cache",
+            "-o",
+            "rest.connections=4",
+            "restore",
+            snap_id,
+            "--target",
+            str(dest),
+        ],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        check=True,
+        timeout=int(timeout_s),
+    )
+    return dest
+
+
 def _extract_restic_snapshot_into_container(
     name,
     snap_id,
@@ -572,11 +1008,11 @@ def _extract_restic_snapshot_into_container(
     ca_file,
     env,
     target_dir,
-    timeout_s=600,
+    timeout_s=1200,
 ):
-    """Stáhne Restic snapshot do dočasného taru a přenese přes incus file push (bez křehkého websocket stdin)."""
+    """Záložní přenos Restic snapshotu do taru na /var/tmp (nikdy /tmp tmpfs) a extrakce v kontejneru."""
     remote_tar = f"/var/tmp/obnova-snap-{secrets.token_hex(4)}.tar"
-    with TemporaryDirectory(prefix="polarita-obnova-dump-") as tmp_dir:
+    with TemporaryDirectory(prefix="polarita-obnova-dump-", dir="/var/tmp") as tmp_dir:
         local_tar = Path(tmp_dir) / "snap.tar"
         with local_tar.open("wb") as out_f:
             subprocess.run(
@@ -615,11 +1051,13 @@ def stage_remote_wal_into_container(
     remote_wal_env,
     remote_ca,
     remote_wal_snap_id=None,
+    max_snapshot_time_utc=None,
+    stage_host_dir=None,
     restic_runner=None,
     popen_factory=None,
     exec_runner=None,
 ):
-    """Stáhne nejnovější vzdálený WAL řetězec (wal-archiv) přímo do obnovovacího kontejneru pro PITR."""
+    """Stáhne nejnovější vzdálený WAL řetězec (wal-archiv) dostupný k okamžiku výpadku do podadresáře remote-wal."""
     def _default_restic(ca_file, env, args, check=True):
         cmd = ["restic", "--cacert", str(ca_file), "--no-cache", "-o", "rest.connections=4", *args]
         return subprocess.run(cmd, env=env, text=True, capture_output=True, check=check)
@@ -634,61 +1072,96 @@ def stage_remote_wal_into_container(
         if chosen is None:
             raise RuntimeError(f"Vzdálený WAL snímek {remote_wal_snap_id} nebyl nalezen")
     else:
-        chosen = sorted(snaps, key=lambda s: str(s.get("time") or ""))[-1]
+        cutoff_dt = parse_utc_iso(max_snapshot_time_utc) if max_snapshot_time_utc else None
+        if cutoff_dt is not None:
+            eligible = [
+                s for s in snaps
+                if (parse_utc_iso(s.get("time")) is not None and parse_utc_iso(s.get("time")) <= cutoff_dt)
+            ]
+            if not eligible:
+                raise RuntimeError(
+                    f"Vzdálený off-site repozitář wal-archiv neobsahuje žádný snímek dostupný k okamžiku výpadku {cutoff_dt.isoformat()}"
+                )
+            chosen = sorted(eligible, key=lambda s: str(s.get("time") or ""))[-1]
+        else:
+            chosen = sorted(snaps, key=lambda s: str(s.get("time") or ""))[-1]
     wal_snap_id = str(chosen["id"])
 
     run_exec = exec_runner or subprocess.run
-    run_exec(
-        ["incus", "exec", "-T", name, "--", "install", "-d", "-m", "0700", "/var/tmp/obnova-polarita/remote-wal"],
-        check=True,
-        timeout=60,
-    )
-    if exec_runner is None and popen_factory is None:
-        _extract_restic_snapshot_into_container(
-            name,
+    if stage_host_dir is not None and exec_runner is None and popen_factory is None:
+        # remote-wal je běžný podadresář uvnitř jediného připojeného pracovního mountu -> žádné EBUSY při rm -rf v wal-obnov.sh
+        remote_wal_host = Path(stage_host_dir) / "remote-wal"
+        remote_wal_host.mkdir(mode=0o700, parents=True, exist_ok=True)
+        stage_restic_snapshot_to_host_dir(
             wal_snap_id,
+            remote_wal_host,
             ca_file=remote_ca,
             env=remote_wal_env,
-            target_dir="/var/tmp/obnova-polarita/remote-wal",
-            timeout_s=600,
+            timeout_s=1200,
         )
     else:
-        popen_cls = popen_factory or subprocess.Popen
-        with popen_cls(
-            ["restic", "--cacert", str(remote_ca), "--no-cache", "-o", "rest.connections=4", "dump", wal_snap_id, "/"],
-            env=remote_wal_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-        ) as dump:
-            with dump.stdout:
-                run_exec(
-                    [
-                        "incus",
-                        "exec",
-                        "-T",
-                        name,
-                        "--",
-                        "tar",
-                        "-xf",
-                        "-",
-                        "--no-same-owner",
-                        "-C",
-                        "/var/tmp/obnova-polarita/remote-wal",
-                    ],
-                    stdin=dump.stdout,
-                    check=True,
-                    timeout=600,
-                )
-            if dump.wait():
-                raise RuntimeError("Restic nedokončil čtení vzdáleného WAL snímku")
+        run_exec(
+            ["incus", "exec", "-T", name, "--", "install", "-d", "-m", "0700", "/var/tmp/obnova-polarita/remote-wal"],
+            check=True,
+            timeout=60,
+        )
+        if exec_runner is None and popen_factory is None:
+            _extract_restic_snapshot_into_container(
+                name,
+                wal_snap_id,
+                ca_file=remote_ca,
+                env=remote_wal_env,
+                target_dir="/var/tmp/obnova-polarita/remote-wal",
+                timeout_s=1200,
+            )
+        else:
+            popen_cls = popen_factory or subprocess.Popen
+            with popen_cls(
+                ["restic", "--cacert", str(remote_ca), "--no-cache", "-o", "rest.connections=4", "dump", wal_snap_id, "/"],
+                env=remote_wal_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+            ) as dump:
+                with dump.stdout:
+                    run_exec(
+                        [
+                            "incus",
+                            "exec",
+                            "-T",
+                            name,
+                            "--",
+                            "tar",
+                            "-xf",
+                            "-",
+                            "--no-same-owner",
+                            "-C",
+                            "/var/tmp/obnova-polarita/remote-wal",
+                        ],
+                        stdin=dump.stdout,
+                        check=True,
+                        timeout=600,
+                    )
+                if dump.wait():
+                    raise RuntimeError("Restic nedokončil čtení vzdáleného WAL snímku")
 
     normalize_script = (
         "set -euo pipefail\n"
         "rw=/var/tmp/obnova-polarita/remote-wal\n"
-        "pitr=$(find \"$rw\" -maxdepth 4 -type f -name 'pitr-cil.txt' | head -n 1)\n"
-        "meta=$(find \"$rw\" -maxdepth 4 -type f -name 'wal-sync-meta.json' | head -n 1)\n"
-        "test -n \"$pitr\" && cp -f \"$pitr\" \"$rw/pitr-cil.txt\"\n"
-        "if [ -n \"$meta\" ]; then cp -f \"$meta\" \"$rw/wal-sync-meta.json\"; cat \"$rw/wal-sync-meta.json\"; else echo '{}'; fi\n"
+        "pitr=$(find \"$rw\" -maxdepth 8 -type f -name 'pitr-cil.txt' | head -n 1)\n"
+        "meta=$(find \"$rw\" -maxdepth 8 -type f -name 'wal-sync-meta.json' | head -n 1)\n"
+        "test -n \"$pitr\" && test -n \"$meta\"\n"
+        "if [ \"$pitr\" != \"$rw/pitr-cil.txt\" ]; then cp -f \"$pitr\" \"$rw/pitr-cil.txt\"; fi\n"
+        "if [ \"$meta\" != \"$rw/wal-sync-meta.json\" ]; then cp -f \"$meta\" \"$rw/wal-sync-meta.json\"; fi\n"
+        "if [ ! -d \"$rw/backup\" ]; then\n"
+        "  bdir=$(find \"$rw\" -maxdepth 8 -type d -name 'backup' -exec test -d '{}/polarita' \\; -print | head -n 1)\n"
+        "  test -n \"$bdir\" && mv \"$bdir\" \"$rw/backup\"\n"
+        "fi\n"
+        "if [ ! -d \"$rw/archive\" ]; then\n"
+        "  adir=$(find \"$rw\" -maxdepth 8 -type d -name 'archive' -exec test -d '{}/polarita' \\; -print | head -n 1)\n"
+        "  test -n \"$adir\" && mv \"$adir\" \"$rw/archive\"\n"
+        "fi\n"
+        "test -f \"$rw/pitr-cil.txt\" && test -f \"$rw/wal-sync-meta.json\" && test -d \"$rw/backup/polarita\" && test -d \"$rw/archive/polarita\"\n"
+        "cat \"$rw/wal-sync-meta.json\"\n"
     )
     meta_out = run_exec(
         ["incus", "exec", "-T", name, "--", "bash", "-ec", normalize_script],
@@ -698,12 +1171,20 @@ def stage_remote_wal_into_container(
         timeout=60,
     ).stdout.strip()
     meta_obj = json.loads(meta_out) if meta_out else {}
+    flush_utc = str(meta_obj.get("flush_utc") or "").strip()
+    pitr_target = str(meta_obj.get("pitr_target") or "").strip()
+    wal_segment = str(meta_obj.get("wal_segment") or "").strip()
+    if parse_utc_iso(flush_utc) is None or not _PITR_TARGET_RE.fullmatch(pitr_target) or not _WAL_SEG_RE.fullmatch(wal_segment):
+        raise RuntimeError(
+            "Vzdálený WAL snímek neobsahuje kompletní wal-sync-meta.json "
+            f"(flush_utc={flush_utc!r}, pitr_target={pitr_target!r}, wal_segment={wal_segment!r})"
+        )
     return {
         "remote_wal_snapshot_id": wal_snap_id,
         "remote_wal_snapshot_time": str(chosen.get("time") or ""),
-        "remote_wal_flush_utc": str(meta_obj.get("flush_utc") or ""),
-        "remote_wal_pitr_target": str(meta_obj.get("pitr_target") or ""),
-        "remote_wal_segment": str(meta_obj.get("wal_segment") or ""),
+        "remote_wal_flush_utc": flush_utc,
+        "remote_wal_pitr_target": pitr_target,
+        "remote_wal_segment": wal_segment,
     }
 
 
@@ -786,6 +1267,8 @@ def main():
         capacity = stack.enter_context(Path("/run/polarita-test-zatez.lock").open("a"))
         fcntl.flock(capacity, fcntl.LOCK_EX)
         started = time.monotonic()
+        outage_start_dt = datetime.now(timezone.utc)
+        pre_outage_wal = resolve_pre_outage_wal_receipt(outage_start_dt) if use_remote_wal else None
         phases = {}
         phase_t0 = started
         records = json.loads(
@@ -803,8 +1286,11 @@ def main():
         if snap_dt is None:
             raise RuntimeError("Snímek neobsahuje platnou časovou značku")
         age = (datetime.now(timezone.utc) - snap_dt).total_seconds()
+        # Jediný privátní pracovní mount na /var/tmp (ext4, bez tmpfs/swapu): LIFO pořadí zajistí nejdříve smazání kontejneru a pak úklid host adresáře.
+        stage_host_dir = Path(stack.enter_context(TemporaryDirectory(prefix="polarita-obnova-stage-", dir="/var/tmp")))
+        os.chmod(stage_host_dir, 0o700)
         stack.callback(cleanup_restore_container, name)
-        init_restore_container(prepared, name)
+        init_restore_container(prepared, name, stage_host_dir=stage_host_dir)
         pg.start_restore_cluster(name)
         # Dočasný ověřovací cluster v izolované instanci může vypnout fsync a navýšit paměť pro rychlý import.
         # Pozn.: ALTER SYSTEM nelze spustit ve složeném `-c` (implicitní transakce), proto předáváme přes stdin.
@@ -818,16 +1304,14 @@ def main():
                   ))
         pg.inside(name,"runuser","-u","postgres","--",pg.PG+"pg_ctl","-D","/var/lib/postgresql/obnova",
                   "-l","/var/lib/postgresql/obnova/restore.log","-m","fast","-w","restart")
-        pg.inside(name,"install","-d","-m","0700","/var/tmp/obnova-polarita")
         phases["incus_init_s"] = round(time.monotonic() - phase_t0, 2)
         phase_t0 = time.monotonic()
-        _extract_restic_snapshot_into_container(
-            name,
+        stage_restic_snapshot_to_host_dir(
             snap,
+            stage_host_dir,
             ca_file=active_ca,
             env=active_env,
-            target_dir="/var/tmp/obnova-polarita",
-            timeout_s=600,
+            timeout_s=1200,
         )
         phases["restic_dump_s"] = round(time.monotonic() - phase_t0, 2)
         phase_t0 = time.monotonic()
@@ -880,6 +1364,9 @@ gzip -dc /var/tmp/obnova-polarita/cluster.sql.gz |
                 name,
                 remote_wal_env=remote_wal_env,
                 remote_ca=active_ca,
+                remote_wal_snap_id=(pre_outage_wal or {}).get("vzdaleny_snimek_id") or None,
+                max_snapshot_time_utc=outage_start_dt,
+                stage_host_dir=stage_host_dir,
             )
             phases["remote_wal_fetch_s"] = round(time.monotonic() - phase_t0, 2)
             phase_t0 = time.monotonic()
@@ -891,6 +1378,10 @@ gzip -dc /var/tmp/obnova-polarita/cluster.sql.gz |
             subprocess.run(["incus","exec","-T",name,"--","bash","-se"],input=(TEST/"zalohy/wal-obnov.sh").read_bytes(),check=True)
             if subprocess.run(["incus","exec","-T",name,"--","test","-f","/var/tmp/obnova-polarita/pitr-meta.json"]).returncode == 0:
                 pitr_meta = json.loads(pg.inside(name,"cat","/var/tmp/obnova-polarita/pitr-meta.json").decode())
+        if remote_wal_staged is not None:
+            pitr_chk = verify_remote_pitr_meta(pitr_meta, remote_wal_staged, pre_outage_wal=pre_outage_wal)
+            if not pitr_chk["pitr_zdroj_overen"]:
+                raise RuntimeError(pitr_chk["chyba"])
         phases["pitr_wal_s"] = round(time.monotonic() - phase_t0, 2)
         rpo_ref_dt = snap_dt
         if remote_wal_staged is not None:
@@ -922,17 +1413,31 @@ gzip -dc /var/tmp/obnova-polarita/cluster.sql.gz |
             except Exception:
                 remote_verified = False
         now_done = datetime.now(timezone.utc)
-        offsite_rpo_info = compute_offsite_rpo(now_done)
+        replication_freshness = compute_offsite_rpo(now_done)
         rto_elapsed = round(time.monotonic() - started)
-        slo_eval = evaluate_dr_slos(
-            rto_elapsed,
-            tx_info["rpo_transakce_s"],
-            offsite_rpo_s=offsite_rpo_info["offsite_rpo_s"],
-            offsite_rpo_ok=offsite_rpo_info["offsite_rpo_ok"],
-            vzdaleny_zdroj_overen=remote_verified,
-            require_offsite=True,
-        )
+        if use_remote:
+            slo_eval = evaluate_remote_restore_chain(
+                outage_start_dt,
+                pre_outage_wal=pre_outage_wal,
+                remote_wal_staged=remote_wal_staged,
+                tx_info=tx_info,
+                rto_s=rto_elapsed,
+                pitr_meta=pitr_meta,
+                remote_verified=remote_verified,
+                replication_freshness=replication_freshness,
+            )
+        else:
+            slo_eval = evaluate_dr_slos(
+                rto_elapsed,
+                tx_info["rpo_transakce_s"],
+                offsite_rpo_s=replication_freshness["offsite_rpo_s"],
+                offsite_rpo_ok=replication_freshness["offsite_rpo_ok"],
+                vzdaleny_zdroj_overen=remote_verified,
+                require_offsite=True,
+            )
         evidence = {
+            "format_dukazu": "outage_point_v2" if use_remote else "local_restore_v2",
+            "zahajeno_utc": outage_start_dt.isoformat(),
             "restic_snapshot": snap,
             "zdroj_obnovy": (
                 "remote-offsite-restic+wal" if (use_remote and remote_wal_staged is not None)
@@ -943,23 +1448,45 @@ gzip -dc /var/tmp/obnova-polarita/cluster.sql.gz |
             "vzdaleny_zdroj_overen": remote_verified,
             "vzdaleny_wal_obnoven": remote_wal_staged is not None,
             "vzdaleny_wal_snimek_id": (remote_wal_staged or {}).get("remote_wal_snapshot_id", ""),
+            "vzdaleny_wal_snimek_cas_utc": (remote_wal_staged or {}).get("remote_wal_snapshot_time", ""),
             "vzdaleny_wal_flush_utc": (remote_wal_staged or {}).get("remote_wal_flush_utc", ""),
+            "obnoveny_wal_completed_utc": slo_eval.get("obnoveny_wal_completed_utc", ""),
+            "wal_dostupnost_pred_vypadkem_overena": bool(slo_eval.get("wal_dostupnost_pred_vypadkem_overena", False)),
             "vzdaleny_wal_segment": (remote_wal_staged or {}).get("remote_wal_segment", ""),
             "pitr_zdroj": str((pitr_meta or {}).get("pitr_source") or "snapshot-pgbackrest"),
+            "pitr_target": str((pitr_meta or {}).get("pitr_target") or ""),
+            "pitr_before_lsn": str((pitr_meta or {}).get("pitr_before_lsn") or ""),
+            "pitr_after_lsn": str((pitr_meta or {}).get("pitr_after_lsn") or ""),
+            "pitr_zdroj_overen": bool(slo_eval.get("pitr_zdroj_overen", True)),
             "snimek_cas_utc": tx_info["snimek_cas_utc"],
             "posledni_transakce_utc": tx_info["posledni_transakce_utc"],
             "posledni_transakce_zdroj": tx_info["posledni_transakce_zdroj"],
+            "posledni_transakce_presny_dukaz": slo_eval.get("posledni_transakce_presny_dukaz", tx_info["posledni_transakce_zdroj"] == "pg_last_xact_replay_timestamp"),
+            "bod_po_vypadku": bool(slo_eval.get("bod_po_vypadku", False)),
             "rpo_transakce_s": tx_info["rpo_transakce_s"],
-            "rpo_vs_snimek_s": slo_eval["rpo_vs_snimek_s"],
+            "rpo_vs_snimek_s": tx_info["rpo_transakce_s"],
+            "rpo_vypadek_s": slo_eval.get("rpo_vypadek_s") if use_remote else None,
             "rpo_s": slo_eval["rpo_s"],
             "rpo_cil_s": slo_eval["rpo_cil_s"],
             "rpo_ok": slo_eval["rpo_ok"],
-            "offsite_rpo_s": offsite_rpo_info["offsite_rpo_s"],
-            "offsite_rpo_ok": offsite_rpo_info["offsite_rpo_ok"],
-            "offsite_rpo_zdroj": offsite_rpo_info["offsite_rpo_zdroj"],
-            "offsite_rpo_cas_utc": offsite_rpo_info["offsite_rpo_cas_utc"],
-            "offsite_wal_lag_s": offsite_rpo_info["offsite_wal_lag_s"],
-            "offsite_wal_snimek_id": offsite_rpo_info["offsite_wal_snimek_id"],
+            "offsite_rpo_s": slo_eval["offsite_rpo_s"],
+            "offsite_rpo_ok": slo_eval["offsite_rpo_ok"],
+            "offsite_rpo_zdroj": (
+                "restored-remote-point-vs-outage" if use_remote else replication_freshness["offsite_rpo_zdroj"]
+            ),
+            "offsite_rpo_cas_utc": (
+                tx_info["posledni_transakce_utc"] if use_remote else replication_freshness["offsite_rpo_cas_utc"]
+            ),
+            "offsite_wal_lag_s": replication_freshness["offsite_wal_lag_s"],
+            "offsite_wal_snimek_id": (
+                (remote_wal_staged or {}).get("remote_wal_snapshot_id", "")
+                if use_remote
+                else replication_freshness["offsite_wal_snimek_id"]
+            ),
+            "offsite_replikace_cerstvost_s": replication_freshness["offsite_rpo_s"],
+            "offsite_replikace_cerstvost_ok": replication_freshness["offsite_rpo_ok"],
+            "offsite_replikace_cas_utc": replication_freshness["offsite_rpo_cas_utc"],
+            "offsite_replikace_snimek_id": replication_freshness["offsite_wal_snimek_id"],
             "pitr_replay_lsn": tx_info["pitr_replay_lsn"],
             "vzdaleny_snimek_id": remote_link["vzdaleny_snimek_id"],
             "vzdaleny_zdroj_id": remote_link["vzdaleny_zdroj_id"],
@@ -979,14 +1506,20 @@ gzip -dc /var/tmp/obnova-polarita/cluster.sql.gz |
             "dokonceno_utc": now_done.isoformat(),
         }
         mark = WORK/".overena-obnova-next"
-        mark.write_text(json.dumps(evidence, ensure_ascii=False)+"\n")
+        evidence_json = json.dumps(evidence, ensure_ascii=False)+"\n"
+        mark.write_text(evidence_json)
         mark.replace(WORK/"posledni-overena-obnova.json")
+        if use_remote:
+            rmark = WORK/".vzdalena-obnova-next"
+            rmark.write_text(evidence_json)
+            rmark.replace(REMOTE_RESTORE_EVIDENCE_PATH)
         print(
             f"Z Restic snapshotu {snap} ({evidence['zdroj_obnovy']}) bylo v izolované instanci obnoveno všech 15 databází "
             f"(RTO={slo_eval['rto_s']} s/{slo_eval['rto_cil_s']} s [{'OK' if slo_eval['rto_ok'] else 'FAIL'}], "
-            f"RPO_snimek={slo_eval['rpo_vs_snimek_s']} s, "
-            f"offsite_RPO={offsite_rpo_info['offsite_rpo_s']} s/{slo_eval['rpo_cil_s']} s "
-            f"[{'OK' if offsite_rpo_info['offsite_rpo_ok'] else 'FAIL'}])."
+            f"RPO_vypadek={slo_eval.get('rpo_vypadek_s', slo_eval['rpo_s'])} s, "
+            f"offsite_RPO={slo_eval['offsite_rpo_s']} s/{slo_eval['rpo_cil_s']} s "
+            f"[{'OK' if slo_eval['offsite_rpo_ok'] else 'FAIL'}], "
+            f"replikace_cerstvost={replication_freshness['offsite_rpo_s']} s)."
         )
 
 

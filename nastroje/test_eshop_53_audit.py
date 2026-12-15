@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Komplexní regresní testy pro vlnu H-1 (Polarita-5.3) pokrývající všech 5 nálezů auditu 5.2:
+"""Komplexní regresní testy pro vlnu H-1 (Polarita-5.4) pokrývající všech 5 nálezů auditu 5.2:
 
 1. P1-01 (`nakup.js` + `obchod.astro`):
    - Storno má přednost před nezaplaceno (`status === "canceled"` / `payment_status === "canceled"`).
@@ -163,7 +163,7 @@ class TestP101EshopClientPaymentGuards(unittest.TestCase):
     def test_static_cachebuster_and_storno_styles(self) -> None:
         obchod_src = OBCHOD_ASTRO.read_text(encoding="utf-8")
         js_src = NAKUP_JS.read_text(encoding="utf-8")
-        self.assertIn('src="./nakup.js?v=20261214h2"', obchod_src)
+        self.assertIn('src="./nakup.js?v=20261214i2"', obchod_src)
         self.assertIn('id="dohledat-form"', obchod_src)
         self.assertIn("platba-vyzva-storno", obchod_src)
         self.assertIn("isCanceled", js_src)
@@ -400,6 +400,18 @@ function createHarness(fetchImpl, sessionMap, localMap, initConfig) {
                         payment_status: "not_paid",
                         metadata: { variable_symbol: "95099" },
                     },
+                }),
+            };
+        }
+        if (url === "/store/polarita-vs") {
+            return {
+                ok: true, status: 200,
+                json: async () => ({
+                    order_id: "ord_cat_outage",
+                    variable_symbol: "95099",
+                    vs: "95099",
+                    authoritative: true,
+                    source: "server_db",
                 }),
             };
         }

@@ -8,11 +8,23 @@ import subprocess
 import sys
 import tempfile
 
-from lxml import etree
+try:
+    from lxml import etree
+except ImportError:  # pragma: no cover
+    etree = None  # type: ignore[assignment]
 from isdoc import davka, sestav
-from tisk import stejnopis
+from tisk import (
+    VsCollisionError,
+    dopln_variable_symbol_do_isdoc,
+    extract_validated_vs_from_mapping,
+    stejnopis,
+    validuj_vs,
+)
 from peppol.ubl import faktura_ubl
-from peppol.kontrola import over as over_ubl
+try:
+    from peppol.kontrola import over as over_ubl
+except ImportError:  # pragma: no cover
+    over_ubl = None  # type: ignore[assignment]
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent/"registry"))
@@ -32,13 +44,102 @@ def sql(statement, **values):
     return result.stdout.strip()
 
 
-def zverejni(schema, out, pravidla_ubl):
+def sestav_isdoc_s_vs(
+    faktura,
+    pozadavek,
+    spis,
+    podklad,
+    *,
+    vs=None,
+    order=None,
+    order_ref=None,
+    vs_ledger=None,
+    testovaci=True,
+):
+    """Sestaví ISDOC 6.0.2 XML a doplní autoritativní `<VariableSymbol>` i shodný účet režimu."""
+    raw = sestav(faktura, pozadavek, spis, podklad)
+    podklad_vs = (
+        extract_validated_vs_from_mapping(podklad, context=f"{spis}:{faktura}")
+        if isinstance(podklad, dict)
+        else None
+    )
+    explicit_vs = validuj_vs(vs, pole="vs") if vs is not None else None
+    if explicit_vs is not None and podklad_vs is not None and explicit_vs != podklad_vs:
+        raise VsCollisionError(
+            f"Rozpor mezi explicitním VS ({explicit_vs!r}) a VS v podkladu faktury ({podklad_vs!r})."
+        )
+    effective_vs = explicit_vs if explicit_vs is not None else podklad_vs
+    return dopln_variable_symbol_do_isdoc(
+        raw,
+        vs=effective_vs,
+        testovaci=testovaci,
+        order=order,
+        order_ref=order_ref,
+        vs_ledger=vs_ledger,
+        spis=spis,
+    )
+
+
+def vyrob_export_faktury(
+    faktura,
+    pozadavek,
+    spis,
+    podklad,
+    *,
+    schema=None,
+    pravidla_ubl=None,
+    vs=None,
+    order=None,
+    order_ref=None,
+    vs_ledger=None,
+    testovaci=True,
+):
+    """Vyrobí a ověří kompletní sadu exportu faktury: ISDOC XML (vč. XSD), PDF s QR a Peppol UBL."""
+    raw = sestav_isdoc_s_vs(
+        faktura,
+        pozadavek,
+        spis,
+        podklad,
+        vs=vs,
+        order=order,
+        order_ref=order_ref,
+        vs_ledger=vs_ledger,
+        testovaci=testovaci,
+    )
+    if schema is not None:
+        if etree is None:
+            raise ImportError("XSD ověření ISDOC vyžaduje knihovnu lxml.")
+        pravidla = etree.XMLSchema(etree.parse(str(schema), etree.XMLParser(no_network=True, resolve_entities=False)))
+        pravidla.assertValid(etree.fromstring(raw))
+    pdf = stejnopis(raw, spis, vs_ledger=vs_ledger, order=order, authoritative_vs=vs, order_ref=order_ref)
+    ubl = faktura_ubl(raw, spis)
+    if pravidla_ubl is not None:
+        if over_ubl is None:
+            raise ImportError("Ověření Peppol UBL vyžaduje knihovnu lxml.")
+        over_ubl(ubl, pravidla_ubl)
+    return raw, pdf, ubl
+
+
+def zverejni(
+    schema,
+    out,
+    pravidla_ubl,
+    *,
+    orders_by_variant=None,
+    vs_by_variant=None,
+    vs_ledger=None,
+    polozky_override=None,
+):
     if socket.gethostname().split(".")[0] != "polarita-hq":
         raise ValueError("Účetní export patří do VM ředitelství.")
+    if etree is None or over_ubl is None:
+        raise ImportError("Účetní export vyžaduje knihovnu lxml.")
     pravidla = etree.XMLSchema(etree.parse(str(schema),etree.XMLParser(no_network=True,resolve_entities=False)))
     vzory = json.loads((HERE.parent/"registry"/"vzory.json").read_bytes())
     zdroje = {(r["spis"],r["druh"]):r for r in doklady(vzory)}
-    polozky = json.loads((HERE/"polozky-test.json").read_bytes())
+    polozky = polozky_override if polozky_override is not None else json.loads((HERE/"polozky-test.json").read_bytes())
+    orders_map = orders_by_variant if isinstance(orders_by_variant, dict) else {}
+    vs_map = vs_by_variant if isinstance(vs_by_variant, dict) else {}
     faktury = []
     transakce = ["BEGIN;", "SET LOCAL ROLE pol_registr_ddl;"]
     values = {}
@@ -54,7 +155,18 @@ def zverejni(schema, out, pravidla_ubl):
             raise ValueError("Chybí jednoznačná dvojice dokladů odpovídající podkladům.")
         spis, faktura, _ = registry["FAK"]
         _, predavka, _ = registry["ORG-UOL"]
-        raw = sestav(faktura, f["klic"], spis, podklad)
+        order_obj = orders_map.get(varianta) or orders_map.get(spis) or orders_map.get(faktura)
+        explicit_vs = vs_map.get(varianta) if varianta in vs_map else (vs_map.get(spis) if spis in vs_map else vs_map.get(faktura))
+        raw = sestav_isdoc_s_vs(
+            faktura,
+            f["klic"],
+            spis,
+            podklad,
+            vs=explicit_vs,
+            order=order_obj,
+            vs_ledger=vs_ledger,
+            testovaci=True,
+        )
         pravidla.assertValid(etree.fromstring(raw))
         row = {"spis":spis,"faktura":faktura,"predavka":predavka,"xml":raw}
         faktury.append(row)
@@ -80,7 +192,7 @@ SELECT EXISTS(SELECT FROM polarita_registr_test.isdoc WHERE faktura=:'fid{i}' AN
 \\else
 DO $$ BEGIN RAISE EXCEPTION 'Nesouhlasí identita nebo dříve vydaný obsah faktury'; END $$;
 \\endif""")
-        pdf = stejnopis(raw, spis)
+        pdf = stejnopis(raw, spis, vs_ledger=vs_ledger, order=order_obj, authoritative_vs=explicit_vs)
         ubl = faktura_ubl(raw, spis)
         over_ubl(ubl, pravidla_ubl)
         # Do SQL vstupují pevné názvy tabulek, lokální pořadí a hex z bajtů vydaného souboru.

@@ -1118,6 +1118,19 @@ function createWaveDHarness(searchQuery, sharedLocalStorage, sharedSessionStorag
                 }),
             };
         }
+        if (url === "/store/polarita-vs") {
+            return {
+                ok: true,
+                status: 200,
+                json: async () => ({
+                    order_id: "ord_e2a_90042",
+                    variable_symbol: "90042",
+                    vs: "90042",
+                    authoritative: true,
+                    source: "server_db",
+                }),
+            };
+        }
         throw new Error("Unexpected fetch: " + method + " " + url);
     };
 
@@ -1681,7 +1694,7 @@ class TestWaveFAudit51Fixes(unittest.TestCase):
         obchod_src = (self.PAGES_DIR / "obchod.astro").read_text(encoding="utf-8")
         self.assertIn("Objednat s povinností platby", obchod_src)
         self.assertNotIn("Dokončit objednávku", obchod_src)
-        self.assertIn('src="./nakup.js?v=20261214h2"', obchod_src)
+        self.assertIn('src="./nakup.js?v=20261214i2"', obchod_src)
 
         vedouci_src = (self.PAGES_DIR / "akademie" / "vedouci-elektrotechnik.astro").read_text(encoding="utf-8")
         akademie_src = (self.PAGES_DIR / "akademie.astro").read_text(encoding="utf-8")

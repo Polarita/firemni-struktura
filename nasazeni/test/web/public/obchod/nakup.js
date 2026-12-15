@@ -669,7 +669,9 @@ function renderPersistentOrderBanner() {
     box.appendChild(createNode(
         "p",
         null,
-        "Kurz: " + courseText + " · Celkem " + money(savedOrder.total, savedOrder.currency_code) + (savedOrder.email ? " · E-mail: " + savedOrder.email : "")
+        "Kurz: " + courseText
+            + (hasValidPrice(savedOrder.total) ? " · Celkem " + money(savedOrder.total, savedOrder.currency_code) : " · Částka k ověření na serveru")
+            + (savedOrder.email ? " · E-mail: " + savedOrder.email : "")
     ));
 
     const savedState = computeOrderPaymentState(Object.assign({}, savedOrder, { live_verified: true }));
@@ -767,45 +769,43 @@ function normalizeSpaydVs(rawDisplayId, orderObj) {
 
 function resolveOrderVs(order) {
     if (!order || typeof order !== "object") return "";
+    if (order.vs_allocation_failed === true || order.vs_collision === true || order.vs_server_verified === false) {
+        return "";
+    }
     const backendVs = extractBackendVs(order);
     if (backendVs) return backendVs;
-    if (order.vs_allocation_failed === true) return "";
     return normalizeSpaydVs(order.display_id, order);
 }
 
 async function ensureServerAuthoritativeVs(order) {
     if (!order || typeof order !== "object") return order;
-    const existingBackendVs = extractBackendVs(order);
-    if (existingBackendVs) {
-        const mergedMeta = Object.assign(
-            {},
-            order.metadata && typeof order.metadata === "object" ? order.metadata : {},
-            { variable_symbol: existingBackendVs, vs: existingBackendVs }
-        );
-        return Object.assign({}, order, {
-            vs: existingBackendVs,
-            variable_symbol: existingBackendVs,
-            vs_source: "server_db",
-            vs_allocation_failed: false,
-            metadata: mergedMeta,
-        });
-    }
     const preState = computeOrderPaymentState(order);
     const keepSettledStatusOnVsFailure = Boolean(
         order.id && (preState.isPaid || preState.isCanceled || preState.isRefunded)
     );
+    const buildBlockedOrder = (message, isCollision) => Object.assign({}, order, {
+        payment_status: "unverified",
+        vs: undefined,
+        variable_symbol: undefined,
+        vs_source: undefined,
+        vs_server_verified: false,
+        vs_allocation_failed: true,
+        vs_collision: Boolean(isCollision),
+        verification_failed: true,
+        live_verified: false,
+        verification_error: message,
+    });
     if (!order.id || !config || !config.publishable) {
         if (keepSettledStatusOnVsFailure) {
             return order;
         }
-        return Object.assign({}, order, {
-            payment_status: "unverified",
-            vs_allocation_failed: true,
-            verification_failed: true,
-            live_verified: false,
-            verification_error: "Nelze ověřit ani přidělit variabilní symbol na serveru bez platného ID objednávky a konfigurace.",
-        });
+        return buildBlockedOrder(
+            "Nelze ověřit ani přidělit variabilní symbol na serveru bez platného ID objednávky a konfigurace — kontaktujte prosím podporu (" + supportEmail + ", tel. " + supportPhone + ").",
+            false
+        );
     }
+    // VŽDY vyžaduj autoritativní serverové potvrzení přes /store/polarita-vs — i když má objednávka
+    // v metadata historické variable_symbol / vs! Nikdy nevykresluj QR z lokálních metadat bez potvrzení registru.
     try {
         const resp = await store("polarita-vs", {
             order_id: String(order.id),
@@ -822,7 +822,9 @@ async function ensureServerAuthoritativeVs(order) {
                 vs: serverVs,
                 variable_symbol: serverVs,
                 vs_source: "server_db",
+                vs_server_verified: true,
                 vs_allocation_failed: false,
+                vs_collision: false,
                 metadata: mergedMeta,
             });
         }
@@ -830,25 +832,21 @@ async function ensureServerAuthoritativeVs(order) {
             return order;
         }
         // HTTP 200 s { vs: null } nebo neplatným/prázdným VS -> fail-closed stejně jako 503, bez lokálního QR!
-        return Object.assign({}, order, {
-            payment_status: "unverified",
-            vs_allocation_failed: true,
-            verification_failed: true,
-            live_verified: false,
-            verification_error: "Server nevrátil platný autoritativní variabilní symbol.",
-        });
+        return buildBlockedOrder(
+            "Server nevrátil platný autoritativní variabilní symbol — platbu neodesílejte a kontaktujte podporu (" + supportEmail + ", tel. " + supportPhone + ").",
+            false
+        );
     } catch (err) {
         if (keepSettledStatusOnVsFailure) {
             return order;
         }
-        // Selhání /store/polarita-vs (HTTP 503 / 409 / síťová chyba) blokuje QR VŽDY, i pro krátké display_id!
-        return Object.assign({}, order, {
-            payment_status: "unverified",
-            vs_allocation_failed: true,
-            verification_failed: true,
-            live_verified: false,
-            verification_error: (err && err.message) || "Nepodařilo se přidělit variabilní symbol ze serveru.",
-        });
+        const statusCode = Number(err && err.status) || 0;
+        const isCollision = statusCode === 409;
+        const msg = isCollision
+            ? "Byl zjištěn rozpor nebo kolize variabilního symbolu objednávky (HTTP 409) — platbu neodesílejte a kontaktujte podporu (" + supportEmail + ", tel. " + supportPhone + ")."
+            : (((err && err.message) || "Nepodařilo se ověřit variabilní symbol na serveru.") + " Platbu neodesílejte a kontaktujte podporu (" + supportEmail + ", tel. " + supportPhone + ").");
+        // Selhání /store/polarita-vs (HTTP 409 / 404 / 503 / síťová chyba) blokuje QR VŽDY, i při historickém metadata.vs!
+        return buildBlockedOrder(msg, isCollision);
     }
 }
 
@@ -1002,11 +1000,14 @@ function computeOrderPaymentState(orderObj) {
         || hasPayStatus("canceled", "cancelled")
     );
 
-    // 1. Live verification failure (HTTP 503 / network / timeout / missing live check / missing server VS)
+    // 1. Live verification failure (HTTP 503 / network / timeout / missing live check / missing server VS / missing amount or currency)
     if (
         orderObj.verification_failed === true
         || orderObj.live_verified === false
         || orderObj.vs_allocation_failed === true
+        || orderObj.vs_collision === true
+        || orderObj.amount_unverified === true
+        || orderObj.currency_unverified === true
         || hasPayStatus("unverified")
     ) {
         const netPaid = Math.max(0, roundMoney(paidTotal - refundedTotal));
@@ -1211,7 +1212,29 @@ function computeOrderPaymentState(orderObj) {
         };
     }
 
-    // 7. Unpaid (only for active orders with known positive total)
+    // 7. Unpaid — vyžaduje ověřenou kladnou celkovou částku (nikdy netvrdit 0 Kč a nikdy nekreslit QR bez ověřené částky!)
+    if (orderTotal <= 0) {
+        return {
+            status: "unverified",
+            normalizedStatus: "unverified",
+            orderTotal: 0,
+            paidTotal: 0,
+            refundedTotal: 0,
+            netPaidTotal: 0,
+            remainingDue: 0,
+            overpaidAmount: 0,
+            isPaid: false,
+            isPartiallyPaid: false,
+            isRefunded: false,
+            isCanceled: false,
+            isUnverified: true,
+            showPaymentPrompt: false,
+            showQr: false,
+            qrAmount: 0,
+            verificationError: "Server nepotvrdil aktuální částku objednávky — zůstatek k úhradě nelze ověřit.",
+        };
+    }
+
     return {
         status: "unpaid",
         normalizedStatus: "unpaid",
@@ -1857,7 +1880,7 @@ function receipt(order) {
 
     let summary = "";
     if (unverified) {
-        summary = "Číslo objednávky #" + displayId + (ps.orderTotal > 0 ? " · Celkem " + formattedTotal : "") + " · Stav úhrady se nepodařilo ověřit na serveru — neplaťte prosím opakovaně, dokud stav neověříte.";
+        summary = "Číslo objednávky #" + displayId + (ps.orderTotal > 0 && !normalizedOrder.amount_unverified ? " · Celkem " + formattedTotal : "") + " · Částku ani stav úhrady se nepodařilo ověřit na serveru — neplaťte prosím opakovaně, dokud stav neověříte.";
     } else if (ps.status === "refunded") {
         summary = "Číslo objednávky #" + displayId + " · Celkem " + formattedTotal + " · Přijato " + formattedPaid + " · Plně vráceno (refundováno) " + formattedRefunded + " · Čistý zůstatek " + formattedNet + ".";
     } else if (ps.status === "partially_refunded") {
@@ -1961,19 +1984,33 @@ function receipt(order) {
     const payBox = el("potvrzeno-platba");
     if (payBox) {
         payBox.textContent = "";
-        if (unverified) {
+        const resolvedPayVs = resolveOrderVs(normalizedOrder);
+        const blockUnverifiedPayment = unverified || (
+            !paid && !refunded && !canceled && (
+                !ps.showQr
+                || ps.qrAmount <= 0
+                || !resolvedPayVs
+                || normalizedOrder.vs_server_verified === false
+            )
+        );
+        if (blockUnverifiedPayment) {
             payBox.hidden = false;
             const warnBox = createNode("div", "platba-neovereno-box");
             warnBox.setAttribute("data-verification-state", "unverified");
             warnBox.appendChild(createNode(
                 "p",
                 null,
-                "Stav úhrady se nepodařilo ověřit na serveru — neplaťte prosím opakovaně, dokud stav neověříte."
+                "Částku, variabilní symbol nebo stav úhrady se nepodařilo ověřit na serveru — platbu prosím neodesílejte, dokud stav neověříte."
             ));
             warnBox.appendChild(createNode(
                 "p",
                 null,
-                "QR kód a platební údaje jsou z bezpečnostních důvodů dočasně skryty, aby nedošlo ke zdvojené platbě. (" + ps.verificationError + ")"
+                "QR kód a ruční platební údaje jsou z bezpečnostních důvodů skryty. (" + (ps.verificationError || "Chybí serverové potvrzení částky nebo variabilního symbolu.") + ")"
+            ));
+            warnBox.appendChild(createNode(
+                "p",
+                null,
+                "Podpora Polarita: " + supportEmail + " · tel. " + supportPhone
             ));
             const actionRow = createNode("div", "platba-neovereno-akce");
             const retryBtn = createNode("button", null, "Znovu ověřit stav platby");
@@ -1996,7 +2033,7 @@ function receipt(order) {
             heading.appendChild(createNode("strong", null, partial ? "QR Platba a bankovní převod — doplatek zbývající částky" : "QR Platba a bankovní převod"));
             payBox.appendChild(heading);
 
-            const paymentVs = resolveOrderVs(normalizedOrder) || String(displayId || "");
+            const paymentVs = resolvedPayVs;
             if (partial) {
                 payBox.appendChild(createNode(
                     "p",
@@ -2118,6 +2155,31 @@ async function ensureCatalogConfig() {
     return config;
 }
 
+function extractVerifiedRemoteTotal(remote) {
+    if (!remote || typeof remote !== "object") return null;
+    const directCandidates = [
+        remote.total,
+        remote.summary && remote.summary.current_order_total,
+    ];
+    for (let i = 0; i < directCandidates.length; i += 1) {
+        const raw = directCandidates[i];
+        if (raw === undefined || raw === null || raw === "") continue;
+        const num = Number(raw);
+        if (Number.isFinite(num) && num > 0) {
+            return roundMoney(num);
+        }
+    }
+    return null;
+}
+
+function extractVerifiedRemoteCurrency(remote) {
+    if (!remote || typeof remote !== "object") return "";
+    const raw = remote.currency_code;
+    if (typeof raw !== "string") return "";
+    const clean = raw.trim().toLowerCase();
+    return /^[a-z]{3}$/.test(clean) ? clean : "";
+}
+
 function mergeOrderSnapshot(baseOrder, remoteOrder) {
     const base = baseOrder && typeof baseOrder === "object" ? baseOrder : {};
     const remote = remoteOrder && typeof remoteOrder === "object" ? remoteOrder : {};
@@ -2129,29 +2191,68 @@ function mergeOrderSnapshot(baseOrder, remoteOrder) {
             unit_price: item.unit_price,
         }))
         : null;
-    const mergedMetadata = Object.assign(
-        {},
-        base.metadata && typeof base.metadata === "object" ? base.metadata : {},
-        remote.metadata && typeof remote.metadata === "object" ? remote.metadata : {}
-    );
+    const remoteMeta = remote.metadata && typeof remote.metadata === "object" ? Object.assign({}, remote.metadata) : {};
     const mergedOrderStatus = String(remote.status || base.status || "").trim();
-    const combinedRaw = Object.assign({}, base, remote, {
+    const verifiedRemoteTotal = extractVerifiedRemoteTotal(remote);
+    const verifiedRemoteCurrency = extractVerifiedRemoteCurrency(remote);
+
+    // Nikdy nepřebírej starou celkovou částku ani měnu ani staré metadata.vs z localStorage,
+    // pokud je živá serverová odpověď nepotvrdila!
+    const remoteCheckObj = Object.assign({}, remote, {
         status: mergedOrderStatus || undefined,
+        total: verifiedRemoteTotal !== null ? verifiedRemoteTotal : undefined,
+        currency_code: verifiedRemoteCurrency || undefined,
         verification_failed: false,
         verification_error: "",
         live_verified: true,
-        metadata: Object.keys(mergedMetadata).length ? mergedMetadata : undefined,
+        metadata: Object.keys(remoteMeta).length ? remoteMeta : undefined,
     });
-    const ps = computeOrderPaymentState(combinedRaw);
-    const resolvedVs = extractBackendVs(combinedRaw) || base.vs || "";
-    const vsSource = extractBackendVs(combinedRaw) ? "server_db" : base.vs_source;
+    const ps = computeOrderPaymentState(remoteCheckObj);
+    const settledWithoutPayment = ps.isCanceled || ps.isRefunded || ps.isPaid;
+    const missingRemoteTotal = !settledWithoutPayment && verifiedRemoteTotal === null;
+    const missingRemoteCurrency = !settledWithoutPayment && !verifiedRemoteCurrency;
+
+    if (missingRemoteTotal || missingRemoteCurrency) {
+        const reasonParts = [];
+        if (missingRemoteTotal) reasonParts.push("aktuální celkovou částku / zůstatek");
+        if (missingRemoteCurrency) reasonParts.push("měnu objednávky");
+        const missingMsg = "Server nepotvrdil " + reasonParts.join(" ani ") + " — platbu nelze zobrazit, ověřte prosím stav znovu.";
+        return {
+            id: remote.id || base.id || "",
+            cart_id: base.cart_id || "",
+            display_id: remote.display_id !== undefined && remote.display_id !== null ? remote.display_id : base.display_id,
+            status: mergedOrderStatus || undefined,
+            total: verifiedRemoteTotal !== null ? verifiedRemoteTotal : undefined,
+            currency_code: verifiedRemoteCurrency || undefined,
+            email: (isValidBuyerEmail(base.email) ? base.email : "") || (isValidBuyerEmail(remote.email) ? remote.email : ""),
+            name: base.name || "",
+            items: remoteItems || (Array.isArray(base.items) ? base.items : []),
+            payment_status: "unverified",
+            raw_payment_status: remote.payment_status || base.raw_payment_status || "unverified",
+            paid_total: ps.paidTotal,
+            refunded_total: ps.refundedTotal,
+            remaining_due: undefined,
+            amount_unverified: missingRemoteTotal,
+            currency_unverified: missingRemoteCurrency,
+            live_verified: false,
+            verification_failed: true,
+            verification_error: missingMsg,
+            vs: undefined,
+            variable_symbol: undefined,
+            vs_source: undefined,
+            vs_server_verified: false,
+            metadata: Object.keys(remoteMeta).length ? remoteMeta : undefined,
+        };
+    }
+
+    const remoteVs = extractBackendVs(remoteCheckObj);
     return {
         id: remote.id || base.id || "",
         cart_id: base.cart_id || "",
         display_id: remote.display_id !== undefined && remote.display_id !== null ? remote.display_id : base.display_id,
         status: mergedOrderStatus || undefined,
-        total: remote.total !== undefined && remote.total !== null ? remote.total : base.total,
-        currency_code: remote.currency_code || base.currency_code || "czk",
+        total: verifiedRemoteTotal !== null ? verifiedRemoteTotal : (settledWithoutPayment ? base.total : undefined),
+        currency_code: verifiedRemoteCurrency || (settledWithoutPayment ? (base.currency_code || "czk") : undefined),
         email: (isValidBuyerEmail(base.email) ? base.email : "") || (isValidBuyerEmail(remote.email) ? remote.email : ""),
         name: base.name || "",
         items: remoteItems || (Array.isArray(base.items) ? base.items : []),
@@ -2160,13 +2261,16 @@ function mergeOrderSnapshot(baseOrder, remoteOrder) {
         paid_total: ps.paidTotal,
         refunded_total: ps.refundedTotal,
         remaining_due: ps.remainingDue,
+        amount_unverified: false,
+        currency_unverified: false,
         live_verified: !ps.isUnverified,
         verification_failed: ps.isUnverified,
         verification_error: ps.isUnverified ? ps.verificationError : "",
-        vs: resolvedVs || undefined,
-        variable_symbol: resolvedVs || undefined,
-        vs_source: vsSource,
-        metadata: Object.keys(mergedMetadata).length ? mergedMetadata : undefined,
+        vs: remoteVs || undefined,
+        variable_symbol: remoteVs || undefined,
+        vs_source: undefined,
+        vs_server_verified: false,
+        metadata: Object.keys(remoteMeta).length ? remoteMeta : undefined,
     };
 }
 
@@ -2309,12 +2413,13 @@ async function confirmCart() {
         order = await ensureServerAuthoritativeVs(order);
     }
     const postState = computeOrderPaymentState(order);
-    if (postState.showQr && !extractBackendVs(order)) {
+    if (postState.showQr && (!extractBackendVs(order) || order.vs_server_verified !== true)) {
         order = Object.assign({}, order, {
             payment_status: "unverified",
             live_verified: false,
             verification_failed: true,
             vs_allocation_failed: true,
+            vs_server_verified: false,
             verification_error: "Server nepotvrdil autoritativní variabilní symbol objednávky — QR kód je skryt.",
         });
     }
@@ -2323,6 +2428,8 @@ async function confirmCart() {
         savePersistentOrder(order);
     } else {
         const cleanSnapshot = Object.assign({}, order, {
+            live_verified: false,
+            vs_server_verified: false,
             verification_failed: false,
             verification_error: "",
         });
@@ -2934,14 +3041,20 @@ function handleOrderLookup() {
         const renderLookupResult = (orderData) => {
             renderSupportPanel(outBox, orderData);
             const ps = computeOrderPaymentState(orderData);
-            if (ps.isUnverified || orderData.live_verified !== true) {
+            if (
+                ps.isUnverified
+                || orderData.live_verified !== true
+                || orderData.vs_allocation_failed === true
+                || orderData.vs_collision === true
+                || (!ps.isCanceled && !ps.isRefunded && !ps.isPaid && (orderData.vs_server_verified !== true || !resolveOrderVs(orderData)))
+            ) {
                 const detailMsg = ps.verificationError
                     ? " (" + ps.verificationError + ")"
                     : "";
                 const warn = createNode(
                     "p",
                     null,
-                    "Stav úhrady se nepodařilo živě ověřit na serveru — QR kód je skryt, neplaťte prosím opakovaně, dokud stav neověříte." + detailMsg
+                    "Částku, variabilní symbol nebo stav úhrady se nepodařilo živě ověřit na serveru — QR kód i ruční platební údaje jsou skryty, neplaťte prosím opakovaně, dokud stav neověříte." + detailMsg
                 );
                 outBox.appendChild(warn);
                 const retryLookupBtn = createNode("button", "btn-sekundarni btn-maly", "Znovu ověřit stav platby");
@@ -2979,7 +3092,7 @@ function handleOrderLookup() {
                     null,
                     "Úhrada objednávky #" + orderData.display_id + " je již potvrzena — další platbu neodesílejte."
                 ));
-            } else if (ps.showQr && ps.qrAmount > 0 && orderData.live_verified === true) {
+            } else if (ps.showQr && ps.qrAmount > 0 && orderData.live_verified === true && orderData.vs_server_verified === true) {
                 renderQrPaymentBox(outBox, orderData);
             }
         };

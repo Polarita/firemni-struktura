@@ -91,30 +91,77 @@ export function deriveInitialVsCandidate(
   return hashFullOrderIdTo10DigitVs(orderRef)
 }
 
+export interface HistoricalVsFields {
+  meta_vs?: unknown
+  meta_vs_short?: unknown
+  meta_payment_vs?: unknown
+  variable_symbol?: unknown
+  vs?: unknown
+  payment_vs?: unknown
+}
+
+export function resolveHistoricalVsOrThrow(
+  orderRef: string,
+  fields: HistoricalVsFields | null | undefined,
+): string | null {
+  if (!fields || typeof fields !== "object") return null
+  const rawCandidates = [
+    fields.meta_vs,
+    fields.meta_vs_short,
+    fields.meta_payment_vs,
+    fields.variable_symbol,
+    fields.vs,
+    fields.payment_vs,
+  ]
+  const uniqueValid: string[] = []
+  for (const cand of rawCandidates) {
+    const norm = normalizeValidVs(cand)
+    if (norm && !uniqueValid.includes(norm)) {
+      uniqueValid.push(norm)
+    }
+  }
+  if (uniqueValid.length > 1) {
+    throw new VsCollisionError(
+      `Rozporná historická VS pole na objednávce ${orderRef} (${uniqueValid.join(" vs ")}) — nelze tiše sjednotit, předat účetní (3601).`,
+      orderRef,
+      uniqueValid.join(","),
+    )
+  }
+  return uniqueValid.length === 1 ? uniqueValid[0] : null
+}
+
 export async function backfillLegacyOrdersToVsEvidence(pg: PgRawConnection): Promise<void> {
   try {
     await pg.raw(
-      `WITH legacy_candidates AS (
+      `WITH raw_legacy AS (
          SELECT
            o.id AS order_ref,
            o.display_id::text AS display_id,
-           COALESCE(
-             CASE WHEN BTRIM(COALESCE(o.metadata->>'variable_symbol', '')) ~ '^[0-9]{1,10}$'
-                   AND BTRIM(COALESCE(o.metadata->>'variable_symbol', '')) ~ '[1-9]'
-                  THEN BTRIM(o.metadata->>'variable_symbol') END,
-             CASE WHEN BTRIM(COALESCE(o.metadata->>'vs', '')) ~ '^[0-9]{1,10}$'
-                   AND BTRIM(COALESCE(o.metadata->>'vs', '')) ~ '[1-9]'
-                  THEN BTRIM(o.metadata->>'vs') END,
-             CASE WHEN BTRIM(COALESCE(o.metadata->>'payment_vs', '')) ~ '^[0-9]{1,10}$'
-                   AND BTRIM(COALESCE(o.metadata->>'payment_vs', '')) ~ '[1-9]'
-                  THEN BTRIM(o.metadata->>'payment_vs') END,
-             CASE WHEN o.display_id IS NOT NULL
-                   AND o.display_id::text ~ '^[0-9]{1,10}$'
-                   AND o.display_id::text ~ '[1-9]'
-                  THEN o.display_id::text END
-           ) AS legacy_vs
+           CASE WHEN BTRIM(COALESCE(o.metadata->>'variable_symbol', '')) ~ '^[0-9]{1,10}$'
+                 AND BTRIM(COALESCE(o.metadata->>'variable_symbol', '')) ~ '[1-9]'
+                THEN BTRIM(o.metadata->>'variable_symbol') END AS v_var_sym,
+           CASE WHEN BTRIM(COALESCE(o.metadata->>'vs', '')) ~ '^[0-9]{1,10}$'
+                 AND BTRIM(COALESCE(o.metadata->>'vs', '')) ~ '[1-9]'
+                THEN BTRIM(o.metadata->>'vs') END AS v_vs,
+           CASE WHEN BTRIM(COALESCE(o.metadata->>'payment_vs', '')) ~ '^[0-9]{1,10}$'
+                 AND BTRIM(COALESCE(o.metadata->>'payment_vs', '')) ~ '[1-9]'
+                THEN BTRIM(o.metadata->>'payment_vs') END AS v_pay_vs,
+           CASE WHEN o.display_id IS NOT NULL
+                 AND o.display_id::text ~ '^[0-9]{1,10}$'
+                 AND o.display_id::text ~ '[1-9]'
+                THEN o.display_id::text END AS v_disp
          FROM public."order" o
          WHERE o.deleted_at IS NULL
+       ),
+       legacy_candidates AS (
+         SELECT
+           order_ref,
+           display_id,
+           COALESCE(v_var_sym, v_vs, v_pay_vs, v_disp) AS legacy_vs
+         FROM raw_legacy
+         WHERE NOT (v_var_sym IS NOT NULL AND v_vs IS NOT NULL AND v_var_sym <> v_vs)
+           AND NOT (v_var_sym IS NOT NULL AND v_pay_vs IS NOT NULL AND v_var_sym <> v_pay_vs)
+           AND NOT (v_vs IS NOT NULL AND v_pay_vs IS NOT NULL AND v_vs <> v_pay_vs)
        ),
        unique_legacy AS (
          SELECT order_ref, display_id, legacy_vs
@@ -173,6 +220,21 @@ async function syncOrderMetadataVs(
       `UPDATE public."order"
        SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('variable_symbol', ?::text, 'vs', ?::text)
        WHERE id = ?::text
+         AND NOT (
+           NULLIF(BTRIM(COALESCE(metadata->>'variable_symbol', '')), '') IS NOT NULL
+           AND NULLIF(BTRIM(COALESCE(metadata->>'vs', '')), '') IS NOT NULL
+           AND BTRIM(metadata->>'variable_symbol') <> BTRIM(metadata->>'vs')
+         )
+         AND NOT (
+           NULLIF(BTRIM(COALESCE(metadata->>'variable_symbol', '')), '') IS NOT NULL
+           AND NULLIF(BTRIM(COALESCE(metadata->>'payment_vs', '')), '') IS NOT NULL
+           AND BTRIM(metadata->>'variable_symbol') <> BTRIM(metadata->>'payment_vs')
+         )
+         AND NOT (
+           NULLIF(BTRIM(COALESCE(metadata->>'vs', '')), '') IS NOT NULL
+           AND NULLIF(BTRIM(COALESCE(metadata->>'payment_vs', '')), '') IS NOT NULL
+           AND BTRIM(metadata->>'vs') <> BTRIM(metadata->>'payment_vs')
+         )
          AND (
            metadata IS NULL
            OR COALESCE(metadata->>'variable_symbol', '') <> ?::text
@@ -234,30 +296,11 @@ export async function allocateAuthoritativeVs(
 
   await ensureVsEvidenceTable(pg)
 
-  const existing = await pg.raw(
-    "SELECT vs, display_id FROM public.polarita_vs_evidence WHERE order_ref = ?::text LIMIT 1",
-    [ref],
-  )
-  if (existing.rows.length > 0 && typeof existing.rows[0].vs === "string") {
-    const existingVs = existing.rows[0].vs
-    await syncOrderMetadataVs(pg, ref, existingVs)
-    return {
-      order_ref: ref,
-      display_id:
-        displayIdStr ||
-        (typeof existing.rows[0].display_id === "string" ? existing.rows[0].display_id : null),
-      variable_symbol: existingVs,
-      vs: existingVs,
-      authoritative: true,
-      source: "server_db",
-      created: false,
-    }
-  }
-
-  // Always inspect public."order" for BOTH historical metadata formats (variable_symbol, vs, payment_vs)
-  // and display_id so an already communicated historical VS is NEVER overwritten.
+  // Always inspect public."order" FIRST for BOTH historical metadata formats (variable_symbol, vs, payment_vs)
+  // so conflicting VS fields inside one order ALWAYS raise VsCollisionError and NEVER get silently unified!
   let effectiveDisplayId = displayIdStr
   let historicalVs: string | null = null
+  let orderMetaRowFound = false
   try {
     const orderRow = await pg.raw(
       `SELECT
@@ -271,17 +314,49 @@ export async function allocateAuthoritativeVs(
       [ref],
     )
     if (orderRow.rows.length > 0) {
+      orderMetaRowFound = true
       const r = orderRow.rows[0]
       if (!effectiveDisplayId && r.display_id !== undefined && r.display_id !== null) {
         effectiveDisplayId = String(r.display_id)
       }
-      historicalVs =
-        normalizeValidVs(r.meta_vs) ||
-        normalizeValidVs(r.meta_vs_short) ||
-        normalizeValidVs(r.meta_payment_vs)
+      historicalVs = resolveHistoricalVsOrThrow(ref, {
+        meta_vs: r.meta_vs,
+        meta_vs_short: r.meta_vs_short,
+        meta_payment_vs: r.meta_payment_vs,
+      })
     }
-  } catch {
-    // Ignore if public."order" lookup is unavailable.
+  } catch (err) {
+    if (err instanceof VsCollisionError) {
+      throw err
+    }
+    // Ignore if public."order" lookup is unavailable in synthetic DB.
+  }
+
+  const existing = await pg.raw(
+    "SELECT vs, display_id FROM public.polarita_vs_evidence WHERE order_ref = ?::text LIMIT 1",
+    [ref],
+  )
+  if (existing.rows.length > 0 && typeof existing.rows[0].vs === "string") {
+    const existingVs = existing.rows[0].vs
+    if (orderMetaRowFound && historicalVs && historicalVs !== existingVs) {
+      throw new VsCollisionError(
+        `Rozpor mezi evidovaným VS (${existingVs}) a historickým VS v metadata (${historicalVs}) u objednávky ${ref} — předat účetní (3601).`,
+        ref,
+        `${existingVs},${historicalVs}`,
+      )
+    }
+    await syncOrderMetadataVs(pg, ref, existingVs)
+    return {
+      order_ref: ref,
+      display_id:
+        effectiveDisplayId ||
+        (typeof existing.rows[0].display_id === "string" ? existing.rows[0].display_id : null),
+      variable_symbol: existingVs,
+      vs: existingVs,
+      authoritative: true,
+      source: "server_db",
+      created: false,
+    }
   }
 
   const tryInsert = async (candidate: string, allowClaimedCheck: boolean): Promise<string | null> => {

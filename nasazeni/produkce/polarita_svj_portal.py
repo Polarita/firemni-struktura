@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Aktivní klientský SVJ / B2B portál s oprávněními po jednotlivých objektech (krok M-15).
 
-Čistý Python 3.10+ (pouze standardní knihovna) pro Polarita s.r.o. (`Polarita-5.3`, Vlna 3).
+Čistý Python 3.10+ (pouze standardní knihovna) pro Polarita s.r.o. (`Polarita-5.4`, Vlna 3).
 
 Klíčové bezpečnostní a provozní vlastnosti:
 1. Oddělený klientský kontext Keycloak (`realm: polarita-klienti`, `client_id: svj-portal`) —

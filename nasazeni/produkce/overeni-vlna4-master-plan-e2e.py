@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministický finální audit Master plánu, DR zkouška a brána S7 (krok M-24, Polarita-5.3).
+"""Deterministický finální audit Master plánu, DR zkouška a brána S7 (krok M-24, Polarita-5.4).
 
 Spustitelný lokálně i na `polarita-hq` čistě v Pythonu 3.10+ (pouze standardní knihovna,
 0 mutací produkčních databází). Provede kompletní revizi celého Master plánu (`M-00` až `M-24`):
@@ -59,12 +59,26 @@ S7_DIR = REPO_ROOT / "balicky" / "S7-polarita-elektro-cloud"
 VAULT_DOSSIER_REL = "07-IT-a-Architektura/m24-celkova-revize-master-planu-dr-a-brana-s7.md"
 
 DEFAULT_RESTORE_EVIDENCE_PATH = Path("/srv/polarita/infra/restic-test/posledni-overena-obnova.json")
+DEFAULT_REMOTE_RESTORE_EVIDENCE_PATH = Path("/srv/polarita/infra/restic-test/posledni-vzdalena-obnova.json")
 DEFAULT_OFFSITE_EVIDENCE_PATH = Path("/srv/polarita/infra/restic-test/posledni-offsite-zaloha.json")
 DEFAULT_MAX_RESTORE_AGE_HOURS = 168.0  # 7 dní
 DEFAULT_MAX_OFFSITE_AGE_HOURS = 36.0
 DEFAULT_RPO_SLA_MINUTES = 15.0
 DEFAULT_RTO_SLA_MINUTES = 60.0
 _SNAPSHOT_ID_RE = re.compile(r"^[0-9a-f]{64}$")
+_PITR_TARGET_RE = re.compile(r"^polarita_[0-9a-f]{32}$")
+_PG_LSN_RE = re.compile(r"^([0-9A-Fa-f]{1,8})/([0-9A-Fa-f]{1,8})$")
+_WAL_SEG_RE = re.compile(r"^[0-9A-F]{24}$")
+
+
+def _parse_pg_lsn(raw_lsn: Any) -> int | None:
+    if not isinstance(raw_lsn, str):
+        return None
+    m = _PG_LSN_RE.fullmatch(raw_lsn.strip())
+    if not m:
+        return None
+    val = (int(m.group(1), 16) << 32) | int(m.group(2), 16)
+    return val if val > 0 else None
 
 TEST_UUIDS = {
     "3101": "00000000-0000-4000-8000-000000003101",
@@ -397,17 +411,20 @@ def _load_json_dict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
 def run_dr_restore_drill(
     kanon_path: Path = KANON_JSON,
     *,
-    restore_evidence_path: Path | str = DEFAULT_RESTORE_EVIDENCE_PATH,
+    restore_evidence_path: Path | str | None = None,
     offsite_evidence_path: Path | str = DEFAULT_OFFSITE_EVIDENCE_PATH,
     now_utc: datetime | None = None,
     max_restore_age_hours: float = DEFAULT_MAX_RESTORE_AGE_HOURS,
     max_offsite_age_hours: float = DEFAULT_MAX_OFFSITE_AGE_HOURS,
     rpo_sla_minutes: float = DEFAULT_RPO_SLA_MINUTES,
     rto_sla_minutes: float = DEFAULT_RTO_SLA_MINUTES,
+    require_remote_restore: bool = False,
+    wal_receipt_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Ověří reálné důkazy izolované DR obnovy a off-site replikace Restic (fail-closed, N25).
 
-    Čte skutečné záznamy `posledni-overena-obnova.json` a `posledni-offsite-zaloha.json`
+    Čte skutečné záznamy `posledni-overena-obnova.json` (resp. `posledni-vzdalena-obnova.json`
+    při `require_remote_restore=True`) a `posledni-offsite-zaloha.json`
     (bez simulovaného kopírování a bez tvrdě zapsaného RPO/RTO). Při chybějícím,
     neplatném, zastaralém nebo SLO překračujícím důkazu vrací `passed=False`.
     """
@@ -419,7 +436,10 @@ def run_dr_restore_drill(
     if eff_now is None:
         eff_now = datetime.now(timezone.utc)
 
-    restore_path = Path(restore_evidence_path)
+    if restore_evidence_path is None:
+        restore_path = DEFAULT_REMOTE_RESTORE_EVIDENCE_PATH if require_remote_restore else DEFAULT_RESTORE_EVIDENCE_PATH
+    else:
+        restore_path = Path(restore_evidence_path)
     offsite_path = Path(offsite_evidence_path)
     errors: list[dict[str, str]] = []
 
@@ -441,6 +461,11 @@ def run_dr_restore_drill(
     backup_age_at_drill_seconds: float | None = None
     rpo_measured_seconds: float | None = None
     rpo_measured_minutes: float | None = None
+    rpo_tx_vs_wal_seconds: float | None = None
+    rpo_outage_seconds: float | None = None
+    outage_start_utc = ""
+    evidence_format = "legacy_snapshot_only"
+    remote_restore_verified = False
     rto_measured_seconds: float | None = None
     rto_measured_minutes: float | None = None
     claimed_remote_snapshot_id = ""
@@ -542,30 +567,620 @@ def run_dr_restore_drill(
 
         raw_rpo_tx_s = restore_data.get("rpo_transakce_s")
         if _is_non_negative_number(raw_rpo_tx_s):
-            rpo_measured_seconds = round(float(raw_rpo_tx_s), 6)
-            rpo_measured_minutes = round(float(raw_rpo_tx_s) / 60.0, 4)
+            rpo_tx_vs_wal_seconds = round(float(raw_rpo_tx_s), 6)
+            rpo_measured_seconds = rpo_tx_vs_wal_seconds
+            rpo_measured_minutes = round(rpo_tx_vs_wal_seconds / 60.0, 4)
             if snap_cut_dt is not None and last_tx_dt is not None:
                 expected_lag_s = max(0.0, (snap_cut_dt - last_tx_dt).total_seconds())
                 if abs(float(raw_rpo_tx_s) - expected_lag_s) > 5.0:
                     errors.append({
                         "code": "RESTORE_RPO_TX_INCONSISTENT",
                         "message": (
-                            f"Hodnota 'rpo_transakce_s' ({rpo_measured_seconds} s) neodpovídá rozdílu "
+                            f"Hodnota 'rpo_transakce_s' ({rpo_tx_vs_wal_seconds} s) neodpovídá rozdílu "
                             f"snimek_cas_utc - posledni_transakce_utc ({expected_lag_s:.1f} s)."
                         ),
                     })
-            if rpo_measured_minutes > float(rpo_sla_minutes):
-                errors.append({
-                    "code": "RPO_SLO_EXCEEDED",
-                    "message": (
-                        f"Změřené transakční RPO {rpo_measured_minutes:.4f} min ({rpo_measured_seconds} s) "
-                        f"překračuje SLO {float(rpo_sla_minutes):.1f} min."
-                    ),
-                })
         else:
             errors.append({
                 "code": "RESTORE_RPO_TX_INVALID",
                 "message": f"Chybí nebo je neplatná numerická hodnota 'rpo_transakce_s' v {restore_path}.",
+            })
+
+        # Rozlišení explicitního formátu důkazu:
+        # 1) `outage_point_v2` (plná vzdálená obnova s důkazem bodu výpadku),
+        # 2) `local_restore_v2` (lokální pravidelná obnova s explicitním formátem — oddělena od vzdálené přejímky),
+        # 3) `legacy_pre_v2_remote` (starší/neúplný vzdálený tvar např. e07d7921 bez zahajeno_utc/dokončení WAL),
+        # 4) `legacy_snapshot_only` (historický lokální formát bez SLO obálky).
+        raw_format = str(restore_data.get("format_dukazu") or "").strip()
+        raw_zdroj_obnovy = str(restore_data.get("zdroj_obnovy") or "").strip()
+        is_remote_restore = (
+            raw_zdroj_obnovy.startswith("remote-")
+            or restore_data.get("vzdaleny_wal_obnoven") is True
+            or raw_format == "outage_point_v2"
+        )
+        has_v2_outage_fields = (
+            raw_format == "outage_point_v2"
+            or (
+                raw_format != "local_restore_v2"
+                and any(
+                    k in restore_data
+                    for k in (
+                        "zahajeno_utc",
+                        "rpo_vypadek_s",
+                        "obnoveny_wal_completed_utc",
+                        "wal_dostupnost_pred_vypadkem_overena",
+                        "bod_po_vypadku",
+                        "posledni_transakce_presny_dukaz",
+                    )
+                )
+            )
+        )
+        has_slo_envelope_fields = any(
+            k in restore_data
+            for k in (
+                "offsite_rpo_s",
+                "rto_rpo_ok",
+                "rpo_ok",
+                "offsite_rpo_ok",
+                "vzdalena_rto_rpo_ok",
+                "vzdaleny_wal_obnoven",
+                "zdroj_obnovy",
+            )
+        )
+        if raw_format == "local_restore_v2" and not raw_zdroj_obnovy.startswith("remote-") and restore_data.get("vzdaleny_wal_obnoven") is not True:
+            evidence_format = "local_restore_v2"
+        elif has_v2_outage_fields:
+            evidence_format = "outage_point_v2"
+        elif is_remote_restore or has_slo_envelope_fields:
+            evidence_format = "legacy_pre_v2_remote"
+        else:
+            evidence_format = "legacy_snapshot_only"
+
+        if evidence_format == "local_restore_v2":
+            # Lokální běh obnovy (naplanuj.sh bez --zdroj-vzdaleny): kontroluje lokální SLO a konzistenci RTO,
+            # ale nepřeklasifikovává se na vzdálenou přejímku `outage_point_v2` (remote_restore_verified=False).
+            for flag_key in ("lokalni_rto_rpo_ok", "rto_ok", "rpo_ok", "rto_rpo_ok"):
+                if flag_key in restore_data and restore_data.get(flag_key) is not True:
+                    errors.append({
+                        "code": "RESTORE_SLO_FLAG_FAILED",
+                        "message": f"Lokální důkaz obnovy hlásí nevyhovující příznak '{flag_key}={restore_data.get(flag_key)!r}'.",
+                    })
+            if "rto_s" in restore_data and _is_non_negative_number(restore_data.get("rto_s")) and rto_measured_seconds is not None:
+                rto_s_val = round(float(restore_data["rto_s"]), 6)
+                if abs(rto_s_val - rto_measured_seconds) > 5.0:
+                    errors.append({
+                        "code": "RESTORE_RTO_INCONSISTENT",
+                        "message": f"Deklarované 'rto_s' ({rto_s_val} s) nesouhlasí s 'obnova_s' ({rto_measured_seconds} s).",
+                    })
+                rto_measured_seconds = max(rto_measured_seconds, rto_s_val)
+                rto_measured_minutes = round(rto_measured_seconds / 60.0, 4)
+                if rto_measured_seconds > float(rto_sla_minutes) * 60.0 and not any(
+                    e["code"] == "RTO_SLO_EXCEEDED" for e in errors
+                ):
+                    errors.append({
+                        "code": "RTO_SLO_EXCEEDED",
+                        "message": (
+                            f"Skutečné RTO {rto_measured_minutes:.4f} min ({rto_measured_seconds} s) "
+                            f"překračuje SLO {float(rto_sla_minutes):.1f} min."
+                        ),
+                    })
+            raw_outage_start = restore_data.get("zahajeno_utc")
+            if raw_outage_start:
+                outage_dt = _parse_utc_iso(raw_outage_start)
+                if outage_dt is None:
+                    errors.append({
+                        "code": "RESTORE_OUTAGE_START_INVALID",
+                        "message": f"Neplatný čas 'zahajeno_utc' v {restore_path}.",
+                    })
+                else:
+                    outage_start_utc = str(raw_outage_start).strip()
+                    if done_dt is not None and rto_measured_seconds is not None:
+                        wall_rto_s = round((done_dt - outage_dt).total_seconds(), 6)
+                        if wall_rto_s < -5.0:
+                            errors.append({
+                                "code": "RESTORE_OUTAGE_START_INVALID",
+                                "message": f"Čas 'zahajeno_utc' ({outage_start_utc}) je až po 'dokonceno_utc' ({restore_completed_utc}).",
+                            })
+                        elif abs(rto_measured_seconds - wall_rto_s) > 5.0:
+                            errors.append({
+                                "code": "RESTORE_RTO_INCONSISTENT",
+                                "message": (
+                                    f"Deklarované RTO 'obnova_s' ({rto_measured_seconds} s) neodpovídá rozdílu "
+                                    f"dokonceno_utc - zahajeno_utc ({wall_rto_s:.1f} s)."
+                                ),
+                            })
+                        eff_rto_s = max(rto_measured_seconds, max(0.0, wall_rto_s))
+                        rto_measured_seconds = round(eff_rto_s, 6)
+                        rto_measured_minutes = round(eff_rto_s / 60.0, 4)
+                        if eff_rto_s > float(rto_sla_minutes) * 60.0 and not any(
+                            e["code"] == "RTO_SLO_EXCEEDED" for e in errors
+                        ):
+                            errors.append({
+                                "code": "RTO_SLO_EXCEEDED",
+                                "message": (
+                                    f"Skutečné RTO {rto_measured_minutes:.4f} min ({rto_measured_seconds} s) "
+                                    f"překračuje SLO {float(rto_sla_minutes):.1f} min."
+                                ),
+                            })
+
+        elif evidence_format in ("outage_point_v2", "legacy_pre_v2_remote"):
+            # Starší neúplná evidence bez zahajeno_utc / explicitní v2 smlouvy nesmí potvrdit SLO výpadku
+            if evidence_format == "legacy_pre_v2_remote":
+                errors.append({
+                    "code": "RESTORE_OUTAGE_POINT_EVIDENCE_INCOMPLETE",
+                    "message": (
+                        "Starší nebo neúplný formát vzdáleného důkazu obnovy bez 'zahajeno_utc' a času dokončení WAL "
+                        "neprokazuje RPO k okamžiku výpadku (pouze historické metriky)."
+                    ),
+                })
+
+            # 1a. Povinné boolean příznaky ze zdroje obnovy (nesmí chybět ani být False)
+            required_true_flags = (
+                "rto_rpo_ok",
+                "rpo_ok",
+                "offsite_rpo_ok",
+                "vzdalena_rto_rpo_ok",
+                "rto_ok",
+                "vzdaleny_zdroj_overen",
+            )
+            for flag_key in required_true_flags:
+                if flag_key not in restore_data:
+                    errors.append({
+                        "code": "RESTORE_SLO_FLAG_MISSING",
+                        "message": f"Chybí povinný příznak '{flag_key}' v důkazu obnovy {restore_path}.",
+                    })
+                elif restore_data.get(flag_key) is not True:
+                    errors.append({
+                        "code": "RESTORE_SLO_FLAG_FAILED",
+                        "message": f"Důkaz obnovy hlásí nevyhovující příznak '{flag_key}={restore_data.get(flag_key)!r}'.",
+                    })
+
+            if evidence_format == "outage_point_v2":
+                if "bod_po_vypadku" not in restore_data or not isinstance(restore_data.get("bod_po_vypadku"), bool):
+                    errors.append({
+                        "code": "RESTORE_SLO_FLAG_MISSING",
+                        "message": f"Chybí nebo je neplatný povinný příznak 'bod_po_vypadku' v důkazu obnovy {restore_path}.",
+                    })
+                if "posledni_transakce_presny_dukaz" not in restore_data or not isinstance(
+                    restore_data.get("posledni_transakce_presny_dukaz"), bool
+                ):
+                    errors.append({
+                        "code": "RESTORE_SLO_FLAG_MISSING",
+                        "message": f"Chybí nebo je neplatný povinný příznak 'posledni_transakce_presny_dukaz' v důkazu obnovy {restore_path}.",
+                    })
+
+            if restore_data.get("bod_po_vypadku") is True:
+                errors.append({
+                    "code": "RESTORE_POINT_AFTER_OUTAGE",
+                    "message": "Obnovený bod nebo WAL byl dostupný až po okamžiku výpadku (bod_po_vypadku=True).",
+                })
+            if restore_data.get("posledni_transakce_presny_dukaz") is False:
+                errors.append({
+                    "code": "RESTORE_EXACT_TX_PROOF_MISSING",
+                    "message": "Chybí přesný důkaz poslední přehrané transakce (posledni_transakce_presny_dukaz=False).",
+                })
+
+            # Kontrola konzistence rto_s vs obnova_s
+            if "rto_s" in restore_data and restore_data.get("rto_s") is not None:
+                if not _is_non_negative_number(restore_data.get("rto_s")):
+                    errors.append({
+                        "code": "RESTORE_RTO_INCONSISTENT",
+                        "message": f"Neplatná numerická hodnota 'rto_s' v {restore_path}.",
+                    })
+                elif rto_measured_seconds is not None:
+                    rto_s_val = round(float(restore_data["rto_s"]), 6)
+                    if abs(rto_s_val - rto_measured_seconds) > 5.0:
+                        errors.append({
+                            "code": "RESTORE_RTO_INCONSISTENT",
+                            "message": (
+                                f"Deklarované 'rto_s' ({rto_s_val} s) nesouhlasí s 'obnova_s' ({rto_measured_seconds} s)."
+                            ),
+                        })
+                    eff_rto_s = max(rto_measured_seconds, rto_s_val)
+                    rto_measured_seconds = round(eff_rto_s, 6)
+                    rto_measured_minutes = round(eff_rto_s / 60.0, 4)
+                    if eff_rto_s > float(rto_sla_minutes) * 60.0 and not any(
+                        e["code"] == "RTO_SLO_EXCEEDED" for e in errors
+                    ):
+                        errors.append({
+                            "code": "RTO_SLO_EXCEEDED",
+                            "message": (
+                                f"Skutečné RTO {rto_measured_minutes:.4f} min ({rto_measured_seconds} s) "
+                                f"překračuje SLO {float(rto_sla_minutes):.1f} min."
+                            ),
+                        })
+
+            # 1b. Povinný čas zahájení výpadku `zahajeno_utc` + kontrola rozporu RTO proti wall-clock délce
+            outage_dt: datetime | None = None
+            raw_outage_start = restore_data.get("zahajeno_utc")
+            if raw_outage_start is None or not str(raw_outage_start).strip():
+                errors.append({
+                    "code": "RESTORE_OUTAGE_START_MISSING",
+                    "message": f"Chybí povinný čas zahájení výpadku 'zahajeno_utc' v {restore_path}.",
+                })
+            else:
+                outage_dt = _parse_utc_iso(raw_outage_start)
+                if outage_dt is None:
+                    errors.append({
+                        "code": "RESTORE_OUTAGE_START_INVALID",
+                        "message": f"Neplatný čas zahájení výpadku 'zahajeno_utc' v {restore_path}.",
+                    })
+                else:
+                    outage_start_utc = str(raw_outage_start).strip()
+                    if done_dt is not None:
+                        wall_rto_s = round((done_dt - outage_dt).total_seconds(), 6)
+                        if wall_rto_s < -5.0:
+                            errors.append({
+                                "code": "RESTORE_OUTAGE_START_INVALID",
+                                "message": f"Čas 'zahajeno_utc' ({outage_start_utc}) je až po 'dokonceno_utc' ({restore_completed_utc}).",
+                            })
+                        elif rto_measured_seconds is not None:
+                            if abs(rto_measured_seconds - wall_rto_s) > 5.0:
+                                errors.append({
+                                    "code": "RESTORE_RTO_INCONSISTENT",
+                                    "message": (
+                                        f"Deklarované RTO 'obnova_s' ({rto_measured_seconds} s) neodpovídá rozdílu "
+                                        f"dokonceno_utc - zahajeno_utc ({wall_rto_s:.1f} s)."
+                                    ),
+                                })
+                            eff_rto_s = max(rto_measured_seconds, max(0.0, wall_rto_s))
+                            rto_measured_seconds = round(eff_rto_s, 6)
+                            rto_measured_minutes = round(eff_rto_s / 60.0, 4)
+                            if eff_rto_s > float(rto_sla_minutes) * 60.0 and not any(
+                                e["code"] == "RTO_SLO_EXCEEDED" for e in errors
+                            ):
+                                errors.append({
+                                    "code": "RTO_SLO_EXCEEDED",
+                                    "message": (
+                                        f"Skutečné RTO {rto_measured_minutes:.4f} min ({rto_measured_seconds} s) "
+                                        f"překračuje SLO {float(rto_sla_minutes):.1f} min."
+                                    ),
+                                })
+
+            # 1c. Konzistence vzdáleného WAL / PITR důkazu (vč. zdroje tx, ID WAL, flush a času dokončení uploadu WAL)
+            claims_remote_wal = (
+                raw_zdroj_obnovy == "remote-offsite-restic+wal"
+                or restore_data.get("vzdaleny_wal_obnoven") is True
+            )
+            if raw_zdroj_obnovy == "remote-offsite-restic+wal" and restore_data.get("vzdaleny_wal_obnoven") is not True:
+                errors.append({
+                    "code": "RESTORE_WAL_STATE_INCONSISTENT",
+                    "message": "Zdroj obnovy deklaruje 'remote-offsite-restic+wal', ale 'vzdaleny_wal_obnoven' není True.",
+                })
+            if not last_recovered_tx_source:
+                errors.append({
+                    "code": "RESTORE_EXACT_TX_PROOF_MISSING",
+                    "message": f"Chybí zdroj poslední obnovené transakce 'posledni_transakce_zdroj' v {restore_path}.",
+                })
+            elif claims_remote_wal and last_recovered_tx_source != "pg_last_xact_replay_timestamp":
+                errors.append({
+                    "code": "RESTORE_EXACT_TX_PROOF_MISSING",
+                    "message": (
+                        f"Vzdálená PITR obnova vyžaduje zdroj 'pg_last_xact_replay_timestamp', "
+                        f"nalezeno '{last_recovered_tx_source}'."
+                    ),
+                })
+
+            if claims_remote_wal:
+                wal_id = str(restore_data.get("vzdaleny_wal_snimek_id") or "").strip()
+                offsite_wal_id = str(restore_data.get("offsite_wal_snimek_id") or "").strip()
+                if not _SNAPSHOT_ID_RE.fullmatch(wal_id):
+                    errors.append({
+                        "code": "RESTORE_WAL_SNAPSHOT_MISSING",
+                        "message": f"Chybí nebo je neplatné 'vzdaleny_wal_snimek_id' pro vzdálenou PITR obnovu v {restore_path}.",
+                    })
+                elif offsite_wal_id and offsite_wal_id != wal_id:
+                    errors.append({
+                        "code": "RESTORE_WAL_ID_INCONSISTENT",
+                        "message": (
+                            f"Rozpor ID vzdáleného WAL: 'vzdaleny_wal_snimek_id'={wal_id} "
+                            f"!= 'offsite_wal_snimek_id'={offsite_wal_id}."
+                        ),
+                    })
+                raw_pitr_src = str(restore_data.get("pitr_zdroj") or "").strip()
+                if raw_pitr_src != "remote-offsite-wal-archiv":
+                    errors.append({
+                        "code": "RESTORE_PITR_SOURCE_MISMATCH",
+                        "message": (
+                            f"Vzdálená WAL obnova vyžaduje pitr_zdroj='remote-offsite-wal-archiv', "
+                            f"nalezeno '{raw_pitr_src or 'CHYBÍ'}'."
+                        ),
+                    })
+                if restore_data.get("pitr_zdroj_overen") is not True:
+                    errors.append({
+                        "code": "RESTORE_PITR_SOURCE_MISMATCH",
+                        "message": (
+                            f"Vzdálená WAL obnova vyžaduje pitr_zdroj_overen=True, "
+                            f"nalezeno {restore_data.get('pitr_zdroj_overen')!r}."
+                        ),
+                    })
+                raw_pitr_target = str(restore_data.get("pitr_target") or "").strip()
+                if not _PITR_TARGET_RE.fullmatch(raw_pitr_target):
+                    errors.append({
+                        "code": "RESTORE_PITR_TARGET_MISSING",
+                        "message": f"Chybí nebo je neplatné 'pitr_target' ({raw_pitr_target!r}) pro vzdálenou PITR obnovu v {restore_path}.",
+                    })
+                raw_pitr_lsn = str(restore_data.get("pitr_replay_lsn") or "").strip()
+                replay_lsn_int = _parse_pg_lsn(raw_pitr_lsn)
+                if replay_lsn_int is None:
+                    errors.append({
+                        "code": "RESTORE_PITR_LSN_MISSING",
+                        "message": f"Chybí nebo je neplatné 'pitr_replay_lsn' ({raw_pitr_lsn!r}) pro vzdálenou PITR obnovu v {restore_path}.",
+                    })
+                raw_pitr_before = str(restore_data.get("pitr_before_lsn") or "").strip()
+                raw_pitr_after = str(restore_data.get("pitr_after_lsn") or "").strip()
+                ev_before_int = _parse_pg_lsn(raw_pitr_before) if raw_pitr_before else None
+                ev_after_int = _parse_pg_lsn(raw_pitr_after) if raw_pitr_after else None
+                has_valid_lsn_bounds = False
+                if raw_pitr_before or raw_pitr_after:
+                    if ev_before_int is None or ev_after_int is None or ev_before_int >= ev_after_int:
+                        errors.append({
+                            "code": "RESTORE_PITR_LSN_OUT_OF_RANGE",
+                            "message": f"Neplatný interval LSN [{raw_pitr_before!r}, {raw_pitr_after!r}) v {restore_path}.",
+                        })
+                    else:
+                        has_valid_lsn_bounds = True
+                        if replay_lsn_int is not None and not (ev_before_int <= replay_lsn_int < ev_after_int):
+                            errors.append({
+                                "code": "RESTORE_PITR_LSN_OUT_OF_RANGE",
+                                "message": (
+                                    f"Obnovené 'pitr_replay_lsn' ({raw_pitr_lsn}) neleží v intervalu "
+                                    f"[{raw_pitr_before}, {raw_pitr_after})."
+                                ),
+                            })
+                raw_wal_seg = str(restore_data.get("vzdaleny_wal_segment") or "").strip()
+                if not _WAL_SEG_RE.fullmatch(raw_wal_seg):
+                    errors.append({
+                        "code": "RESTORE_WAL_SEGMENT_MISSING",
+                        "message": f"Chybí nebo je neplatný 'vzdaleny_wal_segment' ({raw_wal_seg!r}) pro vzdálenou PITR obnovu v {restore_path}.",
+                    })
+                if wal_receipt_path is not None:
+                    w_data, w_err = _load_json_dict(Path(wal_receipt_path))
+                    if w_err is not None or not isinstance(w_data, dict):
+                        errors.append({
+                            "code": "RESTORE_PRE_OUTAGE_WAL_RECEIPT_INVALID",
+                            "message": f"Nezávislé předstartovní potvrzení WAL není platné ({wal_receipt_path}: {w_err}).",
+                        })
+                    else:
+                        if w_data.get("ok") is not True or w_data.get("vzdaleny_wal_overen") is not True:
+                            errors.append({
+                                "code": "RESTORE_PRE_OUTAGE_WAL_RECEIPT_INVALID",
+                                "message": (
+                                    f"Předstartovní potvrzení WAL nemá ok=True a vzdaleny_wal_overen=True "
+                                    f"(ok={w_data.get('ok')!r}, vzdaleny_wal_overen={w_data.get('vzdaleny_wal_overen')!r})."
+                                ),
+                            })
+                        exp_wal_id = str(w_data.get("vzdaleny_snimek_id") or "").strip()
+                        exp_target = str(w_data.get("pitr_target") or "").strip()
+                        exp_seg = str(w_data.get("wal_segment") or "").strip()
+                        w_comp_dt = _parse_utc_iso(w_data.get("completed_utc"))
+                        w_flush_dt = _parse_utc_iso(w_data.get("flush_utc"))
+                        if not _SNAPSHOT_ID_RE.fullmatch(exp_wal_id):
+                            errors.append({
+                                "code": "RESTORE_PRE_OUTAGE_WAL_RECEIPT_INVALID",
+                                "message": f"Předstartovní potvrzení WAL nemá platné 'vzdaleny_snimek_id' ({exp_wal_id!r}).",
+                            })
+                        elif wal_id != exp_wal_id:
+                            errors.append({
+                                "code": "RESTORE_PRE_OUTAGE_WAL_MISMATCH",
+                                "message": f"ID obnoveného WAL ({wal_id}) nesouhlasí s předstartovním dokladem ({exp_wal_id}).",
+                            })
+                        if not _PITR_TARGET_RE.fullmatch(exp_target):
+                            errors.append({
+                                "code": "RESTORE_PRE_OUTAGE_WAL_RECEIPT_INVALID",
+                                "message": f"Předstartovní potvrzení WAL nemá platné 'pitr_target' ({exp_target!r}).",
+                            })
+                        elif raw_pitr_target != exp_target:
+                            errors.append({
+                                "code": "RESTORE_PRE_OUTAGE_WAL_MISMATCH",
+                                "message": f"Obnovený pitr_target ({raw_pitr_target}) nesouhlasí s předstartovním dokladem ({exp_target}).",
+                            })
+                        if not _WAL_SEG_RE.fullmatch(exp_seg):
+                            errors.append({
+                                "code": "RESTORE_PRE_OUTAGE_WAL_RECEIPT_INVALID",
+                                "message": f"Předstartovní potvrzení WAL nemá platný 'wal_segment' ({exp_seg!r}).",
+                            })
+                        elif raw_wal_seg != exp_seg:
+                            errors.append({
+                                "code": "RESTORE_PRE_OUTAGE_WAL_MISMATCH",
+                                "message": f"Obnovený WAL segment ({raw_wal_seg}) nesouhlasí s předstartovním dokladem ({exp_seg}).",
+                            })
+                        if w_comp_dt is None or w_flush_dt is None:
+                            errors.append({
+                                "code": "RESTORE_PRE_OUTAGE_WAL_RECEIPT_INVALID",
+                                "message": "Předstartovní potvrzení WAL musí obsahovat platné 'completed_utc' i 'flush_utc'.",
+                            })
+                        else:
+                            if w_flush_dt > w_comp_dt:
+                                errors.append({
+                                    "code": "RESTORE_PRE_OUTAGE_WAL_RECEIPT_INVALID",
+                                    "message": "Předstartovní potvrzení WAL má 'flush_utc' až po 'completed_utc'.",
+                                })
+                            if outage_dt is not None and (w_comp_dt > outage_dt or w_flush_dt > outage_dt):
+                                errors.append({
+                                    "code": "RESTORE_POINT_AFTER_OUTAGE",
+                                    "message": "Předstartovní potvrzení WAL bylo dokončeno až po okamžiku výpadku 'zahajeno_utc'.",
+                                })
+                            ev_wal_comp_dt = _parse_utc_iso(restore_data.get("obnoveny_wal_completed_utc"))
+                            if ev_wal_comp_dt is not None and abs((ev_wal_comp_dt - w_comp_dt).total_seconds()) > 5.0:
+                                errors.append({
+                                    "code": "RESTORE_PRE_OUTAGE_WAL_MISMATCH",
+                                    "message": "Čas 'obnoveny_wal_completed_utc' v důkazu obnovy nesouhlasí s předstartovním dokladem.",
+                                })
+                            ev_wal_flush_dt = _parse_utc_iso(restore_data.get("vzdaleny_wal_flush_utc"))
+                            if ev_wal_flush_dt is None or abs((ev_wal_flush_dt - w_flush_dt).total_seconds()) > 5.0:
+                                errors.append({
+                                    "code": "RESTORE_PRE_OUTAGE_WAL_MISMATCH",
+                                    "message": "Čas 'vzdaleny_wal_flush_utc' v důkazu obnovy chybí nebo nesouhlasí s předstartovním dokladem.",
+                                })
+                        w_before = str(w_data.get("pitr_before_lsn") or "").strip()
+                        w_after = str(w_data.get("pitr_after_lsn") or "").strip()
+                        w_before_int = _parse_pg_lsn(w_before)
+                        w_after_int = _parse_pg_lsn(w_after)
+                        if w_before_int is None or w_after_int is None or w_before_int >= w_after_int:
+                            errors.append({
+                                "code": "RESTORE_PRE_OUTAGE_WAL_RECEIPT_INVALID",
+                                "message": f"Předstartovní potvrzení WAL nemá platný LSN interval [{w_before!r}, {w_after!r}).",
+                            })
+                        else:
+                            has_valid_lsn_bounds = True
+                            if replay_lsn_int is not None and not (w_before_int <= replay_lsn_int < w_after_int):
+                                errors.append({
+                                    "code": "RESTORE_PITR_LSN_OUT_OF_RANGE",
+                                    "message": (
+                                        f"Obnovené 'pitr_replay_lsn' ({raw_pitr_lsn}) neleží v intervalu předstartovního "
+                                        f"potvrzení [{w_before}, {w_after})."
+                                    ),
+                                })
+                            if (raw_pitr_before or raw_pitr_after) and (
+                                ev_before_int != w_before_int or ev_after_int != w_after_int
+                            ):
+                                errors.append({
+                                    "code": "RESTORE_PRE_OUTAGE_WAL_MISMATCH",
+                                    "message": (
+                                        f"LSN meze v důkazu obnovy [{raw_pitr_before!r}, {raw_pitr_after!r}) "
+                                        f"nesouhlasí s předstartovním potvrzením [{w_before}, {w_after})."
+                                    ),
+                                })
+                if not has_valid_lsn_bounds:
+                    errors.append({
+                        "code": "RESTORE_PITR_LSN_BOUNDS_MISSING",
+                        "message": (
+                            f"Pro vzdálenou PITR obnovu chybí platný LSN interval [pitr_before_lsn, pitr_after_lsn) "
+                            f"v důkazu {restore_path} i v párovaném předstartovním potvrzení (--wal-receipt)."
+                        ),
+                    })
+                if "wal_dostupnost_pred_vypadkem_overena" not in restore_data:
+                    errors.append({
+                        "code": "RESTORE_SLO_FLAG_MISSING",
+                        "message": f"Chybí povinný příznak 'wal_dostupnost_pred_vypadkem_overena' v {restore_path}.",
+                    })
+                elif restore_data.get("wal_dostupnost_pred_vypadkem_overena") is not True:
+                    errors.append({
+                        "code": "RESTORE_WAL_COMPLETION_UNVERIFIED",
+                        "message": "Důkaz vzdálené WAL obnovy nepotvrzuje dokončení uploadu WAL před okamžikem výpadku.",
+                    })
+                raw_wal_comp = restore_data.get("obnoveny_wal_completed_utc")
+                wal_comp_dt = _parse_utc_iso(raw_wal_comp) if raw_wal_comp else None
+                if wal_comp_dt is None:
+                    errors.append({
+                        "code": "RESTORE_WAL_COMPLETION_UNVERIFIED",
+                        "message": "Chybí platný čas dokončení vzdáleného WAL ('obnoveny_wal_completed_utc') v důkazu obnovy.",
+                    })
+                elif outage_dt is not None and wal_comp_dt > outage_dt:
+                    errors.append({
+                        "code": "RESTORE_POINT_AFTER_OUTAGE",
+                        "message": (
+                            f"Použitý vzdálený WAL nebyl dokončen před výpadkem "
+                            f"('obnoveny_wal_completed_utc'={raw_wal_comp} > 'zahajeno_utc'={outage_start_utc})."
+                        ),
+                    })
+                raw_wal_flush = restore_data.get("vzdaleny_wal_flush_utc")
+                wal_flush_dt = _parse_utc_iso(raw_wal_flush) if raw_wal_flush else None
+                if wal_flush_dt is None:
+                    errors.append({
+                        "code": "RESTORE_WAL_FLUSH_INCONSISTENT",
+                        "message": f"Chybí nebo je neplatný čas 'vzdaleny_wal_flush_utc' ({raw_wal_flush!r}) v {restore_path}.",
+                    })
+                else:
+                    if wal_comp_dt is not None and wal_flush_dt > wal_comp_dt:
+                        errors.append({
+                            "code": "RESTORE_WAL_FLUSH_INCONSISTENT",
+                            "message": (
+                                f"Čas 'vzdaleny_wal_flush_utc' ({raw_wal_flush}) je až po "
+                                f"'obnoveny_wal_completed_utc' ({raw_wal_comp})."
+                            ),
+                        })
+                    if outage_dt is not None and wal_flush_dt > outage_dt:
+                        errors.append({
+                            "code": "RESTORE_POINT_AFTER_OUTAGE",
+                            "message": (
+                                f"Čas 'vzdaleny_wal_flush_utc' ({raw_wal_flush}) je až po "
+                                f"'zahajeno_utc' ({outage_start_utc})."
+                            ),
+                        })
+            else:
+                raw_wal_comp = restore_data.get("obnoveny_wal_completed_utc")
+                if raw_wal_comp and outage_dt is not None:
+                    wal_comp_dt = _parse_utc_iso(raw_wal_comp)
+                    if wal_comp_dt is None or wal_comp_dt > outage_dt:
+                        errors.append({
+                            "code": "RESTORE_POINT_AFTER_OUTAGE",
+                            "message": (
+                                f"Použitý vzdálený WAL nebyl dokončen před výpadkem "
+                                f"('obnoveny_wal_completed_utc'={raw_wal_comp} > 'zahajeno_utc'={outage_start_utc})."
+                            ),
+                        })
+
+            # 1d. Přepočet skutečného odstupu obnoveného bodu vůči zahajeno_utc a kontrola rozporů
+            rpo_candidates_s: list[float] = []
+            if rpo_tx_vs_wal_seconds is not None:
+                rpo_candidates_s.append(rpo_tx_vs_wal_seconds)
+
+            computed_outage_gap_s: float | None = None
+            if outage_dt is not None and last_tx_dt is not None:
+                computed_outage_gap_s = round((outage_dt - last_tx_dt).total_seconds(), 6)
+                if computed_outage_gap_s < 0.0:
+                    errors.append({
+                        "code": "RESTORE_POINT_AFTER_OUTAGE",
+                        "message": (
+                            f"Obnovená transakce 'posledni_transakce_utc' ({last_recovered_tx_utc}) "
+                            f"je až po zahájení výpadku 'zahajeno_utc' ({outage_start_utc})."
+                        ),
+                    })
+                else:
+                    rpo_outage_seconds = computed_outage_gap_s
+                    rpo_candidates_s.append(computed_outage_gap_s)
+
+            for metric_key in ("rpo_vypadek_s", "offsite_rpo_s", "rpo_s"):
+                raw_m = restore_data.get(metric_key)
+                if raw_m is None:
+                    continue
+                if isinstance(raw_m, bool) or not isinstance(raw_m, (int, float)):
+                    errors.append({
+                        "code": "RESTORE_RPO_OUTAGE_INVALID",
+                        "message": f"Neplatná numerická hodnota '{metric_key}' v {restore_path}.",
+                    })
+                    continue
+                m_val = round(float(raw_m), 6)
+                if m_val < 0.0:
+                    errors.append({
+                        "code": "RESTORE_POINT_AFTER_OUTAGE",
+                        "message": f"Záporná hodnota '{metric_key}' ({m_val} s) indikuje bod po výpadku.",
+                    })
+                    continue
+                if computed_outage_gap_s is not None and computed_outage_gap_s >= 0.0:
+                    if metric_key == "rpo_vypadek_s" and abs(m_val - computed_outage_gap_s) > 5.0:
+                        errors.append({
+                            "code": "RESTORE_RPO_OUTAGE_INCONSISTENT",
+                            "message": (
+                                f"Hodnota 'rpo_vypadek_s' ({m_val} s) neodpovídá rozdílu "
+                                f"zahajeno_utc - posledni_transakce_utc ({computed_outage_gap_s:.1f} s)."
+                            ),
+                        })
+                    elif metric_key in ("offsite_rpo_s", "rpo_s") and m_val + 5.0 < computed_outage_gap_s:
+                        errors.append({
+                            "code": "RESTORE_RPO_OUTAGE_INCONSISTENT",
+                            "message": (
+                                f"Hodnota '{metric_key}' ({m_val} s) je nižší než skutečný odstup "
+                                f"zahajeno_utc - posledni_transakce_utc ({computed_outage_gap_s:.1f} s)."
+                            ),
+                        })
+                if rpo_outage_seconds is None or m_val > rpo_outage_seconds:
+                    rpo_outage_seconds = m_val
+                rpo_candidates_s.append(m_val)
+
+            if rpo_candidates_s:
+                rpo_measured_seconds = round(max(rpo_candidates_s), 6)
+                rpo_measured_minutes = round(rpo_measured_seconds / 60.0, 4)
+
+        if rpo_measured_seconds is not None and rpo_measured_seconds > float(rpo_sla_minutes) * 60.0:
+            errors.append({
+                "code": "RPO_SLO_EXCEEDED",
+                "message": (
+                    f"Změřené RPO {rpo_measured_minutes:.4f} min ({rpo_measured_seconds} s) "
+                    f"překračuje SLO {float(rpo_sla_minutes):.1f} min ({float(rpo_sla_minutes) * 60.0:.0f} s)."
+                ),
             })
 
         raw_vek_s = restore_data.get("vek_zalohy_s")
@@ -750,11 +1365,29 @@ def run_dr_restore_drill(
                     ),
                 })
 
+    remote_restore_verified = (
+        evidence_format == "outage_point_v2"
+        and restore_verified
+        and offsite_verified
+        and remote_snapshot_linked
+        and muj_profil_overeno
+        and len(errors) == 0
+    )
+    if require_remote_restore and not remote_restore_verified:
+        errors.append({
+            "code": "RESTORE_REMOTE_PROOF_REQUIRED",
+            "message": (
+                f"Vyžadována je plná vzdálená přejímka ('outage_point_v2'), ale {restore_path} nesplňuje "
+                f"kompletní vzdálené ověření (format='{evidence_format}', remote_restore_verified={remote_restore_verified})."
+            ),
+        })
+
     drill_ok = len(errors) == 0 and restore_verified and offsite_verified and remote_snapshot_linked
 
     return {
         "passed": drill_ok,
         "verification_mode": "real_evidence",
+        "require_remote_restore": bool(require_remote_restore),
         "isolated_restore": restore_verified,
         "evidence_paths": {
             "restore": str(restore_path),
@@ -778,6 +1411,11 @@ def run_dr_restore_drill(
         "rpo_sla_minutes": float(rpo_sla_minutes),
         "rpo_measured_seconds": rpo_measured_seconds,
         "rpo_measured_minutes": rpo_measured_minutes,
+        "rpo_tx_vs_wal_seconds": rpo_tx_vs_wal_seconds,
+        "rpo_outage_seconds": rpo_outage_seconds,
+        "outage_start_utc": outage_start_utc,
+        "evidence_format": evidence_format,
+        "remote_restore_verified": remote_restore_verified,
         "rto_sla_minutes": float(rto_sla_minutes),
         "rto_measured_seconds": rto_measured_seconds,
         "rto_measured_minutes": rto_measured_minutes,
@@ -801,17 +1439,26 @@ class Wave4MasterPlanRunner:
         self,
         *,
         reference_date: date | None = None,
-        restore_evidence_path: Path | str = DEFAULT_RESTORE_EVIDENCE_PATH,
+        restore_evidence_path: Path | str | None = None,
         offsite_evidence_path: Path | str = DEFAULT_OFFSITE_EVIDENCE_PATH,
         now_utc: datetime | None = None,
         max_restore_age_hours: float = DEFAULT_MAX_RESTORE_AGE_HOURS,
         max_offsite_age_hours: float = DEFAULT_MAX_OFFSITE_AGE_HOURS,
         rpo_sla_minutes: float = DEFAULT_RPO_SLA_MINUTES,
         rto_sla_minutes: float = DEFAULT_RTO_SLA_MINUTES,
+        require_remote_restore: bool = False,
+        wal_receipt_path: Path | str | None = None,
     ) -> None:
         self.ref_date = reference_date or date(2026, 12, 9)
-        self.restore_evidence_path = Path(restore_evidence_path)
+        self.require_remote_restore = bool(require_remote_restore)
+        if restore_evidence_path is None:
+            self.restore_evidence_path = (
+                DEFAULT_REMOTE_RESTORE_EVIDENCE_PATH if self.require_remote_restore else DEFAULT_RESTORE_EVIDENCE_PATH
+            )
+        else:
+            self.restore_evidence_path = Path(restore_evidence_path)
         self.offsite_evidence_path = Path(offsite_evidence_path)
+        self.wal_receipt_path = Path(wal_receipt_path) if wal_receipt_path is not None else None
         self.now_utc = now_utc
         self.max_restore_age_hours = float(max_restore_age_hours)
         self.max_offsite_age_hours = float(max_offsite_age_hours)
@@ -1206,6 +1853,8 @@ class Wave4MasterPlanRunner:
             max_offsite_age_hours=self.max_offsite_age_hours,
             rpo_sla_minutes=self.rpo_sla_minutes,
             rto_sla_minutes=self.rto_sla_minutes,
+            require_remote_restore=self.require_remote_restore,
+            wal_receipt_path=self.wal_receipt_path,
         )
         self.dr_summary = drill
         self.record(
@@ -1214,6 +1863,9 @@ class Wave4MasterPlanRunner:
             drill["passed"],
             {
                 "verification_mode": drill["verification_mode"],
+                "evidence_format": drill["evidence_format"],
+                "require_remote_restore": drill["require_remote_restore"],
+                "remote_restore_verified": drill["remote_restore_verified"],
                 "domain_databases_count": drill["domain_databases_count"],
                 "service_databases_count": drill["service_databases_count"],
                 "restic_snapshot_id": drill["restic_snapshot_id"],
@@ -1397,13 +2049,13 @@ class Wave4MasterPlanRunner:
                         and mock_sub.call_count == 1
                     )
 
-        # Podklady pro Strategickou bránu S7 (Blok 19): G1..G5 v předprodukční Verzi 5.3 vyžadují ostrý provoz -> DRAFT NO-GO pro 1001
+        # Podklady pro Strategickou bránu S7 (Blok 19): G1..G5 v předprodukční Verzi 5.4 vyžadují ostrý provoz -> DRAFT NO-GO pro 1001
         criteria = [
             {
                 "id": "G1",
                 "name": "Bezchybný interní provoz na polarita-hq",
                 "threshold": "12-18 měsíců od Go-Live Gate",
-                "measured": "0 měsíců ostrého provozu (ověřeno v TEST / pilotu Verze 5.3)",
+                "measured": "0 měsíců ostrého provozu (ověřeno v TEST / pilotu Verze 5.4)",
                 "source": "Vault 07-IT-a-Architektura + Checkmk Raw",
                 "prepare_agent": "3703",
                 "judge_agent": "3704",
@@ -1472,7 +2124,7 @@ class Wave4MasterPlanRunner:
             "milestone": "M-24",
             "package": "S7",
             "block": "Blok 19",
-            "release": "Polarita-5.3",
+            "release": "Polarita-5.4",
             "draft_state": "DRAFT",
             "recommended_verdict": "NO-GO",
             "mutation_confirm": True,
@@ -1493,7 +2145,7 @@ class Wave4MasterPlanRunner:
             "target": "decisions",
             "operation": "MASTER_PLAN_FINAL_CLOSURE",
             "milestone": "M-24",
-            "release": "Polarita-5.3",
+            "release": "Polarita-5.4",
             "mutation_confirm": True,
             "status": "pending",
             "direct_db_mutation": False,
@@ -1595,7 +2247,7 @@ class Wave4MasterPlanRunner:
 
         return {
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "release_tag": "Polarita-5.3",
+            "release_tag": "Polarita-5.4",
             "wave": "Vlna 4",
             "milestone": "M-24",
             "vault_dossier_path": VAULT_DOSSIER_REL,
@@ -1630,7 +2282,7 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
     service_list = ", ".join(f"`{s}`" for s in dr["service_databases"])
 
     lines = [
-        "# Celková revize Master plánu, DR zkouška a Strategická brána S7 (`Polarita-5.3`, krok `M-24`)",
+        "# Celková revize Master plánu, DR zkouška a Strategická brána S7 (`Polarita-5.4`, krok `M-24`)",
         "",
         f"- **Cílové umístění ve Vaultu:** `{report['vault_dossier_path']}`",
         f"- **Datum a čas revize:** `{report['timestamp']}`",
@@ -1686,7 +2338,7 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
         "",
         "## 3. Ověření reálné DR obnovy a off-site replikace (`Restic` + 15 DB)",
         "",
-        f"- **Režim ověření:** `{dr['verification_mode']}` (`passed={dr['passed']}`, `isolated_restore={dr['isolated_restore']}`)",
+        f"- **Režim ověření:** `{dr['verification_mode']}` (`passed={dr['passed']}`, `isolated_restore={dr['isolated_restore']}`, `evidence_format={dr['evidence_format']}`, `require_remote_restore={dr['require_remote_restore']}`, `remote_restore_verified={dr['remote_restore_verified']}`)",
         f"- **6 doménových databází:** {domain_list}",
         f"- **9 servisních databází:** {service_list}",
         f"- **`Restic` snapshot obnovy:** `{dr['restic_snapshot_id'] or 'CHYBÍ'}` (dokončeno `{dr['restore_completed_utc'] or 'N/A'}`, stáří `{dr['restore_age_hours']}` h / limit `{dr['max_restore_age_hours']}` h)",
@@ -1725,14 +2377,27 @@ def render_closure_dossier(report: dict[str, Any]) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Deterministická celková revize Master plánu, DR ověření a brána S7 (M-24, Polarita-5.3)."
+        description="Deterministická celková revize Master plánu, DR ověření a brána S7 (M-24, Polarita-5.4)."
     )
     parser.add_argument("--json", action="store_true", help="Vypíše čistý JSON výsledek na stdout.")
     parser.add_argument("--write-dossier", default=None, help="Volitelná cesta pro uložení Markdown dossieru.")
     parser.add_argument(
         "--restore-evidence",
-        default=str(DEFAULT_RESTORE_EVIDENCE_PATH),
-        help="Cesta k JSON důkazu poslední ověřené izolované DR obnovy.",
+        default=None,
+        help=(
+            "Cesta k JSON důkazu poslední ověřené izolované DR obnovy "
+            "(výchozí posledni-vzdalena-obnova.json při --require-remote-restore, jinak posledni-overena-obnova.json)."
+        ),
+    )
+    parser.add_argument(
+        "--require-remote-restore",
+        action="store_true",
+        help="Vyžaduje plnou vzdálenou přejímku (outage_point_v2); bez --restore-evidence čte posledni-vzdalena-obnova.json.",
+    )
+    parser.add_argument(
+        "--wal-receipt",
+        default=None,
+        help="Volitelná cesta k nezávislému předstartovnímu potvrzení vzdáleného WAL (posledni-offsite-wal.json).",
     )
     parser.add_argument(
         "--offsite-evidence",
@@ -1771,6 +2436,8 @@ def main(argv: list[str] | None = None) -> int:
         now_utc=now_dt,
         max_restore_age_hours=args.max_restore_age_hours,
         max_offsite_age_hours=args.max_offsite_age_hours,
+        require_remote_restore=args.require_remote_restore,
+        wal_receipt_path=args.wal_receipt,
     )
     report = runner.run_all()
 

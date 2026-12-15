@@ -1,4 +1,4 @@
-# Gitea Actions pipeline pro Blok 18 / Balíček S6 — Samo-dokumentující E2E testy a živá příručka (Polarita-5.3).
+# Gitea Actions pipeline pro Blok 18 / Balíček S6 — Samo-dokumentující E2E testy a živá příručka (Polarita-5.4).
 # Běží v režimu host v kontejneru polarita-incus bez Dockeru, bez akcí z tržiště a bez přístupu k produkčním tajemstvím.
 name: polarita-s6-ziva-prirucka
 
@@ -74,6 +74,34 @@ jobs:
           if findings:
               raise SystemExit(f"Bezpečnostní kontrola e2e/*.spec.ts selhala: {findings}")
           PY
+          if [ -d /opt/polarita-e2e-deps/node_modules ] && [ ! -e e2e/node_modules ]; then
+            ln -s /opt/polarita-e2e-deps/node_modules e2e/node_modules
+          fi
+          if [ -x /usr/local/bin/chromium ] && [ -z "${PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH:-}" ]; then
+            export PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/local/bin/chromium
+          fi
+          HARNESS_PID=""
+          cleanup_harness() {
+            if [ -n "${HARNESS_PID:-}" ]; then
+              kill "$HARNESS_PID" 2>/dev/null || true
+              wait "$HARNESS_PID" 2>/dev/null || true
+            fi
+            if [ -L e2e/node_modules ]; then
+              rm -f e2e/node_modules
+            fi
+          }
+          trap cleanup_harness EXIT
+          if [ "${POLARITA_E2E_BASE_URL}" = "http://127.0.0.1:18180" ] && ! curl -fsS --max-time 2 "${POLARITA_E2E_BASE_URL}/healthz" >/dev/null 2>&1; then
+            python3 nasazeni/produkce/polarita_s6_e2e_harness.py --bind 127.0.0.1 --port 18180 &
+            HARNESS_PID=$!
+            for _ in $(seq 1 30); do
+              if curl -fsS --max-time 1 "${POLARITA_E2E_BASE_URL}/healthz" >/dev/null 2>&1; then
+                break
+              fi
+              sleep 0.2
+            done
+            curl -fsS --max-time 2 "${POLARITA_E2E_BASE_URL}/healthz" >/dev/null
+          fi
           if command -v npx >/dev/null 2>&1; then
             npx --prefix e2e playwright test --config=e2e/playwright.config.mjs --reporter=list
           else

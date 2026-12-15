@@ -32,9 +32,15 @@ _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 _AMBIGUOUS_DATE_TERM_RE = re.compile(r"^TERM-\d{4}-\d{2}-\d{2}$", re.IGNORECASE)
 _EXAM_CODE_TIME_RE = re.compile(r"^(E2A|VED)-(\d{4}-\d{2}-\d{2})-(\d{4})$", re.IGNORECASE)
-_EXAM_TERM_PREFIX_RE = re.compile(r"^(?:E2A|VED|EXAM|TERM-E2A-EL|TERM-E2A-VED)-", re.IGNORECASE)
+_EXAM_TERM_PREFIX_RE = re.compile(r"^(?:E2A|VED|EXAM|TERM-E2A-EL|TERM-E2A-VED|polarita-exam:)-?", re.IGNORECASE)
 _TERM_VERSION_RE = re.compile(r"^v\d+-[0-9a-f]{8,64}$")
 _TIME_FLEX_RE = re.compile(r"^(\d{1,2})[:.](\d{2})(?::\d{2})?$")
+_LEGACY_MOODLE_UID_RE = re.compile(
+    r"^POLARITA-EXAM:(?:AKAD-E2A-ELEKTRO|AKAD-E2A-VEDOUCI):(?:TERM-(E2A-EL|E2A-VED)-(\d{4}-\d{2}-\d{2})|(EXAM-(?:E2A|VED)-\d{4}-\d{2}-\d{2}))$",
+    re.IGNORECASE,
+)
+_CANONICAL_EXT_UID_RE = re.compile(r"^POLARITA-EXAM:(EXAM-(?:E2A|VED)-\d{4}-\d{2}-\d{2})$", re.IGNORECASE)
+MIN_RETEST_GAP_DAYS = 15
 
 
 class TermConflictError(ValueError):
@@ -100,13 +106,13 @@ CONFIRMED_WAITLIST_STATUSES: frozenset[str] = frozenset(
 WAITLISTED_WAITLIST_STATUSES: frozenset[str] = frozenset({"WAITLISTED", "CEKACI_LISTINA"})
 ACTIVE_WAITLIST_STATUSES: frozenset[str] = CONFIRMED_WAITLIST_STATUSES | WAITLISTED_WAITLIST_STATUSES
 CANCELLED_WAITLIST_STATUSES: frozenset[str] = frozenset(
-    {"CANCELLED", "ZRUSENO", "ZRUSENO_TERMINEM"}
+    {"CANCELLED", "ZRUSENO", "ZRUSENO_TERMINEM", "ZRUSENO_ODSTUPEM_15D"}
 )
 
 _SQL_CONFIRMED_IN = "('CONFIRMED', 'OFFERED', 'POTVRZENO', 'REZERVOVANO')"
 _SQL_WAITLISTED_IN = "('WAITLISTED', 'CEKACI_LISTINA')"
 _SQL_ACTIVE_WL_IN = "('CONFIRMED', 'OFFERED', 'WAITLISTED', 'POTVRZENO', 'CEKACI_LISTINA', 'REZERVOVANO')"
-_SQL_CANCELLED_WL_IN = "('CANCELLED', 'ZRUSENO', 'ZRUSENO_TERMINEM')"
+_SQL_CANCELLED_WL_IN = "('CANCELLED', 'ZRUSENO', 'ZRUSENO_TERMINEM', 'ZRUSENO_ODSTUPEM_15D')"
 
 
 def _sql_lit(val: Any) -> str:
@@ -339,15 +345,71 @@ def _extract_exam_term_id_from_code(term_code: str) -> str:
 
 
 def _is_published_alias_for_term(term_code: str, term: Mapping[str, Any]) -> bool:
-    """Ověří, zda je `term_code` platný bezčasový alias (např. `TERM-E2A-VED-2027-01-14`) pro daný termín."""
+    """Ověří, zda je `term_code` platný bezčasový alias (např. `TERM-E2A-VED-2027-01-14` nebo Moodle external_uid) pro daný termín."""
     key_up = str(term_code or "").strip().upper()
     if not key_up:
         return False
     tid = str(term.get("term_id") or "").strip().upper()
     ext_uid = str(term.get("external_uid") or "").strip().upper()
-    if key_up in (tid, ext_uid):
+    pub_code = str(term.get("published_code") or "").strip().upper()
+    leg_uid = str(term.get("legacy_moodle_uid") or "").strip().upper()
+    if key_up in {x for x in (tid, ext_uid, pub_code, leg_uid) if x}:
         return True
     return _resolve_term_ref_key(key_up) == tid and not _EXAM_CODE_TIME_RE.match(key_up)
+
+
+def canonical_moodle_legacy_uid(course_code: str, exam_date: str) -> str:
+    """Sestaví historické Moodle externí UID pro 1:1 převodní mapu ERP <-> Moodle."""
+    norm_cc = normalize_exam_course_code(course_code)
+    clean_date = str(exam_date or "").strip()
+    if not norm_cc or not _DATE_RE.match(clean_date):
+        return ""
+    if norm_cc == "AKAD-E2A-ELEKTRO":
+        return f"polarita-exam:AKAD-E2A-ELEKTRO:TERM-E2A-EL-{clean_date}"
+    if norm_cc == "AKAD-E2A-VEDOUCI":
+        return f"polarita-exam:AKAD-E2A-VEDOUCI:TERM-E2A-VED-{clean_date}"
+    return f"polarita-exam:{norm_cc}:TERM-{norm_cc}-{clean_date}"
+
+
+def _validate_retest_cooldown_for_booking(
+    exam_date_str: str,
+    *,
+    last_failed_exam_date: str = "",
+    prior_failed_dates: Sequence[str] = (),
+    current_term: Mapping[str, Any] | None = None,
+) -> None:
+    """Vynutí povinný odstup nejméně 15 dnů po předchozím neúspěšném pokusu zkoušky."""
+    clean_exam = str(exam_date_str or "").strip()
+    if not _DATE_RE.match(clean_exam):
+        return
+    exam_d = date.fromisoformat(clean_exam)
+
+    candidates: list[str] = []
+    if str(last_failed_exam_date or "").strip():
+        candidates.append(str(last_failed_exam_date).strip())
+    for raw_d in prior_failed_dates:
+        s = str(raw_d or "").strip()
+        if s:
+            candidates.append(s)
+
+    for raw_fail in candidates:
+        fail_iso = raw_fail.split("T", 1)[0]
+        if not _DATE_RE.match(fail_iso):
+            raise ValueError(f"Neplatné datum předchozího neúspěchu (očekáváno YYYY-MM-DD): {raw_fail!r}")
+        fail_d = date.fromisoformat(fail_iso)
+        gap_days = (exam_d - fail_d).days
+        if gap_days < 0:
+            raise ValueError(
+                f"Datum předchozího neúspěchu ({fail_d.isoformat()}) nesmí být pozdější než datum termínu ({exam_d.isoformat()})."
+            )
+        if gap_days < MIN_RETEST_GAP_DAYS:
+            raise TermConflictError(
+                f"Opakovanou zkoušku lze rezervovat nejdříve po uplynutí {MIN_RETEST_GAP_DAYS} dnů od předchozího "
+                f"neúspěšného pokusu (neúspěch {fail_d.isoformat()}, zvolený termín {exam_d.isoformat()}, "
+                f"odstup {gap_days} dnů < {MIN_RETEST_GAP_DAYS} dnů).",
+                reason="retest_cooldown_15d",
+                current_term=current_term,
+            )
 
 
 def load_canonical_exam_terms_2027(courses_json_path: Path | str | None = None) -> list[dict[str, Any]]:
@@ -396,6 +458,8 @@ def load_canonical_exam_terms_2027(courses_json_path: Path | str | None = None) 
                         terms.append(_attach_term_version({
                             "term_id": t_id,
                             "external_uid": canonical_exam_external_uid(t_id),
+                            "moodle_external_uid": canonical_exam_external_uid(t_id),
+                            "legacy_moodle_uid": canonical_moodle_legacy_uid(c_code, exam_date),
                             "term_code": t_code,
                             "published_code": raw_code.upper() if raw_code and not _is_ambiguous_date_only_term_code(raw_code) else t_code,
                             "course_code": c_code,
@@ -615,6 +679,15 @@ def _resolve_term_ref_key(term_ref: str) -> str:
     if not key:
         return ""
     key_up = key.upper()
+    m_can_uid = _CANONICAL_EXT_UID_RE.match(key_up)
+    if m_can_uid:
+        return m_can_uid.group(1).upper()
+    m_leg_uid = _LEGACY_MOODLE_UID_RE.match(key_up)
+    if m_leg_uid:
+        if m_leg_uid.group(3):
+            return m_leg_uid.group(3).upper()
+        cc = "AKAD-E2A-VEDOUCI" if m_leg_uid.group(1).upper() == "E2A-VED" else "AKAD-E2A-ELEKTRO"
+        return canonical_exam_term_id(cc, m_leg_uid.group(2)).upper()
     m_pub = re.match(r"^TERM-(E2A-EL|E2A-VED)-(\d{4}-\d{2}-\d{2})$", key_up)
     if m_pub:
         cc = "AKAD-E2A-VEDOUCI" if m_pub.group(1) == "E2A-VED" else "AKAD-E2A-ELEKTRO"
@@ -645,6 +718,8 @@ def _normalize_term_record(term: Mapping[str, Any]) -> dict[str, Any]:
     return _attach_term_version({
         "term_id": term_id,
         "external_uid": ext_uid,
+        "moodle_external_uid": ext_uid,
+        "legacy_moodle_uid": str(term.get("legacy_moodle_uid") or "").strip() or canonical_moodle_legacy_uid(c_code, exam_date),
         "term_code": term_code,
         "course_code": c_code,
         "course_name": str(term.get("course_name") or cat.get("course_name") or c_code).strip(),
@@ -670,6 +745,9 @@ def build_terminy_schema_ddl(
     """Sestaví idempotentní PostgreSQL DDL pro `skoleni_terminy`, `skoleni_waitlist` a pojistné triggery."""
     sch = _validate_schema_name(schema)
     ddl = (
+        "BEGIN;\n"
+        f"SELECT pg_advisory_xact_lock(hashtext({_sql_lit('skoleni_identity_global:' + sch)}));\n"
+        f"SELECT pg_advisory_xact_lock(hashtext({_sql_lit('skoleni_ensure_schema:' + sch)}));\n"
         f"CREATE TABLE IF NOT EXISTS {sch}.skoleni_terminy (\n"
         "  term_id TEXT PRIMARY KEY,\n"
         "  external_uid TEXT NOT NULL UNIQUE,\n"
@@ -697,8 +775,32 @@ def build_terminy_schema_ddl(
         f"ALTER TABLE {sch}.skoleni_waitlist ADD COLUMN IF NOT EXISTS term_id TEXT NOT NULL DEFAULT '';\n"
         f"ALTER TABLE {sch}.skoleni_waitlist ADD COLUMN IF NOT EXISTS term_version TEXT NOT NULL DEFAULT '';\n"
         f"ALTER TABLE {sch}.skoleni_waitlist ADD COLUMN IF NOT EXISTS course_code TEXT NOT NULL DEFAULT '';\n"
+        f"ALTER TABLE {sch}.skoleni_waitlist ADD COLUMN IF NOT EXISTS ucastnik_kod TEXT NOT NULL DEFAULT '';\n"
         f"ALTER TABLE {sch}.skoleni_waitlist ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;\n"
         f"ALTER TABLE {sch}.skoleni_waitlist ADD COLUMN IF NOT EXISTS cancel_reason TEXT NOT NULL DEFAULT '';\n"
+        f"ALTER TABLE {sch}.skoleni_waitlist ADD COLUMN IF NOT EXISTS manual_review_required BOOLEAN NOT NULL DEFAULT FALSE;\n"
+        f"ALTER TABLE {sch}.skoleni_waitlist ADD COLUMN IF NOT EXISTS review_reason TEXT NOT NULL DEFAULT '';\n"
+        f"CREATE INDEX IF NOT EXISTS skoleni_waitlist_ucastnik_idx "
+        f"ON {sch}.skoleni_waitlist (lower(ucastnik_kod), lower(participant_email));\n"
+        f"CREATE TABLE IF NOT EXISTS {sch}.skoleni_neuspesne_pokusy (\n"
+        "  id BIGSERIAL PRIMARY KEY,\n"
+        "  participant_email TEXT NOT NULL,\n"
+        "  ucastnik_kod TEXT NOT NULL DEFAULT '',\n"
+        "  course_code TEXT NOT NULL,\n"
+        "  failed_exam_date TEXT NOT NULL,\n"
+        "  protocol_no TEXT NOT NULL DEFAULT '',\n"
+        "  failed_term_id TEXT NOT NULL DEFAULT '',\n"
+        "  failed_term_code TEXT NOT NULL DEFAULT '',\n"
+        "  failed_start_time TEXT NOT NULL DEFAULT '',\n"
+        "  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n"
+        "  UNIQUE (participant_email, course_code, failed_exam_date)\n"
+        ");\n"
+        f"ALTER TABLE {sch}.skoleni_neuspesne_pokusy ADD COLUMN IF NOT EXISTS ucastnik_kod TEXT NOT NULL DEFAULT '';\n"
+        f"ALTER TABLE {sch}.skoleni_neuspesne_pokusy ADD COLUMN IF NOT EXISTS failed_term_id TEXT NOT NULL DEFAULT '';\n"
+        f"ALTER TABLE {sch}.skoleni_neuspesne_pokusy ADD COLUMN IF NOT EXISTS failed_term_code TEXT NOT NULL DEFAULT '';\n"
+        f"ALTER TABLE {sch}.skoleni_neuspesne_pokusy ADD COLUMN IF NOT EXISTS failed_start_time TEXT NOT NULL DEFAULT '';\n"
+        f"CREATE INDEX IF NOT EXISTS skoleni_neuspesne_pokusy_ucastnik_idx "
+        f"ON {sch}.skoleni_neuspesne_pokusy (lower(ucastnik_kod), course_code);\n"
         f"CREATE OR REPLACE FUNCTION {sch}.fn_guard_waitlist_active_term()\n"
         "RETURNS TRIGGER AS $$\n"
         "DECLARE\n"
@@ -802,7 +904,363 @@ def build_terminy_schema_ddl(
                 + seed_values
                 + "\nON CONFLICT (term_id) DO NOTHING;\n"
             )
+    ddl += "COMMIT;\n"
     return ddl
+
+
+def build_record_failed_attempt_pg_sql(
+    schema: str,
+    *,
+    participant_email: str = "",
+    ucastnik_kod: str = "",
+    course_code: str,
+    failed_exam_date: str,
+    protocol_no: str = "",
+    failed_term_id: str = "",
+    failed_term_code: str = "",
+) -> str:
+    """Kanonická atomická PostgreSQL transakce pro zápis neúspěchu, 1:1 kontrolu identity,
+    zpětné storno kolidujících rezervací (včetně odpoledního termínu téhož dne) a FIFO povýšení čekatelů.
+    Sdíleno mezi `PgTerminyService.record_failed_exam_attempt` a `polarita-akademie-bridge.py`."""
+    sch = _validate_schema_name(schema)
+    norm_cc = normalize_exam_course_code(course_code)
+    clean_date = str(failed_exam_date or "").strip().split("T", 1)[0]
+    norm_email = str(participant_email or "").strip().lower()
+    clean_uc = str(ucastnik_kod or "").strip()
+    if norm_email.startswith("ucastnik:"):
+        if not clean_uc:
+            clean_uc = norm_email.split(":", 1)[1].strip()
+        norm_email = ""
+    clean_proto = str(protocol_no or "").strip()
+    clean_ftid = str(failed_term_id or "").strip()
+    clean_ftcode = str(failed_term_code or "").strip()
+
+    id_locks: list[str] = []
+    if norm_email:
+        id_locks.append(f"skoleni_identity:email:{norm_email}")
+    if clean_uc:
+        id_locks.append(f"skoleni_identity:uc:{clean_uc.lower()}")
+    id_locks.sort()
+    id_lock_sql = "".join(
+        f"SELECT pg_advisory_xact_lock(hashtext({_sql_lit(k)}));\n" for k in id_locks
+    )
+
+    return (
+        "BEGIN;\n"
+        f"SELECT pg_advisory_xact_lock(hashtext({_sql_lit('skoleni_identity_global:' + sch)}));\n"
+        + id_lock_sql
+        + "CREATE TEMP TABLE _polarita_rec_out ("
+        "  participant_email TEXT,"
+        "  ucastnik_kod TEXT,"
+        "  cancelled_ids JSON,"
+        "  promoted_emails JSON"
+        ") ON COMMIT DROP;\n"
+        "DO $$\n"
+        "DECLARE\n"
+        f"  v_email TEXT := {_sql_lit(norm_email)};\n"
+        f"  v_uc TEXT := {_sql_lit(clean_uc)};\n"
+        f"  v_cc TEXT := {_sql_lit(norm_cc)};\n"
+        f"  v_dt TEXT := {_sql_lit(clean_date)};\n"
+        f"  v_proto TEXT := {_sql_lit(clean_proto)};\n"
+        f"  v_ftid TEXT := {_sql_lit(clean_ftid)};\n"
+        f"  v_ftcode TEXT := {_sql_lit(clean_ftcode)};\n"
+        "  v_fstart TEXT := '';\n"
+        "  v_eff_email TEXT;\n"
+        "  v_synth TEXT;\n"
+        "  v_cnt INT := 0;\n"
+        "  v_found TEXT := '';\n"
+        "  v_conflict TEXT := '';\n"
+        "  v_has_wl_uc BOOLEAN := FALSE;\n"
+        "  v_has_wl_rev BOOLEAN := FALSE;\n"
+        "  v_has_terminy BOOLEAN := FALSE;\n"
+        "  v_reason TEXT;\n"
+        "  v_cancelled_ids JSON := '[]'::json;\n"
+        "  v_promoted_emails TEXT[] := ARRAY[]::TEXT[];\n"
+        "  v_term RECORD;\n"
+        "  v_term_by_id RECORD;\n"
+        "  v_term_by_code RECORD;\n"
+        "  v_term_cnt INT := 0;\n"
+        "  v_prom RECORD;\n"
+        "  v_lock_ref TEXT;\n"
+        "  v_free_seats INT;\n"
+        "BEGIN\n"
+        # DDL pouze pokud tabulka nebo sloupec ještě neexistuje — v ustáleném provozu 0 AccessExclusiveLocků!
+        f"  IF to_regclass('{sch}.skoleni_neuspesne_pokusy') IS NULL THEN\n"
+        f"    PERFORM pg_advisory_xact_lock(hashtext({_sql_lit('skoleni_ensure_schema:' + sch)}));\n"
+        f"    EXECUTE 'CREATE SCHEMA IF NOT EXISTS {sch}';\n"
+        f"    EXECUTE 'CREATE TABLE IF NOT EXISTS {sch}.skoleni_neuspesne_pokusy ("
+        "      id BIGSERIAL PRIMARY KEY,"
+        "      participant_email TEXT NOT NULL,"
+        "      ucastnik_kod TEXT NOT NULL DEFAULT '''',"
+        "      course_code TEXT NOT NULL,"
+        "      failed_exam_date TEXT NOT NULL,"
+        "      protocol_no TEXT NOT NULL DEFAULT '''',"
+        "      failed_term_id TEXT NOT NULL DEFAULT '''',"
+        "      failed_term_code TEXT NOT NULL DEFAULT '''',"
+        "      failed_start_time TEXT NOT NULL DEFAULT '''',"
+        "      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),"
+        "      UNIQUE (participant_email, course_code, failed_exam_date)"
+        "    )';\n"
+        "  ELSIF NOT EXISTS (\n"
+        "    SELECT 1 FROM information_schema.columns\n"
+        f"    WHERE table_schema = {_sql_lit(sch)} AND table_name = 'skoleni_neuspesne_pokusy' AND column_name = 'failed_start_time'\n"
+        "  ) THEN\n"
+        f"    PERFORM pg_advisory_xact_lock(hashtext({_sql_lit('skoleni_ensure_schema:' + sch)}));\n"
+        f"    EXECUTE 'ALTER TABLE {sch}.skoleni_neuspesne_pokusy ADD COLUMN IF NOT EXISTS ucastnik_kod TEXT NOT NULL DEFAULT ''''';\n"
+        f"    EXECUTE 'ALTER TABLE {sch}.skoleni_neuspesne_pokusy ADD COLUMN IF NOT EXISTS failed_term_id TEXT NOT NULL DEFAULT ''''';\n"
+        f"    EXECUTE 'ALTER TABLE {sch}.skoleni_neuspesne_pokusy ADD COLUMN IF NOT EXISTS failed_term_code TEXT NOT NULL DEFAULT ''''';\n"
+        f"    EXECUTE 'ALTER TABLE {sch}.skoleni_neuspesne_pokusy ADD COLUMN IF NOT EXISTS failed_start_time TEXT NOT NULL DEFAULT ''''';\n"
+        "  END IF;\n"
+        "  SELECT EXISTS (\n"
+        "    SELECT 1 FROM information_schema.columns\n"
+        f"    WHERE table_schema = {_sql_lit(sch)} AND table_name = 'skoleni_waitlist' AND column_name = 'ucastnik_kod'\n"
+        "  ) INTO v_has_wl_uc;\n"
+        "  SELECT EXISTS (\n"
+        "    SELECT 1 FROM information_schema.columns\n"
+        f"    WHERE table_schema = {_sql_lit(sch)} AND table_name = 'skoleni_waitlist' AND column_name = 'manual_review_required'\n"
+        "  ) INTO v_has_wl_rev;\n"
+        f"  v_has_terminy := to_regclass('{sch}.skoleni_terminy') IS NOT NULL AND to_regclass('{sch}.skoleni_waitlist') IS NOT NULL;\n"
+        # Přísná validace shody zadaného failed_term_id / failed_term_code s failed_exam_date a course_code PŘED uložením!
+        "  IF v_ftid <> '' OR v_ftcode <> '' THEN\n"
+        "    IF NOT v_has_terminy THEN\n"
+        "      RAISE EXCEPTION 'POLARITA_TERM_MISMATCH: Registr termínů skoleni_terminy není k dispozici pro ověření termínu (failed_term_id=%, failed_term_code=%).', v_ftid, v_ftcode;\n"
+        "    END IF;\n"
+        "    IF v_ftid <> '' THEN\n"
+        f"      EXECUTE 'SELECT count(*)::int FROM {sch}.skoleni_terminy WHERE upper(term_id) = upper($1)' INTO v_term_cnt USING v_ftid;\n"
+        "      IF v_term_cnt <> 1 THEN\n"
+        "        RAISE EXCEPTION 'POLARITA_TERM_MISMATCH: Zadaný termín failed_term_id=% nebyl jednoznačně nalezen v rozpisu (nalezeno %).', v_ftid, v_term_cnt;\n"
+        "      END IF;\n"
+        f"      EXECUTE 'SELECT term_id, term_code, course_code, exam_date, start_time FROM {sch}.skoleni_terminy WHERE upper(term_id) = upper($1) LIMIT 1' INTO v_term_by_id USING v_ftid;\n"
+        "    END IF;\n"
+        "    IF v_ftcode <> '' THEN\n"
+        f"      EXECUTE 'SELECT count(*)::int FROM {sch}.skoleni_terminy WHERE upper(term_code) = upper($1)' INTO v_term_cnt USING v_ftcode;\n"
+        "      IF v_term_cnt <> 1 THEN\n"
+        "        RAISE EXCEPTION 'POLARITA_TERM_MISMATCH: Zadaný termín failed_term_code=% nebyl jednoznačně nalezen v rozpisu (nalezeno %).', v_ftcode, v_term_cnt;\n"
+        "      END IF;\n"
+        f"      EXECUTE 'SELECT term_id, term_code, course_code, exam_date, start_time FROM {sch}.skoleni_terminy WHERE upper(term_code) = upper($1) LIMIT 1' INTO v_term_by_code USING v_ftcode;\n"
+        "    END IF;\n"
+        "    IF v_ftid <> '' AND v_ftcode <> '' THEN\n"
+        "      IF upper(v_term_by_id.term_id) <> upper(v_term_by_code.term_id) THEN\n"
+        "        RAISE EXCEPTION 'POLARITA_TERM_MISMATCH: Rozpor mezi failed_term_id (%) a failed_term_code (%) — patří různým termínům (% vs. %).', v_ftid, v_ftcode, v_term_by_id.term_id, v_term_by_code.term_id;\n"
+        "      END IF;\n"
+        "      v_term := v_term_by_id;\n"
+        "    ELSIF v_ftid <> '' THEN\n"
+        "      v_term := v_term_by_id;\n"
+        "    ELSE\n"
+        "      v_term := v_term_by_code;\n"
+        "    END IF;\n"
+        "    IF coalesce(v_term.exam_date, '') <> v_dt THEN\n"
+        "      RAISE EXCEPTION 'POLARITA_TERM_MISMATCH: Datum termínu % (%) neodpovídá datu neúspěšné zkoušky (%).', v_term.term_id, coalesce(v_term.exam_date, ''), v_dt;\n"
+        "    END IF;\n"
+        "    IF v_cc <> '' AND upper(coalesce(v_term.course_code, '')) <> upper(v_cc) THEN\n"
+        "      RAISE EXCEPTION 'POLARITA_TERM_MISMATCH: Kurz termínu % (%) neodpovídá kurzu neúspěšné zkoušky (%).', v_term.term_id, coalesce(v_term.course_code, ''), v_cc;\n"
+        "    END IF;\n"
+        "    v_ftid := coalesce(v_term.term_id, v_ftid);\n"
+        "    v_ftcode := coalesce(v_term.term_code, v_ftcode);\n"
+        "    v_fstart := coalesce(v_term.start_time, '');\n"
+        "  END IF;\n"
+        # 1:1 kolizní kontrola identity
+        "  IF v_email <> '' AND v_uc <> '' THEN\n"
+        "    IF v_has_wl_uc THEN\n"
+        f"      EXECUTE 'SELECT min(lower(em)) FROM ("
+        f"        SELECT participant_email AS em FROM {sch}.skoleni_waitlist WHERE lower(ucastnik_kod) = lower($1) AND participant_email <> '''' AND lower(participant_email) NOT LIKE ''ucastnik:%'' AND lower(participant_email) <> lower($2) "
+        f"        UNION SELECT participant_email AS em FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(ucastnik_kod) = lower($1) AND participant_email <> '''' AND lower(participant_email) NOT LIKE ''ucastnik:%'' AND lower(participant_email) <> lower($2)"
+        f"      ) u' INTO v_conflict USING v_uc, v_email;\n"
+        "    ELSE\n"
+        f"      SELECT min(lower(participant_email)) INTO v_conflict FROM {sch}.skoleni_neuspesne_pokusy\n"
+        "      WHERE lower(ucastnik_kod) = lower(v_uc) AND participant_email <> '' AND lower(participant_email) NOT LIKE 'ucastnik:%' AND lower(participant_email) <> lower(v_email);\n"
+        "    END IF;\n"
+        "    IF coalesce(v_conflict, '') <> '' THEN\n"
+        "      RAISE EXCEPTION 'POLARITA_IDENTITY_CONFLICT: kód % je již svázán s e-mailem %, nelze jej přiřadit k jinému e-mailu %.', v_uc, v_conflict, lower(v_email);\n"
+        "    END IF;\n"
+        "    IF v_has_wl_uc THEN\n"
+        f"      EXECUTE 'SELECT min(uc) FROM ("
+        f"        SELECT ucastnik_kod AS uc FROM {sch}.skoleni_waitlist WHERE lower(participant_email) = lower($1) AND ucastnik_kod <> '''' AND lower(ucastnik_kod) <> lower($2) "
+        f"        UNION SELECT ucastnik_kod AS uc FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(participant_email) = lower($1) AND ucastnik_kod <> '''' AND lower(ucastnik_kod) <> lower($2)"
+        f"      ) u' INTO v_conflict USING v_email, v_uc;\n"
+        "    ELSE\n"
+        f"      SELECT min(ucastnik_kod) INTO v_conflict FROM {sch}.skoleni_neuspesne_pokusy\n"
+        "      WHERE lower(participant_email) = lower(v_email) AND ucastnik_kod <> '' AND lower(ucastnik_kod) <> lower(v_uc);\n"
+        "    END IF;\n"
+        "    IF coalesce(v_conflict, '') <> '' THEN\n"
+        "      RAISE EXCEPTION 'POLARITA_IDENTITY_CONFLICT: e-mail % je již svázán s kódem %, nelze jej tiše přepsat na %.', lower(v_email), v_conflict, v_uc;\n"
+        "    END IF;\n"
+        "  END IF;\n"
+        # Doplnění chybějícího identifikátoru při jednoznačné 1:1 vazbě
+        "  IF v_email = '' AND v_uc <> '' THEN\n"
+        "    IF v_has_wl_uc THEN\n"
+        f"      EXECUTE 'SELECT count(DISTINCT lower(em)), min(lower(em)) FROM ("
+        f"        SELECT participant_email AS em FROM {sch}.skoleni_waitlist WHERE lower(ucastnik_kod) = lower($1) AND participant_email <> '''' AND lower(participant_email) NOT LIKE ''ucastnik:%'' "
+        f"        UNION SELECT participant_email AS em FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(ucastnik_kod) = lower($1) AND participant_email <> '''' AND lower(participant_email) NOT LIKE ''ucastnik:%''"
+        f"      ) u' INTO v_cnt, v_found USING v_uc;\n"
+        "    ELSE\n"
+        f"      SELECT count(DISTINCT lower(participant_email)), min(lower(participant_email)) INTO v_cnt, v_found\n"
+        f"      FROM {sch}.skoleni_neuspesne_pokusy\n"
+        "      WHERE lower(ucastnik_kod) = lower(v_uc) AND participant_email <> '' AND lower(participant_email) NOT LIKE 'ucastnik:%';\n"
+        "    END IF;\n"
+        "    IF v_cnt = 1 AND coalesce(v_found, '') <> '' THEN\n"
+        "      v_email := v_found;\n"
+        "    END IF;\n"
+        "  END IF;\n"
+        "  IF v_uc = '' AND v_email <> '' THEN\n"
+        "    IF v_has_wl_uc THEN\n"
+        f"      EXECUTE 'SELECT count(DISTINCT lower(uc)), min(uc) FROM ("
+        f"        SELECT ucastnik_kod AS uc FROM {sch}.skoleni_waitlist WHERE lower(participant_email) = lower($1) AND ucastnik_kod <> '''' "
+        f"        UNION SELECT ucastnik_kod AS uc FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(participant_email) = lower($1) AND ucastnik_kod <> ''''"
+        f"      ) u' INTO v_cnt, v_found USING v_email;\n"
+        "    ELSE\n"
+        f"      SELECT count(DISTINCT lower(ucastnik_kod)), min(ucastnik_kod) INTO v_cnt, v_found\n"
+        f"      FROM {sch}.skoleni_neuspesne_pokusy\n"
+        "      WHERE lower(participant_email) = lower(v_email) AND ucastnik_kod <> '';\n"
+        "    END IF;\n"
+        "    IF v_cnt = 1 AND coalesce(v_found, '') <> '' THEN\n"
+        "      v_uc := v_found;\n"
+        "    END IF;\n"
+        "  END IF;\n"
+        "  IF v_email = '' AND v_uc = '' THEN\n"
+        "    RAISE EXCEPTION 'POLARITA_IDENTITY_CONFLICT: E-mail účastníka nebo pseudokód účastníka je povinný.';\n"
+        "  END IF;\n"
+        "  v_eff_email := CASE WHEN v_email <> '' THEN lower(v_email) ELSE 'ucastnik:' || lower(v_uc) END;\n"
+        # In-place deduplikace syntetického záznamu ucastnik:<kod>
+        "  IF v_email <> '' AND v_uc <> '' THEN\n"
+        "    v_synth := 'ucastnik:' || lower(v_uc);\n"
+        f"    DELETE FROM {sch}.skoleni_neuspesne_pokusy\n"
+        "    WHERE course_code = v_cc AND failed_exam_date = v_dt\n"
+        "      AND (lower(participant_email) = v_synth OR (lower(ucastnik_kod) = lower(v_uc) AND lower(participant_email) LIKE 'ucastnik:%'))\n"
+        f"      AND EXISTS (SELECT 1 FROM {sch}.skoleni_neuspesne_pokusy e\n"
+        "                  WHERE e.course_code = v_cc AND e.failed_exam_date = v_dt AND lower(e.participant_email) = lower(v_email));\n"
+        f"    UPDATE {sch}.skoleni_neuspesne_pokusy\n"
+        "    SET participant_email = lower(v_email),\n"
+        "        ucastnik_kod = v_uc,\n"
+        "        protocol_no = CASE WHEN v_proto <> '' THEN v_proto ELSE protocol_no END,\n"
+        "        failed_term_id = CASE WHEN v_ftid <> '' THEN v_ftid ELSE failed_term_id END,\n"
+        "        failed_term_code = CASE WHEN v_ftcode <> '' THEN v_ftcode ELSE failed_term_code END,\n"
+        "        failed_start_time = CASE WHEN v_fstart <> '' THEN v_fstart ELSE failed_start_time END\n"
+        "    WHERE course_code = v_cc AND failed_exam_date = v_dt\n"
+        "      AND (lower(participant_email) = v_synth OR (lower(ucastnik_kod) = lower(v_uc) AND lower(participant_email) LIKE 'ucastnik:%'));\n"
+        "  END IF;\n"
+        f"  INSERT INTO {sch}.skoleni_neuspesne_pokusy (participant_email, ucastnik_kod, course_code, failed_exam_date, protocol_no, failed_term_id, failed_term_code, failed_start_time)\n"
+        "  VALUES (v_eff_email, v_uc, v_cc, v_dt, v_proto, v_ftid, v_ftcode, v_fstart)\n"
+        "  ON CONFLICT (participant_email, course_code, failed_exam_date) DO UPDATE SET\n"
+        f"    ucastnik_kod = CASE WHEN EXCLUDED.ucastnik_kod <> '' THEN EXCLUDED.ucastnik_kod ELSE {sch}.skoleni_neuspesne_pokusy.ucastnik_kod END,\n"
+        f"    protocol_no = CASE WHEN EXCLUDED.protocol_no <> '' THEN EXCLUDED.protocol_no ELSE {sch}.skoleni_neuspesne_pokusy.protocol_no END,\n"
+        f"    failed_term_id = CASE WHEN EXCLUDED.failed_term_id <> '' THEN EXCLUDED.failed_term_id ELSE {sch}.skoleni_neuspesne_pokusy.failed_term_id END,\n"
+        f"    failed_term_code = CASE WHEN EXCLUDED.failed_term_code <> '' THEN EXCLUDED.failed_term_code ELSE {sch}.skoleni_neuspesne_pokusy.failed_term_code END,\n"
+        f"    failed_start_time = CASE WHEN EXCLUDED.failed_start_time <> '' THEN EXCLUDED.failed_start_time ELSE {sch}.skoleni_neuspesne_pokusy.failed_start_time END;\n"
+        # Zpětné storno kolidujících aktivních rezervací: dny +1..+14 vždy; týž den VÝHRADNĚ při známém failed_term_id pro pozdější jiný termín!
+        "  IF v_has_terminy THEN\n"
+        "    v_reason := 'Zrušeno automaticky: porušení povinného 15denního odstupu od neúspěšné zkoušky (' || v_dt || ').';\n"
+        "    CREATE TEMP TABLE IF NOT EXISTS _retro_targets ("
+        "      id BIGINT, term_id TEXT, term_code TEXT, prev_status TEXT"
+        "    ) ON COMMIT DROP;\n"
+        "    TRUNCATE _retro_targets;\n"
+        "    IF v_has_wl_uc THEN\n"
+        f"      EXECUTE '\n"
+        "        INSERT INTO _retro_targets (id, term_id, term_code, prev_status)\n"
+        "        SELECT w.id, coalesce(nullif(w.term_id, ''''), t.term_id) AS term_id, t.term_code, upper(w.status) AS prev_status\n"
+        f"        FROM {sch}.skoleni_waitlist w\n"
+        f"        JOIN {sch}.skoleni_terminy t ON ((coalesce(w.term_id, '''') <> '''' AND t.term_id = w.term_id) OR t.term_code = w.term_code)\n"
+        "        WHERE (($1 <> '''' AND lower(w.participant_email) = lower($1)) OR ($2 <> '''' AND lower(coalesce(w.ucastnik_kod, '''')) = lower($2)))\n"
+        f"          AND upper(w.status) IN {_SQL_ACTIVE_WL_IN.replace(chr(39), chr(39)*2)}\n"
+        "          AND upper(t.course_code) = upper($4)\n"
+        "          AND t.exam_date ~ ''^[0-9]{4}-[0-9]{2}-[0-9]{2}$''\n"
+        "          AND (\n"
+        f"            ((t.exam_date::date - $3::date) > 0 AND (t.exam_date::date - $3::date) < {MIN_RETEST_GAP_DAYS})\n"
+        "            OR (\n"
+        "              t.exam_date::date = $3::date\n"
+        "              AND ($5 <> '''' OR $6 <> '''')\n"
+        "              AND $7 <> ''''\n"
+        "              AND ($5 = '''' OR upper(t.term_id) <> upper($5))\n"
+        "              AND ($6 = '''' OR upper(t.term_code) <> upper($6))\n"
+        "              AND t.start_time > $7\n"
+        "            )\n"
+        "          )' USING v_email, v_uc, v_dt, v_cc, v_ftid, v_ftcode, v_fstart;\n"
+        "    ELSIF v_email <> '' THEN\n"
+        f"      EXECUTE '\n"
+        "        INSERT INTO _retro_targets (id, term_id, term_code, prev_status)\n"
+        "        SELECT w.id, coalesce(nullif(w.term_id, ''''), t.term_id) AS term_id, t.term_code, upper(w.status) AS prev_status\n"
+        f"        FROM {sch}.skoleni_waitlist w\n"
+        f"        JOIN {sch}.skoleni_terminy t ON ((coalesce(w.term_id, '''') <> '''' AND t.term_id = w.term_id) OR t.term_code = w.term_code)\n"
+        "        WHERE lower(w.participant_email) = lower($1)\n"
+        f"          AND upper(w.status) IN {_SQL_ACTIVE_WL_IN.replace(chr(39), chr(39)*2)}\n"
+        "          AND upper(t.course_code) = upper($3)\n"
+        "          AND t.exam_date ~ ''^[0-9]{4}-[0-9]{2}-[0-9]{2}$''\n"
+        "          AND (\n"
+        f"            ((t.exam_date::date - $2::date) > 0 AND (t.exam_date::date - $2::date) < {MIN_RETEST_GAP_DAYS})\n"
+        "            OR (\n"
+        "              t.exam_date::date = $2::date\n"
+        "              AND ($4 <> '''' OR $5 <> '''')\n"
+        "              AND $6 <> ''''\n"
+        "              AND ($4 = '''' OR upper(t.term_id) <> upper($4))\n"
+        "              AND ($5 = '''' OR upper(t.term_code) <> upper($5))\n"
+        "              AND t.start_time > $6\n"
+        "            )\n"
+        "          )' USING v_email, v_dt, v_cc, v_ftid, v_ftcode, v_fstart;\n"
+        "    END IF;\n"
+        "    FOR v_term IN SELECT DISTINCT term_id, term_code FROM _retro_targets ORDER BY term_id, term_code LOOP\n"
+        "      v_lock_ref := coalesce(nullif(v_term.term_id, ''), v_term.term_code);\n"
+        "      PERFORM pg_advisory_xact_lock(hashtext('skoleni_waitlist:' || v_lock_ref));\n"
+        f"      PERFORM 1 FROM {sch}.skoleni_terminy t WHERE (v_term.term_id <> '' AND t.term_id = v_term.term_id) OR t.term_code = v_term.term_code FOR UPDATE;\n"
+        f"      PERFORM 1 FROM {sch}.skoleni_waitlist w WHERE (v_term.term_id <> '' AND w.term_id = v_term.term_id) OR w.term_code = v_term.term_code FOR UPDATE;\n"
+        "    END LOOP;\n"
+        "    IF v_has_wl_rev THEN\n"
+        f"      EXECUTE 'UPDATE {sch}.skoleni_waitlist w SET status = ''zruseno_odstupem_15d'', cancelled_at = COALESCE(w.cancelled_at, NOW()), cancel_reason = $1, manual_review_required = FALSE, review_reason = '''' WHERE w.id IN (SELECT id FROM _retro_targets)' USING v_reason;\n"
+        "    ELSE\n"
+        f"      UPDATE {sch}.skoleni_waitlist w\n"
+        "      SET status = 'zruseno_odstupem_15d',\n"
+        "          cancelled_at = COALESCE(w.cancelled_at, NOW()),\n"
+        "          cancel_reason = v_reason\n"
+        "      WHERE w.id IN (SELECT id FROM _retro_targets);\n"
+        "    END IF;\n"
+        "    SELECT coalesce(json_agg(id ORDER BY id), '[]'::json) INTO v_cancelled_ids FROM _retro_targets;\n"
+        # Atomické FIFO povýšení pro každý aktivní dotčený termín v téže transakci!
+        "    FOR v_term IN\n"
+        "      SELECT DISTINCT rt.term_id, rt.term_code, t.capacity, t.exam_date, t.course_code\n"
+        "      FROM _retro_targets rt\n"
+        f"      JOIN {sch}.skoleni_terminy t ON ((rt.term_id <> '' AND t.term_id = rt.term_id) OR t.term_code = rt.term_code)\n"
+        "      WHERE upper(t.status) IN ('ACTIVE', 'AKTIVNI')\n"
+        "      ORDER BY rt.term_id, rt.term_code\n"
+        "    LOOP\n"
+        f"      SELECT GREATEST(0, v_term.capacity - count(*)::int) INTO v_free_seats\n"
+        f"      FROM {sch}.skoleni_waitlist c\n"
+        "      WHERE ((v_term.term_id <> '' AND c.term_id = v_term.term_id) OR c.term_code = v_term.term_code)\n"
+        f"        AND upper(c.status) IN {_SQL_CONFIRMED_IN};\n"
+        "      IF v_free_seats > 0 THEN\n"
+        "        FOR v_prom IN\n"
+        f"          SELECT w.id, w.participant_email FROM {sch}.skoleni_waitlist w\n"
+        "          WHERE ((v_term.term_id <> '' AND w.term_id = v_term.term_id) OR w.term_code = v_term.term_code)\n"
+        f"            AND upper(w.status) IN {_SQL_WAITLISTED_IN}\n"
+        "            AND NOT EXISTS (\n"
+        f"              SELECT 1 FROM {sch}.skoleni_neuspesne_pokusy p\n"
+        "              WHERE upper(p.course_code) = upper(v_term.course_code)\n"
+        "                AND p.failed_exam_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'\n"
+        "                AND v_term.exam_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'\n"
+        "                AND (v_term.exam_date::date - p.failed_exam_date::date) >= 0\n"
+        f"                AND (v_term.exam_date::date - p.failed_exam_date::date) < {MIN_RETEST_GAP_DAYS}\n"
+        "                AND (lower(p.participant_email) = lower(w.participant_email)\n"
+        "                     OR (coalesce(w.ucastnik_kod, '') <> '' AND (lower(p.ucastnik_kod) = lower(w.ucastnik_kod) OR lower(p.participant_email) = 'ucastnik:' || lower(w.ucastnik_kod))))\n"
+        "            )\n"
+        "          ORDER BY w.created_at ASC, w.id ASC\n"
+        "          LIMIT v_free_seats\n"
+        "          FOR UPDATE SKIP LOCKED\n"
+        "        LOOP\n"
+        f"          UPDATE {sch}.skoleni_waitlist SET status = 'CONFIRMED' WHERE id = v_prom.id;\n"
+        "          v_promoted_emails := array_append(v_promoted_emails, v_prom.participant_email);\n"
+        "        END LOOP;\n"
+        "      END IF;\n"
+        "    END LOOP;\n"
+        "  END IF;\n"
+        "  INSERT INTO _polarita_rec_out VALUES (v_eff_email, v_uc, v_cancelled_ids, coalesce(to_json(v_promoted_emails), '[]'::json));\n"
+        "END;\n"
+        "$$;\n"
+        "SELECT json_build_object("
+        "  'participant_email', participant_email,"
+        "  'ucastnik_kod', ucastnik_kod,"
+        "  'cancelled_waitlist_ids', cancelled_ids,"
+        "  'promoted_emails', promoted_emails"
+        ")::text FROM _polarita_rec_out LIMIT 1;\n"
+        "COMMIT;\n"
+    )
 
 
 class InMemoryTerminyService:
@@ -813,6 +1271,307 @@ class InMemoryTerminyService:
         self._lock = lock
         self.state.setdefault("skoleni_terminy", load_canonical_exam_terms_2027())
         self.state.setdefault("skoleni_waitlist", [])
+        self.state.setdefault("skoleni_neuspesne_pokusy", [])
+
+    def _resolve_unique_identity_unlocked(
+        self,
+        *,
+        participant_email: str = "",
+        ucastnik_kod: str = "",
+        enforce_no_conflict: bool = False,
+    ) -> tuple[str, str]:
+        """Jednoznačně doplní a ověří vazbu participant_email <-> ucastnik_kod (NIKDY podle jména)."""
+        norm_email = str(participant_email or "").strip().lower()
+        clean_uc = str(ucastnik_kod or "").strip()
+        norm_uc = clean_uc.lower()
+
+        if norm_email.startswith("ucastnik:"):
+            if not clean_uc:
+                clean_uc = norm_email.split(":", 1)[1].strip()
+                norm_uc = clean_uc.lower()
+            norm_email = ""
+
+        all_sources = list(self.state.get("skoleni_waitlist", [])) + list(self.state.get("skoleni_neuspesne_pokusy", []))
+        emails_for_uc = (
+            {
+                str(r.get("participant_email") or "").strip().lower()
+                for r in all_sources
+                if str(r.get("ucastnik_kod") or "").strip().lower() == norm_uc
+                and str(r.get("participant_email") or "").strip()
+                and not str(r.get("participant_email") or "").strip().lower().startswith("ucastnik:")
+            }
+            if norm_uc
+            else set()
+        )
+        codes_for_email = (
+            {
+                str(r.get("ucastnik_kod") or "").strip()
+                for r in all_sources
+                if str(r.get("participant_email") or "").strip().lower() == norm_email
+                and str(r.get("ucastnik_kod") or "").strip()
+            }
+            if norm_email
+            else set()
+        )
+
+        if enforce_no_conflict:
+            if norm_email and norm_uc:
+                other_emails = {em for em in emails_for_uc if em != norm_email}
+                if other_emails:
+                    raise ValueError(
+                        f"Konflikt identity účastníka: kód '{clean_uc}' je již svázán s e-mailem "
+                        f"'{sorted(other_emails)[0]}', nelze jej přiřadit k jinému e-mailu '{norm_email}'."
+                    )
+                other_codes = [c for c in codes_for_email if c.lower() != norm_uc]
+                if other_codes:
+                    raise ValueError(
+                        f"Konflikt identity účastníka: e-mail '{norm_email}' je již svázán s kódem "
+                        f"'{sorted(other_codes)[0]}', nelze jej tiše přepsat na '{clean_uc}'."
+                    )
+
+        if not norm_email and len(emails_for_uc) == 1:
+            norm_email = next(iter(emails_for_uc))
+        if not clean_uc and len({c.lower() for c in codes_for_email}) == 1:
+            clean_uc = next(iter(codes_for_email))
+        return norm_email, clean_uc
+
+    def _cancel_conflicting_retest_bookings_unlocked(
+        self,
+        *,
+        participant_email: str,
+        ucastnik_kod: str,
+        course_code: str,
+        failed_exam_date: str,
+        failed_term_id: str = "",
+        failed_term_code: str = "",
+        failed_start_time: str = "",
+        exclude_term_id: str = "",
+        exclude_term_code: str = "",
+    ) -> list[int]:
+        """Zruší aktivní rezervace v porušení 15denního odstupu (+1..+14 dnů vždy; týž den jen při známém failed_term_id pro pozdější jiný termín)."""
+        fail_dt = date.fromisoformat(failed_exam_date)
+        norm_email = str(participant_email or "").strip().lower()
+        norm_uc = str(ucastnik_kod or "").strip().lower()
+        norm_cc = normalize_exam_course_code(course_code)
+        ftid_up = str(failed_term_id or "").strip().upper()
+        ftcode_up = str(failed_term_code or "").strip().upper()
+        fstart = str(failed_start_time or "").strip()
+        ex_tid_up = str(exclude_term_id or "").strip().upper()
+        ex_tcode_up = str(exclude_term_code or "").strip().upper()
+        all_terms = list(self.state.get("skoleni_terminy", []))
+        terms_by_id = {str(t["term_id"]): t for t in all_terms}
+        terms_by_code = {str(t["term_code"]).upper(): t for t in all_terms}
+        if (ftid_up or ftcode_up) and not fstart:
+            ft_obj = (
+                (terms_by_id.get(failed_term_id) or next((t for t in all_terms if str(t.get("term_id") or "").upper() == ftid_up), None))
+                if ftid_up
+                else None
+            ) or (terms_by_code.get(ftcode_up) if ftcode_up else None)
+            if ft_obj is not None:
+                fstart = str(ft_obj.get("start_time") or "").strip()
+                if not ftid_up:
+                    ftid_up = str(ft_obj.get("term_id") or "").strip().upper()
+                if not ftcode_up:
+                    ftcode_up = str(ft_obj.get("term_code") or "").strip().upper()
+        cancelled_ids: list[int] = []
+        affected_terms: list[tuple[str, str, int]] = []
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        for wl in self.state.get("skoleni_waitlist", []):
+            if str(wl.get("status") or "").strip().upper() not in ACTIVE_WAITLIST_STATUSES:
+                continue
+            wl_email = str(wl.get("participant_email") or "").strip().lower()
+            wl_uc = str(wl.get("ucastnik_kod") or "").strip().lower()
+            if not (
+                (norm_email and not norm_email.startswith("ucastnik:") and wl_email == norm_email)
+                or (norm_uc and wl_uc == norm_uc)
+            ):
+                continue
+            linked = (
+                terms_by_id.get(str(wl.get("term_id") or ""))
+                or terms_by_code.get(str(wl.get("term_code") or "").upper())
+            )
+            wl_tid_up = str((linked or wl).get("term_id") or "").strip().upper()
+            wl_tcode_up = str((linked or wl).get("term_code") or "").strip().upper()
+            if (ex_tid_up and wl_tid_up == ex_tid_up) or (ex_tcode_up and wl_tcode_up == ex_tcode_up):
+                continue
+            wl_cc = normalize_exam_course_code(str((linked or wl).get("course_code") or ""))
+            if norm_cc and wl_cc and wl_cc != norm_cc:
+                continue
+            ex_date_str = str((linked or wl).get("exam_date") or "").strip()
+            if not _DATE_RE.match(ex_date_str):
+                continue
+            gap = (date.fromisoformat(ex_date_str) - fail_dt).days
+            if not (0 <= gap < MIN_RETEST_GAP_DAYS):
+                continue
+            start_t = str((linked or wl).get("start_time") or "")
+            should_cancel = gap > 0
+            if gap == 0 and (ftid_up or ftcode_up) and fstart:
+                is_same_failed = (ftid_up and wl_tid_up == ftid_up) or (ftcode_up and wl_tcode_up == ftcode_up)
+                should_cancel = (not is_same_failed) and bool(start_t) and (start_t > fstart)
+            if should_cancel:
+                was_conf = str(wl.get("status") or "").strip().upper() in CONFIRMED_WAITLIST_STATUSES
+                wl["status"] = "zruseno_odstupem_15d"
+                wl["cancelled_at"] = now_iso
+                wl["cancel_reason"] = (
+                    f"Zrušeno automaticky: porušení povinného {MIN_RETEST_GAP_DAYS}denního odstupu "
+                    f"od neúspěšné zkoušky ({failed_exam_date}, odstup {gap} dnů)."
+                )
+                wl["manual_review_required"] = False
+                wl["review_reason"] = ""
+                cancelled_ids.append(int(wl["id"]))
+                if was_conf and linked is not None and is_term_active(linked.get("status")):
+                    affected_terms.append((str(linked["term_id"]), str(linked["term_code"]), int(linked["capacity"])))
+        for tid, tcode, cap in affected_terms:
+            self._promote_waitlist_to_capacity_unlocked(tid, tcode, cap)
+        return cancelled_ids
+
+    def record_failed_exam_attempt(
+        self,
+        *,
+        participant_email: str = "",
+        ucastnik_kod: str = "",
+        course_code: str,
+        failed_exam_date: str,
+        protocol_no: str = "",
+        failed_term_id: str = "",
+        failed_term_code: str = "",
+    ) -> dict[str, Any]:
+        norm_cc = normalize_exam_course_code(course_code)
+        clean_date = str(failed_exam_date or "").strip().split("T", 1)[0]
+        if not norm_cc:
+            raise ValueError("Kód kurzu je povinný.")
+        if not _DATE_RE.match(clean_date):
+            raise ValueError(f"Neplatné datum neúspěšné zkoušky: {failed_exam_date!r}")
+        date.fromisoformat(clean_date)
+        with self._lock:
+            resolved_email, resolved_uc = self._resolve_unique_identity_unlocked(
+                participant_email=participant_email,
+                ucastnik_kod=ucastnik_kod,
+                enforce_no_conflict=True,
+            )
+            eff_email = resolved_email or (f"ucastnik:{resolved_uc.lower()}" if resolved_uc else "")
+            if not eff_email:
+                raise ValueError("E-mail účastníka nebo pseudokód účastníka je povinný.")
+            eff_ftid = str(failed_term_id or "").strip()
+            eff_ftcode = str(failed_term_code or "").strip()
+            eff_fstart = ""
+            if eff_ftid or eff_ftcode:
+                all_terms = list(self.state.get("skoleni_terminy", []))
+                by_id = [t for t in all_terms if str(t.get("term_id") or "").strip().upper() == eff_ftid.upper()] if eff_ftid else []
+                by_code = [t for t in all_terms if str(t.get("term_code") or "").strip().upper() == eff_ftcode.upper()] if eff_ftcode else []
+                if eff_ftid and len(by_id) != 1:
+                    raise ValueError(
+                        f"POLARITA_TERM_MISMATCH: Zadaný termín failed_term_id='{eff_ftid}' nebyl jednoznačně nalezen v rozpisu (nalezeno {len(by_id)})."
+                    )
+                if eff_ftcode and len(by_code) != 1:
+                    raise ValueError(
+                        f"POLARITA_TERM_MISMATCH: Zadaný termín failed_term_code='{eff_ftcode}' nebyl jednoznačně nalezen v rozpisu (nalezeno {len(by_code)})."
+                    )
+                if eff_ftid and eff_ftcode and str(by_id[0].get("term_id") or "").upper() != str(by_code[0].get("term_id") or "").upper():
+                    raise ValueError(
+                        f"POLARITA_TERM_MISMATCH: Rozpor mezi failed_term_id='{eff_ftid}' a failed_term_code='{eff_ftcode}' — patří různým termínům."
+                    )
+                ft_obj = by_id[0] if by_id else by_code[0]
+                ft_date = str(ft_obj.get("exam_date") or "").strip()
+                if ft_date != clean_date:
+                    raise ValueError(
+                        f"POLARITA_TERM_MISMATCH: Datum termínu {ft_obj.get('term_id')} ({ft_date}) neodpovídá datu neúspěšné zkoušky ({clean_date})."
+                    )
+                ft_cc = normalize_exam_course_code(str(ft_obj.get("course_code") or ""))
+                if norm_cc and ft_cc != norm_cc:
+                    raise ValueError(
+                        f"POLARITA_TERM_MISMATCH: Kurz termínu {ft_obj.get('term_id')} ({ft_cc}) neodpovídá kurzu neúspěšné zkoušky ({norm_cc})."
+                    )
+                eff_ftid = str(ft_obj.get("term_id") or eff_ftid)
+                eff_ftcode = str(ft_obj.get("term_code") or eff_ftcode)
+                eff_fstart = str(ft_obj.get("start_time") or "")
+            rows = self.state.setdefault("skoleni_neuspesne_pokusy", [])
+            norm_uc = resolved_uc.lower()
+            # Deduplikace in-place: najdi existující řádek pro stejný kurz a datum podle e-mailu NEBO ucastnik_kod.
+            target_rec: dict[str, Any] | None = None
+            for existing in rows:
+                if existing["course_code"] != norm_cc or existing["failed_exam_date"] != clean_date:
+                    continue
+                ex_email = str(existing.get("participant_email") or "").strip().lower()
+                ex_uc = str(existing.get("ucastnik_kod") or "").strip().lower()
+                same_email = ex_email == eff_email or (resolved_email and ex_email == resolved_email)
+                same_uc = bool(norm_uc) and (ex_uc == norm_uc or ex_email == f"ucastnik:{norm_uc}")
+                if same_email or same_uc:
+                    if resolved_email and (ex_email.startswith("ucastnik:") or not ex_email):
+                        existing["participant_email"] = resolved_email
+                    if resolved_uc and not existing.get("ucastnik_kod"):
+                        existing["ucastnik_kod"] = resolved_uc
+                    if protocol_no:
+                        existing["protocol_no"] = str(protocol_no).strip()
+                    if eff_ftid:
+                        existing["failed_term_id"] = eff_ftid
+                    if eff_ftcode:
+                        existing["failed_term_code"] = eff_ftcode
+                    if eff_fstart:
+                        existing["failed_start_time"] = eff_fstart
+                    target_rec = existing
+                    break
+            if target_rec is None:
+                target_rec = {
+                    "participant_email": eff_email,
+                    "ucastnik_kod": resolved_uc,
+                    "course_code": norm_cc,
+                    "failed_exam_date": clean_date,
+                    "protocol_no": str(protocol_no or "").strip(),
+                    "failed_term_id": eff_ftid,
+                    "failed_term_code": eff_ftcode,
+                    "failed_start_time": eff_fstart,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+                rows.append(target_rec)
+            cancelled_wl = self._cancel_conflicting_retest_bookings_unlocked(
+                participant_email=resolved_email,
+                ucastnik_kod=resolved_uc,
+                course_code=norm_cc,
+                failed_exam_date=clean_date,
+                failed_term_id=eff_ftid,
+                failed_term_code=eff_ftcode,
+                failed_start_time=eff_fstart,
+            )
+            out = deepcopy(target_rec)
+            out["cancelled_waitlist_ids"] = cancelled_wl
+            return out
+
+    def list_failed_exam_attempts(
+        self,
+        *,
+        participant_email: str = "",
+        ucastnik_kod: str = "",
+        course_code: str = "",
+    ) -> list[dict[str, Any]]:
+        norm_cc = normalize_exam_course_code(course_code) if course_code else ""
+        with self._lock:
+            resolved_email, resolved_uc = self._resolve_unique_identity_unlocked(
+                participant_email=participant_email,
+                ucastnik_kod=ucastnik_kod,
+            )
+            norm_email = resolved_email or str(participant_email or "").strip().lower()
+            norm_uc = (resolved_uc or str(ucastnik_kod or "").strip()).lower()
+            candidate_emails: set[str] = set()
+            if norm_email:
+                candidate_emails.add(norm_email)
+            if norm_uc:
+                candidate_emails.add(f"ucastnik:{norm_uc}")
+            matched: list[dict[str, Any]] = []
+            for row in self.state.get("skoleni_neuspesne_pokusy", []):
+                row_cc = normalize_exam_course_code(str(row.get("course_code") or ""))
+                if norm_cc and row_cc != norm_cc:
+                    continue
+                row_email = str(row.get("participant_email") or "").strip().lower()
+                row_uc = str(row.get("ucastnik_kod") or "").strip().lower()
+                if (
+                    (candidate_emails and row_email in candidate_emails)
+                    or (norm_uc and row_uc == norm_uc)
+                ):
+                    matched.append(deepcopy(row))
+            matched.sort(key=lambda r: str(r.get("failed_exam_date") or ""))
+            return matched
 
     def _find_term_unlocked(self, term_ref: str) -> dict[str, Any] | None:
         key_up = _resolve_term_ref_key(term_ref)
@@ -824,6 +1583,7 @@ class InMemoryTerminyService:
                 or str(raw.get("term_code") or "").upper() == key_up
                 or str(raw.get("published_code") or "").upper() == key_up
                 or str(raw.get("external_uid") or "").upper() == key_up
+                or str(raw.get("legacy_moodle_uid") or "").upper() == key_up
             ):
                 return raw
         return None
@@ -1141,9 +1901,13 @@ class InMemoryTerminyService:
         capacity: int = 12,
         participant_email: str,
         participant_name: str,
+        ucastnik_kod: str = "",
         course_code: str = "",
+        last_failed_exam_date: str = "",
+        previous_failed_dates: Sequence[str] = (),
     ) -> dict[str, Any]:
         norm_email = participant_email.strip().lower()
+        clean_ucastnik = str(ucastnik_kod or "").strip()
         clean_term_code = str(term_code or "").strip()
         clean_term_id = str(term_id or "").strip()
         clean_exp_ver = str(expected_term_version or "").strip()
@@ -1173,6 +1937,82 @@ class InMemoryTerminyService:
                 stale_candidate_term=stale_candidate,
                 existing_term_rows=term_rows,
             )
+            _, resolved_uc = self._resolve_unique_identity_unlocked(
+                participant_email=norm_email,
+                ucastnik_kod=clean_ucastnik,
+                enforce_no_conflict=True,
+            )
+            eff_uc = clean_ucastnik or resolved_uc
+            existing_for_review = next(
+                (r for r in term_rows if str(r.get("participant_email") or "").strip().lower() == norm_email
+                 and str(r.get("status") or "").strip().upper() in ACTIVE_WAITLIST_STATUSES),
+                None,
+            )
+            if existing_for_review is not None and bool(existing_for_review.get("manual_review_required")):
+                raise TermConflictError(
+                    str(existing_for_review.get("review_reason") or "").strip()
+                    or f"Rezervace pro {norm_email} je pozastavena k ručnímu ověření identity a 15denního odstupu.",
+                    reason="identity_conflict_review",
+                    current_term=_attach_term_version(deepcopy(auth_term)) if auth_term is not None else None,
+                )
+            if auth_term is not None:
+                cand_emails = {norm_email}
+                if eff_uc:
+                    cand_emails.add(f"ucastnik:{eff_uc.lower()}")
+                stored_fails = [
+                    str(r["failed_exam_date"])
+                    for r in self.state.get("skoleni_neuspesne_pokusy", [])
+                    if (
+                        str(r.get("participant_email") or "").lower() in cand_emails
+                        or (eff_uc and str(r.get("ucastnik_kod") or "").strip().lower() == eff_uc.lower())
+                    )
+                    and (not resolved_cc or normalize_exam_course_code(str(r.get("course_code") or "")) == resolved_cc)
+                ]
+                try:
+                    _validate_retest_cooldown_for_booking(
+                        str(auth_term.get("exam_date") or ""),
+                        last_failed_exam_date=last_failed_exam_date,
+                        prior_failed_dates=list(previous_failed_dates) + stored_fails,
+                        current_term=_attach_term_version(deepcopy(auth_term)),
+                    )
+                except TermConflictError as exc:
+                    if existing_for_review is not None and not str(existing_for_review.get("ucastnik_kod") or "").strip() and clean_ucastnik:
+                        existing_for_review["manual_review_required"] = True
+                        existing_for_review["review_reason"] = (
+                            f"Nahlášený souběh identity (ucastnik_kod={clean_ucastnik}) s porušením "
+                            f"15denního odstupu — vyžaduje ruční ověření identity před potvrzením."
+                        )
+                    raise
+            # Při vzniku/doplnění vazby (participant_email <-> ucastnik_kod) sjednotit syntetické záznamy neúspěchů
+            # a zpětně stornovat případné dřívější kolidující rezervace ve 15denním okně (+ FIFO povýšení)!
+            if norm_email and eff_uc:
+                synth = f"ucastnik:{eff_uc.lower()}"
+                for fr in self.state.get("skoleni_neuspesne_pokusy", []):
+                    fr_em = str(fr.get("participant_email") or "").strip().lower()
+                    fr_uc = str(fr.get("ucastnik_kod") or "").strip().lower()
+                    if fr_em == synth or (fr_uc == eff_uc.lower() and fr_em.startswith("ucastnik:")):
+                        fr["participant_email"] = norm_email
+                        fr["ucastnik_kod"] = eff_uc
+                    elif fr_em == norm_email and not fr_uc:
+                        fr["ucastnik_kod"] = eff_uc
+                for fr in list(self.state.get("skoleni_neuspesne_pokusy", [])):
+                    fr_em = str(fr.get("participant_email") or "").strip().lower()
+                    fr_uc = str(fr.get("ucastnik_kod") or "").strip().lower()
+                    if fr_em == norm_email or fr_uc == eff_uc.lower():
+                        f_cc = normalize_exam_course_code(str(fr.get("course_code") or ""))
+                        f_dt = str(fr.get("failed_exam_date") or "").strip()
+                        if f_cc and _DATE_RE.match(f_dt):
+                            self._cancel_conflicting_retest_bookings_unlocked(
+                                participant_email=norm_email,
+                                ucastnik_kod=eff_uc,
+                                course_code=f_cc,
+                                failed_exam_date=f_dt,
+                                failed_term_id=str(fr.get("failed_term_id") or ""),
+                                failed_term_code=str(fr.get("failed_term_code") or ""),
+                                failed_start_time=str(fr.get("failed_start_time") or ""),
+                                exclude_term_id=resolved_tid,
+                                exclude_term_code=effective_code,
+                            )
             resolved_version = compute_exam_term_version(auth_term) if auth_term is not None else ""
             eff_cap = int(auth_term["capacity"]) if auth_term is not None else (
                 int(term_rows[0]["capacity"]) if term_rows else int(capacity or resolved_cap)
@@ -1187,6 +2027,8 @@ class InMemoryTerminyService:
             if existing is not None:
                 prev_status_up = str(existing.get("status") or "").strip().upper()
                 existing["participant_name"] = participant_name
+                if eff_uc:
+                    existing["ucastnik_kod"] = eff_uc
                 if resolved_tid:
                     existing["term_id"] = resolved_tid
                 if resolved_version:
@@ -1229,6 +2071,7 @@ class InMemoryTerminyService:
                 "capacity": eff_cap,
                 "participant_email": norm_email,
                 "participant_name": participant_name,
+                "ucastnik_kod": eff_uc,
                 "status": status,
                 "cancelled_at": None,
                 "cancel_reason": "",
@@ -1309,32 +2152,35 @@ class InMemoryTerminyService:
                         actual_version="",
                     )
             else:
-                actual_ver = compute_exam_term_version(auth_term)
-                term_with_ver = {**deepcopy(auth_term), "term_version": actual_ver}
-                if clean_exp_ver and clean_exp_ver != actual_ver:
-                    raise TermConflictError(
-                        f"Termín zkoušky {auth_term['term_id']} byl mezi otevřením a odesláním formuláře změněn "
-                        f"(aktuálně {auth_term['exam_date']} {auth_term['start_time']}, {auth_term['term_code']}). "
-                        "Potvrďte prosím odhlášení na aktuálním termínu.",
-                        reason="term_changed" if is_term_active(auth_term.get("status")) else "term_cancelled",
-                        current_term=term_with_ver,
-                        expected_version=clean_exp_ver,
-                        actual_version=actual_ver,
-                    )
-                if (
-                    clean_ref
-                    and clean_ref.upper() != str(auth_term["term_code"]).upper()
-                    and not _is_published_alias_for_term(clean_ref, auth_term)
-                ):
-                    raise TermConflictError(
-                        f"Kód termínu '{clean_ref}' je zastaralý — zkouška {auth_term['term_id']} má nyní kód "
-                        f"{auth_term['term_code']} ({auth_term['exam_date']} {auth_term['start_time']}). "
-                        "Potvrďte prosím odhlášení na aktuálním termínu.",
-                        reason="stale_term_code",
-                        current_term=term_with_ver,
-                        expected_version=clean_exp_ver,
-                        actual_version=actual_ver,
-                    )
+                # P2-05: stav CANCELLED ověřit PŘED kontrolou term_version — opakované odhlášení
+                # ze zrušeného termínu vrací čistou idempotentní informaci bez zavádějícího TermConflictError.
+                if is_term_active(auth_term.get("status")):
+                    actual_ver = compute_exam_term_version(auth_term)
+                    term_with_ver = {**deepcopy(auth_term), "term_version": actual_ver}
+                    if clean_exp_ver and clean_exp_ver != actual_ver:
+                        raise TermConflictError(
+                            f"Termín zkoušky {auth_term['term_id']} byl mezi otevřením a odesláním formuláře změněn "
+                            f"(aktuálně {auth_term['exam_date']} {auth_term['start_time']}, {auth_term['term_code']}). "
+                            "Potvrďte prosím odhlášení na aktuálním termínu.",
+                            reason="term_changed",
+                            current_term=term_with_ver,
+                            expected_version=clean_exp_ver,
+                            actual_version=actual_ver,
+                        )
+                    if (
+                        clean_ref
+                        and clean_ref.upper() != str(auth_term["term_code"]).upper()
+                        and not _is_published_alias_for_term(clean_ref, auth_term)
+                    ):
+                        raise TermConflictError(
+                            f"Kód termínu '{clean_ref}' je zastaralý — zkouška {auth_term['term_id']} má nyní kód "
+                            f"{auth_term['term_code']} ({auth_term['exam_date']} {auth_term['start_time']}). "
+                            "Potvrďte prosím odhlášení na aktuálním termínu.",
+                            reason="stale_term_code",
+                            current_term=term_with_ver,
+                            expected_version=clean_exp_ver,
+                            actual_version=actual_ver,
+                        )
             term_is_cancelled = auth_term is not None and not is_term_active(auth_term.get("status"))
             eff_tid = str(auth_term["term_id"]) if auth_term is not None else clean_tid
             eff_code = str(auth_term["term_code"]) if auth_term is not None else clean_ref
@@ -1363,6 +2209,7 @@ class InMemoryTerminyService:
                     "freed_seat": False,
                     "promoted_email": None,
                     "term_cancelled": term_is_cancelled,
+                    "status": "CANCELLED" if (term_is_cancelled or already_cancelled) else "NOT_FOUND",
                 }
             was_confirmed = str(target.get("status") or "").upper() in CONFIRMED_WAITLIST_STATUSES
             target["status"] = "CANCELLED"
@@ -1720,6 +2567,12 @@ class PgTerminyService:
             raise ValueError("Identifikátor termínu je povinný.")
         clean_reason = str(reason or "").strip()
         eff_reason = clean_reason or "Zrušen termín zkoušky"
+        existing_term = self.get_exam_term(key_up)
+        cancelled_ver = (
+            compute_exam_term_version({**existing_term, "status": "CANCELLED"})
+            if existing_term is not None
+            else ""
+        )
         sch = self.schema
         k_up = _sql_lit(key_up)
         sql = (
@@ -1756,7 +2609,7 @@ class PgTerminyService:
             f"UPDATE {sch}.skoleni_terminy t\n"
             "SET\n"
             "  status = 'CANCELLED',\n"
-            "  term_version = 'v1-cancelled-' || substr(md5(t.term_id || ':' || t.term_code), 1, 8),\n"
+            f"  term_version = {_sql_lit(cancelled_ver)},\n"
             f"  cancel_reason = {_sql_lit(clean_reason)},\n"
             "  cancelled_at = COALESCE(t.cancelled_at, NOW()),\n"
             "  updated_at = NOW()\n"
@@ -1823,12 +2676,166 @@ class PgTerminyService:
             "coalesce(t.start_iso, '') AS start_iso, "
             "coalesce(t.room, '') AS room, "
             "coalesce(t.status, 'ACTIVE') AS term_status, "
-            "w.participant_email, w.participant_name, w.status, w.cancelled_at, w.cancel_reason, w.created_at "
+            "w.participant_email, w.participant_name, coalesce(w.ucastnik_kod, '') AS ucastnik_kod, "
+            "w.status, w.cancelled_at, w.cancel_reason, "
+            "coalesce(w.manual_review_required, FALSE) AS manual_review_required, "
+            "coalesce(w.review_reason, '') AS review_reason, w.created_at "
             f"FROM {sch}.skoleni_waitlist w "
             f"LEFT JOIN {sch}.skoleni_terminy t "
             "  ON (w.term_id <> '' AND t.term_id = w.term_id) OR t.term_code = w.term_code"
             + where
             + " ORDER BY w.id ASC"
+        )
+
+    def _resolve_unique_identity_pg(
+        self,
+        *,
+        participant_email: str = "",
+        ucastnik_kod: str = "",
+        enforce_no_conflict: bool = False,
+    ) -> tuple[str, str]:
+        """Jednoznačně doplní a ověří vazbu participant_email <-> ucastnik_kod z PG (NIKDY podle jména)."""
+        sch = self.schema
+        norm_email = str(participant_email or "").strip().lower()
+        clean_uc = str(ucastnik_kod or "").strip()
+        if norm_email.startswith("ucastnik:"):
+            if not clean_uc:
+                clean_uc = norm_email.split(":", 1)[1].strip()
+            norm_email = ""
+
+        emails_for_uc: list[str] = []
+        if clean_uc:
+            rows = self._query_json(
+                "SELECT DISTINCT lower(em) AS email FROM ("
+                f"  SELECT participant_email AS em FROM {sch}.skoleni_waitlist "
+                f"  WHERE lower(ucastnik_kod) = {_sql_lit(clean_uc.lower())} AND participant_email <> '' AND lower(participant_email) NOT LIKE 'ucastnik:%' "
+                "  UNION "
+                f"  SELECT participant_email AS em FROM {sch}.skoleni_neuspesne_pokusy "
+                f"  WHERE lower(ucastnik_kod) = {_sql_lit(clean_uc.lower())} AND participant_email <> '' AND lower(participant_email) NOT LIKE 'ucastnik:%' "
+                ") u ORDER BY 1"
+            )
+            emails_for_uc = [str(r.get("email") or "").strip().lower() for r in rows if r.get("email")]
+
+        codes_for_email: list[str] = []
+        if norm_email:
+            rows = self._query_json(
+                "SELECT DISTINCT ucastnik_kod AS uc FROM ("
+                f"  SELECT ucastnik_kod FROM {sch}.skoleni_waitlist "
+                f"  WHERE lower(participant_email) = {_sql_lit(norm_email)} AND ucastnik_kod <> '' "
+                "  UNION "
+                f"  SELECT ucastnik_kod FROM {sch}.skoleni_neuspesne_pokusy "
+                f"  WHERE lower(participant_email) = {_sql_lit(norm_email)} AND ucastnik_kod <> '' "
+                ") u ORDER BY 1"
+            )
+            codes_for_email = [str(r.get("uc") or "").strip() for r in rows if r.get("uc")]
+
+        if enforce_no_conflict and norm_email and clean_uc:
+            other_emails = [em for em in emails_for_uc if em != norm_email]
+            if other_emails:
+                raise ValueError(
+                    f"Konflikt identity účastníka: kód '{clean_uc}' je již svázán s e-mailem "
+                    f"'{other_emails[0]}', nelze jej přiřadit k jinému e-mailu '{norm_email}'."
+                )
+            other_codes = [c for c in codes_for_email if c.lower() != clean_uc.lower()]
+            if other_codes:
+                raise ValueError(
+                    f"Konflikt identity účastníka: e-mail '{norm_email}' je již svázán s kódem "
+                    f"'{other_codes[0]}', nelze jej tiše přepsat na '{clean_uc}'."
+                )
+
+        if not norm_email and len(emails_for_uc) == 1:
+            norm_email = emails_for_uc[0]
+        if not clean_uc and len({c.lower() for c in codes_for_email}) == 1:
+            clean_uc = codes_for_email[0]
+
+        return norm_email, clean_uc
+
+    def record_failed_exam_attempt(
+        self,
+        *,
+        participant_email: str = "",
+        ucastnik_kod: str = "",
+        course_code: str,
+        failed_exam_date: str,
+        protocol_no: str = "",
+        failed_term_id: str = "",
+        failed_term_code: str = "",
+    ) -> dict[str, Any]:
+        self.ensure_schema()
+        norm_cc = normalize_exam_course_code(course_code)
+        clean_date = str(failed_exam_date or "").strip().split("T", 1)[0]
+        if not norm_cc:
+            raise ValueError("Kód kurzu je povinný.")
+        if not _DATE_RE.match(clean_date):
+            raise ValueError(f"Neplatné datum neúspěšné zkoušky: {failed_exam_date!r}")
+        date.fromisoformat(clean_date)
+
+        clean_proto = str(protocol_no or "").strip()
+        sql = build_record_failed_attempt_pg_sql(
+            self.schema,
+            participant_email=participant_email,
+            ucastnik_kod=ucastnik_kod,
+            course_code=norm_cc,
+            failed_exam_date=clean_date,
+            protocol_no=clean_proto,
+            failed_term_id=failed_term_id,
+            failed_term_code=failed_term_code,
+        )
+        try:
+            out = self._run_sql(sql)
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "POLARITA_IDENTITY_CONFLICT:" in msg:
+                raise ValueError(msg.split("POLARITA_IDENTITY_CONFLICT:", 1)[1].strip()) from exc
+            if "POLARITA_TERM_MISMATCH:" in msg:
+                raise ValueError(msg.split("POLARITA_TERM_MISMATCH:", 1)[1].strip()) from exc
+            raise
+        jline = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip().startswith("{")), "{}")
+        res_meta = json.loads(jline) if jline else {}
+        return {
+            "participant_email": str(res_meta.get("participant_email") or ""),
+            "ucastnik_kod": str(res_meta.get("ucastnik_kod") or ""),
+            "course_code": norm_cc,
+            "failed_exam_date": clean_date,
+            "protocol_no": clean_proto,
+            "cancelled_waitlist_ids": [int(x) for x in (res_meta.get("cancelled_waitlist_ids") or []) if x is not None],
+            "promoted_emails": [str(x) for x in (res_meta.get("promoted_emails") or []) if x],
+        }
+
+    def list_failed_exam_attempts(
+        self,
+        *,
+        participant_email: str = "",
+        ucastnik_kod: str = "",
+        course_code: str = "",
+    ) -> list[dict[str, Any]]:
+        self.ensure_schema()
+        resolved_email, resolved_uc = self._resolve_unique_identity_pg(
+            participant_email=participant_email,
+            ucastnik_kod=ucastnik_kod,
+        )
+        norm_email = resolved_email or str(participant_email or "").strip().lower()
+        norm_ucastnik = (resolved_uc or str(ucastnik_kod or "").strip()).lower()
+        norm_cc = normalize_exam_course_code(course_code) if course_code else ""
+        sch = self.schema
+        match_clauses: list[str] = []
+        if norm_email:
+            match_clauses.append(f"lower(p.participant_email) = {_sql_lit(norm_email)}")
+        if norm_ucastnik:
+            match_clauses.append(f"lower(p.ucastnik_kod) = {_sql_lit(norm_ucastnik)}")
+            match_clauses.append(f"lower(p.participant_email) = {_sql_lit('ucastnik:' + norm_ucastnik)}")
+        if not match_clauses:
+            return []
+        where_parts = ["(" + " OR ".join(match_clauses) + ")"]
+        if norm_cc:
+            where_parts.append(f"upper(p.course_code) = {_sql_lit(norm_cc)}")
+        return self._query_json(
+            "SELECT p.participant_email, p.ucastnik_kod, p.course_code, p.failed_exam_date, p.protocol_no, "
+            "coalesce(p.failed_term_id, '') AS failed_term_id, coalesce(p.failed_term_code, '') AS failed_term_code, "
+            "coalesce(p.failed_start_time, '') AS failed_start_time, p.created_at "
+            f"FROM {sch}.skoleni_neuspesne_pokusy p "
+            "WHERE " + " AND ".join(where_parts) + " "
+            "ORDER BY p.failed_exam_date ASC, p.id ASC"
         )
 
     def enroll_waitlist_atomic(
@@ -1841,9 +2848,13 @@ class PgTerminyService:
         capacity: int = 12,
         participant_email: str,
         participant_name: str,
+        ucastnik_kod: str = "",
         course_code: str = "",
+        last_failed_exam_date: str = "",
+        previous_failed_dates: Sequence[str] = (),
     ) -> dict[str, Any]:
         norm_email = participant_email.strip().lower()
+        clean_ucastnik = str(ucastnik_kod or "").strip()
         clean_term_code = str(term_code or "").strip()
         clean_term_id = str(term_id or "").strip()
         clean_exp_ver = str(expected_term_version or "").strip()
@@ -1882,6 +2893,30 @@ class PgTerminyService:
             stale_candidate_term=stale_candidate,
             existing_term_rows=existing_rows,
         )
+        _, resolved_uc = self._resolve_unique_identity_pg(
+            participant_email=norm_email,
+            ucastnik_kod=clean_ucastnik,
+            enforce_no_conflict=True,
+        )
+        eff_uc = clean_ucastnik or resolved_uc
+        def _flag_existing_email_booking_for_review(reason_detail: str) -> None:
+            if not clean_ucastnik or not norm_email or not (resolved_tid or effective_code):
+                return
+            flag_reason = (
+                f"Nahlášený souběh identity (ucastnik_kod={clean_ucastnik}) s porušením "
+                f"15denního odstupu ({reason_detail}) — vyžaduje ruční ověření identity před potvrzením."
+            )
+            flag_sql = (
+                f"UPDATE {sch}.skoleni_waitlist w "
+                "SET manual_review_required = TRUE, "
+                f"    review_reason = {_sql_lit(flag_reason)} "
+                f"WHERE (({tid_sql} <> '' AND w.term_id = {tid_sql}) OR w.term_code = {t_sql}) "
+                f"  AND lower(w.participant_email) = {_sql_lit(norm_email)} "
+                "  AND coalesce(w.ucastnik_kod, '') = '' "
+                f"  AND upper(w.status) IN {_SQL_ACTIVE_WL_IN};"
+            )
+            self._run_sql(flag_sql)
+
         resolved_version = compute_exam_term_version(auth_term) if auth_term is not None else ""
         eff_cap = int(auth_term["capacity"]) if auth_term is not None else int(capacity or resolved_cap)
         eff_course = resolved_cname or course_name or effective_code
@@ -1889,6 +2924,24 @@ class PgTerminyService:
         tid_sql = _sql_lit(resolved_tid)
         ver_sql = _sql_lit(resolved_version)
         lock_key = resolved_tid or effective_code
+
+        if auth_term is not None:
+            stored_fail_rows = self.list_failed_exam_attempts(
+                participant_email=norm_email,
+                ucastnik_kod=eff_uc,
+                course_code=resolved_cc,
+            )
+            stored_fails = [str(r["failed_exam_date"]) for r in stored_fail_rows if r.get("failed_exam_date")]
+            try:
+                _validate_retest_cooldown_for_booking(
+                    str(auth_term.get("exam_date") or ""),
+                    last_failed_exam_date=last_failed_exam_date,
+                    prior_failed_dates=list(previous_failed_dates) + stored_fails,
+                    current_term=_attach_term_version(dict(auth_term)),
+                )
+            except TermConflictError as exc:
+                _flag_existing_email_booking_for_review(str(exc))
+                raise
 
         if auth_term is not None:
             guard_clause = (
@@ -1915,14 +2968,203 @@ class PgTerminyService:
             eff_cap_sql = f"coalesce((SELECT capacity FROM {sch}.skoleni_waitlist w WHERE {wl_match} ORDER BY id ASC LIMIT 1), {_sql_int(eff_cap)})"
             eff_course_sql = f"coalesce((SELECT course_name FROM {sch}.skoleni_waitlist w WHERE {wl_match} ORDER BY id ASC LIMIT 1), {_sql_lit(eff_course)})"
 
+        id_locks: list[str] = []
+        if norm_email:
+            id_locks.append(f"skoleni_identity:email:{norm_email}")
+        if eff_uc:
+            id_locks.append(f"skoleni_identity:uc:{eff_uc.lower()}")
+        id_locks.sort()
+        id_lock_sql = "".join(
+            f"SELECT pg_advisory_xact_lock(hashtext({_sql_lit(k)}));\n" for k in id_locks
+        )
+        target_exam_date_sql = _sql_lit(str(auth_term.get("exam_date") or "")) if auth_term is not None else "''"
+        has_auth_term_sql = "TRUE" if auth_term is not None else "FALSE"
+
+        in_tx_guard_sql = (
+            "CREATE TEMP TABLE _polarita_enroll_id (uc TEXT) ON COMMIT DROP;\n"
+            "DO $$\n"
+            "DECLARE\n"
+            f"  v_email TEXT := {_sql_lit(norm_email)};\n"
+            f"  v_uc TEXT := {_sql_lit(clean_ucastnik or eff_uc)};\n"
+            f"  v_cc TEXT := {_sql_lit(resolved_cc)};\n"
+            f"  v_exam_dt TEXT := {target_exam_date_sql};\n"
+            f"  v_has_auth BOOLEAN := {has_auth_term_sql};\n"
+            f"  v_cur_tid TEXT := {tid_sql};\n"
+            f"  v_cur_tcode TEXT := {t_sql};\n"
+            "  v_conflict TEXT := '';\n"
+            "  v_cnt INT := 0;\n"
+            "  v_found TEXT := '';\n"
+            "  v_fail_date TEXT := '';\n"
+            "  v_gap INT := 0;\n"
+            "  v_rev_reason TEXT := '';\n"
+            "  v_synth TEXT := '';\n"
+            "  v_term RECORD;\n"
+            "  v_prom RECORD;\n"
+            "  v_lock_ref TEXT;\n"
+            "  v_free_seats INT;\n"
+            "BEGIN\n"
+            # Kontrola, zda existující aktivní rezervace pro tento termín není pozastavena k ručnímu ověření identity!
+            f"  SELECT coalesce(nullif(w.review_reason, ''), 'Rezervace je pozastavena k ručnímu ověření identity a 15denního odstupu.')\n"
+            "    INTO v_rev_reason\n"
+            f"  FROM {sch}.skoleni_waitlist w\n"
+            f"  WHERE {wl_match}\n"
+            "    AND lower(w.participant_email) = lower(v_email)\n"
+            f"    AND upper(w.status) IN {_SQL_ACTIVE_WL_IN}\n"
+            "    AND coalesce(w.manual_review_required, FALSE) = TRUE\n"
+            "  LIMIT 1;\n"
+            "  IF FOUND THEN\n"
+            "    RAISE EXCEPTION 'POLARITA_IDENTITY_REVIEW: %', v_rev_reason;\n"
+            "  END IF;\n"
+            # 1:1 kolizní kontrola identity UVNITŘ transakce pod zámkem (řeší i souběh 2 prvních rezervací na různé termíny!)
+            "  IF v_email <> '' AND v_uc <> '' THEN\n"
+            f"    SELECT min(lower(em)) INTO v_conflict FROM (\n"
+            f"      SELECT participant_email AS em FROM {sch}.skoleni_waitlist WHERE lower(ucastnik_kod) = lower(v_uc) AND participant_email <> '' AND lower(participant_email) NOT LIKE 'ucastnik:%' AND lower(participant_email) <> lower(v_email)\n"
+            f"      UNION SELECT participant_email AS em FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(ucastnik_kod) = lower(v_uc) AND participant_email <> '' AND lower(participant_email) NOT LIKE 'ucastnik:%' AND lower(participant_email) <> lower(v_email)\n"
+            "    ) u;\n"
+            "    IF coalesce(v_conflict, '') <> '' THEN\n"
+            "      RAISE EXCEPTION 'POLARITA_IDENTITY_CONFLICT: kód % je již svázán s e-mailem %, nelze jej přiřadit k jinému e-mailu %.', v_uc, v_conflict, lower(v_email);\n"
+            "    END IF;\n"
+            f"    SELECT min(uc) INTO v_conflict FROM (\n"
+            f"      SELECT ucastnik_kod AS uc FROM {sch}.skoleni_waitlist WHERE lower(participant_email) = lower(v_email) AND ucastnik_kod <> '' AND lower(ucastnik_kod) <> lower(v_uc)\n"
+            f"      UNION SELECT ucastnik_kod AS uc FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(participant_email) = lower(v_email) AND ucastnik_kod <> '' AND lower(ucastnik_kod) <> lower(v_uc)\n"
+            "    ) u;\n"
+            "    IF coalesce(v_conflict, '') <> '' THEN\n"
+            "      RAISE EXCEPTION 'POLARITA_IDENTITY_CONFLICT: e-mail % je již svázán s kódem %, nelze jej tiše přepsat na %.', lower(v_email), v_conflict, v_uc;\n"
+            "    END IF;\n"
+            "  END IF;\n"
+            # Doplnění ucastnik_kod z aktuální zamčené DB (pokud nebyl zadán)
+            "  IF v_uc = '' AND v_email <> '' THEN\n"
+            f"    SELECT count(DISTINCT lower(uc)), min(uc) INTO v_cnt, v_found FROM (\n"
+            f"      SELECT ucastnik_kod AS uc FROM {sch}.skoleni_waitlist WHERE lower(participant_email) = lower(v_email) AND ucastnik_kod <> ''\n"
+            f"      UNION SELECT ucastnik_kod AS uc FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(participant_email) = lower(v_email) AND ucastnik_kod <> ''\n"
+            "    ) u;\n"
+            "    IF v_cnt = 1 AND coalesce(v_found, '') <> '' THEN\n"
+            "      v_uc := v_found;\n"
+            "    END IF;\n"
+            "  END IF;\n"
+            # Transakční kontrola 15denního odstupu UVNITŘ transakce PO získání zámků (eliminuje race proti record_failed_exam_attempt!)
+            "  IF v_has_auth AND v_exam_dt ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' THEN\n"
+            f"    SELECT p.failed_exam_date, (v_exam_dt::date - p.failed_exam_date::date)::int\n"
+            "      INTO v_fail_date, v_gap\n"
+            f"    FROM {sch}.skoleni_neuspesne_pokusy p\n"
+            "    WHERE (v_cc = '' OR upper(p.course_code) = upper(v_cc))\n"
+            "      AND p.failed_exam_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'\n"
+            "      AND (v_exam_dt::date - p.failed_exam_date::date) >= 0\n"
+            f"      AND (v_exam_dt::date - p.failed_exam_date::date) < {MIN_RETEST_GAP_DAYS}\n"
+            "      AND (\n"
+            "        (v_email <> '' AND lower(p.participant_email) = lower(v_email))\n"
+            "        OR (v_uc <> '' AND (lower(p.ucastnik_kod) = lower(v_uc) OR lower(p.participant_email) = 'ucastnik:' || lower(v_uc)))\n"
+            "      )\n"
+            "    ORDER BY p.failed_exam_date DESC\n"
+            "    LIMIT 1;\n"
+            "    IF FOUND THEN\n"
+            "      RAISE EXCEPTION 'POLARITA_RETEST_COOLDOWN: Opakovanou zkoušku lze vykonat nejdříve po uplynutí 15 dnů od předchozího neúspěchu (neúspěch %, nový termín %, odstup % dnů < 15 dnů).', v_fail_date, v_exam_dt, v_gap;\n"
+            "    END IF;\n"
+            "  END IF;\n"
+            # Při vzniku/propojení vazby (email <-> ucastnik_kod) v této transakci sjednotit syntetické neúspěchy
+            # a zpětně stornovat starší kolidující rezervace ve 15denním okně + FIFO povýšit čekatele!
+            "  IF v_email <> '' AND v_uc <> '' THEN\n"
+            "    v_synth := 'ucastnik:' || lower(v_uc);\n"
+            f"    DELETE FROM {sch}.skoleni_neuspesne_pokusy p\n"
+            "    WHERE (lower(p.participant_email) = v_synth OR (lower(p.ucastnik_kod) = lower(v_uc) AND lower(p.participant_email) LIKE 'ucastnik:%'))\n"
+            f"      AND EXISTS (SELECT 1 FROM {sch}.skoleni_neuspesne_pokusy e\n"
+            "                  WHERE e.course_code = p.course_code AND e.failed_exam_date = p.failed_exam_date AND lower(e.participant_email) = lower(v_email));\n"
+            f"    UPDATE {sch}.skoleni_neuspesne_pokusy\n"
+            "    SET participant_email = lower(v_email), ucastnik_kod = v_uc\n"
+            "    WHERE lower(participant_email) = v_synth OR (lower(ucastnik_kod) = lower(v_uc) AND lower(participant_email) LIKE 'ucastnik:%');\n"
+            f"    UPDATE {sch}.skoleni_neuspesne_pokusy\n"
+            "    SET ucastnik_kod = v_uc\n"
+            "    WHERE lower(participant_email) = lower(v_email) AND ucastnik_kod = '';\n"
+            "    CREATE TEMP TABLE IF NOT EXISTS _bind_retro (id BIGINT, term_id TEXT, term_code TEXT, fail_date TEXT) ON COMMIT DROP;\n"
+            "    TRUNCATE _bind_retro;\n"
+            "    INSERT INTO _bind_retro (id, term_id, term_code, fail_date)\n"
+            "    SELECT DISTINCT ON (w.id) w.id, coalesce(nullif(w.term_id, ''), t.term_id) AS term_id, t.term_code, p.failed_exam_date\n"
+            f"    FROM {sch}.skoleni_waitlist w\n"
+            f"    JOIN {sch}.skoleni_terminy t ON ((coalesce(w.term_id, '') <> '' AND t.term_id = w.term_id) OR t.term_code = w.term_code)\n"
+            f"    JOIN {sch}.skoleni_neuspesne_pokusy p ON upper(p.course_code) = upper(t.course_code)\n"
+            "    WHERE (lower(w.participant_email) = lower(v_email) OR lower(coalesce(w.ucastnik_kod, '')) = lower(v_uc))\n"
+            "      AND (lower(p.participant_email) = lower(v_email) OR lower(p.ucastnik_kod) = lower(v_uc))\n"
+            f"      AND upper(w.status) IN {_SQL_ACTIVE_WL_IN}\n"
+            "      AND NOT ((v_cur_tid <> '' AND t.term_id = v_cur_tid) OR t.term_code = v_cur_tcode)\n"
+            "      AND t.exam_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'\n"
+            "      AND p.failed_exam_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'\n"
+            "      AND (\n"
+            f"        ((t.exam_date::date - p.failed_exam_date::date) > 0 AND (t.exam_date::date - p.failed_exam_date::date) < {MIN_RETEST_GAP_DAYS})\n"
+            "        OR (\n"
+            "          t.exam_date::date = p.failed_exam_date::date\n"
+            "          AND (coalesce(p.failed_term_id, '') <> '' OR coalesce(p.failed_term_code, '') <> '')\n"
+            "          AND coalesce(p.failed_start_time, '') <> ''\n"
+            "          AND (coalesce(p.failed_term_id, '') = '' OR upper(t.term_id) <> upper(p.failed_term_id))\n"
+            "          AND (coalesce(p.failed_term_code, '') = '' OR upper(t.term_code) <> upper(p.failed_term_code))\n"
+            "          AND t.start_time > p.failed_start_time\n"
+            "        )\n"
+            "      )\n"
+            "    ORDER BY w.id, p.failed_exam_date DESC;\n"
+            "    FOR v_term IN SELECT DISTINCT term_id, term_code FROM _bind_retro ORDER BY term_id, term_code LOOP\n"
+            "      v_lock_ref := coalesce(nullif(v_term.term_id, ''), v_term.term_code);\n"
+            "      PERFORM pg_advisory_xact_lock(hashtext('skoleni_waitlist:' || v_lock_ref));\n"
+            f"      PERFORM 1 FROM {sch}.skoleni_terminy t WHERE (v_term.term_id <> '' AND t.term_id = v_term.term_id) OR t.term_code = v_term.term_code FOR UPDATE;\n"
+            f"      PERFORM 1 FROM {sch}.skoleni_waitlist w WHERE (v_term.term_id <> '' AND w.term_id = v_term.term_id) OR w.term_code = v_term.term_code FOR UPDATE;\n"
+            "    END LOOP;\n"
+            f"    UPDATE {sch}.skoleni_waitlist w\n"
+            "    SET status = 'zruseno_odstupem_15d',\n"
+            "        cancelled_at = COALESCE(w.cancelled_at, NOW()),\n"
+            "        cancel_reason = 'Zrušeno automaticky: porušení povinného 15denního odstupu od neúspěšné zkoušky (' || br.fail_date || ').',\n"
+            "        manual_review_required = FALSE,\n"
+            "        review_reason = ''\n"
+            "    FROM _bind_retro br\n"
+            "    WHERE w.id = br.id;\n"
+            "    FOR v_term IN\n"
+            "      SELECT DISTINCT br.term_id, br.term_code, t.capacity, t.exam_date, t.course_code\n"
+            "      FROM _bind_retro br\n"
+            f"      JOIN {sch}.skoleni_terminy t ON ((br.term_id <> '' AND t.term_id = br.term_id) OR t.term_code = br.term_code)\n"
+            "      WHERE upper(t.status) IN ('ACTIVE', 'AKTIVNI')\n"
+            "      ORDER BY br.term_id, br.term_code\n"
+            "    LOOP\n"
+            f"      SELECT GREATEST(0, v_term.capacity - count(*)::int) INTO v_free_seats\n"
+            f"      FROM {sch}.skoleni_waitlist c\n"
+            "      WHERE ((v_term.term_id <> '' AND c.term_id = v_term.term_id) OR c.term_code = v_term.term_code)\n"
+            f"        AND upper(c.status) IN {_SQL_CONFIRMED_IN};\n"
+            "      IF v_free_seats > 0 THEN\n"
+            "        FOR v_prom IN\n"
+            f"          SELECT w.id FROM {sch}.skoleni_waitlist w\n"
+            "          WHERE ((v_term.term_id <> '' AND w.term_id = v_term.term_id) OR w.term_code = v_term.term_code)\n"
+            f"            AND upper(w.status) IN {_SQL_WAITLISTED_IN}\n"
+            "            AND NOT EXISTS (\n"
+            f"              SELECT 1 FROM {sch}.skoleni_neuspesne_pokusy p\n"
+            "              WHERE upper(p.course_code) = upper(v_term.course_code)\n"
+            "                AND p.failed_exam_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'\n"
+            "                AND v_term.exam_date ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'\n"
+            "                AND (v_term.exam_date::date - p.failed_exam_date::date) >= 0\n"
+            f"                AND (v_term.exam_date::date - p.failed_exam_date::date) < {MIN_RETEST_GAP_DAYS}\n"
+            "                AND (lower(p.participant_email) = lower(w.participant_email)\n"
+            "                     OR (coalesce(w.ucastnik_kod, '') <> '' AND (lower(p.ucastnik_kod) = lower(w.ucastnik_kod) OR lower(p.participant_email) = 'ucastnik:' || lower(w.ucastnik_kod))))\n"
+            "            )\n"
+            "          ORDER BY w.created_at ASC, w.id ASC\n"
+            "          LIMIT v_free_seats\n"
+            "          FOR UPDATE SKIP LOCKED\n"
+            "        LOOP\n"
+            f"          UPDATE {sch}.skoleni_waitlist SET status = 'CONFIRMED' WHERE id = v_prom.id;\n"
+            "        END LOOP;\n"
+            "      END IF;\n"
+            "    END LOOP;\n"
+            "  END IF;\n"
+            "  INSERT INTO _polarita_enroll_id VALUES (v_uc);\n"
+            "END;\n"
+            "$$;\n"
+        )
+
         sql = (
             "BEGIN;\n"
-            "SELECT pg_advisory_xact_lock(hashtext(" + _sql_lit("skoleni_waitlist:" + lock_key) + "));\n"
+            f"SELECT pg_advisory_xact_lock(hashtext({_sql_lit('skoleni_identity_global:' + sch)}));\n"
+            + id_lock_sql
+            + "SELECT pg_advisory_xact_lock(hashtext(" + _sql_lit("skoleni_waitlist:" + lock_key) + "));\n"
             f"SELECT term_id, status, term_code, term_version, capacity FROM {sch}.skoleni_terminy "
             f"WHERE ({tid_sql} <> '' AND term_id = {tid_sql}) OR term_code = {t_sql} FOR UPDATE;\n"
             f"SELECT id FROM {sch}.skoleni_waitlist w WHERE {wl_match} FOR UPDATE;\n"
+            + in_tx_guard_sql
             # Přísné FIFO: případné dřívější čekatele povýšit do volné kapacity dříve než nového zájemce
-            f"UPDATE {sch}.skoleni_waitlist SET status = 'CONFIRMED'\n"
+            + f"UPDATE {sch}.skoleni_waitlist SET status = 'CONFIRMED'\n"
             "WHERE id IN (\n"
             f"  SELECT w.id FROM {sch}.skoleni_waitlist w\n"
             f"  WHERE {wl_match}\n"
@@ -1944,17 +3186,18 @@ class PgTerminyService:
             f"    ({guard_clause}) AS term_ok"
             "), ins AS ("
             f"  INSERT INTO {sch}.skoleni_waitlist ("
-            "    term_id, term_version, term_code, course_code, course_name, capacity, participant_email, participant_name, status, cancelled_at, cancel_reason"
+            "    term_id, term_version, term_code, course_code, course_name, capacity, participant_email, participant_name, ucastnik_kod, status, cancelled_at, cancel_reason"
             "  ) "
             "  SELECT "
             f"    {tid_sql}, {ver_sql}, {t_sql}, {_sql_lit(resolved_cc)}, "
             "    meta.eff_course, meta.eff_cap, "
-            f"    {_sql_lit(norm_email)}, {_sql_lit(participant_name)}, "
+            f"    {_sql_lit(norm_email)}, {_sql_lit(participant_name)}, coalesce((SELECT uc FROM _polarita_enroll_id LIMIT 1), {_sql_lit(eff_uc)}), "
             "    CASE WHEN meta.confirmed_cnt < meta.eff_cap THEN 'CONFIRMED' ELSE 'WAITLISTED' END, NULL, '' "
             "  FROM meta "
             "  WHERE meta.term_ok "
             "  ON CONFLICT (term_code, participant_email) DO UPDATE SET "
             "    participant_name = EXCLUDED.participant_name, "
+            f"    ucastnik_kod = CASE WHEN EXCLUDED.ucastnik_kod <> '' THEN EXCLUDED.ucastnik_kod ELSE {sch}.skoleni_waitlist.ucastnik_kod END, "
             "    course_name = EXCLUDED.course_name, "
             "    capacity = EXCLUDED.capacity, "
             f"    term_id = CASE WHEN EXCLUDED.term_id <> '' THEN EXCLUDED.term_id ELSE {sch}.skoleni_waitlist.term_id END, "
@@ -1971,7 +3214,7 @@ class PgTerminyService:
             f"      WHEN upper({sch}.skoleni_waitlist.status) IN {_SQL_CONFIRMED_IN} THEN {sch}.skoleni_waitlist.status "
             "      ELSE EXCLUDED.status "
             "    END "
-            "  RETURNING id, term_id, term_version, term_code, course_code, course_name, capacity, participant_email, participant_name, status, created_at"
+            "  RETURNING id, term_id, term_version, term_code, course_code, course_name, capacity, participant_email, participant_name, ucastnik_kod, status, created_at"
             ") SELECT coalesce(json_agg(ins), '[]'::json)::text FROM ins;\n"
             "COMMIT;\n"
         )
@@ -1979,6 +3222,23 @@ class PgTerminyService:
             out = self._run_sql(sql)
         except RuntimeError as exc:
             msg = str(exc)
+            if "POLARITA_IDENTITY_CONFLICT:" in msg:
+                raise ValueError(msg.split("POLARITA_IDENTITY_CONFLICT:", 1)[1].strip()) from exc
+            if "POLARITA_IDENTITY_REVIEW:" in msg:
+                detail = msg.split("POLARITA_IDENTITY_REVIEW:", 1)[1].strip().splitlines()[0].strip()
+                raise TermConflictError(
+                    detail,
+                    reason="identity_conflict_review",
+                    current_term=_attach_term_version(dict(auth_term)) if auth_term is not None else None,
+                ) from exc
+            if "POLARITA_RETEST_COOLDOWN:" in msg:
+                detail = msg.split("POLARITA_RETEST_COOLDOWN:", 1)[1].strip().splitlines()[0].strip()
+                _flag_existing_email_booking_for_review(detail)
+                raise TermConflictError(
+                    detail,
+                    reason="retest_cooldown_15d",
+                    current_term=_attach_term_version(dict(auth_term)) if auth_term is not None else None,
+                ) from exc
             if (
                 "zrušený/uzavřený termín" in msg
                 or "vyžaduje platnou vazbu term_id" in msg
@@ -2106,32 +3366,35 @@ class PgTerminyService:
                         actual_version="",
                     )
             else:
+                # P2-05: stav CANCELLED ověřit PŘED kontrolou term_version — opakované odhlášení
+                # ze zrušeného termínu vrací čistou idempotentní informaci bez zavádějícího TermConflictError.
                 actual_ver = compute_exam_term_version(auth_term)
                 term_with_ver = {**auth_term, "term_version": actual_ver}
-                if clean_exp_ver and clean_exp_ver != actual_ver:
-                    raise TermConflictError(
-                        f"Termín zkoušky {auth_term['term_id']} byl mezi otevřením a odesláním formuláře změněn "
-                        f"(aktuálně {auth_term['exam_date']} {auth_term['start_time']}, {auth_term['term_code']}). "
-                        "Potvrďte prosím odhlášení na aktuálním termínu.",
-                        reason="term_changed" if is_term_active(auth_term.get("status")) else "term_cancelled",
-                        current_term=term_with_ver,
-                        expected_version=clean_exp_ver,
-                        actual_version=actual_ver,
-                    )
-                if (
-                    clean_ref
-                    and clean_ref.upper() != str(auth_term["term_code"]).upper()
-                    and not _is_published_alias_for_term(clean_ref, auth_term)
-                ):
-                    raise TermConflictError(
-                        f"Kód termínu '{clean_ref}' je zastaralý — zkouška {auth_term['term_id']} má nyní kód "
-                        f"{auth_term['term_code']} ({auth_term['exam_date']} {auth_term['start_time']}). "
-                        "Potvrďte prosím odhlášení na aktuálním termínu.",
-                        reason="stale_term_code",
-                        current_term=term_with_ver,
-                        expected_version=clean_exp_ver,
-                        actual_version=actual_ver,
-                    )
+                if is_term_active(auth_term.get("status")):
+                    if clean_exp_ver and clean_exp_ver != actual_ver:
+                        raise TermConflictError(
+                            f"Termín zkoušky {auth_term['term_id']} byl mezi otevřením a odesláním formuláře změněn "
+                            f"(aktuálně {auth_term['exam_date']} {auth_term['start_time']}, {auth_term['term_code']}). "
+                            "Potvrďte prosím odhlášení na aktuálním termínu.",
+                            reason="term_changed",
+                            current_term=term_with_ver,
+                            expected_version=clean_exp_ver,
+                            actual_version=actual_ver,
+                        )
+                    if (
+                        clean_ref
+                        and clean_ref.upper() != str(auth_term["term_code"]).upper()
+                        and not _is_published_alias_for_term(clean_ref, auth_term)
+                    ):
+                        raise TermConflictError(
+                            f"Kód termínu '{clean_ref}' je zastaralý — zkouška {auth_term['term_id']} má nyní kód "
+                            f"{auth_term['term_code']} ({auth_term['exam_date']} {auth_term['start_time']}). "
+                            "Potvrďte prosím odhlášení na aktuálním termínu.",
+                            reason="stale_term_code",
+                            current_term=term_with_ver,
+                            expected_version=clean_exp_ver,
+                            actual_version=actual_ver,
+                        )
                 eff_ref = str(auth_term["term_id"])
                 expected_tx_ver = clean_exp_ver or actual_ver
 
@@ -2146,18 +3409,26 @@ class PgTerminyService:
             wl_match_cap = f"((cap.term_id <> '' AND cap.term_id = {tid_lit}) OR cap.term_code = {code_lit})"
             wl_match_plain = f"((term_id <> '' AND term_id = {tid_lit}) OR term_code = {code_lit})"
             term_lock_where = f"term_id = {tid_lit}"
-            if clean_exp_ver or (clean_ref and not _is_published_alias_for_term(clean_ref, auth_term)):
+            if (
+                is_term_active(auth_term.get("status"))
+                and (clean_exp_ver or (clean_ref and not _is_published_alias_for_term(clean_ref, auth_term)))
+            ):
+                # Pokud je termín v DB již ve stavu CANCELLED, nehlásíme konflikt verze, ale čistě vrátíme již zrušeno.
                 tx_guard_sql = (
                     "NOT EXISTS ("
                     f"  SELECT 1 FROM {sch}.skoleni_terminy t "
                     f"  WHERE t.term_id = {tid_lit} "
-                    f"    AND t.term_code = {code_lit} "
-                    f"    AND t.exam_date = {_sql_lit(auth_term['exam_date'])} "
-                    f"    AND t.start_time = {_sql_lit(auth_term['start_time'])} "
-                    f"    AND t.capacity = {_sql_int(auth_term['capacity'])} "
-                    f"    AND t.room = {_sql_lit(auth_term['room'])} "
-                    f"    AND upper(t.status) = upper({_sql_lit(auth_term['status'])}) "
-                    f"    AND (t.term_version = '' OR t.term_version = {_sql_lit(expected_tx_ver)})"
+                    "    AND ("
+                    "      upper(t.status) NOT IN ('ACTIVE', 'AKTIVNI') "
+                    "      OR ("
+                    f"        t.term_code = {code_lit} "
+                    f"        AND t.exam_date = {_sql_lit(auth_term['exam_date'])} "
+                    f"        AND t.start_time = {_sql_lit(auth_term['start_time'])} "
+                    f"        AND t.capacity = {_sql_int(auth_term['capacity'])} "
+                    f"        AND t.room = {_sql_lit(auth_term['room'])} "
+                    f"        AND (t.term_version = '' OR t.term_version = {_sql_lit(expected_tx_ver)})"
+                    "      )"
+                    "    )"
                     ")"
                 )
             else:
@@ -2255,6 +3526,15 @@ class PgTerminyService:
         }
         if payload.get("version_conflict") and auth_term is not None:
             latest = self.get_exam_term(str(auth_term["term_id"]))
+            if latest is not None and not is_term_active(latest.get("status")):
+                return {
+                    "found": False,
+                    "already_cancelled": True,
+                    "freed_seat": False,
+                    "promoted_email": None,
+                    "term_cancelled": True,
+                    "status": "CANCELLED",
+                }
             actual_ver = compute_exam_term_version(latest) if latest is not None else ""
             raise TermConflictError(
                 f"Termín zkoušky {auth_term['term_id']} byl během odhlášení změněn"
@@ -2264,11 +3544,13 @@ class PgTerminyService:
                     if latest is not None
                     else ". Obnovte prosím přehled termínů."
                 ),
-                reason="term_changed" if (latest is None or is_term_active(latest.get("status"))) else "term_cancelled",
+                reason="term_changed",
                 current_term=latest,
                 expected_version=clean_exp_ver or expected_tx_ver,
                 actual_version=actual_ver,
             )
+        if not payload.get("found") and (payload.get("term_cancelled") or payload.get("already_cancelled")):
+            payload["status"] = "CANCELLED"
         return payload
 
     def enroll_waitlist(

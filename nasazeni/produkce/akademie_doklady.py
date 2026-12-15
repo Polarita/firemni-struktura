@@ -207,8 +207,10 @@ def _is_authorized_examiner(examiner: str, authorized_people: Sequence[str]) -> 
 _INVALID_PERSON_TOKENS = frozenset({"none", "null", "nil", "nan", "n/a", "undefined", "-", "—", "--"})
 _ORAL_ITEM_PASS_RE = re.compile(r"\b(vyhovel|prospel|splneno|vyhovujici|ano|pass|passed|ok)\b")
 _ORAL_ITEM_FAIL_RE = re.compile(r"\b(nevyhovel|neprospel|nesplneno|nevyhovujici|ne|fail|failed)\b")
+_ORAL_NOT_HELD_RE = re.compile(r"\b(?:nekon\w*|neprob\w*|nepripust\w*|nevykon\w*|neabsolv\w*)\b")
 _TERM_DATE_IN_CODE_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})")
 MIN_WRITTEN_QUESTIONS_COMMISSION = 10
+MIN_RETEST_GAP_DAYS = 15
 
 
 def _clean_commission_member(value: Any, field_label: str) -> str:
@@ -262,7 +264,7 @@ def _parse_oral_item_verdict(raw_eval: Any, field_label: str) -> bool:
     )
 
 
-_ORAL_FRACTION_RE = re.compile(r"(?<![\d./-])(\d{1,3})\s*/\s*(\d{1,3})(?![\d./-])")
+_ORAL_FRACTION_RE = re.compile(r"(?<![\d/-])(?<!\d\.)(\d{1,3})\s*/\s*(\d{1,3})(?![\d/-]|\.\d)")
 _ORAL_PERCENT_RE = re.compile(r"(?<![\d.,-])(\d{1,3}(?:[.,]\d{1,2})?)\s*%")
 
 
@@ -284,56 +286,64 @@ def _extract_oral_scores_from_text(*texts: str | None) -> list[tuple[str, float]
     return found
 
 
-def _validate_oral_section(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Ověří neprázdnost všech ústních okruhů a vypočte poměr vyhovujících ústních odpovědí (>= 80 %)."""
+def _validate_oral_section(
+    payload: Mapping[str, Any],
+    *,
+    require_okruhy: bool = True,
+) -> dict[str, Any]:
+    """Ověří ústní okruhy a vypočte poměr vyhovujících ústních odpovědí (>= 80 %)."""
     okruhy = payload.get("ustni_okruhy")
-    if not isinstance(okruhy, list) or not okruhy:
-        raise DocumentValidationError("Pro protokol komise musí být vyplněn neprázdný seznam 'ustni_okruhy'.")
-
     normalized_okruhy: list[Any] = []
     rated_passed = 0
     rated_total = 0
 
-    for idx, item in enumerate(okruhy, start=1):
-        if isinstance(item, str):
-            text = item.strip()
-            if not text or text.casefold() in _INVALID_PERSON_TOKENS:
-                raise DocumentValidationError(f"Ústní okruh č. {idx} v 'ustni_okruhy' nesmí být prázdný.")
-            normalized_okruhy.append(text)
-        elif isinstance(item, Mapping):
-            raw_topic = item.get("okruh")
-            if raw_topic is None:
-                raw_topic = item.get("otazka")
-            if raw_topic is None:
-                raw_topic = item.get("tema")
-            if not isinstance(raw_topic, str) or not raw_topic.strip() or raw_topic.strip().casefold() in _INVALID_PERSON_TOKENS:
-                raise DocumentValidationError(f"Ústní okruh č. {idx} v 'ustni_okruhy' musí mít neprázdný text okruhu/otázky.")
-            topic_clean = raw_topic.strip()
+    if okruhy is None:
+        if require_okruhy:
+            raise DocumentValidationError("Pro protokol komise musí být vyplněn neprázdný seznam 'ustni_okruhy'.")
+    else:
+        if not isinstance(okruhy, list) or (require_okruhy and not okruhy):
+            raise DocumentValidationError("Pro protokol komise musí být vyplněn neprázdný seznam 'ustni_okruhy'.")
 
-            raw_eval = None
-            for eval_key in ("vyhovel", "prospel", "spravne", "hodnoceni", "vysledek"):
-                if eval_key in item and item.get(eval_key) is not None:
-                    raw_eval = item.get(eval_key)
-                    break
-            if raw_eval is None:
-                raise DocumentValidationError(
-                    f"Ústní okruh č. {idx} ('{topic_clean}') postrádá jednoznačné hodnocení (vyhověl / nevyhověl)."
+        for idx, item in enumerate(okruhy, start=1):
+            if isinstance(item, str):
+                text = item.strip()
+                if not text or text.casefold() in _INVALID_PERSON_TOKENS:
+                    raise DocumentValidationError(f"Ústní okruh č. {idx} v 'ustni_okruhy' nesmí být prázdný.")
+                normalized_okruhy.append(text)
+            elif isinstance(item, Mapping):
+                raw_topic = item.get("okruh")
+                if raw_topic is None:
+                    raw_topic = item.get("otazka")
+                if raw_topic is None:
+                    raw_topic = item.get("tema")
+                if not isinstance(raw_topic, str) or not raw_topic.strip() or raw_topic.strip().casefold() in _INVALID_PERSON_TOKENS:
+                    raise DocumentValidationError(f"Ústní okruh č. {idx} v 'ustni_okruhy' musí mít neprázdný text okruhu/otázky.")
+                topic_clean = raw_topic.strip()
+
+                raw_eval = None
+                for eval_key in ("vyhovel", "prospel", "spravne", "hodnoceni", "vysledek"):
+                    if eval_key in item and item.get(eval_key) is not None:
+                        raw_eval = item.get(eval_key)
+                        break
+                if raw_eval is None:
+                    raise DocumentValidationError(
+                        f"Ústní okruh č. {idx} ('{topic_clean}') postrádá jednoznačné hodnocení (vyhověl / nevyhověl)."
+                    )
+                passed = _parse_oral_item_verdict(raw_eval, f"ustni_okruhy[{idx}]")
+                rated_total += 1
+                if passed:
+                    rated_passed += 1
+                normalized_okruhy.append(
+                    {
+                        "okruh": topic_clean,
+                        "vyhovel": passed,
+                        "hodnoceni": "Vyhověl" if passed else "Nevyhověl",
+                    }
                 )
-            passed = _parse_oral_item_verdict(raw_eval, f"ustni_okruhy[{idx}]")
-            rated_total += 1
-            if passed:
-                rated_passed += 1
-            normalized_okruhy.append(
-                {
-                    "okruh": topic_clean,
-                    "vyhovel": passed,
-                    "hodnoceni": "Vyhověl" if passed else "Nevyhověl",
-                }
-            )
-        else:
-            raise DocumentValidationError(
-                f"Položka č. {idx} v 'ustni_okruhy' musí být neprázdný text nebo objekt s 'okruh' a hodnocením."
-            )
+            else:
+                raise DocumentValidationError(
+                    f"Položka č. {idx} v 'ustni_okruhy' musí být neprázdný text nebo objekt s 'okruh' a hodnocením."
+                )
 
     raw_oral_answers = payload.get("ustni_odpovedi")
     if raw_oral_answers is not None:
@@ -399,6 +409,125 @@ def _validate_oral_section(payload: Mapping[str, Any]) -> dict[str, Any]:
         "ustni_celkem": rated_total if rated_total > 0 else None,
         "ustni_skore_pct": oral_pct,
     }
+
+
+def _validate_retest_cooldown(payload: Mapping[str, Any], exam_date: date) -> dict[str, Any]:
+    """Ověří povinný minimální odstup 15 dnů po předchozím neúspěšném pokusu zkoušky."""
+    fail_dates: list[date] = []
+    for key in (
+        "predchozi_neuspech_datum",
+        "posledni_neuspech_datum",
+        "previous_fail_date",
+        "last_failed_exam_date",
+    ):
+        raw_val = payload.get(key)
+        if raw_val is not None and str(raw_val).strip():
+            fail_dates.append(parse_iso_date(raw_val, key))
+
+    for list_key in ("predchozi_pokusy", "previous_attempts"):
+        raw_attempts = payload.get(list_key)
+        if raw_attempts is None:
+            continue
+        if not isinstance(raw_attempts, Sequence) or isinstance(raw_attempts, (str, bytes)):
+            raise DocumentValidationError(f"Pole '{list_key}' musí být seznam předchozích pokusů.")
+        for idx, entry in enumerate(raw_attempts, start=1):
+            if isinstance(entry, (str, date, datetime)):
+                fail_dates.append(parse_iso_date(entry, f"{list_key}[{idx}]"))
+            elif isinstance(entry, Mapping):
+                raw_dt = (
+                    entry.get("datum")
+                    or entry.get("provedeno")
+                    or entry.get("exam_date")
+                    or entry.get("date")
+                )
+                if raw_dt is None or not str(raw_dt).strip():
+                    raise DocumentValidationError(f"Položka {idx} v '{list_key}' musí obsahovat datum zkoušky.")
+                parsed_dt = parse_iso_date(raw_dt, f"{list_key}[{idx}].datum")
+                is_failed = True
+                for res_key in ("celkovy_vyrok", "vysledek", "vyrok", "status", "prospel", "passed"):
+                    if res_key in entry and entry.get(res_key) is not None:
+                        val = entry.get(res_key)
+                        if isinstance(val, bool):
+                            is_failed = not val
+                        else:
+                            folded = _strip_diacritics_lower(str(val).strip())
+                            if folded in {"prospel", "passed", "pass", "vyhovel", "ok", "true", "ano"}:
+                                is_failed = False
+                            elif folded in {"neprospel", "failed", "fail", "nevyhovel", "false", "ne"}:
+                                is_failed = True
+                        break
+                if is_failed:
+                    fail_dates.append(parsed_dt)
+            else:
+                raise DocumentValidationError(
+                    f"Položka {idx} v '{list_key}' musí být datum YYYY-MM-DD nebo objekt s datem a výsledkem."
+                )
+
+    if not fail_dates:
+        return {}
+
+    latest_fail: date | None = None
+    for prev_fail in fail_dates:
+        gap_days = (exam_date - prev_fail).days
+        if gap_days < 0:
+            raise DocumentValidationError(
+                f"Datum předchozího neúspěchu ({prev_fail.isoformat()}) nesmí být pozdější než datum zkoušky ({exam_date.isoformat()})."
+            )
+        if gap_days < MIN_RETEST_GAP_DAYS:
+            raise DocumentValidationError(
+                f"Opakovanou zkoušku lze vykonat nejdříve po uplynutí {MIN_RETEST_GAP_DAYS} dnů od předchozího neúspěchu "
+                f"(neúspěch {prev_fail.isoformat()}, nová zkouška {exam_date.isoformat()}, odstup {gap_days} dnů < {MIN_RETEST_GAP_DAYS} dnů)."
+            )
+        if latest_fail is None or prev_fail > latest_fail:
+            latest_fail = prev_fail
+
+    assert latest_fail is not None
+    return {
+        "predchozi_neuspech_datum": latest_fail.isoformat(),
+        "odstup_opakovani_dnu": (exam_date - latest_fail).days,
+    }
+
+
+def _resolve_issue_and_reprint_dates(
+    payload: Mapping[str, Any],
+    exam_date: date,
+) -> tuple[date, date | None, date]:
+    """Vyhodnotí datum prvního vydání, případný dotisk a očekávané datum tříleté platnosti."""
+    raw_vydani = payload.get("datum_vydani")
+    raw_prvni = payload.get("datum_prvniho_vydani")
+    parsed_vydani = parse_iso_date(raw_vydani, "datum_vydani") if (raw_vydani is not None and str(raw_vydani).strip()) else None
+    parsed_prvni = parse_iso_date(raw_prvni, "datum_prvniho_vydani") if (raw_prvni is not None and str(raw_prvni).strip()) else None
+    if parsed_vydani is not None and parsed_prvni is not None and parsed_vydani != parsed_prvni:
+        raise DocumentValidationError(
+            f"Rozpor mezi 'datum_vydani' ({parsed_vydani.isoformat()}) a 'datum_prvniho_vydani' ({parsed_prvni.isoformat()})."
+        )
+
+    raw_dotisk = payload.get("datum_dotisku")
+    reprint_date = parse_iso_date(raw_dotisk, "datum_dotisku") if (raw_dotisk is not None and str(raw_dotisk).strip()) else None
+    is_reprint_flag = bool(payload.get("je_dotisk"))
+    if reprint_date is not None or is_reprint_flag:
+        if parsed_prvni is None and parsed_vydani is None:
+            raise DocumentValidationError(
+                "Dotisk dokladu vyžaduje doložení původního data prvního vydání ('datum_prvniho_vydani' nebo 'datum_vydani'), "
+                "aby se tříletá platnost neposunula zpět na datum zkoušky oproti originálu."
+            )
+        if is_reprint_flag and reprint_date is None:
+            raise DocumentValidationError("Při dotisku ('je_dotisk=true') musí být vyplněno 'datum_dotisku'.")
+
+    issue_date = parsed_prvni or parsed_vydani or exam_date
+    if issue_date < exam_date:
+        raise DocumentValidationError(
+            f"Datum vydání dokladu ({issue_date.isoformat()}) nesmí předcházet datu zkoušky ({exam_date.isoformat()})."
+        )
+
+    if reprint_date is not None and reprint_date < issue_date:
+        raise DocumentValidationError(
+            f"Datum dotisku ({reprint_date.isoformat()}) nesmí předcházet datu prvního vydání ({issue_date.isoformat()})."
+        )
+
+    # Tříletá platnost se odvozuje od data prvního vydání (výchozí rovno datu zkoušky); dotisk ji NIKDY neposouvá.
+    expected_expiry = add_three_years(issue_date)
+    return issue_date, reprint_date, expected_expiry
 
 
 def _validate_exam_date_against_term(
@@ -678,9 +807,9 @@ def _extract_arch_weights(
                 expected_variant_hash = _optional_str(manifest, "variant_b_hash")
             arch_meta["arch_varianta"] = effective_variant
         elif isinstance(manifest.get("otazky"), list):
-            if template_kind == "protokol" and effective_variant is None:
+            if template_kind in {"protokol", "osvedceni"} and effective_variant is None:
                 raise DocumentValidationError(
-                    "Pro protokol komise s manifestem zkušebního archu je povinný explicitní výběr varianty ('arch_varianta': 'A' nebo 'B')."
+                    "Pro komisionální doklad s manifestem zkušebního archu je povinný explicitní výběr varianty ('arch_varianta': 'A' nebo 'B')."
                 )
             rows = manifest["otazky"]
             if effective_variant is not None:
@@ -716,13 +845,13 @@ def _extract_arch_weights(
         ):
             raise DocumentValidationError("Předané váhy otázek neodpovídají manifestu zkušebního archu.")
         weights = manifest_weights
-    elif template_kind == "protokol":
+    elif template_kind in {"protokol", "osvedceni"}:
         has_manifest_ref = any(
             k in arch_meta for k in ("arch_manifest_sha256", "manifest_sha256", "arch_klic_sha256", "termin_kod")
         )
         if has_manifest_ref and selected_variant is None:
             raise DocumentValidationError(
-                "Pro protokol komise s odkazem na manifest nebo termín je povinný explicitní výběr varianty "
+                "Pro komisionální doklad s odkazem na manifest nebo termín je povinný explicitní výběr varianty "
                 "('arch_varianta': 'A' nebo 'B')."
             )
 
@@ -831,6 +960,7 @@ def _resolve_written_score(
     *,
     template_kind: str = "osvedceni",
     druh: str | None = None,
+    require_examiner_proof: bool = False,
 ) -> dict[str, Any]:
     """Vypočte a striktně ověří výsledek písemného testu vázaný na konkrétní arch a jeho váhy."""
     raw_achieved = payload.get("pisemna_body_dosazene")
@@ -916,9 +1046,15 @@ def _resolve_written_score(
         correct_count is not None and total_count is not None
     )
     if not has_counts:
-        if template_kind == "protokol" or weights is not None or bool(payload.get("vyzadovat_pocty")):
+        if (
+            template_kind == "protokol"
+            or (template_kind == "osvedceni" and require_examiner_proof)
+            or weights is not None
+            or bool(payload.get("vyzadovat_pocty"))
+        ):
+            doc_label = "Osvědčení" if template_kind == "osvedceni" else "Protokol komise"
             raise DocumentValidationError(
-                "Protokol komise vyžaduje konkrétní počty ze zkušebního archu "
+                f"{doc_label} vyžaduje konkrétní počty ze zkušebního archu "
                 "('spravne_odpovedi'/'celkem_otazek', 'pisemna_body_dosazene'/'pisemna_body_max' nebo 'arch_odpovedi'); "
                 "samotné procento bez počtů nelze přijmout."
             )
@@ -1012,7 +1148,7 @@ def _resolve_written_score(
             for k in ("arch_varianta", "arch_manifest_sha256", "manifest_sha256", "arch_klic_sha256", "termin_kod")
         )
         if (
-            template_kind == "protokol"
+            template_kind in {"protokol", "osvedceni"}
             and has_paper_sheet_ref
             and druh in EXPECTED_OFFLINE_QUESTION_COUNT
             and total_count is not None
@@ -1021,10 +1157,10 @@ def _resolve_written_score(
             expected_q = EXPECTED_OFFLINE_QUESTION_COUNT[druh]
             raise DocumentValidationError(
                 f"Celkový počet otázek ({total_count}) neodpovídá zkušebnímu archu termínu pro '{druh}' "
-                f"({expected_q} otázek). Nelze vystavit protokol proti odlišnému počtu otázek."
+                f"({expected_q} otázek). Nelze vystavit komisionální doklad proti odlišnému počtu otázek."
             )
 
-    if template_kind == "protokol" and total_count is not None and total_count < MIN_WRITTEN_QUESTIONS_COMMISSION:
+    if template_kind in {"protokol", "osvedceni"} and total_count is not None and total_count < MIN_WRITTEN_QUESTIONS_COMMISSION:
         raise DocumentValidationError(
             f"Písemná část komisionální zkoušky musí obsahovat alespoň {MIN_WRITTEN_QUESTIONS_COMMISSION} otázek "
             f"(zjištěno {total_count})."
@@ -1059,6 +1195,7 @@ def _resolve_written_score(
     if correct_count is not None and total_count is not None:
         resolved["spravne_odpovedi"] = correct_count
         resolved["celkem_otazek"] = total_count
+        resolved["pisemna_spravne_pct"] = _normalize_number((float(correct_count) / float(total_count)) * 100.0)
     if weights is not None:
         resolved["arch_vahy"] = [_normalize_number(w) for w in weights]
     return resolved
@@ -1285,7 +1422,8 @@ def _encode_qr_matrix(payload: str) -> list[list[bool]]:
         ]
         fbits = _bch_format_bits(mask_id)
         for i in range(15):
-            dark = bool((fbits >> i) & 1)
+            # Specifikace QR kódu: bit 14 (MSB) patří na (8, 0) a (size-1, 8), bit 0 (LSB) na (0, 8) a (8, size-1).
+            dark = bool((fbits >> (14 - i)) & 1)
             r1, c1 = fmt_copy_1[i]
             r2, c2 = fmt_copy_2[i]
             cand[r1][c1] = dark
@@ -1346,7 +1484,7 @@ def _qr_penalty(matrix: list[list[bool]]) -> int:
     return penalty
 
 
-def _render_qr_svg(matrix: list[list[bool]], quiet_zone: int = 2) -> str:
+def _render_qr_svg(matrix: list[list[bool]], quiet_zone: int = 4) -> str:
     n = len(matrix)
     total = n + 2 * quiet_zone
     paths: list[str] = []
@@ -1384,7 +1522,7 @@ def generate_qr_svg(
     qrencode_bin = shutil.which("qrencode") if prefer_qrencode else None
     if qrencode_bin:
         done = subprocess.run(
-            [qrencode_bin, "-t", "SVG", "-m", "2", "-l", "M", "-o", "-", text],
+            [qrencode_bin, "-t", "SVG", "-m", "4", "-l", "M", "-o", "-", text],
             capture_output=True,
             text=True,
             timeout=15,
@@ -1448,9 +1586,18 @@ def build_document_context(
 
     exam_date = parse_iso_date(payload.get("provedeno"), "provedeno")
     provedeno_iso = exam_date.isoformat()
-    expected_expiry = add_three_years(exam_date)
+    issue_date, reprint_date, expected_expiry = _resolve_issue_and_reprint_dates(payload, exam_date)
 
-    score_info = _resolve_written_score(payload, template_kind=kind, druh=druh)
+    retest_info: dict[str, Any] = {}
+    if kind in {"protokol", "osvedceni"}:
+        retest_info = _validate_retest_cooldown(payload, exam_date)
+
+    score_info = _resolve_written_score(
+        payload,
+        template_kind=kind,
+        druh=druh,
+        require_examiner_proof=require_examiner_proof,
+    )
     term_date_info = _validate_exam_date_against_term(payload, exam_date, score_info)
     skore_pct = score_info["skore_pct"]
     druh_cfg = DRUH_CONFIG[druh]
@@ -1466,10 +1613,20 @@ def build_document_context(
         "prijmeni": prijmeni,
         "ucastnik_kod": ucastnik_kod,
         "provedeno": provedeno_iso,
+        "datum_vydani": issue_date.isoformat(),
+        "datum_prvniho_vydani": issue_date.isoformat(),
         "skore_pct": skore_pct,
         "pisemna_skore_pct": score_info["pisemna_skore_pct"],
+        "podepsano_qes": bool(payload.get("podepsano_qes", False)),
         "misto_zkousky": _optional_str(payload, "misto_zkousky") or "Praha · Elektro Akademie Polarita",
     }
+    if "pisemna_spravne_pct" in score_info:
+        ctx["pisemna_spravne_pct"] = score_info["pisemna_spravne_pct"]
+    if reprint_date is not None:
+        ctx["datum_dotisku"] = reprint_date.isoformat()
+        ctx["je_dotisk"] = True
+    for rk, rv in retest_info.items():
+        ctx[rk] = rv
     for score_key in (
         "pisemna_body_dosazene",
         "pisemna_body_max",
@@ -1526,17 +1683,64 @@ def build_document_context(
 
         raw_oral_vysledek = _optional_str(payload, "ustni_vysledek")
         raw_oral_hodnoceni = _optional_str(payload, "ustni_hodnoceni")
-        if require_examiner_proof and raw_oral_vysledek is None and raw_oral_hodnoceni is None:
+        has_explicit_okruhy = "ustni_okruhy" in payload and payload.get("ustni_okruhy") is not None
+        oral_section = _validate_oral_section(payload, require_okruhy=has_explicit_okruhy)
+        if oral_section["ustni_okruhy"]:
+            ctx["ustni_okruhy"] = oral_section["ustni_okruhy"]
+        if oral_section["ustni_vyhovujici"] is not None and oral_section["ustni_celkem"] is not None:
+            ctx["ustni_vyhovujici"] = oral_section["ustni_vyhovujici"]
+            ctx["ustni_celkem"] = oral_section["ustni_celkem"]
+        if oral_section["ustni_skore_pct"] is not None:
+            ctx["ustni_skore_pct"] = oral_section["ustni_skore_pct"]
+
+        if require_examiner_proof and raw_oral_vysledek is None and raw_oral_hodnoceni is None and oral_section["ustni_skore_pct"] is None:
             raise DocumentValidationError(
                 "Pro osvědčení o odborné způsobilosti musí být doloženo ústní hodnocení ('ustni_vysledek' nebo 'ustni_hodnoceni')."
             )
         effective_oral = raw_oral_vysledek or raw_oral_hodnoceni or "Prospěl"
         ctx["ustni_vysledek"] = effective_oral
+        if raw_oral_hodnoceni is not None:
+            ctx["ustni_hodnoceni"] = raw_oral_hodnoceni
+
+        oral_pct = oral_section["ustni_skore_pct"]
+        text_oral_scores = _extract_oral_scores_from_text(raw_oral_vysledek, raw_oral_hodnoceni)
+        for label_txt, txt_pct in text_oral_scores:
+            if oral_pct is not None and abs(txt_pct - float(oral_pct)) > SCORE_PCT_TOLERANCE:
+                raise DocumentValidationError(
+                    f"Rozporný údaj '{label_txt}' ({_normalize_number(txt_pct)} %) v textovém hodnocení ústní části "
+                    f"vůči doloženému ústnímu výsledku ({oral_pct} %)."
+                )
+            if txt_pct < PASSING_SCORE_PCT:
+                raise DocumentValidationError(
+                    f"Rozporný výsledek ústní části zkoušky pro osvědčení: textové hodnocení obsahuje '{label_txt}' "
+                    f"({_normalize_number(txt_pct)} % < {PASSING_SCORE_PCT:.0f} %); nelze vydat osvědčení ani přes 'Prospěl'."
+                )
+        if oral_pct is not None and float(oral_pct) < PASSING_SCORE_PCT:
+            detail_str = (
+                f"{oral_section['ustni_vyhovujici']}/{oral_section['ustni_celkem']} ({oral_pct} %)"
+                if oral_section["ustni_vyhovujici"] is not None
+                else f"{oral_pct} %"
+            )
+            raise DocumentValidationError(
+                f"Rozporný výsledek ústní části zkoušky pro osvědčení: {detail_str} nesplňuje povinnou hranici "
+                f"{PASSING_SCORE_PCT:.0f} %; nelze vydat osvědčení ani při textovém hodnocení 'Prospěl'."
+            )
+        if require_examiner_proof and oral_pct is None and not text_oral_scores:
+            raise DocumentValidationError(
+                "V přísném režimu nelze vystavit osvědčení pouze na základě slovního 'Prospěl' bez doloženého "
+                "ústního skóre nebo počtu vyhovujících ústních odpovědí ('ustni_vyhovujici'/'ustni_celkem', "
+                "'ustni_okruhy' s hodnocením nebo 'ustni_skore_pct')."
+            )
 
         nesplnene_osv: list[str] = []
         chybejici_osv: list[str] = []
+        written_count_pct = score_info.get("pisemna_spravne_pct")
         if float(skore_pct) < PASSING_SCORE_PCT:
             nesplnene_osv.append("pisemny_test")
+        elif written_count_pct is not None and float(written_count_pct) < PASSING_SCORE_PCT:
+            nesplnene_osv.append(
+                f"pisemny_test_spravne_odpovedi ({score_info.get('spravne_odpovedi')}/{score_info.get('celkem_otazek')} = {written_count_pct} % < {PASSING_SCORE_PCT:.0f} %)"
+            )
         for pre_key in ("predpoklad_vzdelani", "predpoklad_praxe", "predpoklad_zdravotni"):
             if pre_key in payload and payload.get(pre_key) is not None:
                 if not _parse_bool_flag(payload.get(pre_key), pre_key):
@@ -1567,8 +1771,9 @@ def build_document_context(
         else:
             parsed_expiry = parse_iso_date(platnost_raw, "platnost_do")
             if parsed_expiry != expected_expiry:
+                anchor_label = "datum_vydani" if issue_date != exam_date else "provedeno"
                 raise DocumentValidationError(
-                    f"Pole 'platnost_do' ({parsed_expiry.isoformat()}) musí být přesně +3 roky od 'provedeno' ({expected_expiry.isoformat()})."
+                    f"Pole 'platnost_do' ({parsed_expiry.isoformat()}) musí být přesně +3 roky od '{anchor_label}' ({expected_expiry.isoformat()})."
                 )
             ctx["platnost_do"] = parsed_expiry.isoformat()
     elif kind == "protokol":
@@ -1595,54 +1800,103 @@ def build_document_context(
         ctx["predpoklad_zdravotni"] = _parse_bool_flag(payload.get("predpoklad_zdravotni"), "predpoklad_zdravotni")
         ctx["kurz"] = _require_non_empty_str(payload, "kurz")
 
-        oral_section = _validate_oral_section(payload)
-        ctx["ustni_okruhy"] = oral_section["ustni_okruhy"]
-        if oral_section["ustni_vyhovujici"] is not None and oral_section["ustni_celkem"] is not None:
-            ctx["ustni_vyhovujici"] = oral_section["ustni_vyhovujici"]
-            ctx["ustni_celkem"] = oral_section["ustni_celkem"]
-        if oral_section["ustni_skore_pct"] is not None:
-            ctx["ustni_skore_pct"] = oral_section["ustni_skore_pct"]
-
-        oral_vysledek = _optional_str(payload, "ustni_vysledek")
-        oral_hodnoceni = _optional_str(payload, "ustni_hodnoceni")
-        ctx["ustni_hodnoceni"] = oral_hodnoceni or _require_non_empty_str(payload, "ustni_vysledek")
-        if oral_vysledek is not None:
-            ctx["ustni_vysledek"] = oral_vysledek
+        written_count_pct = score_info.get("pisemna_spravne_pct")
+        written_passed = (
+            float(skore_pct) >= PASSING_SCORE_PCT
+            and (written_count_pct is None or float(written_count_pct) >= PASSING_SCORE_PCT)
+        )
         vyrok = _normalize_verdict(_require_non_empty_str(payload, "celkovy_vyrok"))
         ctx["celkovy_vyrok"] = vyrok
 
-        oral_status = _classify_oral_result(oral_vysledek, oral_hodnoceni)
+        oral_vysledek = _optional_str(payload, "ustni_vysledek")
+        oral_hodnoceni = _optional_str(payload, "ustni_hodnoceni")
+        oral_section = _validate_oral_section(payload, require_okruhy=written_passed)
         oral_pct = oral_section["ustni_skore_pct"]
         text_oral_scores = _extract_oral_scores_from_text(oral_vysledek, oral_hodnoceni)
-        for label_txt, txt_pct in text_oral_scores:
-            if oral_pct is not None and abs(txt_pct - float(oral_pct)) > SCORE_PCT_TOLERANCE:
+
+        if not written_passed:
+            # K ústní části lze přistoupit až po úspěšné písemné zkoušce (>= 80 % správných odpovědí i bodů).
+            has_performed_oral_score = (
+                oral_pct is not None
+                or oral_section["ustni_vyhovujici"] is not None
+                or bool(text_oral_scores)
+            )
+            oral_status_failed_written = _classify_oral_result(oral_vysledek, oral_hodnoceni)
+            oral_is_explicit_not_held = any(
+                t is not None and _ORAL_NOT_HELD_RE.search(_strip_diacritics_lower(t))
+                for t in (oral_vysledek, oral_hodnoceni)
+            )
+            written_fail_detail = (
+                f"{score_info.get('spravne_odpovedi')}/{score_info.get('celkem_otazek')} správných odpovědí = {written_count_pct} % < {PASSING_SCORE_PCT:.0f} %"
+                if (written_count_pct is not None and float(written_count_pct) < PASSING_SCORE_PCT)
+                else f"{skore_pct} % < {PASSING_SCORE_PCT:.0f} %"
+            )
+            if vyrok == "PROSPĚL":
                 raise DocumentValidationError(
-                    f"Rozporný údaj '{label_txt}' ({_normalize_number(txt_pct)} %) v textovém hodnocení ústní části "
-                    f"vůči doloženému ústnímu výsledku ({oral_pct} %)."
+                    f"Nelze vystavit kladný protokol komise (PROSPĚL) při neúspěšné písemné zkoušce ({written_fail_detail}; "
+                    f"povinných je alespoň {PASSING_SCORE_PCT:.0f} % správných odpovědí i bodů)."
                 )
-            if txt_pct < PASSING_SCORE_PCT:
-                if oral_status == "passed" or vyrok == "PROSPĚL":
+            if has_performed_oral_score or (require_examiner_proof and oral_status_failed_written == "passed" and not oral_is_explicit_not_held):
+                raise DocumentValidationError(
+                    f"K ústní části zkoušky lze přistoupit až po úspěšné písemné části (>= {PASSING_SCORE_PCT:.0f} % správných odpovědí i bodů); "
+                    f"při neúspěšném písemném výsledku ({written_fail_detail}) nesmí být zapsán provedený výsledek ústní zkoušky."
+                )
+            ctx["ustni_konana"] = False
+            ctx["ustni_okruhy"] = []
+            ctx["ustni_vysledek"] = "Nekonána (neúspěšná písemná část)"
+            ctx["ustni_hodnoceni"] = (
+                "Ústní část zkoušky se nekonala — uchazeč nesplnil povinnou hranici 80 % v písemné části."
+            )
+            oral_status = "not_held"
+        else:
+            ctx["ustni_konana"] = True
+            ctx["ustni_okruhy"] = oral_section["ustni_okruhy"]
+            if oral_section["ustni_vyhovujici"] is not None and oral_section["ustni_celkem"] is not None:
+                ctx["ustni_vyhovujici"] = oral_section["ustni_vyhovujici"]
+                ctx["ustni_celkem"] = oral_section["ustni_celkem"]
+            if oral_section["ustni_skore_pct"] is not None:
+                ctx["ustni_skore_pct"] = oral_section["ustni_skore_pct"]
+
+            ctx["ustni_hodnoceni"] = oral_hodnoceni or _require_non_empty_str(payload, "ustni_vysledek")
+            if oral_vysledek is not None:
+                ctx["ustni_vysledek"] = oral_vysledek
+
+            oral_status = _classify_oral_result(oral_vysledek, oral_hodnoceni)
+            for label_txt, txt_pct in text_oral_scores:
+                if oral_pct is not None and abs(txt_pct - float(oral_pct)) > SCORE_PCT_TOLERANCE:
                     raise DocumentValidationError(
-                        f"Rozporný výsledek ústní části zkoušky: textové hodnocení obsahuje '{label_txt}' "
-                        f"({_normalize_number(txt_pct)} % < {PASSING_SCORE_PCT:.0f} %); nelze vydat kladný protokol ani přes 'Prospěl'."
+                        f"Rozporný údaj '{label_txt}' ({_normalize_number(txt_pct)} %) v textovém hodnocení ústní části "
+                        f"vůči doloženému ústnímu výsledku ({oral_pct} %)."
+                    )
+                if txt_pct < PASSING_SCORE_PCT:
+                    if oral_status == "passed" or vyrok == "PROSPĚL":
+                        raise DocumentValidationError(
+                            f"Rozporný výsledek ústní části zkoušky: textové hodnocení obsahuje '{label_txt}' "
+                            f"({_normalize_number(txt_pct)} % < {PASSING_SCORE_PCT:.0f} %); nelze vydat kladný protokol ani přes 'Prospěl'."
+                        )
+                    oral_status = "failed"
+            if oral_pct is not None and float(oral_pct) < PASSING_SCORE_PCT:
+                if oral_status == "passed" or vyrok == "PROSPĚL":
+                    detail_str = (
+                        f"{oral_section['ustni_vyhovujici']}/{oral_section['ustni_celkem']} ({oral_pct} %)"
+                        if oral_section["ustni_vyhovujici"] is not None
+                        else f"{oral_pct} %"
+                    )
+                    raise DocumentValidationError(
+                        f"Rozporný výsledek ústní části zkoušky: {detail_str} nesplňuje povinnou hranici "
+                        f"{PASSING_SCORE_PCT:.0f} %; nelze vydat kladný protokol ani při textovém hodnocení 'Prospěl'."
                     )
                 oral_status = "failed"
-        if oral_pct is not None and float(oral_pct) < PASSING_SCORE_PCT:
-            if oral_status == "passed" or vyrok == "PROSPĚL":
-                detail_str = (
-                    f"{oral_section['ustni_vyhovujici']}/{oral_section['ustni_celkem']} ({oral_pct} %)"
-                    if oral_section["ustni_vyhovujici"] is not None
-                    else f"{oral_pct} %"
-                )
+            if require_examiner_proof and vyrok == "PROSPĚL" and oral_pct is None and not text_oral_scores:
                 raise DocumentValidationError(
-                    f"Rozporný výsledek ústní části zkoušky: {detail_str} nesplňuje povinnou hranici "
-                    f"{PASSING_SCORE_PCT:.0f} %; nelze vydat kladný protokol ani při textovém hodnocení 'Prospěl'."
+                    "V přísném režimu nelze vystavit kladný protokol pouze na základě slovního 'Prospěl' bez doloženého "
+                    "ústního skóre nebo počtu vyhovujících ústních odpovědí ('ustni_vyhovujici'/'ustni_celkem', "
+                    "'ustni_okruhy' s hodnocením nebo 'ustni_skore_pct')."
                 )
-            oral_status = "failed"
 
         nesplnene_podminky: list[str] = []
         chybejici_podklady: list[str] = []
-        if float(skore_pct) < PASSING_SCORE_PCT:
+        if not written_passed:
             nesplnene_podminky.append("pisemny_test")
         if not ctx["predpoklad_vzdelani"]:
             nesplnene_podminky.append("predpoklad_vzdelani")
@@ -1675,8 +1929,9 @@ def build_document_context(
             else:
                 parsed_expiry = parse_iso_date(platnost_raw, "platnost_do")
                 if parsed_expiry != expected_expiry:
+                    anchor_label = "datum_vydani" if issue_date != exam_date else "provedeno"
                     raise DocumentValidationError(
-                        f"Pole 'platnost_do' ({parsed_expiry.isoformat()}) musí být přesně +3 roky od 'provedeno' ({expected_expiry.isoformat()})."
+                        f"Pole 'platnost_do' ({parsed_expiry.isoformat()}) musí být přesně +3 roky od '{anchor_label}' ({expected_expiry.isoformat()})."
                     )
                 ctx["platnost_do"] = parsed_expiry.isoformat()
         elif platnost_raw is not None and str(platnost_raw).strip():

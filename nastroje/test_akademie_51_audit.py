@@ -169,12 +169,12 @@ class TestAuditItem06CommissionProtocolMath(unittest.TestCase):
         with self.assertRaises(akademie_doklady.DocumentValidationError):
             akademie_doklady.build_document_context(unverified_weighted, template_kind="protokol")
 
-        # 4. Vážený test S konkrétními vahami archu (10x2 b. + 10x1 b. = 30 b.; pro 15/20 je rozsah 20..25 b.) -> 24/30 projde!
+        # 4. Vážený test S konkrétními vahami archu (10x2 b. + 10x1 b. = 30 b.; 16/20 = 80 % správných i 24/30 = 80 % bodů) -> projde!
         weights_30 = [2] * 10 + [1] * 10
         weighted_ok = self._base_protocol_payload(
             pisemna_body_dosazene=24,
             pisemna_body_max=30,
-            spravne_odpovedi=15,
+            spravne_odpovedi=16,
             celkem_otazek=20,
             arch_vahy=weights_30,
             arch_verze="2027-01-r2",
@@ -185,7 +185,7 @@ class TestAuditItem06CommissionProtocolMath(unittest.TestCase):
         self.assertEqual(ctx_w["skore_pct"], 80)
         self.assertEqual(ctx_w["pisemna_body_dosazene"], 24)
         self.assertEqual(ctx_w["pisemna_body_max"], 30)
-        self.assertEqual(ctx_w["spravne_odpovedi"], 15)
+        self.assertEqual(ctx_w["spravne_odpovedi"], 16)
         self.assertEqual(ctx_w["celkem_otazek"], 20)
         self.assertEqual(ctx_w["arch_rezim"], "vazeny")
         self.assertEqual(ctx_w["platnost_do"], "2030-01-14")
@@ -205,17 +205,17 @@ class TestAuditItem06CommissionProtocolMath(unittest.TestCase):
                 with self.assertRaises(akademie_doklady.DocumentValidationError):
                     akademie_doklady.build_document_context(imp, template_kind="protokol")
 
-        # 6. Vyhodnocení přímo z odpovědního archu (arch_odpovedi) s přesnými vahami projde a blokuje jakýkoli rozpor.
+        # 6. Vyhodnocení přímo z odpovědního archu (arch_odpovedi) s přesnými vahami projde (>= 80 % správných i bodů) a blokuje jakýkoli rozpor.
         sheet_ok = self._base_protocol_payload(
-            arch_odpovedi=[{"spravne": True, "vaha": 2}] * 9
-            + [{"spravne": False, "vaha": 2}]
-            + [{"spravne": True, "vaha": 1}] * 6
-            + [{"spravne": False, "vaha": 1}] * 4,
+            arch_odpovedi=[{"spravne": True, "vaha": 2}] * 8
+            + [{"spravne": False, "vaha": 2}] * 2
+            + [{"spravne": True, "vaha": 1}] * 8
+            + [{"spravne": False, "vaha": 1}] * 2,
         )
         ctx_sheet = akademie_doklady.build_document_context(sheet_ok, template_kind="protokol")
         self.assertEqual(ctx_sheet["pisemna_body_dosazene"], 24)
         self.assertEqual(ctx_sheet["pisemna_body_max"], 30)
-        self.assertEqual(ctx_sheet["spravne_odpovedi"], 15)
+        self.assertEqual(ctx_sheet["spravne_odpovedi"], 16)
         self.assertEqual(ctx_sheet["celkem_otazek"], 20)
         self.assertEqual(ctx_sheet["skore_pct"], 80)
 

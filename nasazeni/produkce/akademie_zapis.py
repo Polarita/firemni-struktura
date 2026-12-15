@@ -644,7 +644,13 @@ def build_access_email_payload(
             f"Pokud heslo neznáte, obnovíte jej na adrese {reset_url}."
         )
     else:
-        pwd_part = f" Dočasné heslo: {temp_password} (po prvním přihlášení si zvolíte vlastní heslo)." if temp_password else ""
+        if temp_password:
+            pwd_part = f" Dočasné heslo: {temp_password} (po prvním přihlášení si zvolíte vlastní heslo)."
+        else:
+            pwd_part = (
+                f" První heslo pro přihlášení nastavíte okamžitě na adrese {reset_url} "
+                f"(zadáním přihlašovacího jména nebo e-mailu {email})."
+            )
         login_line = f"Přihlašovací jméno: {login_name}.{pwd_part}"
 
     subject = f"Přístup do Akademie Polarita — {course_label} (objednávka {order_ref})"
@@ -792,12 +798,33 @@ def build_forpsi_smtp_sender(
             else:
                 client = smtplib.SMTP_SSL(host, port, context=ssl_ctx, timeout=timeout)
 
+            data_phase_verified = False
+            observed_data_response = ""
             try:
                 if use_starttls:
                     client.ehlo()
                     client.starttls(context=ssl_ctx)
                     client.ehlo()
                 client.login(user, password)
+                orig_data = getattr(client, "data", None)
+                if callable(orig_data):
+                    def _wrapped_data(msg_data: Any) -> tuple[int, bytes]:
+                        nonlocal data_phase_verified, observed_data_response
+                        d_code, d_msg = orig_data(msg_data)
+                        msg_txt = (
+                            d_msg.decode("utf-8", errors="replace").strip()
+                            if isinstance(d_msg, (bytes, bytearray))
+                            else str(d_msg or "").strip()
+                        )
+                        if int(d_code) != 250:
+                            raise SmtpDeliveryError(
+                                f"SMTP server nepotvrdil dokončení fáze DATA kódem 250: {d_code} {msg_txt}"
+                            )
+                        data_phase_verified = True
+                        observed_data_response = f"250 {msg_txt}" if msg_txt else "250 OK"
+                        return d_code, d_msg
+
+                    client.data = _wrapped_data
                 refused = client.send_message(msg)
                 if not isinstance(refused, Mapping):
                     raise SmtpDeliveryError(
@@ -805,7 +832,11 @@ def build_forpsi_smtp_sender(
                     )
                 if refused:
                     raise SmtpDeliveryError(f"SMTP server odmítl příjemce: {sorted(refused.keys())}")
-                smtp_response = "250 OK"
+                if callable(orig_data) and not data_phase_verified:
+                    raise SmtpDeliveryError(
+                        "SMTP klient neprovedl dokončení fáze DATA (chybí potvrzení 250 po přenosu těla zprávy)."
+                    )
+                smtp_response = observed_data_response or "250 OK"
             finally:
                 try:
                     client.quit()
@@ -821,8 +852,11 @@ def build_forpsi_smtp_sender(
             "ok": True,
             "accepted": True,
             "sent": True,
-            "delivered": True,
+            "relay_accepted": True,
+            "mailbox_delivered": False,
+            "delivery_stage": "relay_accepted_data_250",
             "transport_confirmed": True,
+            "data_completed": True,
             "transport": "forpsi_smtp_starttls" if use_starttls else "forpsi_smtp_ssl",
             "host": host,
             "port": port,
@@ -920,6 +954,30 @@ _SMTP_NEGATIVE_TEXT_RE = re.compile(
     r"relay\s+access\s+denied|undeliverable|not\s+delivered|delivery\s+failed|denied)\b",
     re.IGNORECASE,
 )
+_SMTP_ACCEPTED_PHASES = frozenset({
+    "data",
+    "data_end",
+    "end_of_data",
+    "data_complete",
+    "data_completed",
+    "message_accepted",
+})
+_SMTP_TRANSCRIPT_CMD_RE = re.compile(
+    r"^(?:[CS]\s*:\s*|>{1,2}\s*|<{1,2}\s*)?"
+    r"(HELO|EHLO|MAIL\s+FROM|RCPT\s+TO|DATA|STARTTLS|AUTH|RSET|NOOP|VRFY|EXPN|QUIT)\b",
+    re.IGNORECASE,
+)
+_SMTP_TRANSCRIPT_PREFIX_RE = re.compile(r"^(?:[CS]\s*:\s*|<{1,2}\s*|>{1,2}\s*)")
+_SMTP_PRE_DATA_250_TEXT_RE = re.compile(
+    r"(?:"
+    r"\b(?:hello|helo|ehlo|pleased\s+to\s+meet|at\s+your\s+service)\b|"
+    r"\b(?:pipelining|starttls|8bitmime|smtputf8|enhancedstatuscodes|chunking|etrn|vrfy|expn)\b|"
+    r"^250[ -](?:SIZE(?:\s+\d+)?|AUTH(?:[ =].*)?|DSN|HELP)\b|"
+    r"\b(?:sender\s+ok|originator\s+ok|mail\s+from|recipient\s+ok|rcpt\s+to|reset\s+state|noop\s+ok|rset\s+ok)\b|"
+    r"(?:^|\s)2\.1\.\d{1,3}(?:\s|$)"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _parse_smtp_int_code(raw: Any) -> int | None:
@@ -942,12 +1000,110 @@ def _reject_non_data_smtp_code(code_val: int) -> str | None:
     return f"SMTP kód {code_val} není platné potvrzení přijetí zprávy po DATA (očekáváno 250)."
 
 
+def _inspect_smtp_transcript_lines(lines: Sequence[str]) -> tuple[int | None, list[int], str | None]:
+    """Ověří SMTP transkript dle RFC 5321 Section 4.1.1.4: vyžaduje průchod fází DATA (DATA / 354) a finální '250 '."""
+    line_codes: list[int] = []
+    saw_data_cmd = False
+    saw_354 = False
+    in_data_reply = False
+    data_final_250 = False
+    post_data_unterminated = False
+
+    for raw_ln in lines:
+        ln = _SMTP_TRANSCRIPT_PREFIX_RE.sub("", str(raw_ln or "").lstrip(" \t")).strip()
+        if not ln:
+            continue
+        if ln == ".":
+            continue
+        m_cmd = _SMTP_TRANSCRIPT_CMD_RE.match(ln)
+        if m_cmd:
+            cmd = re.sub(r"\s+", " ", m_cmd.group(1).upper())
+            if cmd == "DATA":
+                saw_data_cmd = True
+                in_data_reply = True
+                data_final_250 = False
+                post_data_unterminated = False
+            elif cmd == "QUIT":
+                # QUIT smí následovat až po dokončeném 250 po DATA.
+                continue
+            elif cmd in {"RSET", "HELO", "EHLO", "MAIL FROM", "RCPT TO"}:
+                if saw_data_cmd and not data_final_250:
+                    return None, line_codes, f"Příkaz {cmd} přerušil nedokončenou fázi SMTP DATA."
+            continue
+
+        m_neg = _SMTP_NEG_LINE_CODE_RE.match(ln)
+        if m_neg:
+            neg_code = int(m_neg.group(1))
+            line_codes.append(neg_code)
+            return neg_code, line_codes, f"SMTP transkript obsahuje chybový kód {neg_code}: {ln!r}"
+
+        m_line = _SMTP_LINE_CODE_RE.match(ln)
+        if not m_line:
+            continue
+        code_val = int(m_line.group(1))
+        sep = m_line.group(2)
+        line_codes.append(code_val)
+
+        if code_val == 354:
+            saw_354 = True
+            in_data_reply = True
+            data_final_250 = False
+            post_data_unterminated = False
+            continue
+
+        if in_data_reply and (saw_data_cmd or saw_354):
+            if code_val == 221 and data_final_250:
+                continue
+            if code_val != 250:
+                return code_val, line_codes, f"SMTP odpověď po fázi DATA musí být 250, nikoli {code_val} ({ln!r})."
+            for m_enh in _SMTP_ENHANCED_CODE_RE.finditer(ln):
+                if m_enh.group(1) in {"4", "5"}:
+                    enh = f"{m_enh.group(1)}.{m_enh.group(2)}.{m_enh.group(3)}"
+                    return None, line_codes, f"SMTP DATA odpověď obsahuje chybový rozšířený kód {enh}: {ln!r}"
+            if _SMTP_NEGATIVE_TEXT_RE.search(ln):
+                return None, line_codes, f"SMTP DATA odpověď hlásí odmítnutí nebo selhání doručení: {ln!r}"
+            if sep == "-":
+                post_data_unterminated = True
+                data_final_250 = False
+            elif sep == " ":
+                if _SMTP_PRE_DATA_250_TEXT_RE.search(ln):
+                    return None, line_codes, f"SMTP odpověď '250 ' odpovídá před-DATA fázi, nikoli přijetí zprávy po DATA: {ln!r}"
+                post_data_unterminated = False
+                data_final_250 = True
+            else:
+                return None, line_codes, f"SMTP odpověď po DATA musí mít dokončený tvar '250 ' s mezerou: {ln!r}"
+
+    if not (saw_data_cmd or saw_354):
+        return (
+            None,
+            line_codes,
+            "SMTP přenos nedoložil fázi DATA (chybí příkaz DATA / odpověď 354; potvrzení z fáze HELO/EHLO/MAIL/RCPT nestačí).",
+        )
+    if post_data_unterminated or not data_final_250:
+        return (
+            None,
+            line_codes,
+            "SMTP fáze DATA nebyla řádně dokončena finálním řádkem '250 ' (RFC 5321 Section 4.1.1.4).",
+        )
+    return 250, line_codes, None
+
+
 def _inspect_smtp_response_text(text: str) -> tuple[int | None, list[int], str | None]:
     """Analyzuje text odpovědi vzdáleného SMTP serveru dle RFC 5321 DATA a vrátí (finální_kód, všechny_kódy, důvod_odmítnutí)."""
     raw_lines = [ln.lstrip(" \t") for ln in re.split(r"\r\n|\r|\n", text)]
     lines = [ln for ln in raw_lines if ln.strip()]
     if not lines:
         return None, [], "Prázdná odpověď vzdáleného SMTP serveru."
+
+    # Pokud text obsahuje SMTP příkazy (HELO/EHLO/MAIL FROM/RCPT TO/DATA/QUIT) nebo stav 354,
+    # vyhodnoť jej jako celý transkript a vyžaduj průchod fází DATA -> finální '250 '.
+    has_transcript_markers = any(
+        _SMTP_TRANSCRIPT_CMD_RE.match(_SMTP_TRANSCRIPT_PREFIX_RE.sub("", ln))
+        or re.match(r"^(?:[CS]\s*:\s*|<{1,2}\s*|>{1,2}\s*)?354(?:[ -]|$)", ln)
+        for ln in lines
+    )
+    if has_transcript_markers:
+        return _inspect_smtp_transcript_lines(lines)
 
     line_codes: list[int] = []
     final_is_completed_250 = False
@@ -971,6 +1127,13 @@ def _inspect_smtp_response_text(text: str) -> tuple[int | None, list[int], str |
         if non_data_reason is not None:
             return code_val, line_codes, f"{non_data_reason} ({ln!r})"
 
+        if _SMTP_PRE_DATA_250_TEXT_RE.search(ln):
+            return (
+                None,
+                line_codes,
+                f"SMTP odpověď 250 pochází z před-DATA fáze (HELO/EHLO/MAIL/RCPT), nikoli z dokončení DATA: {ln!r}",
+            )
+
         if sep == "-":
             if is_last:
                 return (
@@ -979,8 +1142,13 @@ def _inspect_smtp_response_text(text: str) -> tuple[int | None, list[int], str |
                     f"Víceřádková SMTP odpověď '250-' nebyla řádně ukončena finálním řádkem '250 ': {ln!r}",
                 )
         elif sep == " ":
-            if is_last:
-                final_is_completed_250 = True
+            if not is_last:
+                return (
+                    None,
+                    line_codes,
+                    f"Více samostatných '250 ' řádků bez předchozí fáze DATA/354 nelze přijmout jako potvrzení DATA: {ln!r}",
+                )
+            final_is_completed_250 = True
         else:
             return (
                 None,
@@ -1140,6 +1308,39 @@ def _evaluate_sender_confirmation(
                     if r_err or r_final not in _SMTP_ACCEPTED_DATA_CODES:
                         return False, "send_failed", f"Příjemce {target} nemá dokončenou SMTP 250 odpověď: {r_err or entry!r}"
 
+    # Kontrola explicitního příznaku fáze SMTP DATA (nikdy nepřijmout HELO/EHLO/MAIL FROM/RCPT TO).
+    for data_flag_key in ("data_completed", "data_phase_completed", "data_sent"):
+        if data_flag_key in sender_res and sender_res.get(data_flag_key) is not True:
+            return (
+                False,
+                "send_failed",
+                f"SMTP přenos nepotvrdil dokončení fáze DATA ({data_flag_key}={sender_res.get(data_flag_key)!r}).",
+            )
+
+    for phase_key in ("smtp_phase", "phase", "smtp_stage", "stage", "smtp_command", "last_command"):
+        raw_phase = sender_res.get(phase_key)
+        if raw_phase not in (None, ""):
+            norm_phase = re.sub(r"[\s-]+", "_", str(raw_phase).strip().lower())
+            if norm_phase not in _SMTP_ACCEPTED_PHASES:
+                return (
+                    False,
+                    "send_failed",
+                    f"SMTP potvrzení z fáze '{raw_phase}' (pole '{phase_key}') nestačí — vyžadováno dokončení fáze DATA (RFC 5321 Section 4.1.1.4).",
+                )
+
+    for transcript_key in ("smtp_transcript", "transcript", "session_log", "smtp_log"):
+        raw_transcript = sender_res.get(transcript_key)
+        if raw_transcript not in (None, "", []):
+            if isinstance(raw_transcript, str):
+                t_lines = [ln for ln in re.split(r"\r\n|\r|\n", raw_transcript) if ln.strip()]
+            elif isinstance(raw_transcript, (list, tuple)):
+                t_lines = [str(ln) for ln in raw_transcript if str(ln or "").strip()]
+            else:
+                return False, "send_failed", f"Neplatný formát SMTP transkriptu v poli '{transcript_key}'."
+            t_code, _t_codes, t_err = _inspect_smtp_transcript_lines(t_lines)
+            if t_err is not None or t_code not in _SMTP_ACCEPTED_DATA_CODES:
+                return False, "send_failed", f"Neplatný SMTP transkript v poli '{transcript_key}': {t_err or 'chybí 250 po DATA'}"
+
     # Kontrola všech explicitních číselných polí SMTP kódu (dle RFC 5321 DATA výhradně 250, nikdy 220/221/235).
     explicit_codes: list[tuple[str, int]] = []
     for code_key in ("smtp_code", "smtp_status", "status_code", "response_code", "code"):
@@ -1228,7 +1429,13 @@ def classify_mail_delivery_result(
     *,
     expected_recipient: str | None = None,
 ) -> dict[str, Any]:
-    """Fail-closed normalizace odpovědi libovolného mailového adaptéru."""
+    """Fail-closed normalizace odpovědi libovolného mailového adaptéru.
+
+    Rozlišuje převzetí SMTP přenašečem po dokončení fáze DATA (`relay_accepted=True`,
+    `mailbox_delivered=False`, `delivery_stage='relay_accepted_data_250'`) od prokázaného
+    doručení do cílové schránky (`mailbox_delivered=True`, `delivery_stage='mailbox_delivery_confirmed'`,
+    vyžadující explicitní důkaz typu DSN / IMAP / mailbox proof).
+    """
     confirmed, status, reason = _evaluate_sender_confirmation(
         sender_res,
         expected_recipient=expected_recipient,
@@ -1243,11 +1450,22 @@ def classify_mail_delivery_result(
                     if fc is not None:
                         resolved_code = fc
                         break
+        proof_type = str(sender_res.get("delivery_proof_type") or "").strip().lower()
+        mailbox_delivered = bool(
+            sender_res.get("mailbox_delivered") is True
+            or sender_res.get("dsn_delivered") is True
+            or sender_res.get("imap_delivery_confirmed") is True
+            or proof_type in {"dsn", "imap", "mailbox"}
+        )
+        delivery_stage = "mailbox_delivery_confirmed" if mailbox_delivered else "relay_accepted_data_250"
         return {
             "ok": True,
             "sent": True,
-            "delivered": True,
             "accepted": True,
+            "relay_accepted": True,
+            "mailbox_delivered": mailbox_delivered,
+            "delivered": mailbox_delivered,
+            "delivery_stage": delivery_stage,
             "transport_confirmed": True,
             "status": "sent",
             "smtp_code": resolved_code,
@@ -1258,8 +1476,11 @@ def classify_mail_delivery_result(
     return {
         "ok": False,
         "sent": False,
-        "delivered": False,
         "accepted": False,
+        "relay_accepted": False,
+        "mailbox_delivered": False,
+        "delivered": False,
+        "delivery_stage": "failed",
         "transport_confirmed": False,
         "status": status,
         "error": reason,

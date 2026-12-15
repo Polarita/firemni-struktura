@@ -65,6 +65,9 @@ try:
 except ImportError:
     kokpit_hlas = None
 import polarita_vlna34_portal  # noqa: E402
+import polarita_dilensky_terminal  # noqa: E402
+
+_LABEL_VERIFY_STORE = polarita_dilensky_terminal.LabelRegistryPgStore()
 
 
 class _UnixHTTPConnection(HTTPConnection):
@@ -3372,6 +3375,28 @@ class ProfilHandler(BaseHTTPRequestHandler):
 
         if path == "/health":
             self.send_json({"ok": polarita_vlna34_portal is not None, "service": "polarita-muj-profil", "vlna34_portal_loaded": polarita_vlna34_portal is not None, "vlna34_routes_count": len(polarita_vlna34_portal._GET_ROUTES) if polarita_vlna34_portal is not None else 0})
+            return
+
+        if path == "/dilna/stitek/overit":
+            qs_map = parse_qs(parsed.query, keep_blank_values=True)
+            fmt = (qs_map.get("format") or [""])[0].strip().lower()
+            accept = str(self.headers.get("Accept") or "").lower()
+            want_json = fmt == "json" or "application/json" in accept
+            target = "/dilna/stitek/overit" + (f"?{parsed.query}" if parsed.query else "")
+            try:
+                st_code, payload = polarita_dilensky_terminal.handle_public_label_verify(_LABEL_VERIFY_STORE, target)
+            except Exception:
+                st_code = 503
+                payload = {
+                    "stav": "NEDOSTUPNE",
+                    "valid": False,
+                    "error_code": "REGISTR_DOCASNE_NEDOSTUPNY",
+                    "verejna_zprava": "Evidence štítků je dočasně nedostupná. Zkuste ověření zopakovat později.",
+                }
+            if want_json:
+                self.send_json(payload, status=st_code)
+            else:
+                self.send_html(polarita_dilensky_terminal.render_label_verify_html(st_code, payload), status=st_code)
             return
 
         if path == "/brand/polarita-logo.jpg":

@@ -45,7 +45,7 @@ import polarita_terminy_sluzba as terminy_sluzba
 import polarita_van_wms as m14a
 import polarita_verejny_asistent as m17
 
-RELEASE_TAG = "Polarita-5.3"
+RELEASE_TAG = "Polarita-5.4"
 DEFAULT_PG_VM = "postgres-test"
 DEFAULT_PG_DB = "db_erp_lhutnik"
 DEFAULT_TERENNI_STORAGE_DIR = "/srv/polarita/data/terenni-protokoly"
@@ -117,6 +117,7 @@ _GET_ROUTES: frozenset[str] = frozenset({
     "/van-wms",
     "/van-wms/prijem",
     "/dilna",
+    "/dilna/stitek/soubor",
     "/svj",
     "/svj/acl-audit",
     "/jednoklik",
@@ -143,6 +144,7 @@ _POST_ROUTES: frozenset[str] = frozenset({
     "/van-wms/vydat",
     "/van-wms/prijem",
     "/dilna/zkouska",
+    "/dilna/stitek",
     "/dilna/pujcovna",
     "/svj/pozadavek",
     "/jednoklik/vytvorit",
@@ -972,6 +974,7 @@ class InMemoryVlna34Backend:
         self.state = deepcopy(initial_state) if initial_state is not None else _default_seed_state()
         self.state.setdefault("terenni_vyjezd", [])
         self.state.setdefault("dilna_zpusobilost", [])
+        self.state.setdefault("dilna_stitek_stav", {})
         self.state.setdefault("decisions_navrh", [])
         self.state.setdefault("svj_opravneni", [])
         self.state.setdefault("ocr_rozhodnuti", [])
@@ -980,8 +983,12 @@ class InMemoryVlna34Backend:
         self.state.setdefault("skoleni_terminy", load_canonical_exam_terms_2027())
         self._lock = threading.RLock()
         self._dilna_ver_seq = 1000
+        self._label_store = m14b.InMemoryLabelRegistryStore()
         self._info_posta = info_posta.InMemoryInfoPostaBackend()
         self._terminy = terminy_sluzba.InMemoryTerminyService(self.state, self._lock)
+
+    def get_label_store(self) -> m14b.InMemoryLabelRegistryStore:
+        return self._label_store
 
     def get_info_posta_backend(self) -> info_posta.InMemoryInfoPostaBackend:
         return self._info_posta
@@ -1279,6 +1286,225 @@ class InMemoryVlna34Backend:
             rec = dict(row)
             rec.setdefault("created_at", datetime.now(timezone.utc).isoformat())
             self.state["dilna_overeni"].insert(0, rec)
+
+    def update_dilna_verification_declaration_status(self, verification_id: str, declaration_status: str) -> None:
+        ver_id = str(verification_id).strip()
+        with self._lock:
+            for rec in self.state["dilna_overeni"]:
+                if str(rec.get("verification_id") or "") == ver_id:
+                    rec["declaration_status"] = str(declaration_status).strip().upper()
+                    break
+
+    def get_dilna_unit_state(self, unit_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            raw = self.state.setdefault("dilna_stitek_stav", {}).get(str(unit_id).strip())
+            return deepcopy(raw) if isinstance(raw, dict) else None
+
+    def save_dilna_unit_state(self, unit_id: str, unit_state: Mapping[str, Any]) -> None:
+        with self._lock:
+            self.state.setdefault("dilna_stitek_stav", {})[str(unit_id).strip()] = deepcopy(dict(unit_state))
+
+    def get_dilna_verification(self, verification_id: str) -> dict[str, Any] | None:
+        vid = str(verification_id or "").strip().upper()
+        with self._lock:
+            for rec in self.state["dilna_overeni"]:
+                if str(rec.get("verification_id") or "").strip().upper() == vid:
+                    return deepcopy(rec)
+        return None
+
+    def find_dilna_unit_states_by_sn(self, switchboard_sn: str) -> list[dict[str, Any]]:
+        sn_u = str(switchboard_sn or "").strip().upper()
+        with self._lock:
+            out: list[dict[str, Any]] = []
+            for ust in self.state.setdefault("dilna_stitek_stav", {}).values():
+                u = ust.get("unit") if isinstance(ust.get("unit"), Mapping) else {}
+                if str(u.get("serial_number") or "").strip().upper() == sn_u:
+                    out.append(deepcopy(ust))
+            return out
+
+    def find_dilna_unit_state_by_label_id(self, label_id: str) -> dict[str, Any] | None:
+        wanted = str(label_id or "").strip()
+        if not wanted:
+            return None
+        with self._lock:
+            for ust in self.state.setdefault("dilna_stitek_stav", {}).values():
+                u = ust.get("unit") if isinstance(ust.get("unit"), Mapping) else {}
+                cands = list((u.get("label_jobs") or {}).values()) + list(reversed(u.get("label_history") or []))
+                for cand in cands:
+                    if isinstance(cand, Mapping) and str(cand.get("label_id") or "") == wanted:
+                        return deepcopy(ust)
+        return None
+
+    def list_dilna_unit_states(self) -> list[dict[str, Any]]:
+        with self._lock:
+            vals = list(self.state.setdefault("dilna_stitek_stav", {}).values())
+            return deepcopy(vals)
+
+    def commit_dilna_stitek_tx(
+        self,
+        *,
+        unit_id: str,
+        label_records: Sequence[dict[str, Any]],
+        unit_state: Mapping[str, Any],
+        expected_state_version: int,
+        verification_decl_updates: Sequence[tuple[str, str]] = (),
+        require_latest_ver_ok: bool = False,
+    ) -> None:
+        uid = str(unit_id).strip()
+        with self._lock:
+            stav_map = self.state.setdefault("dilna_stitek_stav", {})
+            existing = stav_map.get(uid)
+            if not isinstance(existing, dict):
+                raise m14b.TerminalProblem(404, f"Rozváděč '{uid}' nenalezen.", error_code="ROZVADEC_NENALEZEN")
+            ex_u = existing.get("unit") if isinstance(existing.get("unit"), dict) else {}
+            new_u = unit_state.get("unit") if isinstance(unit_state.get("unit"), Mapping) else {}
+            if ex_u.get("case_id") != new_u.get("case_id") or ex_u.get("manufacturer_name") != new_u.get("manufacturer_name"):
+                raise m14b.TerminalProblem(
+                    409,
+                    "Rozváděč s tímto unit_id již patří jinému spisu nebo výrobci.",
+                    error_code="KUS_NELZE_PREPISOVAT",
+                )
+            cur_ver = int(existing.get("state_version") or 1)
+            if cur_ver != int(expected_state_version):
+                raise m14b.TerminalProblem(
+                    409,
+                    "Souběžný zápis nebo duplicitní tisk na stejném rozváděči byl odmítnut — obnovte stav kusu.",
+                    error_code="KONFLIKT_SOUBEZNEHO_TISKU",
+                )
+            if require_latest_ver_ok:
+                sn_u = str(ex_u.get("serial_number") or "").upper()
+                spis_u = str(ex_u.get("case_id") or "").upper()
+                mfr_u = str(ex_u.get("manufacturer_name") or "").strip().casefold()
+                latest_ov = None
+                for ov in self.state["dilna_overeni"]:
+                    pj = ov.get("payload_json") if isinstance(ov.get("payload_json"), Mapping) else {}
+                    ov_uid = str(pj.get("unit_id") or "").strip()
+                    if ov_uid == uid or (
+                        not ov_uid
+                        and str(ov.get("switchboard_sn") or "").upper() == sn_u
+                        and str(ov.get("spis_id") or "").upper() == spis_u
+                        and str(pj.get("manufacturer_name") or "Polarita s.r.o.").strip().casefold() == mfr_u
+                    ):
+                        latest_ov = ov
+                        break
+                if latest_ov is None or str(latest_ov.get("verdict") or "") != "VYHOVUJE" or str(latest_ov.get("declaration_status") or "") != "SIGNED":
+                    raise m14b.TerminalProblem(
+                        422,
+                        "Nejnovější kusové ověření rozváděče v databázi nevyhovělo nebo nemá podepsané prohlášení — operace se štítkem je zablokována.",
+                        error_code="NEJNOVJESI_OVERENI_NEVYHOVUJE",
+                    )
+            snap_rows = deepcopy(self._label_store.rows)
+            snap_stav = deepcopy(stav_map)
+            snap_overeni = deepcopy(self.state["dilna_overeni"])
+            try:
+                if label_records:
+                    self._label_store.upsert_labels_atomic(list(label_records))
+                new_state = deepcopy(dict(unit_state))
+                new_state["state_version"] = cur_ver + 1
+                stav_map[uid] = new_state
+                for vid, dstat in verification_decl_updates:
+                    for rec in self.state["dilna_overeni"]:
+                        if str(rec.get("verification_id") or "") == str(vid).strip():
+                            rec["declaration_status"] = str(dstat).strip().upper()
+            except Exception:
+                self._label_store.rows = snap_rows
+                self.state["dilna_stitek_stav"] = snap_stav
+                self.state["dilna_overeni"] = snap_overeni
+                raise
+
+    def commit_dilna_zkouska_tx(
+        self,
+        *,
+        verification_row: Mapping[str, Any],
+        unit_id: str,
+        unit_state: Mapping[str, Any],
+        expected_state_version: int | None,
+        revoked_label_records: Sequence[dict[str, Any]] = (),
+        verification_decl_updates: Sequence[tuple[str, str]] = (),
+        extra_unit_state_updates: Sequence[tuple[str, Mapping[str, Any], int | None]] = (),
+    ) -> None:
+        uid = str(unit_id).strip()
+        ver_id = str(verification_row["verification_id"]).strip()
+        with self._lock:
+            stav_map = self.state.setdefault("dilna_stitek_stav", {})
+            existing = stav_map.get(uid)
+            new_u = unit_state.get("unit") if isinstance(unit_state.get("unit"), Mapping) else {}
+            if expected_state_version is None:
+                if isinstance(existing, dict):
+                    ex_u = existing.get("unit") if isinstance(existing.get("unit"), dict) else {}
+                    if ex_u.get("case_id") != new_u.get("case_id") or ex_u.get("manufacturer_name") != new_u.get("manufacturer_name"):
+                        raise m14b.TerminalProblem(
+                            409,
+                            "Rozváděč s tímto unit_id již patří jinému spisu nebo výrobci.",
+                            error_code="KUS_NELZE_PREPISOVAT",
+                        )
+                    raise m14b.TerminalProblem(
+                        409,
+                        "Souběžné první založení téhož rozváděče bylo odmítnuto — obnovte stav kusu.",
+                        error_code="KONFLIKT_SOUBEZNEHO_TISKU",
+                    )
+                next_ver = 1
+            else:
+                if not isinstance(existing, dict):
+                    raise m14b.TerminalProblem(
+                        409,
+                        "Souběžná změna rozváděče — opakujte akci po obnovení stavu.",
+                        error_code="KONFLIKT_SOUBEZNEHO_TISKU",
+                    )
+                ex_u = existing.get("unit") if isinstance(existing.get("unit"), dict) else {}
+                if ex_u.get("case_id") != new_u.get("case_id") or ex_u.get("manufacturer_name") != new_u.get("manufacturer_name"):
+                    raise m14b.TerminalProblem(
+                        409,
+                        "Rozváděč s tímto unit_id již patří jinému spisu nebo výrobci.",
+                        error_code="KUS_NELZE_PREPISOVAT",
+                    )
+                cur_ver = int(existing.get("state_version") or 1)
+                if cur_ver != int(expected_state_version):
+                    raise m14b.TerminalProblem(
+                        409,
+                        "Souběžná změna rozváděče — opakujte akci po obnovení stavu.",
+                        error_code="KONFLIKT_SOUBEZNEHO_TISKU",
+                    )
+                next_ver = cur_ver + 1
+            if any(str(r.get("verification_id") or "") == ver_id for r in self.state["dilna_overeni"]):
+                raise m14b.TerminalProblem(
+                    409,
+                    f"Protokol kusového ověření '{ver_id}' již existuje (porušení unikátní identity).",
+                    error_code="DUPLICITNI_ID_OVERENI",
+                )
+            snap_rows = deepcopy(self._label_store.rows)
+            snap_stav = deepcopy(stav_map)
+            snap_overeni = deepcopy(self.state["dilna_overeni"])
+            try:
+                if revoked_label_records:
+                    self._label_store.upsert_labels_atomic(list(revoked_label_records))
+                rec = dict(verification_row)
+                rec.setdefault("created_at", datetime.now(timezone.utc).isoformat())
+                self.state["dilna_overeni"].insert(0, rec)
+                for vid, dstat in verification_decl_updates:
+                    for ov in self.state["dilna_overeni"]:
+                        if str(ov.get("verification_id") or "") == str(vid).strip():
+                            ov["declaration_status"] = str(dstat).strip().upper()
+                new_state = deepcopy(dict(unit_state))
+                new_state["state_version"] = next_ver
+                stav_map[uid] = new_state
+                for ex_uid, ex_state, ex_exp_ver in extra_unit_state_updates:
+                    ex_uid_c = str(ex_uid).strip()
+                    ex_cur = stav_map.get(ex_uid_c)
+                    if ex_exp_ver is not None and isinstance(ex_cur, dict) and int(ex_cur.get("state_version") or 1) != int(ex_exp_ver):
+                        raise m14b.TerminalProblem(
+                            409,
+                            "Souběžná změna staršího záznamu rozváděče — opakujte akci.",
+                            error_code="KONFLIKT_SOUBEZNEHO_TISKU",
+                        )
+                    ex_copy = deepcopy(dict(ex_state))
+                    ex_copy["state_version"] = (int(ex_exp_ver) + 1) if ex_exp_ver is not None else 1
+                    stav_map[ex_uid_c] = ex_copy
+            except Exception:
+                self._label_store.rows = snap_rows
+                self.state["dilna_stitek_stav"] = snap_stav
+                self.state["dilna_overeni"] = snap_overeni
+                raise
 
     def list_pujcovna_reservations(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -1699,6 +1925,23 @@ class InMemoryVlna34Backend:
     ) -> list[dict[str, Any]]:
         return self._terminy.list_waitlist(term_code=term_code, course_code=course_code)
 
+    def record_failed_exam_attempt(
+        self,
+        *,
+        participant_email: str = "",
+        ucastnik_kod: str = "",
+        course_code: str,
+        failed_exam_date: str,
+        protocol_no: str = "",
+    ) -> dict[str, Any]:
+        return self._terminy.record_failed_exam_attempt(
+            participant_email=participant_email,
+            ucastnik_kod=ucastnik_kod,
+            course_code=course_code,
+            failed_exam_date=failed_exam_date,
+            protocol_no=protocol_no,
+        )
+
     def enroll_waitlist_atomic(
         self,
         *,
@@ -1709,7 +1952,10 @@ class InMemoryVlna34Backend:
         capacity: int = 12,
         participant_email: str,
         participant_name: str,
+        ucastnik_kod: str = "",
         course_code: str = "",
+        last_failed_exam_date: str = "",
+        previous_failed_dates: Sequence[str] = (),
     ) -> dict[str, Any]:
         return self._terminy.enroll_waitlist_atomic(
             term_code=term_code,
@@ -1719,7 +1965,10 @@ class InMemoryVlna34Backend:
             capacity=capacity,
             participant_email=participant_email,
             participant_name=participant_name,
+            ucastnik_kod=ucastnik_kod,
             course_code=course_code,
+            last_failed_exam_date=last_failed_exam_date,
+            previous_failed_dates=previous_failed_dates,
         )
 
     def promote_next_waitlist(self, term_ref: str) -> str | None:
@@ -2178,6 +2427,344 @@ class PgLhutnikBackend:
             + ");"
         )
         self.run_sql(sql)
+
+    def get_label_store(self) -> m14b.LabelRegistryPgStore:
+        return m14b.LabelRegistryPgStore(
+            vm=self.vm,
+            database=self.database,
+            timeout=float(self.timeout),
+        )
+
+    def _ensure_dilna_stitek_stav_table(self) -> None:
+        if getattr(self, "_dilna_stitek_stav_ready", False):
+            return
+        self.run_sql(
+            "CREATE SCHEMA IF NOT EXISTS polarita_vlna34;\n"
+            "CREATE TABLE IF NOT EXISTS polarita_vlna34.dilna_stitek_stav (\n"
+            "  unit_id TEXT PRIMARY KEY,\n"
+            "  spis_id TEXT NOT NULL DEFAULT '',\n"
+            "  serial_number TEXT NOT NULL DEFAULT '',\n"
+            "  state_json JSONB NOT NULL DEFAULT '{}'::jsonb,\n"
+            "  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()\n"
+            ");\n"
+        )
+        self._dilna_stitek_stav_ready = True
+
+    def update_dilna_verification_declaration_status(self, verification_id: str, declaration_status: str) -> None:
+        self.run_sql(
+            "UPDATE polarita_vlna34.dilna_overeni SET declaration_status = "
+            + _sql_id(declaration_status)
+            + " WHERE verification_id = "
+            + _sql_id(verification_id)
+            + ";"
+        )
+
+    def get_dilna_unit_state(self, unit_id: str) -> dict[str, Any] | None:
+        try:
+            rows = self.query_json(
+                "SELECT state_json FROM polarita_vlna34.dilna_stitek_stav WHERE unit_id = "
+                + _sql_lit(str(unit_id).strip())
+                + " LIMIT 1"
+            )
+        except Exception as exc:
+            if "does not exist" in str(exc):
+                return None
+            raise
+        if not rows:
+            return None
+        val = rows[0].get("state_json")
+        return deepcopy(val) if isinstance(val, dict) else None
+
+    def save_dilna_unit_state(self, unit_id: str, unit_state: Mapping[str, Any]) -> None:
+        self._ensure_dilna_stitek_stav_table()
+        unit_obj = unit_state.get("unit") if isinstance(unit_state.get("unit"), Mapping) else {}
+        self.run_sql(
+            "INSERT INTO polarita_vlna34.dilna_stitek_stav (unit_id, spis_id, serial_number, state_json, updated_at) VALUES ("
+            + ", ".join([
+                _sql_lit(str(unit_id).strip()),
+                _sql_lit(str(unit_obj.get("case_id") or "")),
+                _sql_lit(str(unit_obj.get("serial_number") or "")),
+                _sql_json(dict(unit_state)),
+                "now()",
+            ])
+            + ") ON CONFLICT (unit_id) DO UPDATE SET "
+            "spis_id = EXCLUDED.spis_id, "
+            "serial_number = EXCLUDED.serial_number, "
+            "state_json = EXCLUDED.state_json, "
+            "updated_at = now();"
+        )
+
+    def get_dilna_verification(self, verification_id: str) -> dict[str, Any] | None:
+        try:
+            rows = self.query_json(
+                "SELECT verification_id, spis_id, switchboard_sn, points_checked, verdict, "
+                "protocol_sha256, declaration_status, verifier_id, instrument_code, payload_json, created_at "
+                "FROM polarita_vlna34.dilna_overeni WHERE verification_id = "
+                + _sql_lit(str(verification_id or "").strip())
+                + " LIMIT 1"
+            )
+        except Exception as exc:
+            if "does not exist" in str(exc):
+                return None
+            raise
+        return deepcopy(rows[0]) if rows else None
+
+    def find_dilna_unit_states_by_sn(self, switchboard_sn: str) -> list[dict[str, Any]]:
+        """Přímý neomezený SQL dotaz přes celou tabulku dilna_stitek_stav (bez LIMIT 50)."""
+        try:
+            rows = self.query_json(
+                "SELECT state_json FROM polarita_vlna34.dilna_stitek_stav "
+                "WHERE UPPER(serial_number) = UPPER(" + _sql_lit(str(switchboard_sn or "").strip()) + ") "
+                "ORDER BY updated_at DESC"
+            )
+        except Exception as exc:
+            if "does not exist" in str(exc):
+                return []
+            raise
+        return [deepcopy(r["state_json"]) for r in rows if isinstance(r.get("state_json"), dict)]
+
+    def find_dilna_unit_state_by_label_id(self, label_id: str) -> dict[str, Any] | None:
+        """Přímý neomezený SQL dotaz podle label_id napříč celou DB (bez LIMIT 50)."""
+        wanted = str(label_id or "").strip()
+        if not wanted:
+            return None
+        lid_lit = _sql_lit(wanted)
+        # 1. Rychlá indexovaná cesta přes registr dilna_stitky -> unit_id
+        try:
+            rows = self.query_json(
+                "SELECT s.state_json FROM polarita_vlna34.dilna_stitek_stav s "
+                "INNER JOIN polarita_vlna34.dilna_stitky d ON d.unit_id = s.unit_id "
+                f"WHERE d.label_id = {lid_lit} LIMIT 1"
+            )
+            if rows and isinstance(rows[0].get("state_json"), dict):
+                return deepcopy(rows[0]["state_json"])
+        except Exception as exc:
+            if "does not exist" not in str(exc):
+                raise
+        # 2. Přímý fallback přes JSONB label_jobs a label_history napříč celou tabulkou dilna_stitek_stav
+        try:
+            rows2 = self.query_json(
+                "SELECT s.state_json FROM polarita_vlna34.dilna_stitek_stav s "
+                "WHERE EXISTS ("
+                "  SELECT 1 FROM jsonb_each(COALESCE(s.state_json->'unit'->'label_jobs', '{}'::jsonb)) j "
+                f"  WHERE j.value->>'label_id' = {lid_lit}"
+                ") OR EXISTS ("
+                "  SELECT 1 FROM jsonb_array_elements(COALESCE(s.state_json->'unit'->'label_history', '[]'::jsonb)) h "
+                f"  WHERE h->>'label_id' = {lid_lit}"
+                ") LIMIT 1"
+            )
+        except Exception as exc:
+            if "does not exist" in str(exc):
+                return None
+            raise
+        if rows2 and isinstance(rows2[0].get("state_json"), dict):
+            return deepcopy(rows2[0]["state_json"])
+        return None
+
+    def list_dilna_unit_states(self) -> list[dict[str, Any]]:
+        try:
+            rows = self.query_json(
+                "SELECT state_json FROM polarita_vlna34.dilna_stitek_stav ORDER BY updated_at DESC LIMIT 50"
+            )
+        except Exception as exc:
+            if "does not exist" in str(exc):
+                return []
+            raise
+        return [deepcopy(r["state_json"]) for r in rows if isinstance(r.get("state_json"), dict)]
+
+    def _build_dilna_unit_state_plpgsql(
+        self,
+        unit_id: str,
+        unit_state: Mapping[str, Any],
+        *,
+        expected_state_version: int | None,
+    ) -> str:
+        uid = str(unit_id).strip()
+        unit_obj = unit_state.get("unit") if isinstance(unit_state.get("unit"), Mapping) else {}
+        spis_s = str(unit_obj.get("case_id") or "")
+        sn_s = str(unit_obj.get("serial_number") or "")
+        mfr_s = str(unit_obj.get("manufacturer_name") or "")
+        next_ver = (int(expected_state_version) + 1) if expected_state_version is not None else 1
+        state_copy = deepcopy(dict(unit_state))
+        state_copy["state_version"] = next_ver
+        uid_lit = _sql_lit(uid)
+        spis_lit = _sql_lit(spis_s)
+        sn_lit = _sql_lit(sn_s)
+        mfr_lit = _sql_lit(mfr_s)
+        json_lit = _sql_json(state_copy)
+
+        if expected_state_version is not None:
+            body = (
+                f"    UPDATE polarita_vlna34.dilna_stitek_stav SET\n"
+                f"        spis_id = {spis_lit},\n"
+                f"        serial_number = {sn_lit},\n"
+                f"        state_json = {json_lit},\n"
+                f"        updated_at = now()\n"
+                f"    WHERE unit_id = {uid_lit}\n"
+                f"      AND spis_id = {spis_lit}\n"
+                f"      AND COALESCE(state_json->'unit'->>'manufacturer_name', '') = {mfr_lit}\n"
+                f"      AND COALESCE((state_json->>'state_version')::int, 1) = {int(expected_state_version)};\n"
+                f"    GET DIAGNOSTICS v_rc = ROW_COUNT;\n"
+                f"    IF v_rc <> 1 THEN\n"
+                f"        IF EXISTS (\n"
+                f"            SELECT 1 FROM polarita_vlna34.dilna_stitek_stav\n"
+                f"            WHERE unit_id = {uid_lit}\n"
+                f"              AND (spis_id <> {spis_lit} OR COALESCE(state_json->'unit'->>'manufacturer_name', '') <> {mfr_lit})\n"
+                f"        ) THEN\n"
+                f"            RAISE EXCEPTION 'KUS_NELZE_PREPISOVAT:%', {uid_lit};\n"
+                f"        END IF;\n"
+                f"        RAISE EXCEPTION 'KONFLIKT_SOUBEZNEHO_ZAPISU:%', {uid_lit};\n"
+                f"    END IF;"
+            )
+        else:
+            # První založení kusu: PŘÍSNĚ ON CONFLICT DO NOTHING (nikdy bezpodmínečný DO UPDATE!)
+            body = (
+                f"    INSERT INTO polarita_vlna34.dilna_stitek_stav (unit_id, spis_id, serial_number, state_json, updated_at)\n"
+                f"    VALUES ({uid_lit}, {spis_lit}, {sn_lit}, {json_lit}, now())\n"
+                f"    ON CONFLICT (unit_id) DO NOTHING;\n"
+                f"    GET DIAGNOSTICS v_rc = ROW_COUNT;\n"
+                f"    IF v_rc <> 1 THEN\n"
+                f"        IF EXISTS (\n"
+                f"            SELECT 1 FROM polarita_vlna34.dilna_stitek_stav\n"
+                f"            WHERE unit_id = {uid_lit}\n"
+                f"              AND (spis_id <> {spis_lit} OR COALESCE(state_json->'unit'->>'manufacturer_name', '') <> {mfr_lit})\n"
+                f"        ) THEN\n"
+                f"            RAISE EXCEPTION 'KUS_NELZE_PREPISOVAT:%', {uid_lit};\n"
+                f"        END IF;\n"
+                f"        RAISE EXCEPTION 'KONFLIKT_SOUBEZNEHO_ZAPISU:%', {uid_lit};\n"
+                f"    END IF;"
+            )
+        tag = f"$polst_{secrets.token_hex(6)}$"
+        while tag in body:
+            tag = f"$polst_{secrets.token_hex(6)}$"
+        return f"DO {tag}\nDECLARE\n    v_rc integer;\nBEGIN\n{body}\nEND {tag};"
+
+    def _build_latest_ver_ok_guard_plpgsql(self, unit_id: str, unit_state: Mapping[str, Any]) -> str:
+        unit_obj = unit_state.get("unit") if isinstance(unit_state.get("unit"), Mapping) else {}
+        uid_lit = _sql_lit(str(unit_id).strip())
+        spis_lit = _sql_lit(str(unit_obj.get("case_id") or "").strip().upper())
+        sn_lit = _sql_lit(str(unit_obj.get("serial_number") or "").strip().upper())
+        mfr_lit = _sql_lit(str(unit_obj.get("manufacturer_name") or "Polarita s.r.o.").strip().lower())
+        body = (
+            f"    SELECT verification_id, verdict, declaration_status\n"
+            f"    INTO v_latest_id, v_latest_verdict, v_latest_decl\n"
+            f"    FROM polarita_vlna34.dilna_overeni\n"
+            f"    WHERE payload_json->>'unit_id' = {uid_lit}\n"
+            f"       OR (COALESCE(payload_json->>'unit_id', '') = ''\n"
+            f"           AND UPPER(switchboard_sn) = {sn_lit}\n"
+            f"           AND UPPER(spis_id) = {spis_lit}\n"
+            f"           AND LOWER(COALESCE(payload_json->>'manufacturer_name', 'polarita s.r.o.')) = {mfr_lit})\n"
+            f"    ORDER BY created_at DESC, verification_id DESC\n"
+            f"    LIMIT 1;\n"
+            f"    IF v_latest_id IS NULL OR v_latest_verdict <> 'VYHOVUJE' OR v_latest_decl <> 'SIGNED' THEN\n"
+            f"        RAISE EXCEPTION 'NEJNOVJESI_OVERENI_NEVYHOVUJE:%:%:%', COALESCE(v_latest_id, ''), COALESCE(v_latest_verdict, ''), COALESCE(v_latest_decl, '');\n"
+            f"    END IF;"
+        )
+        tag = f"$polver_{secrets.token_hex(6)}$"
+        while tag in body:
+            tag = f"$polver_{secrets.token_hex(6)}$"
+        return (
+            f"DO {tag}\n"
+            f"DECLARE\n"
+            f"    v_latest_id TEXT;\n"
+            f"    v_latest_verdict TEXT;\n"
+            f"    v_latest_decl TEXT;\n"
+            f"BEGIN\n{body}\nEND {tag};"
+        )
+
+    def commit_dilna_stitek_tx(
+        self,
+        *,
+        unit_id: str,
+        label_records: Sequence[dict[str, Any]],
+        unit_state: Mapping[str, Any],
+        expected_state_version: int,
+        verification_decl_updates: Sequence[tuple[str, str]] = (),
+        require_latest_ver_ok: bool = False,
+    ) -> None:
+        self._ensure_dilna_stitek_stav_table()
+        label_store = self.get_label_store()
+        extra_stmts: list[str] = []
+        if require_latest_ver_ok:
+            extra_stmts.append(self._build_latest_ver_ok_guard_plpgsql(unit_id, unit_state))
+        extra_stmts.append(
+            self._build_dilna_unit_state_plpgsql(
+                unit_id, unit_state, expected_state_version=int(expected_state_version)
+            )
+        )
+        for vid, dstat in verification_decl_updates:
+            extra_stmts.append(
+                "UPDATE polarita_vlna34.dilna_overeni SET declaration_status = "
+                + _sql_id(dstat)
+                + " WHERE verification_id = "
+                + _sql_id(vid)
+                + ";"
+            )
+        label_store.upsert_labels_atomic(
+            list(label_records),
+            extra_sql_statements=extra_stmts,
+            advisory_lock_key=f"dilna_unit:{str(unit_id).strip()}",
+        )
+
+    def commit_dilna_zkouska_tx(
+        self,
+        *,
+        verification_row: Mapping[str, Any],
+        unit_id: str,
+        unit_state: Mapping[str, Any],
+        expected_state_version: int | None,
+        revoked_label_records: Sequence[dict[str, Any]] = (),
+        verification_decl_updates: Sequence[tuple[str, str]] = (),
+        extra_unit_state_updates: Sequence[tuple[str, Mapping[str, Any], int | None]] = (),
+    ) -> None:
+        self._ensure_dilna_stitek_stav_table()
+        label_store = self.get_label_store()
+        insert_ver_sql = (
+            "INSERT INTO polarita_vlna34.dilna_overeni ("
+            "verification_id, spis_id, switchboard_sn, points_checked, verdict, "
+            "protocol_sha256, declaration_status, verifier_id, instrument_code, payload_json"
+            ") VALUES ("
+            + ", ".join([
+                _sql_id(verification_row["verification_id"]),
+                _sql_id(verification_row["spis_id"]),
+                _sql_id(verification_row["switchboard_sn"]),
+                _sql_int(verification_row["points_checked"]),
+                _sql_id(verification_row["verdict"]),
+                _sql_lit(verification_row["protocol_sha256"]),
+                _sql_id(verification_row["declaration_status"]),
+                _sql_lit(verification_row.get("verifier_id") or ""),
+                _sql_lit(verification_row.get("instrument_code") or ""),
+                _sql_json(verification_row.get("payload_json") or {}),
+            ])
+            + ");"
+        )
+        extra_stmts = [
+            insert_ver_sql,
+            self._build_dilna_unit_state_plpgsql(
+                unit_id, unit_state, expected_state_version=expected_state_version
+            ),
+        ]
+        lock_keys = [f"dilna_unit:{str(unit_id).strip()}"]
+        for ex_uid, ex_state, ex_exp_ver in extra_unit_state_updates:
+            lock_keys.append(f"dilna_unit:{str(ex_uid).strip()}")
+            extra_stmts.append(
+                self._build_dilna_unit_state_plpgsql(
+                    ex_uid, ex_state, expected_state_version=ex_exp_ver
+                )
+            )
+        for vid, dstat in verification_decl_updates:
+            extra_stmts.append(
+                "UPDATE polarita_vlna34.dilna_overeni SET declaration_status = "
+                + _sql_id(dstat)
+                + " WHERE verification_id = "
+                + _sql_id(vid)
+                + ";"
+            )
+        label_store.upsert_labels_atomic(
+            list(revoked_label_records),
+            extra_sql_statements=extra_stmts,
+            advisory_lock_keys=lock_keys,
+        )
 
     def list_pujcovna_reservations(self) -> list[dict[str, Any]]:
         return self.query_json(
@@ -2751,6 +3338,23 @@ class PgLhutnikBackend:
     ) -> list[dict[str, Any]]:
         return self._terminy.list_waitlist(term_code=term_code, course_code=course_code)
 
+    def record_failed_exam_attempt(
+        self,
+        *,
+        participant_email: str = "",
+        ucastnik_kod: str = "",
+        course_code: str,
+        failed_exam_date: str,
+        protocol_no: str = "",
+    ) -> dict[str, Any]:
+        return self._terminy.record_failed_exam_attempt(
+            participant_email=participant_email,
+            ucastnik_kod=ucastnik_kod,
+            course_code=course_code,
+            failed_exam_date=failed_exam_date,
+            protocol_no=protocol_no,
+        )
+
     def enroll_waitlist_atomic(
         self,
         *,
@@ -2761,7 +3365,10 @@ class PgLhutnikBackend:
         capacity: int = 12,
         participant_email: str,
         participant_name: str,
+        ucastnik_kod: str = "",
         course_code: str = "",
+        last_failed_exam_date: str = "",
+        previous_failed_dates: Sequence[str] = (),
     ) -> dict[str, Any]:
         return self._terminy.enroll_waitlist_atomic(
             term_code=term_code,
@@ -2771,7 +3378,10 @@ class PgLhutnikBackend:
             capacity=capacity,
             participant_email=participant_email,
             participant_name=participant_name,
+            ucastnik_kod=ucastnik_kod,
             course_code=course_code,
+            last_failed_exam_date=last_failed_exam_date,
+            previous_failed_dates=previous_failed_dates,
         )
 
     def promote_next_waitlist(self, term_ref: str) -> str | None:
@@ -4053,6 +4663,99 @@ def _render_dilna_page(
         f"<td><code>{_esc(str(v['protocol_sha256'])[:16])}…</code></td></tr>"
         for v in vers
     )
+    unit_states = backend.list_dilna_unit_states() if hasattr(backend, "list_dilna_unit_states") else []
+    label_rows_list: list[str] = []
+    for ust in unit_states:
+        u_info = ust.get("unit") if isinstance(ust.get("unit"), Mapping) else {}
+        uid_u = str(u_info.get("unit_id") or "")
+        spis_u = str(u_info.get("case_id") or "")
+        mfr_u = str(u_info.get("manufacturer_name") or "")
+        sn_u = str(u_info.get("serial_number") or "")
+        ver_u = str(ust.get("latest_verification_id") or "")
+        jobs_u = u_info.get("label_jobs") if isinstance(u_info.get("label_jobs"), Mapping) else {}
+        for ltype_k, j_obj in jobs_u.items():
+            if not isinstance(j_obj, Mapping):
+                continue
+            lid_s = str(j_obj.get("label_id") or "—")
+            lstat = str(j_obj.get("status") or "BLOCKED")
+            lver = int(j_obj.get("version") or 1)
+            lsha = str(j_obj.get("artwork_sha256") or "")
+            vurl = str(j_obj.get("verify_url") or "")
+            links_parts: list[str] = []
+            if lid_s != "—" and j_obj.get("artwork_path"):
+                svg_href = f"{p}/dilna/stitek/soubor?label_id={quote(lid_s)}"
+                links_parts.append(f"<a class='btn btn-sec' href='{_esc(svg_href)}' target='_blank'>Stáhnout / vytisknout SVG</a>")
+            if vurl:
+                links_parts.append(f"<a class='btn btn-sec' href='{_esc(vurl)}' target='_blank'>Veřejné ověření</a>")
+            if lstat == "READY_FOR_PRINT" and lid_s != "—" and lsha:
+                links_parts.append(
+                    f"<form method='post' action='{_esc(p)}/dilna/stitek' style='display:inline-flex;gap:4px;align-items:center;margin-top:4px'>"
+                    f"<input type='hidden' name='action' value='confirm'>"
+                    f"<input type='hidden' name='unit_id' value='{_esc(uid_u)}'>"
+                    f"<input type='hidden' name='label_type' value='{_esc(ltype_k)}'>"
+                    f"<input type='hidden' name='label_id' value='{_esc(lid_s)}'>"
+                    f"<input type='hidden' name='label_version' value='{lver}'>"
+                    f"<input type='hidden' name='print_file_sha256' value='{_esc(lsha)}'>"
+                    f"<input name='printer_job_id' placeholder='ZEBRA-...' required style='width:110px'>"
+                    f"<button class='btn btn-sec' type='submit'>Potvrdit tisk</button></form>"
+                )
+            elif lstat == "AWAITING_QC" and lid_s != "—" and lsha:
+                links_parts.append(
+                    f"<form method='post' action='{_esc(p)}/dilna/stitek' style='display:inline-flex;gap:4px;align-items:center;margin-top:4px;flex-wrap:wrap'>"
+                    f"<input type='hidden' name='action' value='qc'>"
+                    f"<input type='hidden' name='unit_id' value='{_esc(uid_u)}'>"
+                    f"<input type='hidden' name='label_type' value='{_esc(ltype_k)}'>"
+                    f"<input type='hidden' name='label_id' value='{_esc(lid_s)}'>"
+                    f"<input type='hidden' name='label_version' value='{lver}'>"
+                    f"<input type='hidden' name='print_file_sha256' value='{_esc(lsha)}'>"
+                    f"<select name='vystupni_kontrola_ok' required>"
+                    f"<option value='' selected disabled>-- Vyberte výsledek QC --</option>"
+                    f"<option value='true'>VYHOVUJE (schválit výstupní kontrolu)</option>"
+                    f"<option value='false'>NEVYHOVUJE (zamítnout — nutný důvod)</option>"
+                    f"</select>"
+                    f"<input name='poznamka' placeholder='Poznámka / důvod QC' style='width:125px'>"
+                    f"<button class='btn btn-sec' type='submit'>Výstupní kontrola QC</button></form>"
+                )
+            elif lstat == "QC_FAILED" and lid_s != "—" and lsha:
+                links_parts.append(
+                    f"<form method='post' action='{_esc(p)}/dilna/stitek' style='display:inline-flex;gap:4px;align-items:center;margin-top:4px;flex-wrap:wrap'>"
+                    f"<input type='hidden' name='action' value='qc'>"
+                    f"<input type='hidden' name='unit_id' value='{_esc(uid_u)}'>"
+                    f"<input type='hidden' name='label_type' value='{_esc(ltype_k)}'>"
+                    f"<input type='hidden' name='label_id' value='{_esc(lid_s)}'>"
+                    f"<input type='hidden' name='label_version' value='{lver}'>"
+                    f"<input type='hidden' name='print_file_sha256' value='{_esc(lsha)}'>"
+                    f"<select name='vystupni_kontrola_ok' required>"
+                    f"<option value='' selected disabled>-- Vyberte výsledek QC --</option>"
+                    f"<option value='true'>VYHOVUJE (schválit po nápravě)</option>"
+                    f"<option value='false'>NEVYHOVUJE (zamítnout — nutný důvod)</option>"
+                    f"</select>"
+                    f"<input name='naprava_poznamka' placeholder='Doložená náprava (povinné)' required style='width:160px'>"
+                    f"<input name='poznamka' placeholder='Poznámka QC' style='width:110px'>"
+                    f"<button class='btn btn-sec' type='submit'>Uvolnit po nápravě QC</button></form>"
+                )
+                links_parts.append(
+                    f"<form method='post' action='{_esc(p)}/dilna/stitek' style='display:inline-flex;gap:4px;align-items:center;margin-top:4px;flex-wrap:wrap'>"
+                    f"<input type='hidden' name='action' value='reprint'>"
+                    f"<input type='hidden' name='unit_id' value='{_esc(uid_u)}'>"
+                    f"<input type='hidden' name='label_type' value='{_esc(ltype_k)}'>"
+                    f"<input type='hidden' name='nahrazuje_stitek_id' value='{_esc(lid_s)}'>"
+                    f"<input name='duvod' placeholder='Důvod dotisku' required style='width:115px'>"
+                    f"<input name='autorizace' placeholder='Ref. autorizace' required style='width:110px'>"
+                    f"<button class='btn btn-sec' type='submit'>Řízený dotisk (1001)</button></form>"
+                )
+            vlink = " ".join(links_parts) if links_parts else "—"
+            badge_cls = "badge-ok" if lstat == "PRINTED" else ("badge-err" if lstat in {"REVOKED", "BLOCKED", "QC_FAILED"} else "badge-warn")
+            label_rows_list.append(
+                f"<tr><td><code>{_esc(sn_u)}</code><br><small><code>{_esc(uid_u)}</code></small></td>"
+                f"<td>{_esc(mfr_u)}<br><small><code>{_esc(spis_u)}</code></small></td>"
+                f"<td><code>{_esc(ltype_k)}</code> (V{lver})</td>"
+                f"<td><code>{_esc(lid_s)}</code></td>"
+                f"<td><span class='badge {badge_cls}'>{_esc(lstat)}</span></td>"
+                f"<td><code>{_esc(ver_u)}</code></td>"
+                f"<td>{vlink}</td></tr>"
+            )
+    label_rows = "".join(label_rows_list)
     rent_rows = "".join(
         f"<tr><td><code>{_esc(r['reservation_id'])}</code></td>"
         f"<td><code>{_esc(r['asset_code'])}</code></td>"
@@ -4092,6 +4795,8 @@ def _render_dilna_page(
           <div class="fgrid">
             <div><label for="dilna-spis-id">Spis ID</label><input id="dilna-spis-id" name="spis_id" placeholder="POL-2026-00101" required></div>
             <div><label for="dilna-switchboard-sn">Sériové číslo rozváděče</label><input id="dilna-switchboard-sn" name="switchboard_sn" placeholder="RH-2026-021" required></div>
+            <div><label for="dilna-manufacturer-name">Výrobce rozváděče</label><input id="dilna-manufacturer-name" name="manufacturer_name" placeholder="Polarita s.r.o. nebo externí výrobce"></div>
+            <div><label for="dilna-switchboard-type">Typ rozváděče</label><input id="dilna-switchboard-type" name="switchboard_type" placeholder="ROZVADEC-NN"></div>
             <div><label for="dilna-instrument-code">Měřicí přístroj (kontrola M-08)</label><select id="dilna-instrument-code" name="instrument_code" required>{meter_opts}</select></div>
             <div><label for="dilna-pe-ohm">Odpor / spojitost PE (Ohm, limit ≤ 0,10 Ohm)</label><input id="dilna-pe-ohm" name="pe_resistance_ohm" type="text" placeholder="např. 0.04" required></div>
             <div><label for="dilna-iso-mohm">Izolační odpor (MOhm, limit ≥ 1,0 MOhm)</label><input id="dilna-iso-mohm" name="insulation_resistance_mohm" type="text" placeholder="např. 485.0" required></div>
@@ -4116,6 +4821,44 @@ def _render_dilna_page(
           <button class="btn" type="submit">Rezervovat a vydat přístroj</button>
         </form>
       </div>
+    </div>
+    <div class="card">
+      <h2>Výrobní štítky rozváděčů (Š1–Š2: tisk, potvrzení, výstupní kontrola, odvolání, dotisk)</h2>
+      <p>Obslužná cesta <code>POST /dilna/stitek</code> navázaná na trvalý registr <code>dilna_stitky</code> a veřejné ověření <code>/dilna/stitek/overit</code>.</p>
+      <form method="post" action="{_esc(p)}/dilna/stitek">
+        <div class="fgrid">
+          <div><label for="stitek-action">Akce</label><select id="stitek-action" name="action" required>
+            <option value="print">print — vygenerovat tiskový soubor SVG+QR</option>
+            <option value="confirm">confirm — potvrdit tiskovou úlohu (→ AWAITING_QC)</option>
+            <option value="qc">qc — výslovná výstupní kontrola kusu (→ PLATNY)</option>
+            <option value="void">void — zneplatnit ověření a štítky (1001)</option>
+            <option value="reprint">reprint — povolit řízený dotisk V2 (1001)</option>
+            <option value="sign">sign — podepsat prohlášení o shodě (1001)</option>
+          </select></div>
+          <div><label for="stitek-sn">Sériové číslo rozváděče</label><input id="stitek-sn" name="switchboard_sn" placeholder="RH-2026-021" required></div>
+          <div><label for="stitek-unit-id">ID kusu (unit_id, volitelné)</label><input id="stitek-unit-id" name="unit_id" placeholder="UNIT-POL-..."></div>
+          <div><label for="stitek-spis-id">Spis ID (při shodném S/N)</label><input id="stitek-spis-id" name="spis_id" placeholder="POL-2026-00910"></div>
+          <div><label for="stitek-mfr">Výrobce (při shodném S/N)</label><input id="stitek-mfr" name="manufacturer_name" placeholder="Polarita s.r.o."></div>
+          <div><label for="stitek-type">Typ štítku</label><select id="stitek-type" name="label_type"><option value="CE_NAMEPLATE">CE_NAMEPLATE</option><option value="PHE_BASIS">PHE_BASIS</option></select></div>
+          <div><label for="stitek-ver-id">ID ověření (volitelné / pro void)</label><input id="stitek-ver-id" name="verification_id" placeholder="VER-S4-..."></div>
+          <div><label for="stitek-label-id">ID štítku (párování confirm / qc)</label><input id="stitek-label-id" name="label_id" placeholder="LBL-..."></div>
+          <div><label for="stitek-label-ver">Verze štítku (párování confirm / qc)</label><input id="stitek-label-ver" name="label_version" placeholder="1"></div>
+          <div><label for="stitek-sha">SHA-256 souboru SVG (párování confirm / qc)</label><input id="stitek-sha" name="print_file_sha256" placeholder="64 hex znaků"></div>
+          <div><label for="stitek-printer-job">ID tiskové úlohy (pro confirm)</label><input id="stitek-printer-job" name="printer_job_id" placeholder="ZEBRA-101-..."></div>
+          <div><label for="stitek-qc-ok">Výstupní kontrola kusu (pro qc)</label><select id="stitek-qc-ok" name="vystupni_kontrola_ok"><option value="">— nevyplněno —</option><option value="true">VYHOVUJE (true)</option><option value="false">NEVYHOVUJE (false)</option></select></div>
+          <div><label for="stitek-kontrolor">Osobní č. kontrolora (pro qc)</label><input id="stitek-kontrolor" name="kontrolor_person_no" placeholder="např. 3403 nebo 1001"></div>
+          <div><label for="stitek-poznamka">Poznámka QC (povinné při zamítnutí)</label><input id="stitek-poznamka" name="poznamka" placeholder="Popis vady nebo výsledku kontroly"></div>
+          <div><label for="stitek-naprava">Doložená náprava (pro uvolnění po QC_FAILED)</label><input id="stitek-naprava" name="naprava_poznamka" placeholder="Popis nápravy před novým uvolněním"></div>
+          <div><label for="stitek-nahrazuje">Nahrazovaný štítek ID (pro reprint)</label><input id="stitek-nahrazuje" name="nahrazuje_stitek_id" placeholder="LBL-..."></div>
+          <div><label for="stitek-autorizace">Reference autorizace (pro reprint)</label><input id="stitek-autorizace" name="autorizace" placeholder="DEC-REPRINT-..."></div>
+          <div style="grid-column:1 / -1"><label for="stitek-duvod">Důvod (povinné pro void / reprint)</label><input id="stitek-duvod" name="reason" placeholder="Písemný důvod zneplatnění nebo dotisku"></div>
+        </div>
+        <button class="btn" type="submit">Provést akci štítku</button>
+      </form>
+      <table style="margin-top:12px">
+        <thead><tr><th>Výrobní č. / Kus</th><th>Výrobce / Spis</th><th>Typ / Verze</th><th>ID štítku</th><th>Stav</th><th>Poslední ověření</th><th>Soubor &amp; ověření</th></tr></thead>
+        <tbody>{label_rows or '<tr><td colspan="7">Zatím žádné vystavené štítky</td></tr>'}</tbody>
+      </table>
     </div>
     <div class="card">
       <h2>Protokoly kusového ověřování S4</h2>
@@ -4341,130 +5084,292 @@ def _handle_dilna_zkouska(
                 )
             persisted_photo_path = str(saved_photo_file)
 
-        workshop = m14b.WorkshopTerminalService()
-        workshop.set_person_competence(verifier_person_no, True)
-        workshop.register_instrument(inst)
-        unit_id = f"UNIT-{switchboard_sn}"
-        workshop.register_unit(
-            m14b.SwitchboardUnit(
-                unit_id=unit_id,
-                case_id=spis_id,
-                serial_number=switchboard_sn,
-                type_designation="ROZVADEC-NN",
-                bom_ref="BOM-2026-021",
-                design_verification_ref="DES-OK",
-                required_serialized_bom=[],
+        label_store = (
+            backend.get_label_store()
+            if hasattr(backend, "get_label_store")
+            else (
+                m14b.LabelRegistryPgStore(
+                    vm=backend.vm,
+                    database=backend.database,
+                    timeout=float(backend.timeout),
+                )
+                if isinstance(backend, PgLhutnikBackend)
+                else m14b.InMemoryLabelRegistryStore()
             )
         )
-        ver = workshop.open_verification(
-            unit_id=unit_id,
-            verifier_person_no=verifier_person_no,
-            verification_id=allocated_ver_id,
+        spool_dir = _get_dilna_storage_dir() / "labels"
+        mfr_name = str(form.get("manufacturer_name") or "Polarita s.r.o.").strip() or "Polarita s.r.o."
+        type_desig = (
+            str(form.get("switchboard_type") or form.get("type_designation") or "ROZVADEC-NN").strip()
+            or "ROZVADEC-NN"
         )
-        ver_id = ver["verification_id"]
-        for pt in m14b.VERIFICATION_POINTS:
-            code = pt["code"]
-            verdict_val = submitted_verdicts[code]
-            pt_defect = defect_note
-            if code == "SHOCK_PROTECTION_PE":
-                if pe_exceeded:
-                    verdict_val = "NEVYHOVUJE"
-                    pt_defect = pt_defect or f"Naměřený odpor PE {pe_val} Ohm překračuje limit {_PE_RESISTANCE_MAX_OHM} Ohm."
-                workshop.record_verification_point(
-                    verification_id=ver_id,
-                    point_code=code,
-                    method="MEASUREMENT",
-                    verdict=verdict_val,
-                    performed_by_person_no=verifier_person_no,
-                    instrument_code=inst_code,
-                    measured_value=str(pe_val),
-                    measured_unit="Ohm",
-                    defect_note=pt_defect if verdict_val == "NEVYHOVUJE" else None,
-                    test_date=today,
+        unit_id = _make_dilna_unit_id(spis_id, mfr_name, switchboard_sn)
+        legacy_uid = f"UNIT-{switchboard_sn}"
+
+        def _execute_zkouska_once() -> tuple[str, str, bool, str, str]:
+            prev_unit_state = backend.get_dilna_unit_state(unit_id) if hasattr(backend, "get_dilna_unit_state") else None
+            expected_state_ver: int | None = None
+            staged_store = _StagedLabelStore(label_store)
+            prior_signed_ver_ids: set[str] = set()
+
+            if isinstance(prev_unit_state, dict) and isinstance(prev_unit_state.get("unit"), dict):
+                prev_u = prev_unit_state["unit"]
+                if str(prev_u.get("case_id") or "") != spis_id or str(prev_u.get("manufacturer_name") or "") != mfr_name:
+                    raise m14b.TerminalProblem(
+                        409,
+                        "Rozváděč s tímto unit_id již patří jinému spisu nebo výrobci a nelze jej přepsat.",
+                        error_code="KUS_NELZE_PREPISOVAT",
+                    )
+                expected_state_ver = int(prev_unit_state.get("state_version") or 1)
+                for d_old in (prev_unit_state.get("declarations") or {}).values():
+                    if isinstance(d_old, Mapping) and d_old.get("status") == "SIGNED" and d_old.get("verification_id"):
+                        prior_signed_ver_ids.add(str(d_old["verification_id"]))
+                workshop = _hydrate_workshop_from_state(
+                    prev_unit_state,
+                    label_store=staged_store,
+                    spool_dir=spool_dir,
+                    is_sample=bool(prev_unit_state.get("is_sample", False)),
                 )
-            elif code == "DIELECTRIC_PROPERTIES":
-                if iso_below_min:
-                    verdict_val = "NEVYHOVUJE"
-                    pt_defect = pt_defect or f"Naměřený izolační odpor {iso_val} MOhm je pod limitem {_INSULATION_RESISTANCE_MIN_MOHM} MOhm."
-                workshop.record_verification_point(
-                    verification_id=ver_id,
-                    point_code=code,
-                    method="ELECTRICAL_TEST",
-                    verdict=verdict_val,
-                    performed_by_person_no=verifier_person_no,
-                    instrument_code=inst_code,
-                    measured_value=str(iso_val),
-                    measured_unit="MOhm",
-                    defect_note=pt_defect if verdict_val == "NEVYHOVUJE" else None,
-                    test_date=today,
-                )
-            elif code == "WIRING_FUNCTION":
-                workshop.record_verification_point(
-                    verification_id=ver_id,
-                    point_code=code,
-                    method="FUNCTION_TEST",
-                    verdict=verdict_val,
-                    performed_by_person_no=verifier_person_no,
-                    defect_note=(pt_defect or f"Závada v bodu {code}") if verdict_val == "NEVYHOVUJE" else None,
-                    test_date=today,
-                )
+                workshop.units[unit_id].type_designation = type_desig
+                workshop.units[unit_id].datum_vyroby = today.isoformat()
             else:
-                workshop.record_verification_point(
-                    verification_id=ver_id,
-                    point_code=code,
-                    method="VISUAL",
-                    verdict=verdict_val,
-                    performed_by_person_no=verifier_person_no,
-                    defect_note=(pt_defect or f"Závada v bodu {code}") if verdict_val == "NEVYHOVUJE" else None,
-                    test_date=today,
+                workshop = m14b.WorkshopTerminalService(label_store=staged_store, label_spool_dir=spool_dir)
+                workshop.register_unit(
+                    m14b.SwitchboardUnit(
+                        unit_id=unit_id,
+                        case_id=spis_id,
+                        serial_number=switchboard_sn,
+                        type_designation=type_desig,
+                        bom_ref="BOM-2026-021",
+                        design_verification_ref="DES-OK",
+                        passport_ref=f"PAS-{allocated_ver_id}",
+                        manufacturer_name=mfr_name,
+                        datum_vyroby=today.isoformat(),
+                        required_serialized_bom=[],
+                    )
                 )
-
-        closed = workshop.close_verification(verification_id=ver_id, label_photo_keys=[photo_ref], test_date=today)
-        overall_verdict = str(closed.get("overall_verdict") or "NEVYHOVUJE")
-        closed_pass = closed.get("status") == "CLOSED_PASS" and overall_verdict == "VYHOVUJE"
-        decl_id = str((closed.get("declaration") or {}).get("declaration_id") or "")
-
-        signed_by_actor: int | None = None
-        if not closed_pass or not decl_id:
-            # Nevyhovující bod nebo naměřená hodnota mimo limit VŽDY blokuje SIGNED — i pro profil jednatele.
-            decl_status = "BLOCKED"
-        elif is_exec:
-            signed = workshop.sign_declaration_and_unlock_labels(
-                declaration_id=decl_id,
-                signer_person_no=verifier_person_no,
-                authorized_signer=True,
+            workshop.set_person_competence(verifier_person_no, True)
+            workshop.register_instrument(inst)
+            ver = workshop.open_verification(
+                unit_id=unit_id,
+                verifier_person_no=verifier_person_no,
+                verification_id=allocated_ver_id,
             )
-            decl_obj = signed.get("declaration") if isinstance(signed, Mapping) else {}
-            decl_status = str((decl_obj or {}).get("status") or "DRAFT")
-            if decl_status == "SIGNED":
-                signed_by_actor = int((decl_obj or {}).get("signed_by_person_no") or verifier_person_no)
+            ver_id = ver["verification_id"]
+            for pt in m14b.VERIFICATION_POINTS:
+                code = pt["code"]
+                verdict_val = submitted_verdicts[code]
+                pt_defect = defect_note
+                if code == "SHOCK_PROTECTION_PE":
+                    if pe_exceeded:
+                        verdict_val = "NEVYHOVUJE"
+                        pt_defect = pt_defect or f"Naměřený odpor PE {pe_val} Ohm překračuje limit {_PE_RESISTANCE_MAX_OHM} Ohm."
+                    workshop.record_verification_point(
+                        verification_id=ver_id,
+                        point_code=code,
+                        method="MEASUREMENT",
+                        verdict=verdict_val,
+                        performed_by_person_no=verifier_person_no,
+                        instrument_code=inst_code,
+                        measured_value=str(pe_val),
+                        measured_unit="Ohm",
+                        defect_note=pt_defect if verdict_val == "NEVYHOVUJE" else None,
+                        test_date=today,
+                    )
+                elif code == "DIELECTRIC_PROPERTIES":
+                    if iso_below_min:
+                        verdict_val = "NEVYHOVUJE"
+                        pt_defect = pt_defect or f"Naměřený izolační odpor {iso_val} MOhm je pod limitem {_INSULATION_RESISTANCE_MIN_MOHM} MOhm."
+                    workshop.record_verification_point(
+                        verification_id=ver_id,
+                        point_code=code,
+                        method="ELECTRICAL_TEST",
+                        verdict=verdict_val,
+                        performed_by_person_no=verifier_person_no,
+                        instrument_code=inst_code,
+                        measured_value=str(iso_val),
+                        measured_unit="MOhm",
+                        defect_note=pt_defect if verdict_val == "NEVYHOVUJE" else None,
+                        test_date=today,
+                    )
+                elif code == "WIRING_FUNCTION":
+                    workshop.record_verification_point(
+                        verification_id=ver_id,
+                        point_code=code,
+                        method="FUNCTION_TEST",
+                        verdict=verdict_val,
+                        performed_by_person_no=verifier_person_no,
+                        defect_note=(pt_defect or f"Závada v bodu {code}") if verdict_val == "NEVYHOVUJE" else None,
+                        test_date=today,
+                    )
+                else:
+                    workshop.record_verification_point(
+                        verification_id=ver_id,
+                        point_code=code,
+                        method="VISUAL",
+                        verdict=verdict_val,
+                        performed_by_person_no=verifier_person_no,
+                        defect_note=(pt_defect or f"Závada v bodu {code}") if verdict_val == "NEVYHOVUJE" else None,
+                        test_date=today,
+                    )
+
+            closed = workshop.close_verification(verification_id=ver_id, label_photo_keys=[photo_ref], test_date=today)
+            overall_verdict = str(closed.get("overall_verdict") or "NEVYHOVUJE")
+            closed_pass = closed.get("status") == "CLOSED_PASS" and overall_verdict == "VYHOVUJE"
+            decl_id = str((closed.get("declaration") or {}).get("declaration_id") or "")
+
+            signed_by_actor: int | None = None
+            if not closed_pass or not decl_id:
+                decl_status = "BLOCKED"
+            elif is_exec:
+                signed = workshop.sign_declaration_and_unlock_labels(
+                    declaration_id=decl_id,
+                    signer_person_no=verifier_person_no,
+                    authorized_signer=True,
+                )
+                decl_obj = signed.get("declaration") if isinstance(signed, Mapping) else {}
+                decl_status = str((decl_obj or {}).get("status") or "DRAFT")
+                if decl_status == "SIGNED":
+                    signed_by_actor = int((decl_obj or {}).get("signed_by_person_no") or verifier_person_no)
+                else:
+                    decl_status = "DRAFT"
             else:
                 decl_status = "DRAFT"
-        else:
-            decl_status = "DRAFT"
 
-        backend.save_dilna_verification({
-            "verification_id": ver_id,
-            "spis_id": spis_id,
-            "switchboard_sn": switchboard_sn,
-            "points_checked": len(m14b.VERIFICATION_POINTS),
-            "verdict": overall_verdict,
-            "protocol_sha256": str(closed.get("protocol_sha256") or ""),
-            "declaration_status": decl_status,
-            "verifier_id": str(verifier_person_no),
-            "instrument_code": inst_code,
-            "payload_json": {
-                "pe_resistance_ohm": str(pe_val),
-                "insulation_resistance_mohm": str(iso_val),
-                "label_photo_ref": photo_ref,
-                "label_photo_sha256": photo_sha,
-                "label_photo_path": persisted_photo_path,
-                "label_photo_size_bytes": photo_size_bytes,
-                "points": submitted_verdicts,
-                "verifier_person_no": verifier_person_no,
-                "signed_by_person_no": signed_by_actor,
-            },
-        })
+            extra_unit_updates: list[tuple[str, Mapping[str, Any], int | None]] = []
+            # Migrační ochrana: při NEVYHOVUJE atomicky zneplatníme i případný starý legacy záznam UNIT-<SN> téže firmy/spisu!
+            if not closed_pass and legacy_uid != unit_id and hasattr(backend, "get_dilna_unit_state"):
+                leg_state = backend.get_dilna_unit_state(legacy_uid)
+                if isinstance(leg_state, dict) and isinstance(leg_state.get("unit"), dict):
+                    leg_u = leg_state["unit"]
+                    leg_sn = str(leg_u.get("serial_number") or "").strip().upper()
+                    leg_mfr = str(leg_u.get("manufacturer_name") or "").strip().casefold()
+                    leg_spis = str(leg_u.get("case_id") or "").strip().upper()
+                    if leg_sn == switchboard_sn and leg_mfr == mfr_name.casefold() and (not leg_spis or leg_spis == spis_id):
+                        leg_exp_ver = int(leg_state.get("state_version") or 1)
+                        leg_ws = _hydrate_workshop_from_state(
+                            leg_state,
+                            label_store=staged_store,
+                            spool_dir=spool_dir,
+                            is_sample=bool(leg_state.get("is_sample", False)),
+                        )
+                        now_rev = datetime.now(timezone.utc).isoformat()
+                        leg_unit_obj = leg_ws.units[legacy_uid]
+                        rev_jobs: list[dict[str, Any]] = []
+                        for lt_k, ljob in leg_unit_obj.label_jobs.items():
+                            st_prev = ljob.get("status")
+                            if st_prev == "READY":
+                                ljob["status"] = "BLOCKED"
+                            elif st_prev in {"READY_FOR_PRINT", "AWAITING_QC", "QC_FAILED", "PRINTED"}:
+                                ljob["status"] = "REVOKED"
+                                ljob["stav_cz"] = "ZNEPLATNENO"
+                                ljob["revoked_at"] = now_rev
+                                ljob["revoked_by_person_no"] = verifier_person_no
+                                ljob["revoke_reason"] = "Nové kusové ověření rozváděče nevyhovělo (CLOSED_FAIL)."
+                                ljob["recall"] = {
+                                    "required": True,
+                                    "status": "PENDING_REMOVAL",
+                                    "old_label_id": ljob.get("label_id", ""),
+                                    "old_artwork_sha256": ljob.get("artwork_sha256", ""),
+                                    "reason": "Nové kusové ověření rozváděče nevyhovělo (CLOSED_FAIL).",
+                                    "removed_at": None,
+                                    "removed_by_person_no": None,
+                                    "disposal_note": "",
+                                    "photo_ref": "",
+                                    "replaced_by_label_id": None,
+                                }
+                                leg_unit_obj.label_history.append(deepcopy(ljob))
+                                leg_ws.revoked_labels.append(deepcopy(ljob))
+                                rev_jobs.append(ljob)
+                        if rev_jobs:
+                            leg_ws._sync_labels_to_store_atomic(leg_unit_obj, rev_jobs)
+                        for ld in leg_ws.declarations.values():
+                            if ld.get("status") == "SIGNED" and ld.get("verification_id"):
+                                prior_signed_ver_ids.add(str(ld["verification_id"]))
+                            if ld.get("status") != "REVOKED":
+                                ld["status"] = "REVOKED"
+                        if leg_unit_obj.passport_ref:
+                            leg_unit_obj.revoked_passport_ref = leg_unit_obj.passport_ref
+                        leg_unit_obj.status = "VERIFIED_FAIL"
+                        extra_unit_updates.append((
+                            legacy_uid,
+                            _serialize_workshop_unit_state(
+                                leg_ws,
+                                legacy_uid,
+                                latest_verification_id=str(leg_state.get("latest_verification_id") or ""),
+                                latest_declaration_id=str(leg_state.get("latest_declaration_id") or ""),
+                            ),
+                            leg_exp_ver,
+                        ))
+
+            ver_row = {
+                "verification_id": ver_id,
+                "spis_id": spis_id,
+                "switchboard_sn": switchboard_sn,
+                "points_checked": len(m14b.VERIFICATION_POINTS),
+                "verdict": overall_verdict,
+                "protocol_sha256": str(closed.get("protocol_sha256") or ""),
+                "declaration_status": decl_status,
+                "verifier_id": str(verifier_person_no),
+                "instrument_code": inst_code,
+                "payload_json": {
+                    "unit_id": unit_id,
+                    "manufacturer_name": mfr_name,
+                    "switchboard_type": type_desig,
+                    "type_designation": type_desig,
+                    "declaration_id": decl_id,
+                    "pe_resistance_ohm": str(pe_val),
+                    "insulation_resistance_mohm": str(iso_val),
+                    "label_photo_ref": photo_ref,
+                    "label_photo_sha256": photo_sha,
+                    "label_photo_path": persisted_photo_path,
+                    "label_photo_size_bytes": photo_size_bytes,
+                    "points": submitted_verdicts,
+                    "verifier_person_no": verifier_person_no,
+                    "signed_by_person_no": signed_by_actor,
+                },
+            }
+            updated_unit_state = _serialize_workshop_unit_state(
+                workshop,
+                unit_id,
+                latest_verification_id=ver_id,
+                latest_declaration_id=decl_id or (str(prev_unit_state.get("latest_declaration_id") or "") if isinstance(prev_unit_state, dict) else ""),
+            )
+            prior_revoked_updates: list[tuple[str, str]] = []
+            if not closed_pass and prior_signed_ver_ids:
+                prior_revoked_updates = [(pvid, "REVOKED") for pvid in sorted(prior_signed_ver_ids)]
+
+            if hasattr(backend, "commit_dilna_zkouska_tx"):
+                backend.commit_dilna_zkouska_tx(
+                    verification_row=ver_row,
+                    unit_id=unit_id,
+                    unit_state=updated_unit_state,
+                    expected_state_version=expected_state_ver,
+                    revoked_label_records=staged_store.staged_records,
+                    verification_decl_updates=prior_revoked_updates,
+                    extra_unit_state_updates=extra_unit_updates,
+                )
+            else:
+                backend.save_dilna_verification(ver_row)
+                if hasattr(backend, "save_dilna_unit_state"):
+                    backend.save_dilna_unit_state(unit_id, updated_unit_state)
+            return ver_id, overall_verdict, closed_pass, decl_status, unit_id
+
+        # Bezpečnostní retry výhradně pro NEVYHOVUJE: souběžný konflikt nikdy nesmí ztratit hlášenou závadu,
+        # zatímco starší souběžné VYHOVUJE dostane 409 a nikdy nepřepíše novější BLOCKED!
+        will_fail = pe_exceeded or iso_below_min or any(v == "NEVYHOVUJE" for v in submitted_verdicts.values())
+        max_attempts = 3 if will_fail else 1
+        last_res: tuple[str, str, bool, str, str] | None = None
+        for attempt in range(max_attempts):
+            try:
+                last_res = _execute_zkouska_once()
+                break
+            except m14b.TerminalProblem as exc:
+                if will_fail and exc.status == 409 and exc.error_code in {"KONFLIKT_SOUBEZNEHO_TISKU", "KONFLIKT_SOUBEZNEHO_ZAPISU"} and attempt + 1 < max_attempts:
+                    continue
+                raise
+        assert last_res is not None
+        ver_id, overall_verdict, closed_pass, decl_status, unit_id = last_res
         if not closed_pass:
             return _html_resp(
                 422,
@@ -4472,7 +5377,7 @@ def _handle_dilna_zkouska(
                     backend,
                     profile,
                     prefix,
-                    flash=f"OVERENI_NEVYHOVUJE: Ověření {ver_id} rozváděče {switchboard_sn} neprošlo — podpis prohlášení je zablokován (BLOCKED).",
+                    flash=f"OVERENI_NEVYHOVUJE: Ověření {ver_id} rozváděče {switchboard_sn} ({unit_id}) neprošlo — podpis prohlášení je zablokován (BLOCKED) a případné štítky kusu byly zneplatněny.",
                     flash_kind="err",
                 ),
             )
@@ -4482,12 +5387,685 @@ def _handle_dilna_zkouska(
                 backend,
                 profile,
                 prefix,
-                flash=f"Ověření {ver_id} rozváděče {switchboard_sn} uloženo ({overall_verdict}, prohlášení {decl_status}).",
+                flash=f"Ověření {ver_id} rozváděče {switchboard_sn} ({unit_id}) uloženo ({overall_verdict}, prohlášení {decl_status}).",
             ),
         )
     except m14b.TerminalProblem as exc:
         code_txt = f"{exc.error_code}: {exc}"
         return _html_resp(exc.status, _render_dilna_page(backend, profile, prefix, flash=code_txt, flash_kind="err"))
+
+
+class _StagedLabelStore:
+    """Proxy nad label_store: čtení deleguje živě, zápisy shromažďuje pro jednu atomickou SQL transakci."""
+
+    def __init__(self, real_store: Any) -> None:
+        self.real_store = real_store
+        self.staged_records: list[dict[str, Any]] = []
+
+    def get_label(self, label_id: str, version: int | None = None) -> dict[str, Any] | None:
+        return self.real_store.get_label(label_id, version=version)
+
+    def list_labels(self, **kwargs: Any) -> list[dict[str, Any]]:
+        return self.real_store.list_labels(**kwargs)
+
+    def upsert_labels_atomic(self, records: Sequence[dict[str, Any]]) -> None:
+        for rec in records:
+            self.staged_records.append(deepcopy(dict(rec)))
+
+    def upsert_label(self, record: dict[str, Any]) -> None:
+        self.staged_records.append(deepcopy(dict(record)))
+
+
+def _make_dilna_unit_id(spis_id: str, manufacturer_name: str, switchboard_sn: str) -> str:
+    """Jednoznačné ID kusu podle trojice (spis, výrobce, S/N) — různé firmy se stejným S/N nikdy nekolidují."""
+    clean_spis = str(spis_id or "").strip().upper()
+    clean_mfr = str(manufacturer_name or "Polarita s.r.o.").strip() or "Polarita s.r.o."
+    clean_sn = str(switchboard_sn or "").strip().upper()
+    mfr_tag = hashlib.sha256(clean_mfr.casefold().encode("utf-8")).hexdigest()[:8].upper()
+    return f"UNIT-{clean_spis}-{mfr_tag}-{clean_sn}"
+
+
+def _resolve_dilna_unit_state(
+    backend: Any,
+    *,
+    unit_id_raw: str,
+    ver_id_param: str,
+    spis_id_param: str,
+    manufacturer_param: str,
+    switchboard_sn: str,
+) -> tuple[str, dict[str, Any] | None]:
+    """Jednoznačně vyhledá kus; při shodném S/N napříč firmami/spisy bez upřesnění vrátí 409."""
+    if unit_id_raw:
+        return unit_id_raw, (backend.get_dilna_unit_state(unit_id_raw) if hasattr(backend, "get_dilna_unit_state") else None)
+
+    if ver_id_param:
+        vrow = backend.get_dilna_verification(ver_id_param) if hasattr(backend, "get_dilna_verification") else None
+        if vrow is None:
+            for cand_v in backend.list_dilna_verifications():
+                if str(cand_v.get("verification_id") or "").upper() == ver_id_param:
+                    vrow = cand_v
+                    break
+        if vrow is not None:
+            pj = vrow.get("payload_json") if isinstance(vrow.get("payload_json"), Mapping) else {}
+            uid_from_ver = str(pj.get("unit_id") or "").strip().upper()
+            if not uid_from_ver:
+                uid_from_ver = _make_dilna_unit_id(
+                    str(vrow.get("spis_id") or ""),
+                    str(pj.get("manufacturer_name") or "Polarita s.r.o."),
+                    str(vrow.get("switchboard_sn") or ""),
+                )
+            st = backend.get_dilna_unit_state(uid_from_ver) if hasattr(backend, "get_dilna_unit_state") else None
+            if st is not None:
+                return uid_from_ver, st
+
+    if spis_id_param and manufacturer_param and switchboard_sn:
+        direct_uid = _make_dilna_unit_id(spis_id_param, manufacturer_param, switchboard_sn)
+        st = backend.get_dilna_unit_state(direct_uid) if hasattr(backend, "get_dilna_unit_state") else None
+        if st is not None:
+            return direct_uid, st
+
+    if switchboard_sn:
+        if hasattr(backend, "find_dilna_unit_states_by_sn"):
+            all_sn_states = backend.find_dilna_unit_states_by_sn(switchboard_sn)
+        elif hasattr(backend, "list_dilna_unit_states"):
+            all_sn_states = backend.list_dilna_unit_states()
+        else:
+            all_sn_states = []
+        matches: list[tuple[str, dict[str, Any]]] = []
+        for ust in all_sn_states:
+            u = ust.get("unit") if isinstance(ust.get("unit"), Mapping) else {}
+            if str(u.get("serial_number") or "").strip().upper() != switchboard_sn:
+                continue
+            if spis_id_param and str(u.get("case_id") or "").strip().upper() != spis_id_param:
+                continue
+            if manufacturer_param and str(u.get("manufacturer_name") or "").strip().casefold() != manufacturer_param.casefold():
+                continue
+            uid_m = str(u.get("unit_id") or "").strip()
+            if uid_m:
+                matches.append((uid_m, ust))
+        # Pokud pro stejnou trojici (spis, výrobce, S/N) existuje nový kanonický i migrovaný legacy řádek, upřednostníme kanonický
+        if len(matches) > 1:
+            identities = {
+                (
+                    str((m[1].get("unit") or {}).get("case_id") or "").strip().upper(),
+                    str((m[1].get("unit") or {}).get("manufacturer_name") or "").strip().casefold(),
+                )
+                for m in matches
+            }
+            if len(identities) == 1:
+                legacy_key = f"UNIT-{switchboard_sn}"
+                canonical = [m for m in matches if m[0] != legacy_key]
+                if len(canonical) == 1:
+                    return canonical[0]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise m14b.TerminalProblem(
+                409,
+                f"Sériové číslo '{switchboard_sn}' existuje u více rozváděčů (různý spis nebo výrobce) — zadejte unit_id, spis_id nebo manufacturer_name.",
+                error_code="NEJEDNOZNACNY_ROZVADEC",
+                details={"matching_unit_ids": [m[0] for m in matches]},
+            )
+    if switchboard_sn and spis_id_param:
+        return _make_dilna_unit_id(spis_id_param, manufacturer_param or "Polarita s.r.o.", switchboard_sn), None
+    return (f"UNIT-{switchboard_sn}" if switchboard_sn else ""), None
+
+
+def _handle_dilna_stitek_soubor(
+    query: Mapping[str, list[str]], backend: Any, profile: Mapping[str, Any]
+) -> tuple[int, str, bytes]:
+    """Autentizované stažení vygenerovaného SVG souboru štítku pro oprávněnou dílenskou obsluhu."""
+    try:
+        _resolve_workshop_technician(profile, backend)
+    except m14b.TerminalProblem as exc:
+        return _json_resp(exc.status, exc.to_dict())
+
+    wanted_id = (query.get("label_id") or query.get("id") or [""])[0].strip()
+    if not wanted_id:
+        return _json_resp(400, {"error_code": "CHYBI_ID_STITKU", "error": "Zadejte parametr label_id."})
+
+    matched_job: dict[str, Any] | None = None
+    target_states: list[dict[str, Any]] = []
+    if hasattr(backend, "find_dilna_unit_state_by_label_id"):
+        found_ust = backend.find_dilna_unit_state_by_label_id(wanted_id)
+        if found_ust is not None:
+            target_states = [found_ust]
+    elif hasattr(backend, "list_dilna_unit_states"):
+        target_states = backend.list_dilna_unit_states()
+
+    for ust in target_states:
+        u = ust.get("unit") if isinstance(ust.get("unit"), Mapping) else {}
+        candidates = list((u.get("label_jobs") or {}).values()) + list(reversed(u.get("label_history") or []))
+        for cand in candidates:
+            if isinstance(cand, Mapping) and str(cand.get("label_id") or "") == wanted_id:
+                matched_job = dict(cand)
+                break
+        if matched_job is not None:
+            break
+
+    if matched_job is None:
+        return _json_resp(404, {"error_code": "STITEK_NENALEZEN", "error": f"Štítek '{wanted_id}' nebyl nalezen."})
+
+    art_raw = str(matched_job.get("artwork_path") or matched_job.get("print_file_path") or "").strip()
+    if not art_raw:
+        return _json_resp(404, {"error_code": "TISKOVY_SOUBOR_CHYBI", "error": "Štítek nemá evidovaný tiskový soubor."})
+    spool_root = (_get_dilna_storage_dir() / "labels").resolve()
+    art_file = Path(art_raw).resolve()
+    try:
+        art_file.relative_to(spool_root)
+    except ValueError:
+        return _json_resp(403, {"error_code": "NEPLATNA_CESTA_SOUBORU", "error": "Tiskový soubor leží mimo úložiště dílny."})
+    if not art_file.is_file():
+        return _json_resp(404, {"error_code": "TISKOVY_SOUBOR_CHYBI", "error": "Tiskový soubor na disku neexistuje."})
+    svg_bytes = art_file.read_bytes()
+    expected_sha = str(matched_job.get("artwork_sha256") or "").strip().lower()
+    if expected_sha and hashlib.sha256(svg_bytes).hexdigest() != expected_sha:
+        return _json_resp(409, {"error_code": "TISKOVY_SOUBOR_ZMENEN", "error": "SHA-256 souboru SVG na disku nesouhlasí."})
+    return (200, "image/svg+xml; charset=utf-8", svg_bytes)
+
+
+def _strip_svg_from_job(job: Mapping[str, Any]) -> dict[str, Any]:
+    cleaned = deepcopy(dict(job))
+    cleaned.pop("print_file_svg", None)
+    return cleaned
+
+
+def _serialize_workshop_unit_state(
+    workshop: m14b.WorkshopTerminalService,
+    unit_id: str,
+    *,
+    latest_verification_id: str = "",
+    latest_declaration_id: str = "",
+) -> dict[str, Any]:
+    unit = workshop.units[unit_id]
+    clean_jobs = {k: _strip_svg_from_job(v) for k, v in unit.label_jobs.items()}
+    clean_hist = [_strip_svg_from_job(h) for h in unit.label_history]
+    clean_rev = [_strip_svg_from_job(r) for r in workshop.revoked_labels if r.get("label_id") in {h.get("label_id") for h in clean_hist} or r.get("unit_id") == unit_id]
+    vers = {vid: deepcopy(v) for vid, v in workshop.verifications.items() if v.get("unit_id") == unit_id}
+    decls = {did: deepcopy(d) for did, d in workshop.declarations.items() if d.get("unit_id") == unit_id}
+    return {
+        "unit": {
+            "unit_id": unit.unit_id,
+            "case_id": unit.case_id,
+            "serial_number": unit.serial_number,
+            "type_designation": unit.type_designation,
+            "bom_ref": unit.bom_ref,
+            "design_verification_ref": unit.design_verification_ref,
+            "passport_ref": unit.passport_ref,
+            "revoked_passport_ref": unit.revoked_passport_ref,
+            "status": unit.status,
+            "manufacturer_name": unit.manufacturer_name,
+            "datum_vyroby": unit.datum_vyroby,
+            "product_standard": unit.product_standard,
+            "template_version": unit.template_version,
+            "rated_voltage": unit.rated_voltage,
+            "rated_current": unit.rated_current,
+            "ip_rating": unit.ip_rating,
+            "is_external_order": unit.is_external_order,
+            "label_jobs": clean_jobs,
+            "label_history": clean_hist,
+        },
+        "verifications": vers,
+        "declarations": decls,
+        "revoked_labels": clean_rev,
+        "latest_verification_id": latest_verification_id or next(iter(reversed(list(vers.keys()))), ""),
+        "latest_declaration_id": latest_declaration_id or next(iter(reversed(list(decls.keys()))), ""),
+        "is_sample": bool(workshop.is_sample_mode),
+    }
+
+
+def _merge_and_save_dilna_unit_state(
+    backend: Any,
+    *,
+    workshop: m14b.WorkshopTerminalService,
+    unit_id: str,
+    latest_verification_id: str,
+    latest_declaration_id: str,
+) -> None:
+    fresh = _serialize_workshop_unit_state(
+        workshop,
+        unit_id,
+        latest_verification_id=latest_verification_id,
+        latest_declaration_id=latest_declaration_id,
+    )
+    prev = backend.get_dilna_unit_state(unit_id) if hasattr(backend, "get_dilna_unit_state") else None
+    if not isinstance(prev, dict) or not isinstance(prev.get("unit"), dict):
+        backend.save_dilna_unit_state(unit_id, fresh)
+        return
+
+    merged = deepcopy(prev)
+    prev_unit = merged["unit"]
+    fresh_unit = fresh["unit"]
+    prev_jobs = prev_unit.get("label_jobs") if isinstance(prev_unit.get("label_jobs"), dict) else {}
+    fresh_jobs = fresh_unit.get("label_jobs") if isinstance(fresh_unit.get("label_jobs"), dict) else {}
+    # Zachováme dříve vydané / odvolané (REVOKED) štítky a historii; čerstvý pas a nová ověření přidáme.
+    merged_jobs = deepcopy(prev_jobs)
+    for ltype, fjob in fresh_jobs.items():
+        if ltype not in merged_jobs or merged_jobs[ltype].get("status") == "BLOCKED":
+            merged_jobs[ltype] = deepcopy(fjob)
+    prev_unit["label_jobs"] = merged_jobs
+    prev_unit["passport_ref"] = fresh_unit.get("passport_ref") or prev_unit.get("passport_ref")
+    prev_unit["case_id"] = fresh_unit.get("case_id") or prev_unit.get("case_id")
+    prev_unit["type_designation"] = fresh_unit.get("type_designation") or prev_unit.get("type_designation")
+    prev_unit["manufacturer_name"] = fresh_unit.get("manufacturer_name") or prev_unit.get("manufacturer_name")
+    prev_unit["datum_vyroby"] = fresh_unit.get("datum_vyroby") or prev_unit.get("datum_vyroby")
+    prev_unit["status"] = fresh_unit.get("status") or prev_unit.get("status")
+    merged.setdefault("verifications", {}).update(fresh.get("verifications") or {})
+    merged.setdefault("declarations", {}).update(fresh.get("declarations") or {})
+    merged["latest_verification_id"] = latest_verification_id
+    if latest_declaration_id:
+        merged["latest_declaration_id"] = latest_declaration_id
+    backend.save_dilna_unit_state(unit_id, merged)
+
+
+def _hydrate_workshop_from_state(
+    unit_state: Mapping[str, Any],
+    *,
+    label_store: Any,
+    spool_dir: Path,
+    is_sample: bool = False,
+) -> m14b.WorkshopTerminalService:
+    ws = m14b.WorkshopTerminalService(
+        label_store=label_store,
+        label_spool_dir=spool_dir,
+        is_sample_mode=is_sample,
+    )
+    u = unit_state["unit"]
+    unit = m14b.SwitchboardUnit(
+        unit_id=str(u["unit_id"]),
+        case_id=str(u["case_id"]),
+        serial_number=str(u["serial_number"]),
+        type_designation=str(u.get("type_designation") or "ROZVADEC-NN"),
+        bom_ref=str(u.get("bom_ref") or "BOM-2026-021"),
+        design_verification_ref=str(u.get("design_verification_ref") or "DES-OK"),
+        passport_ref=str(u.get("passport_ref") or ""),
+        revoked_passport_ref=str(u.get("revoked_passport_ref") or ""),
+        status=str(u.get("status") or "IN_VERIFICATION"),
+        manufacturer_name=str(u.get("manufacturer_name") or "Polarita s.r.o."),
+        datum_vyroby=str(u.get("datum_vyroby") or ""),
+        product_standard=str(u.get("product_standard") or "vyrobkova-norma-rozvadece-nn"),
+        template_version=str(u.get("template_version") or "S4-LBL-2026.1"),
+        rated_voltage=str(u.get("rated_voltage") or "400/230 V AC, 50 Hz"),
+        rated_current=str(u.get("rated_current") or "63 A"),
+        ip_rating=str(u.get("ip_rating") or "IP40/20"),
+        is_external_order=bool(u.get("is_external_order", False)),
+        required_serialized_bom=[],
+        label_jobs=deepcopy(u.get("label_jobs") or {}),
+        label_history=deepcopy(u.get("label_history") or []),
+    )
+    ws.units[unit.unit_id] = unit
+    ws.verifications = deepcopy(unit_state.get("verifications") or {})
+    ws.declarations = deepcopy(unit_state.get("declarations") or {})
+    ws.revoked_labels = deepcopy(unit_state.get("revoked_labels") or [])
+    return ws
+
+
+def _parse_bool_flag(raw: Any) -> bool | None:
+    if isinstance(raw, bool):
+        return raw
+    txt = str(raw or "").strip().lower()
+    if not txt:
+        return None
+    if txt in {"1", "true", "yes", "ano", "ok", "vyhovuje"}:
+        return True
+    if txt in {"0", "false", "no", "ne", "nevyhovuje"}:
+        return False
+    return None
+
+
+def _handle_dilna_stitek(
+    raw_body: bytes, content_type: str, backend: Any, profile: Mapping[str, Any], prefix: str
+) -> tuple[int, str, bytes]:
+    """Obslužná cesta portálu pro životní cyklus štítku: sign, print, confirm, qc, void, reprint."""
+    form, json_obj = _parse_post_payload(raw_body, content_type)
+    want_json = (
+        str(form.get("format") or "").strip().lower() == "json"
+        or (json_obj is not None and str(form.get("format") or "").strip().lower() != "html")
+    )
+
+    def _reply(status: int, *, flash: str, flash_kind: str = "ok", payload: Mapping[str, Any] | None = None) -> tuple[int, str, bytes]:
+        if want_json:
+            body = dict(payload or {})
+            body.setdefault("ok", 200 <= status < 300)
+            body.setdefault("message", flash)
+            return _json_resp(status, body)
+        return _html_resp(status, _render_dilna_page(backend, profile, prefix, flash=flash, flash_kind=flash_kind))
+
+    try:
+        actor_no, is_exec = _resolve_workshop_technician(profile, backend)
+    except m14b.TerminalProblem as exc:
+        return _reply(exc.status, flash=f"{exc.error_code}: {exc}", flash_kind="err", payload=exc.to_dict())
+
+    action = str(form.get("action") or "").strip().lower()
+    if action not in {"sign", "print", "confirm", "qc", "void", "reprint"}:
+        return _reply(
+            400,
+            flash="NEPLATNA_AKCE: Povolené akce jsou sign, print, confirm, qc, void, reprint.",
+            flash_kind="err",
+            payload={"error_code": "NEPLATNA_AKCE"},
+        )
+
+    switchboard_sn = str(form.get("switchboard_sn") or form.get("serial_number") or "").strip().upper()
+    unit_id_in = str(form.get("unit_id") or "").strip().upper()
+    ver_id_param = str(form.get("verification_id") or "").strip().upper()
+    spis_id_param = str(form.get("spis_id") or "").strip().upper()
+    manufacturer_param = str(form.get("manufacturer_name") or "").strip()
+    label_type = str(form.get("label_type") or "CE_NAMEPLATE").strip().upper()
+
+    try:
+        unit_id_raw, unit_state = _resolve_dilna_unit_state(
+            backend,
+            unit_id_raw=unit_id_in,
+            ver_id_param=ver_id_param,
+            spis_id_param=spis_id_param,
+            manufacturer_param=manufacturer_param,
+            switchboard_sn=switchboard_sn,
+        )
+    except m14b.TerminalProblem as exc:
+        return _reply(exc.status, flash=f"{exc.error_code}: {exc}", flash_kind="err", payload=exc.to_dict())
+
+    if not unit_id_raw:
+        return _reply(
+            422,
+            flash="CHYBI_IDENTIFIKATOR_KUSU: Zadejte unit_id nebo switchboard_sn (+ spis_id / manufacturer_name).",
+            flash_kind="err",
+            payload={"error_code": "CHYBI_IDENTIFIKATOR_KUSU"},
+        )
+    if unit_state is None:
+        return _reply(
+            404,
+            flash=f"ROZVADEC_NENALEZEN: Rozváděč '{unit_id_raw}' nemá v dílně evidované kusové ověření.",
+            flash_kind="err",
+            payload={"error_code": "ROZVADEC_NENALEZEN", "unit_id": unit_id_raw},
+        )
+
+    # P1 (5): Identita kusu (výrobce, spis, S/N) je neměnná — jakýkoli rozpor z formuláře se tvrdě odmítá 409!
+    stored_u = unit_state.get("unit") if isinstance(unit_state.get("unit"), Mapping) else {}
+    stored_mfr = str(stored_u.get("manufacturer_name") or "").strip()
+    stored_spis = str(stored_u.get("case_id") or "").strip().upper()
+    stored_sn = str(stored_u.get("serial_number") or "").strip().upper()
+    if manufacturer_param and stored_mfr and manufacturer_param.casefold() != stored_mfr.casefold():
+        return _reply(
+            409,
+            flash=f"ROZPOR_IDENTITY_KUSU: Zadaný výrobce '{manufacturer_param}' nesouhlasí s ověřeným výrobcem kusu '{stored_mfr}'.",
+            flash_kind="err",
+            payload={"error_code": "ROZPOR_IDENTITY_KUSU", "unit_id": unit_id_raw},
+        )
+    if spis_id_param and stored_spis and spis_id_param != stored_spis:
+        return _reply(
+            409,
+            flash=f"ROZPOR_IDENTITY_KUSU: Zadaný spis '{spis_id_param}' nesouhlasí s ověřeným spisem kusu '{stored_spis}'.",
+            flash_kind="err",
+            payload={"error_code": "ROZPOR_IDENTITY_KUSU", "unit_id": unit_id_raw},
+        )
+    if switchboard_sn and stored_sn and switchboard_sn != stored_sn:
+        return _reply(
+            409,
+            flash=f"ROZPOR_IDENTITY_KUSU: Zadané S/N '{switchboard_sn}' nesouhlasí s ověřeným S/N kusu '{stored_sn}'.",
+            flash_kind="err",
+            payload={"error_code": "ROZPOR_IDENTITY_KUSU", "unit_id": unit_id_raw},
+        )
+
+    prev_state_version = int(unit_state.get("state_version") or 1)
+    real_label_store = (
+        backend.get_label_store()
+        if hasattr(backend, "get_label_store")
+        else (
+            m14b.LabelRegistryPgStore(vm=backend.vm, database=backend.database, timeout=float(backend.timeout))
+            if isinstance(backend, PgLhutnikBackend)
+            else m14b.InMemoryLabelRegistryStore()
+        )
+    )
+    staged_store = _StagedLabelStore(real_label_store)
+    spool_dir = _get_dilna_storage_dir() / "labels"
+    is_sample = bool(_parse_bool_flag(form.get("is_sample")) is True or unit_state.get("is_sample"))
+    workshop = _hydrate_workshop_from_state(
+        unit_state,
+        label_store=staged_store,
+        spool_dir=spool_dir,
+        is_sample=is_sample,
+    )
+    workshop.set_person_competence(actor_no, True)
+    if is_exec:
+        workshop.set_person_competence(1001, True)
+
+    def _assert_paired_job_fields(cur_job: Mapping[str, Any]) -> str:
+        sub_lid = str(form.get("label_id") or "").strip()
+        sub_ver_raw = str(form.get("label_version") or "").strip()
+        sub_sha = str(form.get("print_file_sha256") or form.get("artwork_sha256") or "").strip().lower()
+        missing = [
+            name for name, val in (
+                ("label_id", sub_lid),
+                ("label_version", sub_ver_raw),
+                ("print_file_sha256", sub_sha),
+            )
+            if not val
+        ]
+        if missing:
+            raise m14b.TerminalProblem(
+                422,
+                f"Akce '{action}' vyžaduje povinné spárování konkrétního štítku — chybí: {', '.join(missing)}.",
+                error_code="CHYBI_PAROVANI_STITKU",
+            )
+        if sub_lid != str(cur_job.get("label_id") or ""):
+            raise m14b.TerminalProblem(
+                409,
+                f"Zadané label_id '{sub_lid}' nesouhlasí s aktivním štítkem '{cur_job.get('label_id')}'.",
+                error_code="STITEK_ID_NESOUHLASI",
+            )
+        if not sub_ver_raw.isdigit() or int(sub_ver_raw) != int(cur_job.get("version") or 0):
+            raise m14b.TerminalProblem(
+                409,
+                f"Zadaná verze štítku '{sub_ver_raw}' nesouhlasí s verzí '{cur_job.get('version')}'.",
+                error_code="STITEK_VERZE_NESOUHLASI",
+            )
+        if sub_sha != str(cur_job.get("artwork_sha256") or "").strip().lower():
+            raise m14b.TerminalProblem(
+                422,
+                "SHA-256 otisk souboru nesouhlasí s vygenerovanou grafikou štítku.",
+                error_code="NESOULAD_OTISKU_GRAFIKY",
+            )
+        return sub_sha
+
+    def _commit_tx(
+        *,
+        latest_ver_id: str,
+        latest_decl_id: str,
+        decl_updates: Sequence[tuple[str, str]] = (),
+        require_latest_ver_ok: bool = False,
+    ) -> None:
+        new_state = _serialize_workshop_unit_state(
+            workshop,
+            unit_id_raw,
+            latest_verification_id=latest_ver_id,
+            latest_declaration_id=latest_decl_id,
+        )
+        backend.commit_dilna_stitek_tx(
+            unit_id=unit_id_raw,
+            label_records=staged_store.staged_records,
+            unit_state=new_state,
+            expected_state_version=prev_state_version,
+            verification_decl_updates=decl_updates,
+            require_latest_ver_ok=require_latest_ver_ok,
+        )
+
+    newly_created_svg: Path | None = None
+    try:
+        latest_ver_id = str(unit_state.get("latest_verification_id") or "")
+        latest_decl_id = str(unit_state.get("latest_declaration_id") or "")
+
+        if action == "sign":
+            if not is_exec and actor_no != 1001:
+                raise m14b.TerminalProblem(403, "Prohlášení o shodě smí podepsat výhradně jednatel (1001).", error_code="PODPIS_POUZE_1001")
+            decl_id = str(form.get("declaration_id") or latest_decl_id).strip()
+            res = workshop.sign_declaration_and_unlock_labels(
+                declaration_id=decl_id,
+                signer_person_no=actor_no,
+                authorized_signer=is_exec,
+            )
+            decl_ver_id = str((res.get("declaration") or {}).get("verification_id") or latest_ver_id)
+            _commit_tx(
+                latest_ver_id=latest_ver_id,
+                latest_decl_id=decl_id,
+                decl_updates=[(decl_ver_id, "SIGNED")] if decl_ver_id else (),
+            )
+            return _reply(200, flash=f"Prohlášení {decl_id} podepsáno a tisk štítků odemčen.", payload={"action": action, "unit_id": unit_id_raw, "result": res})
+
+        if action == "print":
+            # Výrobce, spis, S/N i typ se vždy berou výhradně z ověřených uložených dat kusu (nikdy přepisem z formuláře!)
+            job = workshop.print_label(
+                unit_id=unit_id_raw,
+                label_type=label_type,
+                person_no=actor_no,
+                manufacturer_name=None,
+                datum_vyroby=(str(form.get("datum_vyroby") or "").strip() or None),
+                product_standard=(str(form.get("product_standard") or "").strip() or None),
+                template_version=(str(form.get("template_version") or "").strip() or None),
+                output_dir=spool_dir,
+                confirm_physical_print=False,
+            )
+            if job.get("artwork_path"):
+                newly_created_svg = Path(str(job["artwork_path"]))
+            _commit_tx(latest_ver_id=latest_ver_id, latest_decl_id=latest_decl_id, require_latest_ver_ok=True)
+            newly_created_svg = None
+            pub = _strip_svg_from_job(job)
+            pub["svg_download_path"] = f"/dilna/stitek/soubor?label_id={quote(str(job['label_id']))}"
+            return _reply(
+                200,
+                flash=f"Štítek {job['label_id']} vygenerován ({job['status']}) a uložen na disk.",
+                payload={"action": action, "unit_id": unit_id_raw, "label": pub},
+            )
+
+        if action == "confirm":
+            cur_job = workshop.units[unit_id_raw].label_jobs.get(label_type) or {}
+            eff_sha = _assert_paired_job_fields(cur_job)
+            printer_job_id = str(form.get("printer_job_id") or "").strip()
+            qc_opt = _parse_bool_flag(form.get("vystupni_kontrola_ok"))
+            kontrolor_raw = str(form.get("kontrolor_person_no") or "").strip()
+            kontrolor_no: int | None = None
+            if kontrolor_raw:
+                if not kontrolor_raw.isdigit():
+                    raise m14b.TerminalProblem(422, "Osobní číslo kontrolora musí být celé číslo.", error_code="NEPLATNA_OSOBA")
+                kontrolor_no = int(kontrolor_raw)
+                if kontrolor_no == actor_no or (hasattr(backend, "has_workshop_competence") and backend.has_workshop_competence(kontrolor_no)):
+                    workshop.set_person_competence(kontrolor_no, True)
+            job = workshop.confirm_label_printed(
+                unit_id=unit_id_raw,
+                label_type=label_type,
+                person_no=actor_no,
+                print_file_sha256=eff_sha,
+                printer_job_id=printer_job_id,
+                photo_ref=str(form.get("photo_ref") or "").strip(),
+                vystupni_kontrola_ok=qc_opt,
+                kontrolor_person_no=kontrolor_no,
+                vystupni_kontrola_poznamka=str(form.get("poznamka") or "").strip(),
+            )
+            _commit_tx(latest_ver_id=latest_ver_id, latest_decl_id=latest_decl_id, require_latest_ver_ok=True)
+            pub = _strip_svg_from_job(job)
+            return _reply(
+                200,
+                flash=f"Tisk štítku {job['label_id']} potvrzen ({job['status']}, úloha {job.get('printer_job_id')}).",
+                payload={"action": action, "unit_id": unit_id_raw, "label": pub},
+            )
+
+        if action == "qc":
+            cur_job = workshop.units[unit_id_raw].label_jobs.get(label_type) or {}
+            _assert_paired_job_fields(cur_job)
+            qc_val = _parse_bool_flag(form.get("vystupni_kontrola_ok"))
+            if qc_val is None:
+                raise m14b.TerminalProblem(
+                    422,
+                    "Výstupní kontrola kusu vyžaduje výslovnou hodnotu vystupni_kontrola_ok (true/false).",
+                    error_code="CHYBI_VYSTUPNI_KONTROLA",
+                )
+            kontrolor_raw = str(form.get("kontrolor_person_no") or "").strip()
+            if kontrolor_raw:
+                if not kontrolor_raw.isdigit():
+                    raise m14b.TerminalProblem(422, "Osobní číslo kontrolora musí být celé číslo.", error_code="NEPLATNA_OSOBA")
+                kontrolor_no = int(kontrolor_raw)
+                if kontrolor_no == actor_no or (hasattr(backend, "has_workshop_competence") and backend.has_workshop_competence(kontrolor_no)):
+                    workshop.set_person_competence(kontrolor_no, True)
+            else:
+                kontrolor_no = actor_no
+            job = workshop.record_label_output_qc(
+                unit_id=unit_id_raw,
+                label_type=label_type,
+                kontrolor_person_no=kontrolor_no,
+                vystupni_kontrola_ok=qc_val,
+                poznamka=str(form.get("poznamka") or form.get("reason") or "").strip(),
+                photo_ref=str(form.get("photo_ref") or "").strip(),
+                naprava_poznamka=str(form.get("naprava_poznamka") or "").strip(),
+            )
+            _commit_tx(latest_ver_id=latest_ver_id, latest_decl_id=latest_decl_id, require_latest_ver_ok=True)
+            pub = _strip_svg_from_job(job)
+            if job.get("status") == "QC_FAILED":
+                return _reply(
+                    200,
+                    flash=f"Výstupní kontrola štítku {job['label_id']} ZAMÍTNUTA (QC_FAILED) — zapsáno s důvodem a historií.",
+                    flash_kind="err",
+                    payload={"action": action, "unit_id": unit_id_raw, "qc_status": "FAILED", "label": pub},
+                )
+            return _reply(
+                200,
+                flash=f"Výstupní kontrola štítku {job['label_id']} schválena — stav {job['status']} (veřejně PLATNY).",
+                payload={"action": action, "unit_id": unit_id_raw, "qc_status": "PASSED", "label": pub},
+            )
+
+        if action == "void":
+            if not is_exec and actor_no != 1001:
+                raise m14b.TerminalProblem(403, "Zneplatnit ověření a štítky smí pouze jednatel (1001).", error_code="VYHRAZENO_1001")
+            target_ver = ver_id_param or latest_ver_id
+            reason_txt = str(form.get("reason") or form.get("duvod") or "").strip()
+            res = workshop.void_passed_verification(
+                verification_id=target_ver,
+                confirmed_by_person_no=1001,
+                reason=reason_txt,
+            )
+            _commit_tx(
+                latest_ver_id=latest_ver_id,
+                latest_decl_id=latest_decl_id,
+                decl_updates=[(target_ver, "REVOKED")] if target_ver else (),
+            )
+            return _reply(
+                200,
+                flash=f"Ověření {target_ver} zneplatněno — všechny štítky kusu jsou nyní ZNEPLATNENO.",
+                payload={"action": action, "unit_id": unit_id_raw, "verification_id": target_ver, "revoked_count": len(res.get("revoked_labels") or [])},
+            )
+
+        # action == "reprint"
+        if not is_exec and actor_no != 1001:
+            raise m14b.TerminalProblem(403, "Řízený dotisk smí autorizovat pouze jednatel (1001).", error_code="VYHRAZENO_1001")
+        duvod = str(form.get("duvod") or form.get("reason") or "").strip()
+        autorizace = str(form.get("autorizace") or "").strip()
+        nahrazuje_id = str(form.get("nahrazuje_stitek_id") or "").strip()
+        res_job = workshop.authorize_controlled_reprint(
+            unit_id=unit_id_raw,
+            label_type=label_type,
+            duvod=duvod,
+            autorizace=autorizace,
+            authorized_by_person_no=1001,
+            nahrazuje_stitek_id=nahrazuje_id,
+        )
+        _commit_tx(latest_ver_id=latest_ver_id, latest_decl_id=latest_decl_id)
+        return _reply(
+            200,
+            flash=f"Řízený dotisk V{res_job['version']} pro {unit_id_raw} ({label_type}) povolen (nahrazuje {nahrazuje_id}).",
+            payload={"action": action, "unit_id": unit_id_raw, "label_job": _strip_svg_from_job(res_job)},
+        )
+    except m14b.TerminalProblem as exc:
+        if newly_created_svg is not None and newly_created_svg.is_file():
+            try:
+                newly_created_svg.unlink()
+            except OSError:
+                pass
+        return _reply(exc.status, flash=f"{exc.error_code}: {exc}", flash_kind="err", payload=exc.to_dict())
+    except Exception as exc:
+        if newly_created_svg is not None and newly_created_svg.is_file():
+            try:
+                newly_created_svg.unlink()
+            except OSError:
+                pass
+        return _reply(503, flash=f"CHYBA_REGISTRU_STITKU: {exc}", flash_kind="err", payload={"error_code": "CHYBA_REGISTRU_STITKU", "error": str(exc)})
 
 
 def _handle_dilna_pujcovna(
@@ -6432,7 +8010,9 @@ def _render_skoleni_page(
         f"<td>{_esc(e['course_name'])}"
         + (f"<br><small><code>{_esc(e.get('course_code'))}</code></small>" if e.get("course_code") else "")
         + "</td>"
-        f"<td>{_esc(e['participant_name'])} &lt;{_esc(e['participant_email'])}&gt;</td>"
+        f"<td>{_esc(e['participant_name'])} &lt;{_esc(e['participant_email'])}&gt;"
+        + (f"<br><small><code>{_esc(e.get('ucastnik_kod'))}</code></small>" if e.get("ucastnik_kod") else "")
+        + "</td>"
         f"<td><span class='badge {'badge-ok' if e['status'] == 'CONFIRMED' else ('badge-err' if str(e['status']).upper() in terminy_sluzba.CANCELLED_WAITLIST_STATUSES else 'badge-warn')}'>{_esc(e['status'])}</span></td></tr>"
         for e in entries
     )
@@ -6446,6 +8026,7 @@ def _render_skoleni_page(
         ct_action = str(conflict_confirm.get("action") or "enroll")
         ct_email = str(conflict_confirm.get("participant_email") or "")
         ct_name = str(conflict_confirm.get("participant_name") or "")
+        ct_ucastnik = str(conflict_confirm.get("ucastnik_kod") or "")
         ct_cc = str(conflict_confirm.get("course_code") or "")
         action_label = "Potvrdit přihlášku na nový termín" if ct_action != "cancel" else "Potvrdit odhlášení ze změněného termínu"
         confirm_form_html = (
@@ -6458,6 +8039,7 @@ def _render_skoleni_page(
               <input type="hidden" name="action" value="{_esc(ct_action)}">
               <input type="hidden" name="participant_name" value="{_esc(ct_name)}">
               <input type="hidden" name="participant_email" value="{_esc(ct_email)}">
+              <input type="hidden" name="ucastnik_kod" value="{_esc(ct_ucastnik)}">
               <button class="btn" type="submit">{_esc(action_label)} ({_esc(ct.get('exam_date'))} {_esc(ct.get('start_time'))})</button>
             </form>
             """
@@ -6487,6 +8069,7 @@ def _render_skoleni_page(
             <div><label>Akce</label><select name="action"><option value="enroll">Zapsat účastníka (FIFO)</option><option value="cancel">Odhlásit a povýšit čekajícího</option></select></div>
             <div><label>Jméno účastníka</label><input name="participant_name" value="Lucie Veselá" required></div>
             <div><label>E-mail účastníka</label><input name="participant_email" value="lucie.vesela@partner.example" required></div>
+            <div><label>Kód účastníka (volitelné · pro jednotnou evidenci zkoušek)</label><input name="ucastnik_kod" placeholder="UC-2027-001"></div>
           </div>
           <button class="btn" type="submit">Provést akci na waitlistu</button>
         </form>
@@ -6572,8 +8155,15 @@ def _handle_skoleni_waitlist(
     action = (form.get("action") or "enroll").strip()
     email = (form.get("participant_email") or "").strip().lower()
     full_name = (form.get("participant_name") or email or "Účastník").strip()
+    ucastnik_kod = (form.get("ucastnik_kod") or form.get("participant_code") or "").strip()
     requested_course_code = (form.get("course_code") or "").strip()
     requested_course_name = (form.get("course_name") or "").strip()
+    last_failed_exam_date = (
+        form.get("last_failed_exam_date")
+        or form.get("predchozi_neuspech_datum")
+        or form.get("previous_fail_date")
+        or ""
+    ).strip()
     if not email:
         return _html_resp(400, _render_skoleni_page(backend, profile, prefix, flash="E-mail účastníka je povinný.", flash_kind="err"))
 
@@ -6616,14 +8206,19 @@ def _handle_skoleni_waitlist(
             return _html_resp(400, _render_skoleni_page(backend, profile, prefix, flash=str(exc), flash_kind="err"))
         effective_cancel_code = str(auth_term["term_code"]) if auth_term is not None else (term_code or term_id)
         if not cancel_res.get("found"):
-            if cancel_res.get("already_cancelled"):
+            if cancel_res.get("already_cancelled") or cancel_res.get("term_cancelled"):
                 return _html_resp(
                     200,
                     _render_skoleni_page(
                         backend,
                         profile,
                         prefix,
-                        flash=f"Účastník {email} je již z termínu {effective_cancel_code} odhlášen (opakované odhlášení nezměnilo čekací listinu).",
+                        flash=(
+                            f"Termín {effective_cancel_code} i rezervace účastníka {email} jsou již zrušeny "
+                            "(opakované odhlášení nezměnilo čekací listinu)."
+                            if cancel_res.get("term_cancelled")
+                            else f"Účastník {email} je již z termínu {effective_cancel_code} odhlášen (opakované odhlášení nezměnilo čekací listinu)."
+                        ),
                     ),
                 )
             return _html_resp(404, _render_skoleni_page(backend, profile, prefix, flash=f"Účastník {email} není v termínu {effective_cancel_code}.", flash_kind="err"))
@@ -6642,6 +8237,8 @@ def _handle_skoleni_waitlist(
             capacity=default_cap,
             participant_email=email,
             participant_name=full_name,
+            ucastnik_kod=ucastnik_kod,
+            last_failed_exam_date=last_failed_exam_date,
         )
     except terminy_sluzba.TermConflictError as exc:
         return _html_resp(
@@ -6657,6 +8254,7 @@ def _handle_skoleni_waitlist(
                     "action": "enroll",
                     "participant_email": email,
                     "participant_name": full_name,
+                    "ucastnik_kod": ucastnik_kod,
                     "course_code": requested_course_code,
                 },
             ),
@@ -6823,6 +8421,8 @@ def dispatch_get(
 
     if norm == "/dilna":
         return _html_resp(200, _render_dilna_page(backend, profile, prefix))
+    if norm == "/dilna/stitek/soubor":
+        return _handle_dilna_stitek_soubor(query, backend, profile)
 
     if norm == "/svj":
         return _render_svj_page(backend, profile, prefix, query=query)
@@ -6906,6 +8506,8 @@ def dispatch_post(
         return _handle_van_receipt(raw_body, content_type, backend, profile, prefix)
     if norm == "/dilna/zkouska":
         return _handle_dilna_zkouska(raw_body, content_type, backend, profile, prefix)
+    if norm == "/dilna/stitek":
+        return _handle_dilna_stitek(raw_body, content_type, backend, profile, prefix)
     if norm == "/dilna/pujcovna":
         return _handle_dilna_pujcovna(raw_body, content_type, backend, profile, prefix)
     if norm == "/svj/pozadavek":

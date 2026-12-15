@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regresní a adversariální testy pro vlnu H-2 vydání Polarita-5.3.
+"""Regresní a adversariální testy pro vlnu H-2 vydání Polarita-5.4.
 
 Ověřuje všech 6 nálezů z auditu Polarita-audit-5.2.pdf (str. 5–8):
   1. P1-06: Jednotný výpočet otisku archu (import i čtení), synchronizace nevyužitých termínů (0 výsledků),
@@ -337,9 +337,9 @@ class TestP108StudentE2AInformativePdf(unittest.TestCase):
         # Nesmí mít prázdnou podpisovou linku ani vágní "3 roky"!
         self.assertNotIn("________", e2a_items)
         self.assertNotIn("3 roky", e2a_items.lower())
-        # Oddělení data vydání od data zkoušky.
+        # Oddělení data vydání informativního PDF od data prvního vydání originálu dokladu.
         self.assertIn("Datum vydání informativního PDF", e2a_items)
-        self.assertIn("od data zkoušky", e2a_items)
+        self.assertIn("od data prvního vydání originálu dokladu", e2a_items)
 
 
 class TestCodexSupplementaryA4A6A8AndProtocolHardening(unittest.TestCase):

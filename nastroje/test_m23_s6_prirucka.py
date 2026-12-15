@@ -62,10 +62,10 @@ def _make_ui_request(**overrides) -> dict:
 
 
 class TestM23S6Prirucka(unittest.TestCase):
-    """Komplexní sada testů pro M-23 · Balíček S6 / Blok 18 (Polarita-5.3)."""
+    """Komplexní sada testů pro M-23 · Balíček S6 / Blok 18 (Polarita-5.4)."""
 
     def test_01_script_executable_kanon_and_aigis_allow(self) -> None:
-        """Skript je spustitelný (+x), splňuje kanon.json (malé `ai`, verze 5.3) a projde branou AigisCode."""
+        """Skript je spustitelný (+x), splňuje kanon.json (malé `ai`, verze 5.4) a projde branou AigisCode."""
         self.assertTrue(os.access(SCRIPT_PATH, os.X_OK), "polarita_manual_builder_s6.py musí mít +x")
         src = SCRIPT_PATH.read_text(encoding="utf-8")
         canon = json.loads((NASTROJE_DIR / "kanon.json").read_text(encoding="utf-8"))
@@ -779,6 +779,54 @@ class TestM23S6Prirucka(unittest.TestCase):
         neg_codes = {f["code"] for f in s6_mod.validate_e2e_spec_actions(heading_only)}
         self.assertIn("E2E_MISSING_USER_ACTION", neg_codes)
         self.assertIn("E2E_HEADING_ONLY_ASSERTIONS", neg_codes)
+
+    def test_23_s6_synthetic_harness_loopback_and_6_processes(self) -> None:
+        """Syntetický S6 E2E server povoluje jen loopback a ukládá přechody všech 6 procesů v SQLite."""
+        harness_path = ROOT / "nasazeni" / "produkce" / "polarita_s6_e2e_harness.py"
+        self.assertTrue(harness_path.is_file())
+        spec = importlib.util.spec_from_file_location("polarita_s6_e2e_harness", harness_path)
+        self.assertIsNotNone(spec)
+        assert spec is not None and spec.loader is not None
+        hmod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = hmod
+        spec.loader.exec_module(hmod)
+
+        # Fail-closed: non-loopback bind musí selhat
+        proc = subprocess.run(
+            [sys.executable, str(harness_path), "--bind", "0.0.0.0", "--port", "18189"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("loopback", (proc.stderr + proc.stdout).lower())
+
+        # Syntetický SQLite store všech 6 procesů
+        with tempfile.TemporaryDirectory() as tmp:
+            store = hmod.SyntheticS6Store(Path(tmp) / "s6.sqlite3")
+            store.mark_spis_draft("POL-2099-00001")
+            self.assertEqual(store.get_spis("POL-2099-00001")["draft_status"], "DRAFT")
+
+            store.confirm_sub_zakazka("SUB-2099-00001", "Potvrzeno")
+            self.assertEqual(store.get_sub_zakazka("SUB-2099-00001")["stav"], "PŘEVZATO")
+
+            store.issue_wms("MAIN-101", "POL-2099-00001", "JISTIC-B16-TEST", 2, "VAN-101-01")
+            items, moves = store.get_wms_state("MAIN-101")
+            self.assertEqual(items[0]["mnozstvi"], 10)
+            self.assertEqual(len(moves), 1)
+
+            store.add_denik("POL-2099-00001", "Jasno", 2, "Montáž test")
+            entries = store.get_denik("POL-2099-00001")
+            store.preview_denik_signature(entries[0]["id"])
+            self.assertEqual(store.get_denik("POL-2099-00001")[0]["podpis_stav"], "K PODPISU")
+
+            store.confirm_decision("DEC-2099-00001")
+            self.assertEqual(store.get_decisions()[0]["stav"], "SCHVÁLENO")
+
+            store.submit_isds("tst0001", "Syntetické podání")
+            dispatches = store.get_isds_dispatches()
+            self.assertEqual(dispatches[0]["stav"], "PODÁNO")
+            self.assertIn("czebox.cz", dispatches[0]["endpoint"])
 
 
 if __name__ == "__main__":

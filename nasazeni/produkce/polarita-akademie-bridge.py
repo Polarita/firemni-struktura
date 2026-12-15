@@ -38,6 +38,7 @@ if str(HERE) not in sys.path:
 
 import akademie_doklady  # noqa: E402
 import polarita_pg_client  # noqa: E402
+import polarita_terminy_sluzba  # noqa: E402
 
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
 DEFAULT_CREDS_PATH = Path("/etc/polarita/agent-brana/brana-creds")
@@ -46,6 +47,12 @@ DEFAULT_METADATA_SOCK = Path(os.environ.get("POLARITA_METADATA_SOCK", "/srv/pola
 DEFAULT_COMPANY_ID = os.environ.get("POLARITA_COMPANY_ID", "13f88077-751a-43e1-9b84-3f49b02242a3")
 DEFAULT_OUTPUT_ROOT = Path(os.environ.get("POLARITA_AKADEMIE_OUTPUT_DIR", "/var/lib/polarita-akademie/doklady"))
 DEFAULT_POSTGRES_VM = os.environ.get("POLARITA_POSTGRES_VM", "postgres-test")
+DEFAULT_ATTEMPTS_SCHEMA = os.environ.get("POLARITA_ATTEMPTS_SCHEMA", "polarita_vlna34")
+DEFAULT_MOODLE_CONTAINER = os.environ.get("POLARITA_MOODLE_CONTAINER", "akademie-test")
+DEFAULT_MOODLE_PROTOCOL_HELPER = os.environ.get(
+    "POLARITA_MOODLE_PROTOCOL_HELPER",
+    "/etc/polarita-akademie/polarita-zapis-protokol.php",
+)
 DEFAULT_TYPST_VM = os.environ.get("POLARITA_TYPST_VM", "reditelstvi-test")
 DEFAULT_TYPST_BIN = os.environ.get("POLARITA_REMOTE_TYPST_BIN", "/usr/local/bin/polarita-typst")
 ZULIP_BASE_URL = "http://127.0.0.1:18465/api/v1"
@@ -889,6 +896,703 @@ def _is_authorized_examiner(examiner: str, authorized_people: Sequence[str]) -> 
     return bool(examiner_norm) and examiner_norm in allowed
 
 
+_ATTEMPTS_SCHEMA_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+
+
+def _validate_attempts_schema(schema: str) -> str:
+    clean = str(schema or "").strip() or DEFAULT_ATTEMPTS_SCHEMA
+    if not _ATTEMPTS_SCHEMA_RE.fullmatch(clean):
+        raise ValueError(f"Neplatný název schématu pro historii pokusů: {schema!r}")
+    return clean
+
+
+def load_authoritative_failed_attempts(
+    *,
+    course_code: str,
+    ucastnik_kod: str = "",
+    participant_email: str = "",
+    vm: str = DEFAULT_POSTGRES_VM,
+    schema: str = DEFAULT_ATTEMPTS_SCHEMA,
+    terminy_backend: Any | None = None,
+    attempts_store_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Načte autoritativní historii neúspěšných pokusů studenta VÝHRADNĚ přes jednoznačné ID (fail-closed).
+
+    Páruje výhradně přes `participant_email` a/nebo `ucastnik_kod` (a jejich 1:1 vazbu ve `skoleni_waitlist`);
+    NIKDY nepáruje podle samotného jména, aby nebyl blokován cizí jmenovec.
+    """
+    norm_cc = str(course_code or "").strip().upper()
+    norm_email = str(participant_email or "").strip().lower()
+    clean_ucastnik = str(ucastnik_kod or "").strip()
+    norm_ucastnik = clean_ucastnik.lower()
+    if norm_email.startswith("ucastnik:"):
+        if not norm_ucastnik:
+            norm_ucastnik = norm_email.split(":", 1)[1].strip().lower()
+            clean_ucastnik = norm_ucastnik
+        norm_email = ""
+
+    if terminy_backend is not None:
+        try:
+            rows = terminy_backend.list_failed_exam_attempts(
+                participant_email=norm_email,
+                ucastnik_kod=clean_ucastnik,
+                course_code=norm_cc,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"Nedostupná autoritativní historie pokusů v termínové službě — vydání dokladu zablokováno (fail-closed): {exc}"
+            ) from exc
+        if not isinstance(rows, list):
+            raise RuntimeError(
+                "Autoritativní historie pokusů vrátila neplatný typ odpovědi — vydání dokladu zablokováno (fail-closed)."
+            )
+        return [dict(r) for r in rows if isinstance(r, Mapping)]
+
+    if attempts_store_path is not None:
+        store_path = Path(attempts_store_path)
+        if store_path.exists() and store_path.is_dir():
+            raise RuntimeError(
+                f"Úložiště historie pokusů '{store_path}' je adresář místo JSON souboru (fail-closed)."
+            )
+        if not store_path.parent.exists():
+            raise RuntimeError(
+                f"Nadřazený adresář úložiště historie pokusů '{store_path.parent}' neexistuje (fail-closed)."
+            )
+        if not store_path.exists():
+            return []
+        try:
+            raw = json.loads(store_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"Nelze načíst registr neúspěšných pokusů '{store_path}' — vydání dokladu zablokováno (fail-closed): {exc}"
+            ) from exc
+        records = raw.get("attempts") if isinstance(raw, Mapping) else raw
+        if not isinstance(records, list):
+            raise RuntimeError(
+                f"Neplatná struktura registru neúspěšných pokusů '{store_path}' (fail-closed)."
+            )
+        # Jednoznačné křížové doplnění ucastnik_kod <-> participant_email v lokálním registru (NIKDY podle jména).
+        if not norm_email and norm_ucastnik:
+            linked_emails = {
+                str(e.get("participant_email") or "").strip().lower()
+                for e in records
+                if isinstance(e, Mapping)
+                and str(e.get("ucastnik_kod") or "").strip().lower() == norm_ucastnik
+                and str(e.get("participant_email") or "").strip()
+                and not str(e.get("participant_email") or "").strip().lower().startswith("ucastnik:")
+            }
+            if len(linked_emails) == 1:
+                norm_email = next(iter(linked_emails))
+        if not norm_ucastnik and norm_email:
+            linked_codes = {
+                str(e.get("ucastnik_kod") or "").strip().lower()
+                for e in records
+                if isinstance(e, Mapping)
+                and str(e.get("participant_email") or "").strip().lower() == norm_email
+                and str(e.get("ucastnik_kod") or "").strip()
+            }
+            if len(linked_codes) == 1:
+                norm_ucastnik = next(iter(linked_codes))
+        candidate_emails: set[str] = set()
+        if norm_email:
+            candidate_emails.add(norm_email)
+        if norm_ucastnik:
+            candidate_emails.add(f"ucastnik:{norm_ucastnik}")
+        matched: list[dict[str, Any]] = []
+        for entry in records:
+            if not isinstance(entry, Mapping):
+                continue
+            e_cc = str(entry.get("course_code") or "").strip().upper()
+            if norm_cc and e_cc and e_cc != norm_cc:
+                continue
+            e_email = str(entry.get("participant_email") or "").strip().lower()
+            e_uc = str(entry.get("ucastnik_kod") or "").strip().lower()
+            if (
+                (candidate_emails and e_email in candidate_emails)
+                or (norm_ucastnik and e_uc == norm_ucastnik)
+            ):
+                matched.append(dict(entry))
+        matched.sort(key=lambda r: str(r.get("failed_exam_date") or ""))
+        return matched
+
+    sch = _validate_attempts_schema(schema)
+    if not norm_email and not norm_ucastnik:
+        return []
+
+    email_lit = _sql_literal(norm_email)
+    uc_lit = _sql_literal(norm_ucastnik)
+    cc_filter = f" AND upper(p.course_code) = {_sql_literal(norm_cc)}" if norm_cc else ""
+
+    sql = (
+        f"CREATE SCHEMA IF NOT EXISTS {sch};\n"
+        f"CREATE TABLE IF NOT EXISTS {sch}.skoleni_neuspesne_pokusy (\n"
+        "  id BIGSERIAL PRIMARY KEY,\n"
+        "  participant_email TEXT NOT NULL,\n"
+        "  ucastnik_kod TEXT NOT NULL DEFAULT '',\n"
+        "  course_code TEXT NOT NULL,\n"
+        "  failed_exam_date TEXT NOT NULL,\n"
+        "  protocol_no TEXT NOT NULL DEFAULT '',\n"
+        "  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n"
+        "  UNIQUE (participant_email, course_code, failed_exam_date)\n"
+        ");\n"
+        f"ALTER TABLE {sch}.skoleni_neuspesne_pokusy ADD COLUMN IF NOT EXISTS ucastnik_kod TEXT NOT NULL DEFAULT '';\n"
+        "CREATE TEMP TABLE _polarita_id_emails (email TEXT);\n"
+        "CREATE TEMP TABLE _polarita_id_codes (uc TEXT);\n"
+        "DO $$\n"
+        "DECLARE\n"
+        f"  v_email TEXT := {email_lit};\n"
+        f"  v_uc TEXT := {uc_lit};\n"
+        "  v_cnt INT := 0;\n"
+        "  v_found TEXT := '';\n"
+        "  v_has_wl BOOLEAN := to_regclass('" + sch + ".skoleni_waitlist') IS NOT NULL;\n"
+        "  v_has_wl_uc BOOLEAN := FALSE;\n"
+        "BEGIN\n"
+        "  IF v_has_wl THEN\n"
+        "    SELECT EXISTS (\n"
+        "      SELECT 1 FROM information_schema.columns\n"
+        f"      WHERE table_schema = {_sql_literal(sch)} AND table_name = 'skoleni_waitlist' AND column_name = 'ucastnik_kod'\n"
+        "    ) INTO v_has_wl_uc;\n"
+        "  END IF;\n"
+        "  IF v_email <> '' THEN\n"
+        "    INSERT INTO _polarita_id_emails VALUES (v_email);\n"
+        "  END IF;\n"
+        "  IF v_uc <> '' THEN\n"
+        "    INSERT INTO _polarita_id_codes VALUES (v_uc);\n"
+        "    INSERT INTO _polarita_id_emails VALUES ('ucastnik:' || v_uc);\n"
+        "  END IF;\n"
+        "  IF v_email = '' AND v_uc <> '' THEN\n"
+        "    IF v_has_wl_uc THEN\n"
+        f"      EXECUTE 'SELECT count(DISTINCT lower(em)), min(lower(em)) FROM ("
+        f"        SELECT participant_email AS em FROM {sch}.skoleni_waitlist WHERE lower(ucastnik_kod) = $1 AND participant_email <> '''' AND lower(participant_email) NOT LIKE ''ucastnik:%'' "
+        f"        UNION SELECT participant_email AS em FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(ucastnik_kod) = $1 AND participant_email <> '''' AND lower(participant_email) NOT LIKE ''ucastnik:%''"
+        f"      ) u' INTO v_cnt, v_found USING v_uc;\n"
+        "    ELSE\n"
+        f"      SELECT count(DISTINCT lower(participant_email)), min(lower(participant_email)) INTO v_cnt, v_found\n"
+        f"      FROM {sch}.skoleni_neuspesne_pokusy\n"
+        "      WHERE lower(ucastnik_kod) = v_uc AND participant_email <> '' AND lower(participant_email) NOT LIKE 'ucastnik:%';\n"
+        "    END IF;\n"
+        "    IF v_cnt = 1 AND coalesce(v_found, '') <> '' THEN\n"
+        "      INSERT INTO _polarita_id_emails VALUES (v_found);\n"
+        "    END IF;\n"
+        "  END IF;\n"
+        "  IF v_uc = '' AND v_email <> '' THEN\n"
+        "    IF v_has_wl_uc THEN\n"
+        f"      EXECUTE 'SELECT count(DISTINCT lower(uc)), min(lower(uc)) FROM ("
+        f"        SELECT ucastnik_kod AS uc FROM {sch}.skoleni_waitlist WHERE lower(participant_email) = $1 AND ucastnik_kod <> '''' "
+        f"        UNION SELECT ucastnik_kod AS uc FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(participant_email) = $1 AND ucastnik_kod <> ''''"
+        f"      ) u' INTO v_cnt, v_found USING v_email;\n"
+        "    ELSE\n"
+        f"      SELECT count(DISTINCT lower(ucastnik_kod)), min(lower(ucastnik_kod)) INTO v_cnt, v_found\n"
+        f"      FROM {sch}.skoleni_neuspesne_pokusy\n"
+        "      WHERE lower(participant_email) = v_email AND ucastnik_kod <> '';\n"
+        "    END IF;\n"
+        "    IF v_cnt = 1 AND coalesce(v_found, '') <> '' THEN\n"
+        "      INSERT INTO _polarita_id_codes VALUES (v_found);\n"
+        "      INSERT INTO _polarita_id_emails VALUES ('ucastnik:' || v_found);\n"
+        "    END IF;\n"
+        "  END IF;\n"
+        "END;\n"
+        "$$;\n"
+        "SELECT coalesce(json_agg(row_to_json(t) ORDER BY t.failed_exam_date ASC), '[]'::json)::text FROM (\n"
+        "  SELECT p.participant_email, p.ucastnik_kod, p.course_code, p.failed_exam_date, p.protocol_no, p.created_at\n"
+        f"  FROM {sch}.skoleni_neuspesne_pokusy p\n"
+        "  WHERE (lower(p.participant_email) IN (SELECT email FROM _polarita_id_emails)\n"
+        "         OR (p.ucastnik_kod <> '' AND lower(p.ucastnik_kod) IN (SELECT uc FROM _polarita_id_codes)))\n"
+        f"  {cc_filter}\n"
+        ") t;\n"
+    )
+    try:
+        out = run_psql_in_postgres(sql, db="db_erp_lhutnik", vm=vm)
+        json_line = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip().startswith("[")), "")
+        if not json_line:
+            raise RuntimeError("PostgreSQL nevrátil platný JSON výstup historie pokusů.")
+        parsed = json.loads(json_line)
+        if not isinstance(parsed, list):
+            raise RuntimeError("Neplatný JSON formát historie pokusů z PostgreSQL.")
+        return [dict(r) for r in parsed if isinstance(r, Mapping)]
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            f"Nelze ověřit autoritativní historii neúspěšných pokusů v PostgreSQL ({vm}/{sch}) — vydání dokladu zablokováno (fail-closed): {exc}"
+        ) from exc
+
+
+def record_authoritative_failed_attempt(
+    *,
+    course_code: str,
+    failed_exam_date: str,
+    ucastnik_kod: str = "",
+    participant_email: str = "",
+    protocol_no: str = "",
+    failed_term_id: str = "",
+    failed_term_code: str = "",
+    vm: str = DEFAULT_POSTGRES_VM,
+    schema: str = DEFAULT_ATTEMPTS_SCHEMA,
+    terminy_backend: Any | None = None,
+    attempts_store_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Automaticky zapíše neúspěšný pokus s jednoznačnou vazbou ucastnik_kod <-> e-mail a in-place deduplikací."""
+    norm_cc = str(course_code or "").strip().upper()
+    clean_date = akademie_doklady.parse_iso_date(failed_exam_date, "provedeno").isoformat()
+    clean_ucastnik = str(ucastnik_kod or "").strip()
+    norm_email = str(participant_email or "").strip().lower()
+    if norm_email.startswith("ucastnik:"):
+        if not clean_ucastnik:
+            clean_ucastnik = norm_email.split(":", 1)[1].strip()
+        norm_email = ""
+    clean_proto = str(protocol_no or "").strip()
+    clean_ftid = str(failed_term_id or "").strip()
+    clean_ftcode = str(failed_term_code or "").strip()
+
+    if terminy_backend is not None:
+        try:
+            kwargs_rec: dict[str, Any] = {
+                "participant_email": norm_email,
+                "ucastnik_kod": clean_ucastnik,
+                "course_code": norm_cc,
+                "failed_exam_date": clean_date,
+                "protocol_no": clean_proto,
+            }
+            if clean_ftid:
+                kwargs_rec["failed_term_id"] = clean_ftid
+            if clean_ftcode:
+                kwargs_rec["failed_term_code"] = clean_ftcode
+            return dict(terminy_backend.record_failed_exam_attempt(**kwargs_rec))
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(
+                f"Nepodařilo se zapsat neúspěšný pokus do termínové služby (fail-closed): {exc}"
+            ) from exc
+
+    if attempts_store_path is not None:
+        store_path = Path(attempts_store_path)
+        if store_path.exists() and store_path.is_dir():
+            raise RuntimeError(f"Úložiště historie pokusů '{store_path}' je adresář (fail-closed).")
+        if not store_path.parent.exists():
+            raise RuntimeError(f"Nadřazený adresář úložiště '{store_path.parent}' neexistuje (fail-closed).")
+        records: list[dict[str, Any]] = []
+        if store_path.exists():
+            try:
+                raw = json.loads(store_path.read_text(encoding="utf-8"))
+                loaded = raw.get("attempts") if isinstance(raw, Mapping) else raw
+                if not isinstance(loaded, list):
+                    raise ValueError("Neplatný JSON formát registru pokusů.")
+                records = [dict(r) for r in loaded if isinstance(r, Mapping)]
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(f"Nelze načíst registr pokusů '{store_path}' před zápisem (fail-closed): {exc}") from exc
+        norm_uc = clean_ucastnik.lower()
+        emails_for_uc = (
+            {
+                str(e.get("participant_email") or "").strip().lower()
+                for e in records
+                if str(e.get("ucastnik_kod") or "").strip().lower() == norm_uc
+                and str(e.get("participant_email") or "").strip()
+                and not str(e.get("participant_email") or "").strip().lower().startswith("ucastnik:")
+            }
+            if norm_uc
+            else set()
+        )
+        codes_for_email = (
+            {
+                str(e.get("ucastnik_kod") or "").strip()
+                for e in records
+                if str(e.get("participant_email") or "").strip().lower() == norm_email
+                and str(e.get("ucastnik_kod") or "").strip()
+            }
+            if norm_email
+            else set()
+        )
+        if norm_email and norm_uc:
+            other_emails = sorted(em for em in emails_for_uc if em != norm_email)
+            if other_emails:
+                raise ValueError(
+                    f"Konflikt identity účastníka: kód '{clean_ucastnik}' je již svázán s e-mailem "
+                    f"'{other_emails[0]}', nelze jej přiřadit k jinému e-mailu '{norm_email}'."
+                )
+            other_codes = sorted(c for c in codes_for_email if c.lower() != norm_uc)
+            if other_codes:
+                raise ValueError(
+                    f"Konflikt identity účastníka: e-mail '{norm_email}' je již svázán s kódem "
+                    f"'{other_codes[0]}', nelze jej tiše přepsat na '{clean_ucastnik}'."
+                )
+        if not norm_email and len(emails_for_uc) == 1:
+            norm_email = next(iter(emails_for_uc))
+        if not clean_ucastnik and len({c.lower() for c in codes_for_email}) == 1:
+            clean_ucastnik = next(iter(codes_for_email))
+            norm_uc = clean_ucastnik.lower()
+        eff_email = norm_email or (f"ucastnik:{norm_uc}" if norm_uc else "")
+        if not eff_email:
+            raise ValueError("E-mail účastníka nebo pseudokód účastníka je povinný.")
+        rec = {
+            "participant_email": eff_email,
+            "ucastnik_kod": clean_ucastnik,
+            "course_code": norm_cc,
+            "failed_exam_date": clean_date,
+            "protocol_no": clean_proto,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        updated = False
+        for existing in records:
+            if (
+                str(existing.get("course_code") or "").strip().upper() != norm_cc
+                or str(existing.get("failed_exam_date") or "").strip() != clean_date
+            ):
+                continue
+            ex_email = str(existing.get("participant_email") or "").strip().lower()
+            ex_uc = str(existing.get("ucastnik_kod") or "").strip().lower()
+            same_email = ex_email == eff_email or (norm_email and ex_email == norm_email)
+            same_uc = bool(norm_uc) and (ex_uc == norm_uc or ex_email == f"ucastnik:{norm_uc}")
+            if same_email or same_uc:
+                if norm_email and (ex_email.startswith("ucastnik:") or not ex_email):
+                    existing["participant_email"] = norm_email
+                if clean_ucastnik:
+                    existing["ucastnik_kod"] = clean_ucastnik
+                if clean_proto:
+                    existing["protocol_no"] = clean_proto
+                rec = dict(existing)
+                updated = True
+                break
+        if not updated:
+            records.append(rec)
+        tmp_path = store_path.parent / f".{store_path.name}.{os.getpid()}.tmp"
+        try:
+            tmp_path.write_text(json.dumps({"attempts": records}, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, store_path)
+        except Exception as exc:  # noqa: BLE001
+            tmp_path.unlink(missing_ok=True)
+            raise RuntimeError(f"Nelze zapsat neúspěšný pokus do '{store_path}' (fail-closed): {exc}") from exc
+        return rec
+
+    sch = _validate_attempts_schema(schema)
+    if not norm_email and not clean_ucastnik:
+        raise ValueError("E-mail účastníka nebo pseudokód účastníka je povinný.")
+    sql = polarita_terminy_sluzba.build_record_failed_attempt_pg_sql(
+        sch,
+        participant_email=norm_email,
+        ucastnik_kod=clean_ucastnik,
+        course_code=norm_cc,
+        failed_exam_date=clean_date,
+        protocol_no=clean_proto,
+        failed_term_id=clean_ftid,
+        failed_term_code=clean_ftcode,
+    )
+    try:
+        out = run_psql_in_postgres(sql, db="db_erp_lhutnik", vm=vm)
+        jline = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip().startswith("{")), "{}")
+        res_meta = json.loads(jline) if jline else {}
+    except Exception as exc:  # noqa: BLE001
+        if "POLARITA_IDENTITY_CONFLICT:" in str(exc):
+            raise ValueError(str(exc).split("POLARITA_IDENTITY_CONFLICT:", 1)[1].strip()) from exc
+        if "POLARITA_TERM_MISMATCH:" in str(exc):
+            raise ValueError(str(exc).split("POLARITA_TERM_MISMATCH:", 1)[1].strip()) from exc
+        raise RuntimeError(
+            f"Nepodařilo se zapsat neúspěšný pokus do PostgreSQL ({vm}/{sch}) (fail-closed): {exc}"
+        ) from exc
+    return {
+        "participant_email": str(res_meta.get("participant_email") or norm_email or f"ucastnik:{clean_ucastnik.lower()}"),
+        "ucastnik_kod": str(res_meta.get("ucastnik_kod") or clean_ucastnik),
+        "course_code": norm_cc,
+        "failed_exam_date": clean_date,
+        "protocol_no": clean_proto,
+        "failed_term_id": clean_ftid,
+        "failed_term_code": clean_ftcode,
+        "cancelled_waitlist_ids": [int(x) for x in (res_meta.get("cancelled_waitlist_ids") or []) if x is not None],
+        "promoted_emails": [str(x) for x in (res_meta.get("promoted_emails") or []) if x],
+    }
+
+
+def validate_pg_identity_binding(
+    *,
+    participant_email: str = "",
+    ucastnik_kod: str = "",
+    vm: str = DEFAULT_POSTGRES_VM,
+    schema: str = DEFAULT_ATTEMPTS_SCHEMA,
+    terminy_backend: Any | None = None,
+    attempts_store_path: str | Path | None = None,
+) -> dict[str, str]:
+    """Read-only ověření 1:1 vazby participant_email <-> ucastnik_kod v PG / attempts-store PŘED zápisem i vysázením."""
+    norm_email = str(participant_email or "").strip().lower()
+    clean_uc = str(ucastnik_kod or "").strip()
+    if norm_email.startswith("ucastnik:"):
+        if not clean_uc:
+            clean_uc = norm_email.split(":", 1)[1].strip()
+        norm_email = ""
+    if not norm_email and not clean_uc:
+        return {"participant_email": "", "ucastnik_kod": ""}
+
+    if terminy_backend is not None:
+        if hasattr(terminy_backend, "_resolve_unique_identity_unlocked"):
+            em, uc = terminy_backend._resolve_unique_identity_unlocked(
+                participant_email=norm_email,
+                ucastnik_kod=clean_uc,
+                enforce_no_conflict=True,
+            )
+            return {"participant_email": em, "ucastnik_kod": uc}
+        if hasattr(terminy_backend, "_resolve_unique_identity_pg"):
+            em, uc = terminy_backend._resolve_unique_identity_pg(
+                participant_email=norm_email,
+                ucastnik_kod=clean_uc,
+                enforce_no_conflict=True,
+            )
+            return {"participant_email": em, "ucastnik_kod": uc}
+        return {"participant_email": norm_email, "ucastnik_kod": clean_uc}
+
+    if attempts_store_path is not None:
+        store_path = Path(attempts_store_path)
+        if store_path.exists() and store_path.is_dir():
+            raise RuntimeError(f"Úložiště historie pokusů '{store_path}' je adresář (fail-closed).")
+        records: list[dict[str, Any]] = []
+        if store_path.exists():
+            try:
+                loaded = json.loads(store_path.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(f"Nelze načíst úložiště historie pokusů '{store_path}' (fail-closed): {exc}") from exc
+            if isinstance(loaded, list):
+                records = [r for r in loaded if isinstance(r, dict)]
+            elif isinstance(loaded, dict) and isinstance(loaded.get("attempts"), list):
+                records = [r for r in loaded["attempts"] if isinstance(r, dict)]
+            else:
+                raise RuntimeError(f"Neplatný formát úložiště historie pokusů '{store_path}' (fail-closed).")
+        norm_uc = clean_uc.lower()
+        emails_for_uc = (
+            {
+                str(r.get("participant_email") or "").strip().lower()
+                for r in records
+                if str(r.get("ucastnik_kod") or "").strip().lower() == norm_uc
+                and str(r.get("participant_email") or "").strip()
+                and not str(r.get("participant_email") or "").strip().lower().startswith("ucastnik:")
+            }
+            if norm_uc
+            else set()
+        )
+        codes_for_email = (
+            {
+                str(r.get("ucastnik_kod") or "").strip()
+                for r in records
+                if str(r.get("participant_email") or "").strip().lower() == norm_email
+                and str(r.get("ucastnik_kod") or "").strip()
+            }
+            if norm_email
+            else set()
+        )
+        if norm_email and norm_uc:
+            other_emails = sorted(em for em in emails_for_uc if em != norm_email)
+            if other_emails:
+                raise ValueError(
+                    f"POLARITA_IDENTITY_CONFLICT: kód '{clean_uc}' je již svázán s e-mailem "
+                    f"'{other_emails[0]}', nelze jej přiřadit k jinému e-mailu '{norm_email}'."
+                )
+            other_codes = sorted(c for c in codes_for_email if c.lower() != norm_uc)
+            if other_codes:
+                raise ValueError(
+                    f"POLARITA_IDENTITY_CONFLICT: e-mail '{norm_email}' je již svázán s kódem "
+                    f"'{other_codes[0]}', nelze jej tiše přepsat na '{clean_uc}'."
+                )
+        res_em = norm_email or (next(iter(emails_for_uc)) if len(emails_for_uc) == 1 else "")
+        res_uc = clean_uc or (next(iter(codes_for_email)) if len({c.lower() for c in codes_for_email}) == 1 else "")
+        return {"participant_email": res_em, "ucastnik_kod": res_uc}
+
+    sch = _validate_attempts_schema(schema)
+    sql = (
+        "BEGIN;\n"
+        "CREATE TEMP TABLE _polarita_id_chk (participant_email TEXT, ucastnik_kod TEXT) ON COMMIT DROP;\n"
+        "DO $$\n"
+        "DECLARE\n"
+        f"  v_email TEXT := {_sql_literal(norm_email)};\n"
+        f"  v_uc TEXT := {_sql_literal(clean_uc)};\n"
+        "  v_has_pokusy BOOLEAN := FALSE;\n"
+        "  v_has_wl_uc BOOLEAN := FALSE;\n"
+        "  v_conflict TEXT := '';\n"
+        "  v_cnt INT := 0;\n"
+        "  v_found TEXT := '';\n"
+        "BEGIN\n"
+        f"  v_has_pokusy := to_regclass('{sch}.skoleni_neuspesne_pokusy') IS NOT NULL;\n"
+        "  SELECT EXISTS (\n"
+        "    SELECT 1 FROM information_schema.columns\n"
+        f"    WHERE table_schema = {_sql_literal(sch)} AND table_name = 'skoleni_waitlist' AND column_name = 'ucastnik_kod'\n"
+        "  ) INTO v_has_wl_uc;\n"
+        "  IF v_email <> '' AND v_uc <> '' THEN\n"
+        "    IF v_has_pokusy AND v_has_wl_uc THEN\n"
+        f"      EXECUTE 'SELECT min(lower(em)) FROM ("
+        f"        SELECT participant_email AS em FROM {sch}.skoleni_waitlist WHERE lower(ucastnik_kod) = lower($1) AND participant_email <> '''' AND lower(participant_email) NOT LIKE ''ucastnik:%'' AND lower(participant_email) <> lower($2) "
+        f"        UNION SELECT participant_email AS em FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(ucastnik_kod) = lower($1) AND participant_email <> '''' AND lower(participant_email) NOT LIKE ''ucastnik:%'' AND lower(participant_email) <> lower($2)"
+        f"      ) u' INTO v_conflict USING v_uc, v_email;\n"
+        "    ELSIF v_has_pokusy THEN\n"
+        f"      EXECUTE 'SELECT min(lower(participant_email)) FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(ucastnik_kod) = lower($1) AND participant_email <> '''' AND lower(participant_email) NOT LIKE ''ucastnik:%'' AND lower(participant_email) <> lower($2)' INTO v_conflict USING v_uc, v_email;\n"
+        "    ELSIF v_has_wl_uc THEN\n"
+        f"      EXECUTE 'SELECT min(lower(participant_email)) FROM {sch}.skoleni_waitlist WHERE lower(ucastnik_kod) = lower($1) AND participant_email <> '''' AND lower(participant_email) NOT LIKE ''ucastnik:%'' AND lower(participant_email) <> lower($2)' INTO v_conflict USING v_uc, v_email;\n"
+        "    END IF;\n"
+        "    IF coalesce(v_conflict, '') <> '' THEN\n"
+        "      RAISE EXCEPTION 'POLARITA_IDENTITY_CONFLICT: kód % je již svázán s e-mailem %, nelze jej přiřadit k jinému e-mailu %.', v_uc, v_conflict, lower(v_email);\n"
+        "    END IF;\n"
+        "    IF v_has_pokusy AND v_has_wl_uc THEN\n"
+        f"      EXECUTE 'SELECT min(uc) FROM ("
+        f"        SELECT ucastnik_kod AS uc FROM {sch}.skoleni_waitlist WHERE lower(participant_email) = lower($1) AND ucastnik_kod <> '''' AND lower(ucastnik_kod) <> lower($2) "
+        f"        UNION SELECT ucastnik_kod AS uc FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(participant_email) = lower($1) AND ucastnik_kod <> '''' AND lower(ucastnik_kod) <> lower($2)"
+        f"      ) u' INTO v_conflict USING v_email, v_uc;\n"
+        "    ELSIF v_has_pokusy THEN\n"
+        f"      EXECUTE 'SELECT min(ucastnik_kod) FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(participant_email) = lower($1) AND ucastnik_kod <> '''' AND lower(ucastnik_kod) <> lower($2)' INTO v_conflict USING v_email, v_uc;\n"
+        "    ELSIF v_has_wl_uc THEN\n"
+        f"      EXECUTE 'SELECT min(ucastnik_kod) FROM {sch}.skoleni_waitlist WHERE lower(participant_email) = lower($1) AND ucastnik_kod <> '''' AND lower(ucastnik_kod) <> lower($2)' INTO v_conflict USING v_email, v_uc;\n"
+        "    END IF;\n"
+        "    IF coalesce(v_conflict, '') <> '' THEN\n"
+        "      RAISE EXCEPTION 'POLARITA_IDENTITY_CONFLICT: e-mail % je již svázán s kódem %, nelze jej tiše přepsat na %.', lower(v_email), v_conflict, v_uc;\n"
+        "    END IF;\n"
+        "  END IF;\n"
+        "  IF v_uc = '' AND v_email <> '' THEN\n"
+        "    IF v_has_pokusy AND v_has_wl_uc THEN\n"
+        f"      EXECUTE 'SELECT count(DISTINCT lower(uc)), min(uc) FROM ("
+        f"        SELECT ucastnik_kod AS uc FROM {sch}.skoleni_waitlist WHERE lower(participant_email) = lower($1) AND ucastnik_kod <> '''' "
+        f"        UNION SELECT ucastnik_kod AS uc FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(participant_email) = lower($1) AND ucastnik_kod <> ''''"
+        f"      ) u' INTO v_cnt, v_found USING v_email;\n"
+        "    ELSIF v_has_pokusy THEN\n"
+        f"      EXECUTE 'SELECT count(DISTINCT lower(ucastnik_kod)), min(ucastnik_kod) FROM {sch}.skoleni_neuspesne_pokusy WHERE lower(participant_email) = lower($1) AND ucastnik_kod <> ''''' INTO v_cnt, v_found USING v_email;\n"
+        "    ELSIF v_has_wl_uc THEN\n"
+        f"      EXECUTE 'SELECT count(DISTINCT lower(ucastnik_kod)), min(ucastnik_kod) FROM {sch}.skoleni_waitlist WHERE lower(participant_email) = lower($1) AND ucastnik_kod <> ''''' INTO v_cnt, v_found USING v_email;\n"
+        "    END IF;\n"
+        "    IF v_cnt = 1 AND coalesce(v_found, '') <> '' THEN\n"
+        "      v_uc := v_found;\n"
+        "    END IF;\n"
+        "  END IF;\n"
+        "  INSERT INTO _polarita_id_chk VALUES (lower(v_email), v_uc);\n"
+        "END;\n"
+        "$$;\n"
+        "SELECT json_build_object('participant_email', participant_email, 'ucastnik_kod', ucastnik_kod)::text FROM _polarita_id_chk LIMIT 1;\n"
+        "COMMIT;\n"
+    )
+    try:
+        out = run_psql_in_postgres(sql, db="db_erp_lhutnik", vm=vm)
+        jline = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip().startswith("{")), "{}")
+        meta = json.loads(jline) if jline else {}
+    except Exception as exc:  # noqa: BLE001
+        if "POLARITA_IDENTITY_CONFLICT:" in str(exc):
+            raise ValueError(str(exc).split("POLARITA_IDENTITY_CONFLICT:", 1)[1].strip()) from exc
+        raise RuntimeError(
+            f"Nepodařilo se ověřit vazbu identity v PostgreSQL ({vm}/{sch}) (fail-closed): {exc}"
+        ) from exc
+    return {
+        "participant_email": str(meta.get("participant_email") or norm_email),
+        "ucastnik_kod": str(meta.get("ucastnik_kod") or clean_uc),
+    }
+
+
+def validate_pg_failed_term_match(
+    *,
+    course_code: str,
+    failed_exam_date: str,
+    failed_term_id: str = "",
+    failed_term_code: str = "",
+    vm: str = DEFAULT_POSTGRES_VM,
+    schema: str = DEFAULT_ATTEMPTS_SCHEMA,
+    terminy_backend: Any | None = None,
+) -> dict[str, str]:
+    """Read-only ověření shody failed_term_id / failed_term_code s datem zkoušky a kurzem PŘED zápisem do Moodle i PG."""
+    clean_ftid = str(failed_term_id or "").strip()
+    clean_ftcode = str(failed_term_code or "").strip()
+    if not clean_ftid and not clean_ftcode:
+        return {"failed_term_id": "", "failed_term_code": "", "failed_start_time": ""}
+    norm_cc = polarita_terminy_sluzba.normalize_exam_course_code(course_code)
+    clean_date = akademie_doklady.parse_iso_date(failed_exam_date, "provedeno").isoformat()
+
+    if terminy_backend is not None:
+        all_terms = list(terminy_backend.list_exam_terms(active_only=False))
+        by_id = [t for t in all_terms if str(t.get("term_id") or "").strip().upper() == clean_ftid.upper()] if clean_ftid else []
+        by_code = [t for t in all_terms if str(t.get("term_code") or "").strip().upper() == clean_ftcode.upper()] if clean_ftcode else []
+        if clean_ftid and len(by_id) != 1:
+            raise ValueError(
+                f"POLARITA_TERM_MISMATCH: Zadaný termín failed_term_id='{clean_ftid}' nebyl jednoznačně nalezen v rozpisu (nalezeno {len(by_id)})."
+            )
+        if clean_ftcode and len(by_code) != 1:
+            raise ValueError(
+                f"POLARITA_TERM_MISMATCH: Zadaný termín failed_term_code='{clean_ftcode}' nebyl jednoznačně nalezen v rozpisu (nalezeno {len(by_code)})."
+            )
+        if clean_ftid and clean_ftcode and str(by_id[0].get("term_id") or "").upper() != str(by_code[0].get("term_id") or "").upper():
+            raise ValueError(
+                f"POLARITA_TERM_MISMATCH: Rozpor mezi failed_term_id='{clean_ftid}' a failed_term_code='{clean_ftcode}'."
+            )
+        ft = by_id[0] if by_id else by_code[0]
+        ft_date = str(ft.get("exam_date") or "").strip()
+        if ft_date != clean_date:
+            raise ValueError(
+                f"POLARITA_TERM_MISMATCH: Datum termínu {ft.get('term_id')} ({ft_date}) neodpovídá datu zkoušky ({clean_date})."
+            )
+        ft_cc = polarita_terminy_sluzba.normalize_exam_course_code(str(ft.get("course_code") or ""))
+        if norm_cc and ft_cc != norm_cc:
+            raise ValueError(
+                f"POLARITA_TERM_MISMATCH: Kurz termínu {ft.get('term_id')} ({ft_cc}) neodpovídá kurzu zkoušky ({norm_cc})."
+            )
+        return {
+            "failed_term_id": str(ft.get("term_id") or clean_ftid),
+            "failed_term_code": str(ft.get("term_code") or clean_ftcode),
+            "failed_start_time": str(ft.get("start_time") or ""),
+        }
+
+    sch = _validate_attempts_schema(schema)
+    sql = (
+        "BEGIN;\n"
+        "CREATE TEMP TABLE _polarita_term_chk (term_id TEXT, term_code TEXT, start_time TEXT) ON COMMIT DROP;\n"
+        "DO $$\n"
+        "DECLARE\n"
+        f"  v_ftid TEXT := {_sql_literal(clean_ftid)};\n"
+        f"  v_ftcode TEXT := {_sql_literal(clean_ftcode)};\n"
+        f"  v_dt TEXT := {_sql_literal(clean_date)};\n"
+        f"  v_cc TEXT := {_sql_literal(norm_cc)};\n"
+        "  v_cnt INT := 0;\n"
+        "  v_by_id RECORD;\n"
+        "  v_by_code RECORD;\n"
+        "  v_term RECORD;\n"
+        "BEGIN\n"
+        f"  IF to_regclass('{sch}.skoleni_terminy') IS NULL THEN\n"
+        "    RAISE EXCEPTION 'POLARITA_TERM_MISMATCH: Registr termínů skoleni_terminy není k dispozici pro ověření termínu.';\n"
+        "  END IF;\n"
+        "  IF v_ftid <> '' THEN\n"
+        f"    EXECUTE 'SELECT count(*)::int FROM {sch}.skoleni_terminy WHERE upper(term_id) = upper($1)' INTO v_cnt USING v_ftid;\n"
+        "    IF v_cnt <> 1 THEN\n"
+        "      RAISE EXCEPTION 'POLARITA_TERM_MISMATCH: Zadaný termín failed_term_id=% nebyl jednoznačně nalezen v rozpisu (nalezeno %).', v_ftid, v_cnt;\n"
+        "    END IF;\n"
+        f"    EXECUTE 'SELECT term_id, term_code, course_code, exam_date, start_time FROM {sch}.skoleni_terminy WHERE upper(term_id) = upper($1) LIMIT 1' INTO v_by_id USING v_ftid;\n"
+        "  END IF;\n"
+        "  IF v_ftcode <> '' THEN\n"
+        f"    EXECUTE 'SELECT count(*)::int FROM {sch}.skoleni_terminy WHERE upper(term_code) = upper($1)' INTO v_cnt USING v_ftcode;\n"
+        "    IF v_cnt <> 1 THEN\n"
+        "      RAISE EXCEPTION 'POLARITA_TERM_MISMATCH: Zadaný termín failed_term_code=% nebyl jednoznačně nalezen v rozpisu (nalezeno %).', v_ftcode, v_cnt;\n"
+        "    END IF;\n"
+        f"    EXECUTE 'SELECT term_id, term_code, course_code, exam_date, start_time FROM {sch}.skoleni_terminy WHERE upper(term_code) = upper($1) LIMIT 1' INTO v_by_code USING v_ftcode;\n"
+        "  END IF;\n"
+        "  IF v_ftid <> '' AND v_ftcode <> '' THEN\n"
+        "    IF upper(v_by_id.term_id) <> upper(v_by_code.term_id) THEN\n"
+        "      RAISE EXCEPTION 'POLARITA_TERM_MISMATCH: Rozpor mezi failed_term_id (%) a failed_term_code (%).', v_ftid, v_ftcode;\n"
+        "    END IF;\n"
+        "    v_term := v_by_id;\n"
+        "  ELSIF v_ftid <> '' THEN\n"
+        "    v_term := v_by_id;\n"
+        "  ELSE\n"
+        "    v_term := v_by_code;\n"
+        "  END IF;\n"
+        "  IF coalesce(v_term.exam_date, '') <> v_dt THEN\n"
+        "    RAISE EXCEPTION 'POLARITA_TERM_MISMATCH: Datum termínu % (%) neodpovídá datu zkoušky (%).', v_term.term_id, coalesce(v_term.exam_date, ''), v_dt;\n"
+        "  END IF;\n"
+        "  IF v_cc <> '' AND upper(coalesce(v_term.course_code, '')) <> upper(v_cc) THEN\n"
+        "    RAISE EXCEPTION 'POLARITA_TERM_MISMATCH: Kurz termínu % (%) neodpovídá kurzu zkoušky (%).', v_term.term_id, coalesce(v_term.course_code, ''), v_cc;\n"
+        "  END IF;\n"
+        "  INSERT INTO _polarita_term_chk VALUES (v_term.term_id, v_term.term_code, coalesce(v_term.start_time, ''));\n"
+        "END;\n"
+        "$$;\n"
+        "SELECT json_build_object('failed_term_id', term_id, 'failed_term_code', term_code, 'failed_start_time', start_time)::text FROM _polarita_term_chk LIMIT 1;\n"
+        "COMMIT;\n"
+    )
+    try:
+        out = run_psql_in_postgres(sql, db="db_erp_lhutnik", vm=vm)
+        jline = next((ln.strip() for ln in reversed(out.splitlines()) if ln.strip().startswith("{")), "{}")
+        return json.loads(jline) if jline else {}
+    except Exception as exc:  # noqa: BLE001
+        if "POLARITA_TERM_MISMATCH:" in str(exc):
+            raise ValueError(str(exc).split("POLARITA_TERM_MISMATCH:", 1)[1].strip()) from exc
+        raise RuntimeError(
+            f"Nepodařilo se ověřit termín zkoušky v PostgreSQL ({vm}/{sch}) (fail-closed): {exc}"
+        ) from exc
+
+
 def build_commission_protocol_draft(
     *,
     course: str,
@@ -922,10 +1626,27 @@ def build_commission_protocol_draft(
     delka_praxe: str | None = None,
     lekar_posudek: str | None = None,
     ustni_okruhy: Sequence[Any] | None = None,
+    ustni_odpovedi: Sequence[Any] | None = None,
+    ustni_vyhovujici: int | None = None,
+    ustni_celkem: int | None = None,
+    ustni_skore_pct: float | None = None,
     ustni_vysledek: str | None = None,
     ustni_hodnoceni: str | None = None,
     celkovy_vyrok: str | None = None,
     overil_komisar: str | None = None,
+    predchozi_neuspech_datum: str | None = None,
+    predchozi_pokusy: Sequence[Any] | None = None,
+    datum_vydani: str | None = None,
+    datum_dotisku: str | None = None,
+    participant_email: str | None = None,
+    terminy_backend: Any | None = None,
+    attempts_store_path: str | Path | None = None,
+    require_attempt_history: bool = False,
+    auto_record_failure: bool = True,
+    postgres_vm: str = DEFAULT_POSTGRES_VM,
+    attempts_schema: str = DEFAULT_ATTEMPTS_SCHEMA,
+    failed_term_id: str | None = None,
+    failed_term_code: str | None = None,
 ) -> dict[str, Any]:
     """Sestaví návrh komisionálního protokolu bez předvyplnění nedoložených předpokladů a kladného výroku."""
     course_code = course.strip().upper()
@@ -955,6 +1676,20 @@ def build_commission_protocol_draft(
 
     exam_date = akademie_doklady.parse_iso_date(provedeno, "provedeno")
     provedeno_iso = exam_date.isoformat()
+    retest_payload: dict[str, Any] = {}
+    if _normalize_optional_text(predchozi_neuspech_datum):
+        retest_payload["predchozi_neuspech_datum"] = _normalize_optional_text(predchozi_neuspech_datum)
+    explicit_attempts: list[Any] = list(predchozi_pokusy) if predchozi_pokusy is not None else []
+    if explicit_attempts:
+        retest_payload["predchozi_pokusy"] = list(explicit_attempts)
+    retest_info = akademie_doklady._validate_retest_cooldown(retest_payload, exam_date)
+    issue_date, reprint_date, expected_expiry = akademie_doklady._resolve_issue_and_reprint_dates(
+        {
+            "datum_vydani": datum_vydani,
+            "datum_dotisku": datum_dotisku,
+        },
+        exam_date,
+    )
 
     score_payload: dict[str, Any] = {}
     if skore_pct is not None:
@@ -1019,8 +1754,66 @@ def build_commission_protocol_draft(
     if overil_val is not None and not _is_authorized_examiner(overil_val, (predseda_val, clen_1_val, clen_2_val)):
         raise ValueError(f"Hodnotitel '{overil_val}' není pověřeným členem zkušební komise.")
 
+    oral_payload: dict[str, Any] = {}
+    if okruhy_val:
+        oral_payload["ustni_okruhy"] = okruhy_val
+    if ustni_odpovedi is not None:
+        oral_payload["ustni_odpovedi"] = list(ustni_odpovedi)
+    if ustni_vyhovujici is not None:
+        oral_payload["ustni_vyhovujici"] = ustni_vyhovujici
+    if ustni_celkem is not None:
+        oral_payload["ustni_celkem"] = ustni_celkem
+    if ustni_skore_pct is not None:
+        oral_payload["ustni_skore_pct"] = ustni_skore_pct
+    oral_section = akademie_doklady._validate_oral_section(oral_payload, require_okruhy=False)
+    oral_pct = oral_section["ustni_skore_pct"]
+    text_oral_scores = akademie_doklady._extract_oral_scores_from_text(ustni_vysledek_val, ustni_hodnoceni_val)
+
     oral_status = _classify_oral_result(ustni_vysledek_val, ustni_hodnoceni_val)
-    written_passed = raw_score >= PASSING_SCORE_PCT
+    written_count_pct = resolved_score.get("pisemna_spravne_pct")
+    written_passed = (
+        raw_score >= PASSING_SCORE_PCT
+        and (written_count_pct is None or float(written_count_pct) >= PASSING_SCORE_PCT)
+    )
+
+    for label_txt, txt_pct in text_oral_scores:
+        if oral_pct is not None and abs(txt_pct - float(oral_pct)) > akademie_doklady.SCORE_PCT_TOLERANCE:
+            raise ValueError(
+                f"Rozporný údaj '{label_txt}' v textovém hodnocení ústní části vůči doloženému skóre ({oral_pct} %)."
+            )
+        if txt_pct < PASSING_SCORE_PCT:
+            if oral_status == "passed" or verdict_val == "PROSPĚL":
+                raise ValueError(
+                    f"Rozporný výsledek ústní části zkoušky: text obsahuje '{label_txt}' (< {PASSING_SCORE_PCT:.0f} %); "
+                    "nelze vystavit kladný návrh ani přes 'Prospěl'."
+                )
+            oral_status = "failed"
+    if oral_pct is not None and float(oral_pct) < PASSING_SCORE_PCT:
+        if oral_status == "passed" or verdict_val == "PROSPĚL":
+            raise ValueError(
+                f"Rozporný výsledek ústní části zkoušky: {oral_pct} % < {PASSING_SCORE_PCT:.0f} %; "
+                "nelze vystavit kladný návrh ani při 'Prospěl'."
+            )
+        oral_status = "failed"
+
+    if not written_passed:
+        has_performed_oral_score = (
+            oral_pct is not None
+            or oral_section["ustni_vyhovujici"] is not None
+            or bool(text_oral_scores)
+        )
+        if has_performed_oral_score:
+            raise ValueError(
+                f"K ústní části zkoušky lze přistoupit až po úspěšné písemné části (>= {PASSING_SCORE_PCT:.0f} %); "
+                f"při písemném výsledku {raw_score} % nesmí být zapsán provedený výsledek ústní části."
+            )
+        ustni_konana = False
+        okruhy_val = []
+        ustni_vysledek_val = "Nekonána (neúspěšná písemná část)"
+        ustni_hodnoceni_val = "Ústní část se nekonala — neúspěšná písemná část (< 80 %)."
+        oral_status = "not_held"
+    else:
+        ustni_konana = True
 
     chybejici_podklady: list[str] = []
     if vzdelani_flag is None:
@@ -1029,7 +1822,7 @@ def build_commission_protocol_draft(
         chybejici_podklady.append("predpoklad_praxe")
     if zdravotni_flag is None:
         chybejici_podklady.append("predpoklad_zdravotni")
-    if oral_status == "incomplete":
+    if written_passed and oral_status == "incomplete":
         chybejici_podklady.append("ustni_hodnoceni")
     if verdict_val is None:
         chybejici_podklady.append("celkovy_vyrok")
@@ -1075,7 +1868,62 @@ def build_commission_protocol_draft(
         if platnost_do:
             effective_platnost = akademie_doklady.parse_iso_date(platnost_do, "platnost_do").isoformat()
         else:
-            effective_platnost = akademie_doklady.add_three_years(exam_date).isoformat()
+            effective_platnost = expected_expiry.isoformat()
+
+    authoritative_attempts_loaded: list[dict[str, Any]] = []
+    attempt_history_checked = False
+    recorded_failed_attempt: dict[str, Any] | None = None
+    has_explicit_history_source = terminy_backend is not None or attempts_store_path is not None
+    should_check_history = has_explicit_history_source or (require_attempt_history and muze_vydat_osvedceni)
+    if should_check_history:
+        authoritative_attempts_loaded = load_authoritative_failed_attempts(
+            course_code=course_code,
+            ucastnik_kod=participant,
+            participant_email=_normalize_optional_text(participant_email) or "",
+            vm=postgres_vm,
+            schema=attempts_schema,
+            terminy_backend=terminy_backend,
+            attempts_store_path=attempts_store_path,
+        )
+        attempt_history_checked = True
+        merged_attempts: list[Any] = list(explicit_attempts)
+        for att in authoritative_attempts_loaded:
+            fdt = str(att.get("failed_exam_date") or "").strip()
+            if fdt:
+                # Pokud právě zapisujeme dnešní neúspěšný záznam se stejným datem (idempotentní re-run), neblokovat zápis neúspěchu;
+                # pro kladné vydání nebo jakýkoliv odlišný dřívější neúspěch vždy vynutit 15denní odstup!
+                if stav_navrhu == "neprospel" and fdt == provedeno_iso:
+                    continue
+                merged_attempts.append({"datum": fdt, "celkovy_vyrok": "NEPROSPĚL"})
+        merged_retest_payload = dict(retest_payload)
+        if merged_attempts:
+            merged_retest_payload["predchozi_pokusy"] = merged_attempts
+        retest_info = akademie_doklady._validate_retest_cooldown(merged_retest_payload, exam_date)
+
+    # Neúspěšný pokus zapisujeme VÝHRADNĚ pro řádně uzavřenou zkoušku s výsledkem NEPROSPĚL
+    # (pověřený komisař + explicitní výrok NEPROSPĚL + kompletní podklady + skutečný písemný/ústní neúspěch).
+    # Neúplný / neuzavřený návrh (chybí výrok, hodnotitel nebo podklady) NIKDY nezapisuje neúspěch do historie!
+    is_closed_exam_failure = (
+        stav_navrhu == "neprospel"
+        and verdict_val == "NEPROSPĚL"
+        and overil_val is not None
+        and not chybejici_podklady
+        and ("pisemny_test" in nesplnene_podminky or "ustni_cast" in nesplnene_podminky)
+    )
+    if is_closed_exam_failure and auto_record_failure and (has_explicit_history_source or require_attempt_history):
+        recorded_failed_attempt = record_authoritative_failed_attempt(
+            course_code=course_code,
+            failed_exam_date=provedeno_iso,
+            ucastnik_kod=participant,
+            participant_email=_normalize_optional_text(participant_email) or "",
+            protocol_no=f"PROT-{cert_no}",
+            failed_term_id=_normalize_optional_text(failed_term_id) or "",
+            failed_term_code=_normalize_optional_text(failed_term_code) or "",
+            vm=postgres_vm,
+            schema=attempts_schema,
+            terminy_backend=terminy_backend,
+            attempts_store_path=attempts_store_path,
+        )
 
     draft: dict[str, Any] = {
         "druh": druh,
@@ -1087,6 +1935,8 @@ def build_commission_protocol_draft(
         "prijmeni": last_name,
         "ucastnik_kod": participant,
         "provedeno": provedeno_iso,
+        "datum_vydani": issue_date.isoformat(),
+        "datum_prvniho_vydani": issue_date.isoformat(),
         "skore_pct": raw_score,
         "predseda": predseda_val,
         "clen_1": clen_1_val,
@@ -1097,6 +1947,7 @@ def build_commission_protocol_draft(
         "doklad_vzdelani": doklad_vzdelani_val,
         "delka_praxe": delka_praxe_val,
         "lekar_posudek": lekar_posudek_val,
+        "ustni_konana": ustni_konana,
         "ustni_okruhy": okruhy_val,
         "ustni_vysledek": ustni_vysledek_val,
         "ustni_hodnoceni": ustni_hodnoceni_val,
@@ -1108,6 +1959,19 @@ def build_commission_protocol_draft(
         "chybejici_podklady": chybejici_podklady,
         "nesplnene_podminky": nesplnene_podminky,
     }
+    if reprint_date is not None:
+        draft["datum_dotisku"] = reprint_date.isoformat()
+        draft["je_dotisk"] = True
+    for rk, rv in retest_info.items():
+        draft[rk] = rv
+    draft["historie_pokusu_overena"] = attempt_history_checked
+    if recorded_failed_attempt is not None:
+        draft["zaznamenany_neuspesny_pokus"] = recorded_failed_attempt
+    if oral_section["ustni_vyhovujici"] is not None and oral_section["ustni_celkem"] is not None:
+        draft["ustni_vyhovujici"] = oral_section["ustni_vyhovujici"]
+        draft["ustni_celkem"] = oral_section["ustni_celkem"]
+    if oral_pct is not None:
+        draft["ustni_skore_pct"] = oral_pct
     for s_key in (
         "pisemna_body_dosazene",
         "pisemna_body_max",
@@ -1328,9 +2192,16 @@ def evaluate_certificate_qr_status(
     issued: bool,
     datum_zkousky: str | date | None,
     datum_vydani: str | date | None = None,
+    datum_prvniho_vydani: str | date | None = None,
+    datum_dotisku: str | date | None = None,
     live_online_pct: float | None = None,
     live_offline_pct: float | None = None,
     requires_in_person: bool = True,
+    has_offline_exam_record: bool | None = None,
+    has_commission_protocol: bool | None = None,
+    oral_passed: bool | None = None,
+    oral_pct: float | None = None,
+    protocol_verdict: str | None = None,
     revoked: bool = False,
     revoked_reason: str = "",
     passing_pct: float = 80.0,
@@ -1340,10 +2211,9 @@ def evaluate_certificate_qr_status(
 ) -> dict[str, Any]:
     """Vyhodnotí veřejné QR ověření s jasným oddělením pravosti vydání od aktuální platnosti (bez citlivých PII).
 
-    - Kontroluje aktuální živou známku v Moodle (>= 80 %), stav odvolání i 3letou platnost od `datum_zkousky`
-      (nikoli od `datum_vydani`) pro všechna stará i nově vydaná PDF.
-    - Při snížení známky (např. 80 -> 79) vrací `zneplatneno_odvolano` (`platne=False`).
-    - Po uplynutí 3 let od `datum_zkousky` vrací `platnost_vyprsela` (`platne=False`).
+    - Kontroluje aktuální živou známku v Moodle (>= 80 %), doložený uzavřený komisionální protokol
+      (písemná >= 80 %, ústní >= 80 % a oral_passed=True, výrok PROSPĚL), dolní mez data zkoušky (<= dnes),
+      stav odvolání i 3letou platnost (dotisk platnost nikdy neposouvá).
     """
     ref_day = today or datetime.now(PRAGUE_TZ).date()
     clean_code = str(code or "").strip()
@@ -1364,25 +2234,88 @@ def evaluate_certificate_qr_status(
 
     exam_day = akademie_doklady.parse_iso_date(datum_zkousky, "datum_zkousky") if datum_zkousky is not None else None
     issue_day = akademie_doklady.parse_iso_date(datum_vydani, "datum_vydani") if datum_vydani is not None else None
-    validity_anchor = exam_day or issue_day
+    first_issue_day = (
+        akademie_doklady.parse_iso_date(datum_prvniho_vydani, "datum_prvniho_vydani")
+        if datum_prvniho_vydani is not None
+        else None
+    )
+    reprint_day = akademie_doklady.parse_iso_date(datum_dotisku, "datum_dotisku") if datum_dotisku is not None else None
+    validity_anchor = first_issue_day or exam_day or issue_day
     platnost_do = akademie_doklady.add_three_years(validity_anchor) if validity_anchor is not None else None
 
     revocation_reasons: list[str] = []
+    missing_protocol_only = False
+    negative_protocol = False
+    future_date_error = False
+
     if revoked:
         revocation_reasons.append(revoked_reason.strip() or "Doklad byl odvolán / zneplatněn.")
+    if requires_in_person and (
+        has_commission_protocol is False
+        or (has_offline_exam_record is False and not has_commission_protocol)
+    ):
+        had_prev = bool(revocation_reasons)
+        revocation_reasons.append(
+            "Chybí záznam o uzavřeném komisionálním protokolu (písemná i ústní část) — samotná známka ani samotný písemný arch nestačí."
+        )
+        if not had_prev:
+            missing_protocol_only = True
+
+    verdict_norm = _strip_diacritics_lower(protocol_verdict.strip()) if isinstance(protocol_verdict, str) and protocol_verdict.strip() else ""
+    if verdict_norm and verdict_norm not in {"prospel", "pass", "passed"}:
+        revocation_reasons.append(f"Komisionální protokol eviduje záporný výrok ({protocol_verdict}).")
+        negative_protocol = True
+        missing_protocol_only = False
+    if oral_passed is False:
+        revocation_reasons.append("Ústní část v komisionálním protokolu nebyla splněna (oral_passed=False).")
+        negative_protocol = True
+        missing_protocol_only = False
+    if oral_pct is not None and float(oral_pct) < float(passing_pct):
+        revocation_reasons.append(
+            f"Ústní část v komisionálním protokolu ({float(oral_pct):.2f} %) je pod povinnou hranicí {passing_pct:.0f} %."
+        )
+        negative_protocol = True
+        missing_protocol_only = False
     if live_online_pct is not None and float(live_online_pct) < float(passing_pct):
         revocation_reasons.append(
             f"Aktuální známka z online testu v Moodle ({live_online_pct:.2f} %) je pod povinnou hranicí {passing_pct:.0f} %."
         )
+        missing_protocol_only = False
     if requires_in_person and live_offline_pct is not None and float(live_offline_pct) < float(passing_pct):
         revocation_reasons.append(
             f"Aktuální známka z prezenční komisionální zkoušky v Moodle ({live_offline_pct:.2f} %) je pod povinnou hranicí {passing_pct:.0f} %."
         )
+        missing_protocol_only = False
+
+    if exam_day is not None and exam_day > ref_day:
+        had_prev = bool(revocation_reasons)
+        revocation_reasons.append(
+            f"Datum zkoušky ({exam_day.isoformat()}) leží v budoucnosti vůči dnešnímu dni ({ref_day.isoformat()}) — doklad dosud není platný."
+        )
+        if not had_prev:
+            future_date_error = True
+    if first_issue_day is not None and first_issue_day > ref_day:
+        had_prev = bool(revocation_reasons)
+        revocation_reasons.append(
+            f"Datum prvního vydání ({first_issue_day.isoformat()}) leží v budoucnosti vůči dnešnímu dni ({ref_day.isoformat()})."
+        )
+        if not had_prev:
+            future_date_error = True
 
     is_expired = platnost_do is not None and ref_day > platnost_do
     if revocation_reasons:
-        status_code = "zneplatneno_odvolano"
-        label = "ZNEPLATNĚNO / ODVOLÁNO"
+        if negative_protocol:
+            status_code = "neprospel" if verdict_norm in {"neprospel", "fail", "failed"} else "zneplatneno_odvolano"
+            label = "NEPLATNÉ — NEPROSPĚL U KOMISE" if status_code == "neprospel" else "ZNEPLATNĚNO / ODVOLÁNO"
+        elif future_date_error:
+            status_code = "budouci_datum_zkousky"
+            label = "NEPLATNÉ — BUDOUCÍ DATUM ZKOUŠKY"
+        elif missing_protocol_only:
+            status_code = "chybi_protokol"
+            label = "NEPLATNÉ — CHYBÍ PROTOKOL"
+        else:
+            status_code = "zneplatneno_odvolano"
+            label = "ZNEPLATNĚNO / ODVOLÁNO"
         is_valid = False
         reason = " ".join(revocation_reasons)
     elif is_expired:
@@ -1397,7 +2330,7 @@ def evaluate_certificate_qr_status(
         status_code = "platne"
         label = "PLATNÉ INFORMATIVNÍ POTVRZENÍ" if informative_only else "PLATNÉ OSVĚDČENÍ"
         is_valid = True
-        reason = "Vydání potvrzeno a živé podmínky úspěšnosti i 3letá lhůta od data zkoušky jsou splněny."
+        reason = "Vydání potvrzeno a živé podmínky úspěšnosti i 3letá lhůta jsou splněny."
 
     return {
         "overeni_kod": clean_code,
@@ -1409,7 +2342,9 @@ def evaluate_certificate_qr_status(
         "duvod": reason,
         "kurz_kod": course_code,
         "datum_zkousky": exam_day.isoformat() if exam_day else None,
-        "datum_vydani": issue_day.isoformat() if issue_day else None,
+        "datum_vydani": (first_issue_day or issue_day).isoformat() if (first_issue_day or issue_day) else None,
+        "datum_prvniho_vydani": (first_issue_day or issue_day).isoformat() if (first_issue_day or issue_day) else None,
+        "datum_dotisku": reprint_day.isoformat() if reprint_day else None,
         "platnost_do": platnost_do.isoformat() if platnost_do else None,
         "typ_vystupu": "informativni_nahled" if informative_only else "original_komise",
         "upozorneni": (
@@ -1453,7 +2388,7 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(f"Neplatné skóre '{args.skore_pct}'.") from exc
     if raw_score < 0.0 or raw_score > 100.0:
         raise ValueError(f"Skóre musí být v rozsahu 0 až 100 % (zjištěno {raw_score}).")
-    if not draft_only and raw_score < PASSING_SCORE_PCT:
+    if not draft_only and druh == "pouceni" and raw_score < PASSING_SCORE_PCT:
         raise ValueError(f"Účastník nedosáhl minimální hranice {PASSING_SCORE_PCT:.0f} % (zjištěno {raw_score} %).")
 
     out_dir = Path(args.output_dir) if args.output_dir else (DEFAULT_OUTPUT_ROOT / spis / cislo_osvedceni)
@@ -1509,10 +2444,29 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
             delka_praxe=getattr(args, "delka_praxe", None),
             lekar_posudek=getattr(args, "lekar_posudek", None),
             ustni_okruhy=getattr(args, "ustni_okruhy", None),
+            ustni_vyhovujici=getattr(args, "ustni_vyhovujici", None),
+            ustni_celkem=getattr(args, "ustni_celkem", None),
+            ustni_skore_pct=getattr(args, "ustni_skore_pct", None),
             ustni_vysledek=getattr(args, "ustni_vysledek", None),
             ustni_hodnoceni=getattr(args, "ustni_hodnoceni", None),
             celkovy_vyrok=getattr(args, "celkovy_vyrok", None),
             overil_komisar=getattr(args, "overil_komisar", None),
+            predchozi_neuspech_datum=getattr(args, "predchozi_neuspech_datum", None),
+            datum_vydani=getattr(args, "datum_vydani", None),
+            datum_dotisku=getattr(args, "datum_dotisku", None),
+            participant_email=getattr(args, "participant_email", None),
+            terminy_backend=getattr(args, "terminy_backend", None),
+            attempts_store_path=getattr(args, "attempts_store", None),
+            require_attempt_history=(not draft_only),
+            auto_record_failure=(
+                not args.dry_run
+                or getattr(args, "attempts_store", None) is not None
+                or getattr(args, "terminy_backend", None) is not None
+            ),
+            postgres_vm=getattr(args, "postgres_vm", DEFAULT_POSTGRES_VM),
+            attempts_schema=getattr(args, "attempts_schema", DEFAULT_ATTEMPTS_SCHEMA),
+            failed_term_id=getattr(args, "failed_term_id", None),
+            failed_term_code=getattr(args, "failed_term_code", None),
         )
         if draft_only:
             return {
@@ -1555,12 +2509,43 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
 
         verified_oral_summary = draft_protocol["ustni_vysledek"] or draft_protocol["ustni_hodnoceni"]
         verified_oral_detail = draft_protocol["ustni_hodnoceni"] or draft_protocol["ustni_vysledek"]
+        shared_commission_evidence: dict[str, Any] = {}
+        for evidence_key in (
+            "doklad_vzdelani",
+            "delka_praxe",
+            "lekar_posudek",
+            "pisemna_body_dosazene",
+            "pisemna_body_max",
+            "spravne_odpovedi",
+            "celkem_otazek",
+            "arch_vahy",
+            "arch_verze",
+            "arch_varianta",
+            "arch_manifest_sha256",
+            "ustni_vyhovujici",
+            "ustni_celkem",
+            "ustni_skore_pct",
+            "predchozi_neuspech_datum",
+            "datum_vydani",
+            "datum_dotisku",
+        ):
+            if draft_protocol.get(evidence_key) is not None:
+                shared_commission_evidence[evidence_key] = draft_protocol[evidence_key]
+
         osv_payload = {
             **base_payload,
             "predseda": draft_protocol["predseda"],
             "clen_1": draft_protocol["clen_1"],
             "clen_2": draft_protocol["clen_2"],
+            "predpoklad_vzdelani": draft_protocol["predpoklad_vzdelani"],
+            "predpoklad_praxe": draft_protocol["predpoklad_praxe"],
+            "predpoklad_zdravotni": draft_protocol["predpoklad_zdravotni"],
+            "ustni_okruhy": draft_protocol["ustni_okruhy"] or list(DEFAULT_USTNI_OKRUHY),
             "ustni_vysledek": verified_oral_summary,
+            "ustni_hodnoceni": verified_oral_detail,
+            "celkovy_vyrok": draft_protocol["celkovy_vyrok"],
+            "overil_komisar": draft_protocol["overil_komisar"],
+            **shared_commission_evidence,
         }
         osv_ctx = akademie_doklady.build_document_context(
             osv_payload,
@@ -1578,24 +2563,12 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
             "predpoklad_praxe": draft_protocol["predpoklad_praxe"],
             "predpoklad_zdravotni": draft_protocol["predpoklad_zdravotni"],
             "ustni_okruhy": draft_protocol["ustni_okruhy"] or list(DEFAULT_USTNI_OKRUHY),
+            "ustni_vysledek": verified_oral_summary,
             "ustni_hodnoceni": verified_oral_detail,
             "celkovy_vyrok": draft_protocol["celkovy_vyrok"],
+            "overil_komisar": draft_protocol["overil_komisar"],
+            **shared_commission_evidence,
         }
-        for evidence_key in (
-            "doklad_vzdelani",
-            "delka_praxe",
-            "lekar_posudek",
-            "pisemna_body_dosazene",
-            "pisemna_body_max",
-            "spravne_odpovedi",
-            "celkem_otazek",
-            "arch_vahy",
-            "arch_verze",
-            "arch_varianta",
-            "arch_manifest_sha256",
-        ):
-            if draft_protocol.get(evidence_key) is not None:
-                prot_payload[evidence_key] = draft_protocol[evidence_key]
         prot_ctx = akademie_doklady.build_document_context(
             prot_payload,
             template_kind="protokol",
@@ -1688,6 +2661,131 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
     sha256_map: dict[str, str] = {}
     planned_pdfs = {key: str((out_dir / filename).resolve()) for key, _, filename, _ in contexts_to_render}
 
+    # Pre-flight ověření Moodle identity a mdl_customcert_issues.code PŘED vysázením PDF i vedlejšími zápisy!
+    # Nikdy nepředávat firemní evidenční kód (POL-AK-...) jako Moodle customcert_issues.code!
+    prepared_moodle_payload: dict[str, Any] | None = None
+    if getattr(args, "publish_moodle", False) and druh in ("elektrotechnik", "vedouci") and draft_protocol is not None:
+        explicit_issue_code = _normalize_optional_text(getattr(args, "moodle_issue_code", None))
+        eff_moodle_userid = getattr(args, "moodle_userid", None)
+        eff_moodle_email = _normalize_optional_text(getattr(args, "participant_email", None))
+        eff_moodle_username = _normalize_optional_text(getattr(args, "moodle_username", None))
+        resolved_issue_code = explicit_issue_code
+
+        if not args.dry_run:
+            resolved_id = resolve_moodle_protocol_identity(
+                {
+                    "course_code": course,
+                    "moodle_userid": eff_moodle_userid,
+                    "moodle_username": eff_moodle_username,
+                    "participant_email": eff_moodle_email,
+                    "ucastnik_kod": ucastnik_kod,
+                    "overeni_kod": explicit_issue_code,
+                },
+                moodle_container=getattr(args, "moodle_container", DEFAULT_MOODLE_CONTAINER),
+                helper_path=getattr(args, "helper_path", DEFAULT_MOODLE_PROTOCOL_HELPER),
+            )
+            eff_moodle_userid = int(resolved_id["userid"])
+            resolved_email_val = _normalize_optional_text(resolved_id.get("user_email"))
+            if resolved_email_val:
+                if eff_moodle_email and eff_moodle_email.lower() != resolved_email_val.lower():
+                    raise ValueError(
+                        f"Rozpor mezi zadaným e-mailem '{eff_moodle_email}' a Moodle účtem '{resolved_email_val}'."
+                    )
+                eff_moodle_email = resolved_email_val.lower()
+            if not resolved_issue_code:
+                cert_codes = [str(c).strip() for c in (resolved_id.get("cert_codes") or []) if str(c).strip()]
+                if len(cert_codes) == 1:
+                    resolved_issue_code = cert_codes[0]
+                elif len(cert_codes) == 0:
+                    raise ValueError(
+                        f"Student (Moodle userid={eff_moodle_userid}) nemá v kurzu {course} vydaný záznam "
+                        "v mdl_customcert_issues — publikace do Moodle odmítnuta před vysázením "
+                        "(zadejte --moodle-issue-code nebo nejprve vygenerujte záznam v Moodle)."
+                    )
+                else:
+                    raise ValueError(
+                        f"Student (Moodle userid={eff_moodle_userid}) má v kurzu {course} více záznamů "
+                        f"v mdl_customcert_issues ({', '.join(cert_codes)}) — zadejte jednoznačný --moodle-issue-code."
+                    )
+            # Ověřit 1:1 vazbu mdl_user.email <-> ucastnik_kod v PG / attempts-store PŘED vysázením PDF a před zápisem!
+            pg_bind_prop = validate_pg_identity_binding(
+                participant_email=eff_moodle_email or "",
+                ucastnik_kod=ucastnik_kod,
+                vm=args.postgres_vm,
+                schema=getattr(args, "attempts_schema", DEFAULT_ATTEMPTS_SCHEMA),
+                attempts_store_path=getattr(args, "attempts_store", None),
+            )
+            # Ověření 15denního odstupu i přes vyřešený Moodle e-mail + známé ucastnik_kod PŘED vysázením!
+            lookup_emails = {e.lower() for e in (eff_moodle_email, pg_bind_prop.get("participant_email")) if e}
+            lookup_ucs = {
+                str(u).strip()
+                for u in [
+                    ucastnik_kod,
+                    pg_bind_prop.get("ucastnik_kod"),
+                    resolved_id.get("ucastnik_kod"),
+                    *(resolved_id.get("known_ucastnik_kody") or []),
+                ]
+                if str(u or "").strip()
+            }
+            prior_moodle_fails: list[dict[str, Any]] = []
+            for em_q in sorted(lookup_emails):
+                prior_moodle_fails.extend(
+                    load_authoritative_failed_attempts(
+                        course_code=course,
+                        participant_email=em_q,
+                        vm=args.postgres_vm,
+                        schema=getattr(args, "attempts_schema", DEFAULT_ATTEMPTS_SCHEMA),
+                        attempts_store_path=getattr(args, "attempts_store", None),
+                    )
+                )
+            for uc_q in sorted(lookup_ucs):
+                prior_moodle_fails.extend(
+                    load_authoritative_failed_attempts(
+                        course_code=course,
+                        ucastnik_kod=uc_q,
+                        vm=args.postgres_vm,
+                        schema=getattr(args, "attempts_schema", DEFAULT_ATTEMPTS_SCHEMA),
+                        attempts_store_path=getattr(args, "attempts_store", None),
+                    )
+                )
+            if prior_moodle_fails:
+                exam_dt_chk = akademie_doklady.parse_iso_date(str(draft_protocol["provedeno"]), "provedeno")
+                akademie_doklady._validate_retest_cooldown(
+                    {
+                        "predchozi_pokusy": [
+                            {"datum": str(r.get("failed_exam_date")), "celkovy_vyrok": "NEPROSPĚL"}
+                            for r in prior_moodle_fails
+                            if r.get("failed_exam_date")
+                        ]
+                    },
+                    exam_dt_chk,
+                )
+
+        prepared_moodle_payload = build_moodle_commission_protocol_payload(
+            course_code=course,
+            cislo_protokolu=str(draft_protocol["cislo_protokolu"]),
+            provedeno=str(draft_protocol["provedeno"]),
+            celkovy_vyrok=str(draft_protocol["celkovy_vyrok"]),
+            skore_pct=float(draft_protocol["skore_pct"]),
+            spravne_odpovedi=draft_protocol.get("spravne_odpovedi"),
+            celkem_otazek=draft_protocol.get("celkem_otazek"),
+            pisemna_body_dosazene=draft_protocol.get("pisemna_body_dosazene"),
+            pisemna_body_max=draft_protocol.get("pisemna_body_max"),
+            ustni_vyhovujici=draft_protocol.get("ustni_vyhovujici"),
+            ustni_celkem=draft_protocol.get("ustni_celkem"),
+            ustni_skore_pct=draft_protocol.get("ustni_skore_pct"),
+            oral_passed=True,
+            overil_komisar=draft_protocol.get("overil_komisar"),
+            datum_prvniho_vydani=draft_protocol.get("datum_prvniho_vydani"),
+            datum_dotisku=draft_protocol.get("datum_dotisku"),
+            overeni_kod=resolved_issue_code,
+            moodle_userid=eff_moodle_userid,
+            participant_email=eff_moodle_email,
+            moodle_username=eff_moodle_username,
+            ucastnik_kod=ucastnik_kod,
+            spis=spis,
+        )
+
     if not args.dry_run:
         for key, tpl_name, filename, ctx in contexts_to_render:
             rendered_path, digest = render_typst_in_reditelstvi(
@@ -1759,6 +2857,17 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
         stream_recorded = True
         search_index_refreshed = True
 
+    moodle_published = False
+    moodle_publish_result: dict[str, Any] | None = None
+    if prepared_moodle_payload is not None:
+        moodle_publish_result = publish_commission_protocol_to_moodle(
+            prepared_moodle_payload,
+            moodle_container=getattr(args, "moodle_container", DEFAULT_MOODLE_CONTAINER),
+            helper_path=getattr(args, "helper_path", DEFAULT_MOODLE_PROTOCOL_HELPER),
+            dry_run=bool(args.dry_run),
+        )
+        moodle_published = not bool(args.dry_run)
+
     return {
         "command": "propose-certificate",
         "status": "ok",
@@ -1784,6 +2893,507 @@ def handle_propose_certificate(args: argparse.Namespace) -> dict[str, Any]:
         "lhutnik_row": lhutnik_row,
         "stream_recorded": stream_recorded,
         "search_index_refreshed": search_index_refreshed,
+        "moodle_published": moodle_published,
+        "moodle_publish_result": moodle_publish_result,
+    }
+
+
+def build_moodle_commission_protocol_payload(
+    *,
+    course_code: str,
+    cislo_protokolu: str,
+    provedeno: str,
+    celkovy_vyrok: str,
+    skore_pct: float | int,
+    spravne_odpovedi: int | None = None,
+    celkem_otazek: int | None = None,
+    pisemna_body_dosazene: float | int | None = None,
+    pisemna_body_max: float | int | None = None,
+    ustni_vyhovujici: int | None = None,
+    ustni_celkem: int | None = None,
+    ustni_skore_pct: float | int | None = None,
+    oral_passed: bool | None = None,
+    overil_komisar: str | None = None,
+    datum_prvniho_vydani: str | None = None,
+    datum_dotisku: str | None = None,
+    overeni_kod: str | None = None,
+    moodle_userid: int | None = None,
+    participant_email: str | None = None,
+    moodle_username: str | None = None,
+    ucastnik_kod: str | None = None,
+    spis: str | None = None,
+    allow_supersede: bool = False,
+    supersede_reason: str | None = None,
+) -> dict[str, Any]:
+    """Sestaví a deterministicky validuje uzavřený komisionální protokol k zápisu do Moodle."""
+    cc = str(course_code or "").strip().upper()
+    if cc not in COURSE_CONFIG or not COURSE_CONFIG[cc].get("requires_in_person_exam"):
+        raise ValueError(f"Protokol komise lze publikovat jen pro komisionální kurz (E2A/VED), nikoli {course_code!r}.")
+    proto_no = str(cislo_protokolu or "").strip()
+    if not proto_no:
+        raise ValueError("Chybí číslo komisionálního protokolu (cislo_protokolu).")
+    exam_date = akademie_doklady.parse_iso_date(provedeno, "provedeno")
+    verdict = _normalize_verdict(celkovy_vyrok)
+    if verdict not in ("PROSPĚL", "NEPROSPĚL"):
+        raise ValueError(f"Neplatný celkový výrok komise: {celkovy_vyrok!r}.")
+    examiner_val = _normalize_optional_text(overil_komisar)
+    if examiner_val is None:
+        raise ValueError(
+            "Uzavřený komisionální protokol k publikaci do Moodle vyžaduje explicitního hodnotitele ('overil_komisar')."
+        )
+
+    issue_date, reprint_date, _ = akademie_doklady._resolve_issue_and_reprint_dates(
+        {
+            "datum_prvniho_vydani": datum_prvniho_vydani,
+            "datum_dotisku": datum_dotisku,
+        },
+        exam_date,
+    )
+
+    score_payload: dict[str, Any] = {"skore_pct": skore_pct}
+    if spravne_odpovedi is not None:
+        score_payload["spravne_odpovedi"] = spravne_odpovedi
+    if celkem_otazek is not None:
+        score_payload["celkem_otazek"] = celkem_otazek
+    if pisemna_body_dosazene is not None:
+        score_payload["pisemna_body_dosazene"] = pisemna_body_dosazene
+    if pisemna_body_max is not None:
+        score_payload["pisemna_body_max"] = pisemna_body_max
+    if any(k in score_payload for k in ("spravne_odpovedi", "celkem_otazek", "pisemna_body_dosazene", "pisemna_body_max")):
+        resolved_written = akademie_doklady._resolve_written_score(score_payload, template_kind="protokol")
+    else:
+        pct_val = float(skore_pct)
+        if pct_val < 0.0 or pct_val > 100.0:
+            raise ValueError(f"Neplatné písemné skóre: {pct_val}")
+        resolved_written = {"skore_pct": pct_val}
+
+    oral_payload: dict[str, Any] = {}
+    if ustni_vyhovujici is not None:
+        oral_payload["ustni_vyhovujici"] = ustni_vyhovujici
+    if ustni_celkem is not None:
+        oral_payload["ustni_celkem"] = ustni_celkem
+    if ustni_skore_pct is not None:
+        oral_payload["ustni_skore_pct"] = ustni_skore_pct
+    oral_section = akademie_doklady._validate_oral_section(oral_payload, require_okruhy=False)
+    eff_oral_pct = oral_section["ustni_skore_pct"]
+
+    written_count_pct = resolved_written.get("pisemna_spravne_pct")
+    written_ok = (
+        float(resolved_written["skore_pct"]) >= PASSING_SCORE_PCT
+        and (written_count_pct is None or float(written_count_pct) >= PASSING_SCORE_PCT)
+    )
+    if verdict == "PROSPĚL":
+        if not written_ok:
+            raise ValueError("Nelze publikovat kladný protokol PROSPĚL při písemné části pod 80 %.")
+        if eff_oral_pct is None or float(eff_oral_pct) < PASSING_SCORE_PCT:
+            raise ValueError("Nelze publikovat kladný protokol PROSPĚL bez doloženého ústního skóre >= 80 %.")
+        if oral_passed is not True:
+            raise ValueError(
+                "Nelze publikovat kladný protokol PROSPĚL bez výslovného potvrzení úspěšnosti ústní části (oral_passed=True)."
+            )
+        eff_oral_passed = True
+    else:
+        eff_oral_passed = bool(oral_passed) if oral_passed is not None else False
+        if not written_ok or (eff_oral_pct is not None and float(eff_oral_pct) < PASSING_SCORE_PCT):
+            eff_oral_passed = False
+
+    if allow_supersede and not _normalize_optional_text(supersede_reason):
+        raise ValueError("Řízený opravný/storno přepis (--allow-supersede) vyžaduje neprázdný důvod (--supersede-reason).")
+
+    if not any([
+        _normalize_optional_text(overeni_kod),
+        moodle_userid is not None,
+        _normalize_optional_text(participant_email),
+        _normalize_optional_text(moodle_username),
+    ]):
+        raise ValueError(
+            "Pro publikaci protokolu do Moodle musí být zadán alespoň jeden cílový identifikátor "
+            "(overeni_kod, moodle_userid, participant_email nebo moodle_username)."
+        )
+
+    out: dict[str, Any] = {
+        "course_code": cc,
+        "cislo_protokolu": proto_no,
+        "provedeno": exam_date.isoformat(),
+        "celkovy_vyrok": verdict,
+        "skore_pct": resolved_written["skore_pct"],
+        "oral_passed": eff_oral_passed,
+        "overil_komisar": examiner_val,
+    }
+    if allow_supersede:
+        out["allow_supersede"] = True
+        out["supersede_reason"] = _normalize_optional_text(supersede_reason)
+    if datum_prvniho_vydani is not None and str(datum_prvniho_vydani).strip():
+        out["datum_prvniho_vydani"] = issue_date.isoformat()
+    if reprint_date is not None:
+        out["datum_dotisku"] = reprint_date.isoformat()
+        out["je_dotisk"] = True
+    for key in ("spravne_odpovedi", "celkem_otazek", "pisemna_body_dosazene", "pisemna_body_max"):
+        if key in resolved_written and resolved_written[key] is not None:
+            out[key] = resolved_written[key]
+    if oral_section["ustni_vyhovujici"] is not None and oral_section["ustni_celkem"] is not None:
+        out["ustni_vyhovujici"] = oral_section["ustni_vyhovujici"]
+        out["ustni_celkem"] = oral_section["ustni_celkem"]
+    if eff_oral_pct is not None:
+        out["ustni_skore_pct"] = eff_oral_pct
+    if _normalize_optional_text(overil_komisar):
+        out["overil_komisar"] = _normalize_optional_text(overil_komisar)
+    if _normalize_optional_text(overeni_kod):
+        out["overeni_kod"] = _normalize_optional_text(overeni_kod)
+    if moodle_userid is not None:
+        out["moodle_userid"] = int(moodle_userid)
+    if _normalize_optional_text(participant_email):
+        out["participant_email"] = _normalize_optional_text(participant_email).lower()
+    if _normalize_optional_text(moodle_username):
+        out["moodle_username"] = _normalize_optional_text(moodle_username)
+    if _normalize_optional_text(ucastnik_kod):
+        out["ucastnik_kod"] = _normalize_optional_text(ucastnik_kod)
+    if _normalize_optional_text(spis):
+        out["spis"] = _normalize_optional_text(spis)
+    return out
+
+
+def resolve_moodle_protocol_identity(
+    identity_payload: Mapping[str, Any],
+    *,
+    moodle_container: str = DEFAULT_MOODLE_CONTAINER,
+    helper_path: str = DEFAULT_MOODLE_PROTOCOL_HELPER,
+) -> dict[str, Any]:
+    """Read-only vyřešení kanonické identity studenta v Moodle (--resolve-identity, 0 zápisů, fail-closed)."""
+    req: dict[str, Any] = {
+        "course_code": str(identity_payload.get("course_code") or "").strip().upper(),
+        "resolve_identity_only": True,
+    }
+    for k in ("moodle_userid", "moodle_username", "participant_email", "overeni_kod", "ucastnik_kod"):
+        val = identity_payload.get(k)
+        if val is not None and str(val).strip() != "":
+            req[k] = int(val) if k == "moodle_userid" else str(val).strip()
+    cmd = ["incus", "exec", "-T", moodle_container, "--", "php", helper_path, "--resolve-identity"]
+    done = subprocess.run(
+        cmd,
+        input=json.dumps(req, ensure_ascii=False) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if done.returncode != 0:
+        raise RuntimeError(
+            f"Ověření identity studenta v Moodle selhalo (rc={done.returncode}): "
+            f"{(done.stderr or done.stdout).strip()}"
+        )
+    out_line = next((ln.strip() for ln in reversed(done.stdout.splitlines()) if ln.strip().startswith("{")), "")
+    if not out_line:
+        raise RuntimeError(f"Pomocný skript Moodle (--resolve-identity) nevrátil platný JSON: {done.stdout.strip()}")
+    parsed = json.loads(out_line)
+    if not isinstance(parsed, dict) or parsed.get("status") != "ok" or not parsed.get("userid"):
+        raise RuntimeError(f"Neplatná odpověď Moodle (--resolve-identity): {out_line}")
+    return parsed
+
+
+def restore_moodle_protocol_snapshot(
+    snapshot: Mapping[str, Any] | None,
+    *,
+    moodle_container: str = DEFAULT_MOODLE_CONTAINER,
+    helper_path: str = DEFAULT_MOODLE_PROTOCOL_HELPER,
+) -> dict[str, Any]:
+    """Kompenzační obnova předchozího stavu klíčů Moodle při selhání navazujícího zápisu v PG."""
+    if not isinstance(snapshot, Mapping) or not snapshot:
+        return {"status": "skipped"}
+    cmd = ["incus", "exec", "-T", moodle_container, "--", "php", helper_path, "--restore-snapshot"]
+    done = subprocess.run(
+        cmd,
+        input=json.dumps({"restore_snapshot_only": True, "snapshot": dict(snapshot)}, ensure_ascii=False) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if done.returncode != 0:
+        raise RuntimeError(
+            f"Kompenzační obnova Moodle snapshotu selhala (rc={done.returncode}): {(done.stderr or done.stdout).strip()}"
+        )
+    out_line = next((ln.strip() for ln in reversed(done.stdout.splitlines()) if ln.strip().startswith("{")), "{}")
+    return json.loads(out_line) if out_line else {"status": "restored"}
+
+
+def publish_commission_protocol_to_moodle(
+    protocol_payload: Mapping[str, Any],
+    *,
+    moodle_container: str = DEFAULT_MOODLE_CONTAINER,
+    helper_path: str = DEFAULT_MOODLE_PROTOCOL_HELPER,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Bezpečně zapíše validovaný uzavřený komisionální protokol do Moodle (STDIN JSON -> polarita-zapis-protokol.php)."""
+    validated = build_moodle_commission_protocol_payload(
+        course_code=str(protocol_payload.get("course_code") or ""),
+        cislo_protokolu=str(protocol_payload.get("cislo_protokolu") or ""),
+        provedeno=str(protocol_payload.get("provedeno") or ""),
+        celkovy_vyrok=str(protocol_payload.get("celkovy_vyrok") or ""),
+        skore_pct=protocol_payload.get("skore_pct"),  # type: ignore[arg-type]
+        spravne_odpovedi=protocol_payload.get("spravne_odpovedi"),
+        celkem_otazek=protocol_payload.get("celkem_otazek"),
+        pisemna_body_dosazene=protocol_payload.get("pisemna_body_dosazene"),
+        pisemna_body_max=protocol_payload.get("pisemna_body_max"),
+        ustni_vyhovujici=protocol_payload.get("ustni_vyhovujici"),
+        ustni_celkem=protocol_payload.get("ustni_celkem"),
+        ustni_skore_pct=protocol_payload.get("ustni_skore_pct"),
+        oral_passed=protocol_payload.get("oral_passed"),
+        overil_komisar=protocol_payload.get("overil_komisar"),
+        datum_prvniho_vydani=protocol_payload.get("datum_prvniho_vydani"),
+        datum_dotisku=protocol_payload.get("datum_dotisku"),
+        overeni_kod=protocol_payload.get("overeni_kod"),
+        moodle_userid=protocol_payload.get("moodle_userid"),
+        participant_email=protocol_payload.get("participant_email"),
+        moodle_username=protocol_payload.get("moodle_username"),
+        ucastnik_kod=protocol_payload.get("ucastnik_kod"),
+        spis=protocol_payload.get("spis"),
+        allow_supersede=bool(protocol_payload.get("allow_supersede", False)),
+        supersede_reason=protocol_payload.get("supersede_reason"),
+    )
+    if dry_run:
+        return {
+            "status": "dry_run",
+            "moodle_container": moodle_container,
+            "helper_path": helper_path,
+            "payload": validated,
+        }
+    cmd = ["incus", "exec", "-T", moodle_container, "--", "php", helper_path]
+    done = subprocess.run(
+        cmd,
+        input=json.dumps(validated, ensure_ascii=False) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if done.returncode != 0:
+        raise RuntimeError(
+            f"Zápis komisionálního protokolu do Moodle selhal (rc={done.returncode}): "
+            f"{(done.stderr or done.stdout).strip()}"
+        )
+    out_line = next((ln.strip() for ln in reversed(done.stdout.splitlines()) if ln.strip().startswith("{")), "")
+    if not out_line:
+        raise RuntimeError(f"Pomocný skript Moodle nevrátil platný JSON výstup: {done.stdout.strip()}")
+    return json.loads(out_line)
+
+
+def handle_publish_protocol(args: argparse.Namespace) -> dict[str, Any]:
+    oral_passed_arg: bool | None = None
+    if getattr(args, "oral_passed", None) is not None:
+        oral_passed_arg = _parse_optional_bool_flag(args.oral_passed, "oral_passed")
+    payload = build_moodle_commission_protocol_payload(
+        course_code=args.course,
+        cislo_protokolu=args.cislo_protokolu,
+        provedeno=args.provedeno,
+        celkovy_vyrok=args.celkovy_vyrok,
+        skore_pct=args.skore_pct,
+        spravne_odpovedi=args.spravne_odpovedi,
+        celkem_otazek=args.celkem_otazek,
+        pisemna_body_dosazene=args.body_dosazene,
+        pisemna_body_max=args.body_max,
+        ustni_vyhovujici=args.ustni_vyhovujici,
+        ustni_celkem=args.ustni_celkem,
+        ustni_skore_pct=args.ustni_skore_pct,
+        oral_passed=oral_passed_arg,
+        overil_komisar=args.overil_komisar,
+        datum_prvniho_vydani=args.datum_prvniho_vydani,
+        datum_dotisku=args.datum_dotisku,
+        overeni_kod=args.overeni_kod,
+        moodle_userid=args.moodle_userid,
+        participant_email=args.participant_email,
+        moodle_username=args.moodle_username,
+        ucastnik_kod=args.ucastnik_kod,
+        spis=args.spis,
+        allow_supersede=bool(getattr(args, "allow_supersede", False)),
+        supersede_reason=getattr(args, "supersede_reason", None),
+    )
+
+    # Read-only vyřešení skutečné identity studenta z Moodle PŘED kontrolou 15denního odstupu i před zápisem!
+    resolved_identity: dict[str, Any] | None = None
+    if not args.dry_run:
+        resolved_identity = resolve_moodle_protocol_identity(
+            payload,
+            moodle_container=args.moodle_container,
+            helper_path=args.helper_path,
+        )
+        res_email = str(resolved_identity.get("user_email") or "").strip().lower()
+        res_uc = str(resolved_identity.get("ucastnik_kod") or "").strip()
+        res_known_ucs = [str(x).strip() for x in (resolved_identity.get("known_ucastnik_kody") or []) if str(x).strip()]
+        req_email = str(payload.get("participant_email") or "").strip().lower()
+        req_uc = str(payload.get("ucastnik_kod") or "").strip()
+        if req_email and res_email and req_email != res_email:
+            raise ValueError(
+                f"Rozpor mezi zadaným e-mailem '{req_email}' a skutečným Moodle e-mailem '{res_email}'."
+            )
+        if req_uc:
+            for kuc in res_known_ucs:
+                if kuc.lower() != req_uc.lower():
+                    raise ValueError(
+                        f"Rozpor mezi zadaným ucastnik_kod '{req_uc}' a dříve evidovaným kódem '{kuc}' v Moodle."
+                    )
+        payload["moodle_userid"] = int(resolved_identity["userid"])
+        if res_email:
+            payload["participant_email"] = res_email
+        if not req_uc and res_uc:
+            payload["ucastnik_kod"] = res_uc
+
+    # Závazná 1:1 validace vazby participant_email <-> ucastnik_kod v PG / attempts-store PŘED zápisem do Moodle
+    # pro PROSPĚL i NEPROSPĚL (překlep v ucastnik_kod -> 0 změn v Moodle i PG)!
+    pg_binding: dict[str, str] = {"participant_email": "", "ucastnik_kod": ""}
+    should_validate_pg_binding = (not args.dry_run) or (
+        getattr(args, "attempts_store", None) is not None or getattr(args, "terminy_backend", None) is not None
+    )
+    if should_validate_pg_binding and (payload.get("participant_email") or payload.get("ucastnik_kod")):
+        pg_binding = validate_pg_identity_binding(
+            participant_email=str(payload.get("participant_email") or ""),
+            ucastnik_kod=str(payload.get("ucastnik_kod") or ""),
+            vm=args.postgres_vm,
+            schema=args.attempts_schema,
+            terminy_backend=getattr(args, "terminy_backend", None),
+            attempts_store_path=getattr(args, "attempts_store", None),
+        )
+        if not payload.get("ucastnik_kod") and pg_binding.get("ucastnik_kod"):
+            payload["ucastnik_kod"] = pg_binding["ucastnik_kod"]
+
+    # Předzápisové ověření shody failed_term_id / failed_term_code s datem zkoušky a kurzem PŘED zápisem do Moodle i PG!
+    req_ftid = str(getattr(args, "failed_term_id", None) or "").strip()
+    req_ftcode = str(getattr(args, "failed_term_code", None) or "").strip()
+    if (req_ftid or req_ftcode) and (
+        (not args.dry_run and getattr(args, "attempts_store", None) is None)
+        or getattr(args, "terminy_backend", None) is not None
+    ):
+        validate_pg_failed_term_match(
+            course_code=payload["course_code"],
+            failed_exam_date=payload["provedeno"],
+            failed_term_id=req_ftid,
+            failed_term_code=req_ftcode,
+            vm=args.postgres_vm,
+            schema=args.attempts_schema,
+            terminy_backend=getattr(args, "terminy_backend", None),
+        )
+
+    # Povinná kontrola 15denního odstupu proti autoritativní historii (PG / attempts-store) PŘED publikací PROSPĚL (fail-closed!).
+    # Nikdy neoznačovat history_checked=True bez skutečné vyřešené identity studenta!
+    history_checked = False
+    if payload["celkovy_vyrok"] == "PROSPĚL":
+        lookup_emails: list[str] = []
+        lookup_ucs: list[str] = []
+        for em_cand in (
+            payload.get("participant_email"),
+            resolved_identity.get("user_email") if resolved_identity else None,
+            pg_binding.get("participant_email"),
+        ):
+            em_norm = str(em_cand or "").strip().lower()
+            if em_norm and em_norm not in lookup_emails:
+                lookup_emails.append(em_norm)
+        raw_ucs = [
+            payload.get("ucastnik_kod"),
+            pg_binding.get("ucastnik_kod"),
+            resolved_identity.get("ucastnik_kod") if resolved_identity else None,
+            *((resolved_identity.get("known_ucastnik_kody") or []) if resolved_identity else []),
+        ]
+        seen_uc_lower: set[str] = set()
+        for uc_cand in raw_ucs:
+            uc_norm = str(uc_cand or "").strip()
+            if uc_norm and uc_norm.lower() not in seen_uc_lower:
+                seen_uc_lower.add(uc_norm.lower())
+                lookup_ucs.append(uc_norm)
+
+        if not lookup_emails and not lookup_ucs:
+            if not args.dry_run:
+                raise ValueError(
+                    "Nelze ověřit 15denní odstup: pro cílového studenta nebyl zjištěn žádný e-mail ani ucastnik_kod (fail-closed)."
+                )
+        else:
+            prior_fails: list[dict[str, Any]] = []
+            seen_fail_keys: set[tuple[str, str]] = set()
+            for em_q in lookup_emails:
+                for row in load_authoritative_failed_attempts(
+                    course_code=payload["course_code"],
+                    participant_email=em_q,
+                    vm=args.postgres_vm,
+                    schema=args.attempts_schema,
+                    terminy_backend=getattr(args, "terminy_backend", None),
+                    attempts_store_path=getattr(args, "attempts_store", None),
+                ):
+                    fdt = str(row.get("failed_exam_date") or "").strip()
+                    key = (fdt, str(row.get("course_code") or ""))
+                    if fdt and key not in seen_fail_keys:
+                        seen_fail_keys.add(key)
+                        prior_fails.append(row)
+            for uc_q in lookup_ucs:
+                for row in load_authoritative_failed_attempts(
+                    course_code=payload["course_code"],
+                    ucastnik_kod=uc_q,
+                    vm=args.postgres_vm,
+                    schema=args.attempts_schema,
+                    terminy_backend=getattr(args, "terminy_backend", None),
+                    attempts_store_path=getattr(args, "attempts_store", None),
+                ):
+                    fdt = str(row.get("failed_exam_date") or "").strip()
+                    key = (fdt, str(row.get("course_code") or ""))
+                    if fdt and key not in seen_fail_keys:
+                        seen_fail_keys.add(key)
+                        prior_fails.append(row)
+            history_checked = True
+            if prior_fails:
+                exam_dt = akademie_doklady.parse_iso_date(payload["provedeno"], "provedeno")
+                akademie_doklady._validate_retest_cooldown(
+                    {
+                        "predchozi_pokusy": [
+                            {"datum": str(r.get("failed_exam_date")), "celkovy_vyrok": "NEPROSPĚL"}
+                            for r in prior_fails
+                            if r.get("failed_exam_date")
+                        ]
+                    },
+                    exam_dt,
+                )
+
+    # Nejdříve zapiš do Moodle (při odmítnutí neexistujícího uživatele/kódu nebo zastaralého replaye se nic nezapíše do PG!)
+    moodle_res = publish_commission_protocol_to_moodle(
+        payload,
+        moodle_container=args.moodle_container,
+        helper_path=args.helper_path,
+        dry_run=bool(args.dry_run),
+    )
+
+    recorded_failure: dict[str, Any] | None = None
+    if payload["celkovy_vyrok"] == "NEPROSPĚL" and not args.dry_run and (
+        payload.get("participant_email") or payload.get("ucastnik_kod") or moodle_res.get("user_email")
+    ):
+        try:
+            recorded_failure = record_authoritative_failed_attempt(
+                course_code=payload["course_code"],
+                failed_exam_date=payload["provedeno"],
+                ucastnik_kod=str(payload.get("ucastnik_kod") or ""),
+                participant_email=str(payload.get("participant_email") or moodle_res.get("user_email") or ""),
+                protocol_no=payload["cislo_protokolu"],
+                failed_term_id=str(getattr(args, "failed_term_id", None) or ""),
+                failed_term_code=str(getattr(args, "failed_term_code", None) or ""),
+                vm=args.postgres_vm,
+                schema=args.attempts_schema,
+                terminy_backend=getattr(args, "terminy_backend", None),
+                attempts_store_path=args.attempts_store,
+            )
+        except Exception:
+            prev_snap = moodle_res.get("previous_snapshot") if isinstance(moodle_res, Mapping) else None
+            if isinstance(prev_snap, Mapping) and prev_snap:
+                try:
+                    restore_moodle_protocol_snapshot(
+                        prev_snap,
+                        moodle_container=args.moodle_container,
+                        helper_path=args.helper_path,
+                    )
+                except Exception:
+                    pass
+            raise
+
+    return {
+        "command": "publish-protocol",
+        "status": "ok" if not args.dry_run else "dry_run",
+        "dry_run": bool(args.dry_run),
+        "history_checked": history_checked,
+        "payload": payload,
+        "recorded_failure": recorded_failure,
+        "moodle": moodle_res,
     }
 
 
@@ -2104,15 +3714,34 @@ def render_student_exam_schedule_html(
     )
 
 
+_LEGACY_MOODLE_UID_RE = re.compile(
+    r"^polarita-exam:(?:AKAD-E2A-ELEKTRO|AKAD-E2A-VEDOUCI):(?:TERM-(E2A-EL|E2A-VED)-(\d{4}-\d{2}-\d{2})|(EXAM-(?:E2A|VED)-\d{4}-\d{2}-\d{2}))$",
+    re.IGNORECASE,
+)
+
+
+def _canonicalize_event_external_uid(raw_uid: str) -> str:
+    clean = str(raw_uid or "").strip()
+    if not clean:
+        return ""
+    m_leg = _LEGACY_MOODLE_UID_RE.match(clean)
+    if m_leg:
+        if m_leg.group(3):
+            return f"polarita-exam:{m_leg.group(3).upper()}"
+        prefix = "VED" if m_leg.group(1).upper() == "E2A-VED" else "E2A"
+        return f"polarita-exam:EXAM-{prefix}-{m_leg.group(2)}"
+    return clean
+
+
 def _extract_event_external_uid(event: Mapping[str, Any]) -> str:
-    """Vytáhne stabilní external_uid z kalendářové události (nikdy nepáruje podle timestart!)."""
+    """Vytáhne stabilní kanonické external_uid z kalendářové události (nikdy nepáruje podle timestart!)."""
     direct = str(event.get("external_uid") or event.get("uuid") or "").strip()
     if direct:
-        return direct
+        return _canonicalize_event_external_uid(direct)
     desc = str(event.get("description") or "")
     m_uid = _TERM_UID_MARKER_RE.search(desc)
     if m_uid:
-        return m_uid.group(1).strip()
+        return _canonicalize_event_external_uid(m_uid.group(1).strip())
     m_tid = _TERM_ID_MARKER_RE.search(desc)
     if m_tid:
         return f"polarita-exam:{m_tid.group(1).strip()}"
@@ -2284,9 +3913,27 @@ def sync_exam_calendar_events(
 
 MOODLE_SYNC_CALENDAR_PHP = r"""<?php
 define('CLI_SCRIPT', true);
-require_once('/var/www/moodle/config.php');
+$cfgPath = file_exists('/opt/polarita-akademie/current/config.php')
+    ? '/opt/polarita-akademie/current/config.php'
+    : '/var/www/moodle/config.php';
+require_once($cfgPath);
 require_once($CFG->dirroot . '/calendar/lib.php');
 global $DB, $USER;
+
+function polarita_sync_canonical_uid(string $raw): string {
+    $clean = trim($raw);
+    if ($clean === '') {
+        return '';
+    }
+    if (preg_match('/^polarita-exam:(?:AKAD-E2A-ELEKTRO|AKAD-E2A-VEDOUCI):TERM-(E2A-EL|E2A-VED)-(\d{4}-\d{2}-\d{2})$/i', $clean, $m)) {
+        $pref = strtoupper($m[1]) === 'E2A-VED' ? 'VED' : 'E2A';
+        return "polarita-exam:EXAM-{$pref}-{$m[2]}";
+    }
+    if (preg_match('/^polarita-exam:(?:AKAD-E2A-ELEKTRO|AKAD-E2A-VEDOUCI):(EXAM-(?:E2A|VED)-\d{4}-\d{2}-\d{2})$/i', $clean, $m)) {
+        return 'polarita-exam:' . strtoupper($m[1]);
+    }
+    return $clean;
+}
 
 $raw = stream_get_contents(STDIN);
 $req = json_decode($raw, true);
@@ -2322,9 +3969,9 @@ foreach ($req['courses'] as $shortname => $courseSpec) {
     $matchedByUid = [];
     $toDelete = [];
     foreach ($existing as $ex) {
-        $uid = trim((string)($ex->uuid ?? ''));
+        $uid = polarita_sync_canonical_uid((string)($ex->uuid ?? ''));
         if ($uid === '' && preg_match('/data-polarita-external-uid="([^"]+)"/', (string)$ex->description, $m)) {
-            $uid = trim($m[1]);
+            $uid = polarita_sync_canonical_uid($m[1]);
         }
         $isManaged = ($uid !== '' && str_starts_with($uid, 'polarita-exam:'))
             || str_contains((string)$ex->description, 'polarita-kalendar-termin')
@@ -2540,14 +4187,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_prop.add_argument("--delka-praxe", default=None, help="Reference na doloženou odbornou praxi.")
     p_prop.add_argument("--lekar-posudek", default=None, help="Reference na doložený lékařský posudek.")
     p_prop.add_argument("--ustni-okruh", action="append", dest="ustni_okruhy", default=None, help="Prozkoušený okruh ústní části.")
+    p_prop.add_argument("--ustni-vyhovujici", type=int, default=None, help="Počet vyhovujících ústních odpovědí.")
+    p_prop.add_argument("--ustni-celkem", type=int, default=None, help="Celkový počet ústních otázek/okruhů.")
+    p_prop.add_argument("--ustni-skore-pct", type=float, default=None, help="Procentuální výsledek ústní části (0-100).")
     p_prop.add_argument("--ustni-vysledek", default=None, help="Explicitní výsledek ústní části zkoušky od komise.")
     p_prop.add_argument("--ustni-hodnoceni", default=None, help="Explicitní hodnocení ústní části zkoušky od komise.")
     p_prop.add_argument("--celkovy-vyrok", default=None, help="Explicitní celkový výrok komise (PROSPĚL / NEPROSPĚL).")
     p_prop.add_argument("--overil-komisar", default=None, help="Pověřený člen komise / školitel, který podklady a výsledek vložil.")
+    p_prop.add_argument("--predchozi-neuspech-datum", default=None, help="Datum předchozího neúspěchu YYYY-MM-DD (min. 15 dnů odstup).")
+    p_prop.add_argument("--participant-email", default=None, help="Volitelný e-mail účastníka pro automatické párování historie pokusů.")
+    p_prop.add_argument("--attempts-store", default=None, help="Volitelná cesta k JSON registru neúspěšných pokusů místo PostgreSQL.")
+    p_prop.add_argument("--attempts-schema", default=DEFAULT_ATTEMPTS_SCHEMA, help="Schéma PostgreSQL pro tabulku skoleni_neuspesne_pokusy.")
+    p_prop.add_argument("--failed-term-id", default=None, help="Kanonické ID termínu neúspěšné zkoušky (pro rozlišení termínů téhož dne).")
+    p_prop.add_argument("--failed-term-code", default=None, help="Kód termínu neúspěšné zkoušky.")
+    p_prop.add_argument("--datum-vydani", default=None, help="Datum prvního vydání dokladu YYYY-MM-DD.")
+    p_prop.add_argument("--datum-dotisku", default=None, help="Volitelné datum dotisku YYYY-MM-DD (neposouvá platnost).")
     p_prop.add_argument("--draft-only", action="store_true", help="Vytvoří jen rozpracovaný návrh bez předvyplnění předpokladů a kladného výroku.")
     p_prop.add_argument("--output-dir", default=None)
     p_prop.add_argument("--submit-decisions", action="store_true", help="Založí pending žádost v Paperclip Decisions.")
     p_prop.add_argument("--record-lhutnik", action="store_true", help="Zapíše do /zkousky, 360° Streamu a obnoví Cmd+K.")
+    p_prop.add_argument("--publish-moodle", action="store_true", help="Zapíše uzavřený komisionální protokol do Moodle pro živé QR ověření.")
+    p_prop.add_argument("--moodle-container", default=DEFAULT_MOODLE_CONTAINER)
+    p_prop.add_argument("--helper-path", default=DEFAULT_MOODLE_PROTOCOL_HELPER)
+    p_prop.add_argument("--moodle-userid", type=int, default=None)
+    p_prop.add_argument("--moodle-username", default=None)
+    p_prop.add_argument("--moodle-issue-code", default=None)
     p_prop.add_argument("--dry-run", action="store_true", help="Ověří vstupy a kódy bez PDF sazby, Decisions a zápisu do DB.")
     p_prop.add_argument("--postgres-vm", default=DEFAULT_POSTGRES_VM)
     p_prop.add_argument("--typst-vm", default=DEFAULT_TYPST_VM)
@@ -2570,6 +4234,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync_cal.add_argument("--moodle-container", default=DEFAULT_MOODLE_CONTAINER)
     p_sync_cal.add_argument("--dry-run", action="store_true", help="Vypíše plánovaný JSON syncu bez zápisu do Moodle.")
 
+    p_pub = sub.add_parser(
+        "publish-protocol",
+        help="Provozní zápis uzavřeného komisionálního protokolu (PROSPĚL i NEPROSPĚL) do Moodle pro živé QR ověření.",
+    )
+    p_pub.add_argument("--course", required=True, choices=["AKAD-E2A-ELEKTRO", "AKAD-E2A-VEDOUCI"])
+    p_pub.add_argument("--cislo-protokolu", required=True)
+    p_pub.add_argument("--provedeno", required=True, help="Datum zkoušky YYYY-MM-DD.")
+    p_pub.add_argument("--celkovy-vyrok", required=True, help="PROSPĚL nebo NEPROSPĚL.")
+    p_pub.add_argument("--skore-pct", required=True, type=float)
+    p_pub.add_argument("--spravne-odpovedi", type=int, default=None)
+    p_pub.add_argument("--celkem-otazek", type=int, default=None)
+    p_pub.add_argument("--body-dosazene", type=float, default=None)
+    p_pub.add_argument("--body-max", type=float, default=None)
+    p_pub.add_argument("--ustni-vyhovujici", type=int, default=None)
+    p_pub.add_argument("--ustni-celkem", type=int, default=None)
+    p_pub.add_argument("--ustni-skore-pct", type=float, default=None)
+    p_pub.add_argument("--oral-passed", default=None, help="ANO/NE (povinné pro uzavřený protokol).")
+    p_pub.add_argument("--overil-komisar", default=None)
+    p_pub.add_argument("--datum-prvniho-vydani", default=None)
+    p_pub.add_argument("--datum-dotisku", default=None)
+    p_pub.add_argument("--overeni-kod", default=None, help="Kód customcert_issues v Moodle.")
+    p_pub.add_argument("--moodle-userid", type=int, default=None)
+    p_pub.add_argument("--participant-email", default=None)
+    p_pub.add_argument("--moodle-username", default=None)
+    p_pub.add_argument("--ucastnik-kod", default=None)
+    p_pub.add_argument("--spis", default=None)
+    p_pub.add_argument("--moodle-container", default=DEFAULT_MOODLE_CONTAINER)
+    p_pub.add_argument("--helper-path", default=DEFAULT_MOODLE_PROTOCOL_HELPER)
+    p_pub.add_argument("--postgres-vm", default=DEFAULT_POSTGRES_VM)
+    p_pub.add_argument("--attempts-schema", default=DEFAULT_ATTEMPTS_SCHEMA)
+    p_pub.add_argument("--attempts-store", default=None)
+    p_pub.add_argument("--failed-term-id", default=None, help="Kanonické ID termínu neúspěšné zkoušky.")
+    p_pub.add_argument("--failed-term-code", default=None, help="Kód termínu neúspěšné zkoušky.")
+    p_pub.add_argument("--allow-supersede", action="store_true", help="Řízený opravný/storno přepis s vyšším datem a důvodem.")
+    p_pub.add_argument("--supersede-reason", default=None, help="Povinný důvod při --allow-supersede.")
+    p_pub.add_argument("--dry-run", action="store_true")
+
     return parser
 
 
@@ -2583,6 +4284,8 @@ def main(argv: list[str] | None = None) -> int:
         report = handle_list_passing_moodle(args)
     elif args.subcommand == "sync-exam-calendar":
         report = handle_sync_exam_calendar(args)
+    elif args.subcommand == "publish-protocol":
+        report = handle_publish_protocol(args)
     else:
         raise ValueError(f"Neznámý podpříkaz: {args.subcommand}")
 

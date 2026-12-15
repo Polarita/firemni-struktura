@@ -2173,6 +2173,43 @@ function polarita_format_exam_time_label(string $startIso, string $fallback = '0
 }
 
 /**
+ * Odvodi kanonicke stabilni ID terminu shodne s ERP (EXAM-E2A-YYYY-MM-DD / EXAM-VED-YYYY-MM-DD).
+ */
+function polarita_canonical_exam_term_id(string $shortname, string $dateLabel, string $fallbackCode = ''): string {
+    $normCourse = strtoupper(trim($shortname));
+    if (preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($dateLabel))) {
+        if ($normCourse === 'AKAD-E2A-ELEKTRO') {
+            return 'EXAM-E2A-' . trim($dateLabel);
+        }
+        if ($normCourse === 'AKAD-E2A-VEDOUCI') {
+            return 'EXAM-VED-' . trim($dateLabel);
+        }
+    }
+    if ($fallbackCode !== '') {
+        return strtoupper(trim($fallbackCode));
+    }
+    return "EXAM-{$normCourse}-" . trim($dateLabel);
+}
+
+/**
+ * Normalizuje stavajici ci historicke externi UID udalosti v Moodle na jednotne kanonicke UID ERP.
+ */
+function polarita_canonical_exam_external_uid(string $rawUid): string {
+    $clean = trim($rawUid);
+    if ($clean === '') {
+        return '';
+    }
+    if (preg_match('/^polarita-exam:(?:AKAD-E2A-ELEKTRO|AKAD-E2A-VEDOUCI):TERM-(E2A-EL|E2A-VED)-(\d{4}-\d{2}-\d{2})$/i', $clean, $m)) {
+        $pref = strtoupper($m[1]) === 'E2A-VED' ? 'VED' : 'E2A';
+        return "polarita-exam:EXAM-{$pref}-{$m[2]}";
+    }
+    if (preg_match('/^polarita-exam:(?:AKAD-E2A-ELEKTRO|AKAD-E2A-VEDOUCI):(EXAM-(?:E2A|VED)-\d{4}-\d{2}-\d{2})$/i', $clean, $m)) {
+        return 'polarita-exam:' . strtoupper($m[1]);
+    }
+    return $clean;
+}
+
+/**
  * Vychozi publikovane terminy prezencnich komisionalnich zkousek od ledna 2027 (CET, kapacita 12, nahradnici).
  *
  * @return list<array<string, mixed>>
@@ -2183,49 +2220,30 @@ function polarita_default_exam_dates_2027(string $shortname = ''): array {
         'AKAD-E2A-VEDOUCI' => 'TERM-E2A-VED',
         default => ($shortname !== '' ? ('TERM-' . $shortname) : 'TERM'),
     };
-    return [
-        [
-            'code' => "{$prefix}-2027-01-14",
-            'date' => '2027-01-14',
-            'start_iso' => '2027-01-14T09:00:00+01:00',
+    $dates = ['2027-01-14', '2027-01-28', '2027-02-11', '2027-02-25'];
+    $rows = [];
+    foreach ($dates as $d) {
+        $code = "{$prefix}-{$d}";
+        $termId = polarita_canonical_exam_term_id($shortname, $d, $code);
+        $rows[] = [
+            'term_id' => $termId,
+            'external_uid' => "polarita-exam:{$termId}",
+            'code' => $code,
+            'date' => $d,
+            'start_iso' => "{$d}T09:00:00+01:00",
             'duration_minutes' => 180,
             'capacity' => 12,
             'waitlist_enabled' => true,
             'location' => 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)',
-        ],
-        [
-            'code' => "{$prefix}-2027-01-28",
-            'date' => '2027-01-28',
-            'start_iso' => '2027-01-28T09:00:00+01:00',
-            'duration_minutes' => 180,
-            'capacity' => 12,
-            'waitlist_enabled' => true,
-            'location' => 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)',
-        ],
-        [
-            'code' => "{$prefix}-2027-02-11",
-            'date' => '2027-02-11',
-            'start_iso' => '2027-02-11T09:00:00+01:00',
-            'duration_minutes' => 180,
-            'capacity' => 12,
-            'waitlist_enabled' => true,
-            'location' => 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)',
-        ],
-        [
-            'code' => "{$prefix}-2027-02-25",
-            'date' => '2027-02-25',
-            'start_iso' => '2027-02-25T09:00:00+01:00',
-            'duration_minutes' => 180,
-            'capacity' => 12,
-            'waitlist_enabled' => true,
-            'location' => 'Školicí středisko Polarita s.r.o. (pobočka CZ-101)',
-        ],
-    ];
+        ];
+    }
+    return $rows;
 }
 
 /**
  * Idempotentne publikuje konkretni terminy prezencnich zkousek od ledna 2027 do kurzoveho kalendare Moodle.
- * Vyhledava udalosti podle externiho ID terminu (uuid), pouziva dynamicky cas zacatku a odstranuje zrusene terminy.
+ * Pouziva jednotne stabilni ERP term_id a external_uid (polarita-exam:EXAM-...), migruje starsi UID in-place
+ * a odstranuje zrusene terminy.
  */
 function polarita_ensure_exam_calendar_events(stdClass $course, array $courseData): int {
     global $DB, $USER;
@@ -2253,15 +2271,24 @@ function polarita_ensure_exam_calendar_events(stdClass $course, array $courseDat
         $dateLabel = (string)($slot['date'] ?? date('Y-m-d', $timestart));
         $timeLabel = polarita_format_exam_time_label($startIso);
         $termCode = (string)($slot['code'] ?? ("TERM-{$shortname}-{$dateLabel}"));
-        $eventUuid = "polarita-exam:{$shortname}:{$termCode}";
+        $termId = trim((string)($slot['term_id'] ?? '')) !== ''
+            ? trim((string)$slot['term_id'])
+            : polarita_canonical_exam_term_id($shortname, $dateLabel, $termCode);
+        $eventUuid = trim((string)($slot['external_uid'] ?? '')) !== ''
+            ? polarita_canonical_exam_external_uid((string)$slot['external_uid'])
+            : "polarita-exam:{$termId}";
+        $legacyEventUuid = "polarita-exam:{$shortname}:{$termCode}";
 
         $eventName = "Prezenční komisionální zkouška — {$shortname} ({$dateLabel}, {$timeLabel})";
-        $descHtml = '<div class="polarita-kalendar-termin">'
+        $descHtml = '<div class="polarita-kalendar-termin" '
+            . 'data-polarita-term-id="' . $esc($termId) . '" '
+            . 'data-polarita-external-uid="' . $esc($eventUuid) . '" '
+            . 'data-polarita-course-code="' . $esc($shortname) . '">'
             . '<p><strong>Program:</strong> ' . $esc($courseName) . ' (<code>' . $esc($shortname) . '</code>)</p>'
-            . '<p><strong>Termín a čas:</strong> ' . $esc($dateLabel) . ', ' . $esc($timeLabel) . ' (trvání ' . $durationMinutes . ' minut — písemný test arch A/B + ústní přezkoušení před 3člennou komisí Polarita s.r.o., kód termínu <code>' . $esc($termCode) . '</code>).</p>'
+            . '<p><strong>Termín a čas:</strong> ' . $esc($dateLabel) . ', ' . $esc($timeLabel) . ' (trvání ' . $durationMinutes . ' minut — písemný test arch A/B + ústní přezkoušení před 3člennou komisí Polarita s.r.o., stabilní ID <code>' . $esc($termId) . '</code>, kód termínu <code>' . $esc($termCode) . '</code>).</p>'
             . '<p><strong>Místo konání:</strong> ' . $esc($location) . '</p>'
             . '<p><strong>Kapacita:</strong> ' . $capacity . ' účastníků. Po naplnění kapacity se uplatňuje seznam <strong>náhradníků (waitlist)</strong> — při uvolnění místa nebo vypsání doplňkového termínu vás studijní oddělení neprodleně kontaktuje.</p>'
-            . '<p><strong>Rezervace a potvrzení účasti:</strong> Po složení online testu (&ge; 80 %) potvrďte zvolený termín studijnímu oddělení na <a href="tel:+420217217314">+420 217 217 314</a> nebo <a href="mailto:info@polarita.cz">info@polarita.cz</a> (uveďte číslo objednávky a kód termínu <code>' . $esc($termCode) . '</code>).</p>'
+            . '<p><strong>Rezervace a potvrzení účasti:</strong> Po složení online testu (&ge; 80 %) potvrďte zvolený termín studijnímu oddělení na <a href="tel:+420217217314">+420 217 217 314</a> nebo <a href="mailto:info@polarita.cz">info@polarita.cz</a> (uveďte číslo objednávky a ID termínu <code>' . $esc($termId) . '</code> / <code>' . $esc($termCode) . '</code>).</p>'
             . '</div>';
 
         $eventPayload = (object)[
@@ -2282,13 +2309,21 @@ function polarita_ensure_exam_calendar_events(stdClass $course, array $courseDat
             'uuid' => $eventUuid,
         ];
 
-        // Primarni parovani podle externiho ID terminu (uuid), zalozni migrace starsich udalosti bez uuid.
+        // Primarni parovani podle sjednoceneho ERP external_uid (uuid), zalozni in-place migrace starsiho UID nebo bez uuid.
         $existing = $DB->get_record('event', [
             'courseid' => (int)$course->id,
             'eventtype' => 'course',
             'modulename' => '',
             'uuid' => $eventUuid,
         ]);
+        if (!$existing && $legacyEventUuid !== $eventUuid) {
+            $existing = $DB->get_record('event', [
+                'courseid' => (int)$course->id,
+                'eventtype' => 'course',
+                'modulename' => '',
+                'uuid' => $legacyEventUuid,
+            ]);
+        }
         if (!$existing) {
             $existing = $DB->get_record('event', [
                 'courseid' => (int)$course->id,
@@ -2317,10 +2352,11 @@ function polarita_ensure_exam_calendar_events(stdClass $course, array $courseDat
     // Odstran zrusene nebo duplicitni Polarita terminy tohoto kurzu, ktere uz nejsou v exam_dates.
     $managedEvents = $DB->get_records_select(
         'event',
-        "courseid = :courseid AND eventtype = 'course' AND modulename = '' AND (uuid LIKE :prefix OR description LIKE :marker)",
+        "courseid = :courseid AND eventtype = 'course' AND modulename = '' AND (uuid LIKE :prefix OR uuid LIKE :canonicalprefix OR description LIKE :marker)",
         [
             'courseid' => (int)$course->id,
             'prefix' => "polarita-exam:{$shortname}:%",
+            'canonicalprefix' => 'polarita-exam:EXAM-%',
             'marker' => '%polarita-kalendar-termin%',
         ]
     );
@@ -2408,7 +2444,7 @@ function polarita_ensure_online_prep_confirmation(stdClass $course, array $cours
     <li>Připravte si číslo své objednávky, doklad o ukončeném elektrotechnickém vzdělání, potvrzení o odborné praxi a platný lékařský posudek o zdravotní způsobilosti.</li>
     <li>Pro rezervaci vybraného termínu prezenční komisionální zkoušky (zahrnuté v ceně kurzu) kontaktujte studijní oddělení Akademie Polarita na telefonu <a href="tel:+420217217314">+420 217 217 314</a> nebo e-mailu <a href="mailto:info@polarita.cz">info@polarita.cz</a> (uveďte kód kurzu <code>{$shortname}</code>, kód termínu a číslo objednávky).</li>
     <li>Prezenční zkouška probíhá před 3člennou zkušební komisí (písemný test arch A/B + ústní přezkoušení).</li>
-    <li>V sekci <em>Osvědčení</em> se po zaznamenání vyhovujícího výsledku prezenční komisionální zkoušky (min. {$passingInt} % a splnění prezenčního modulu) odemkne stažení PDF <strong>„{$certTitle}“</strong> — toto PDF slouží výhradně jako <strong>informativní náhled a potvrzení výsledku z e-learningu a nenahrazuje podepsaný originál osvědčení od zkušební komise</strong>. Podepsaný originál dokladu o odborné způsobilosti se všemi náležitostmi vystavuje a předává zkušební komise / studijní oddělení Polarita s.r.o.; tříletá platnost se počítá vždy od <strong>data složení zkoušky</strong> (nikoli od data vydání PDF) a veřejné QR ověření kontroluje aktuální platnost, případnou expiraci i živý výsledek v Moodle.</li>
+    <li>V sekci <em>Osvědčení</em> se po zaznamenání vyhovujícího výsledku prezenční komisionální zkoušky (min. {$passingInt} % a splnění prezenčního modulu) odemkne stažení PDF <strong>„{$certTitle}“</strong> — toto PDF slouží výhradně jako <strong>informativní náhled a potvrzení výsledku z e-learningu a nenahrazuje podepsaný originál osvědčení od zkušební komise</strong>. Podepsaný originál dokladu o odborné způsobilosti se všemi náležitostmi vystavuje a předává zkušební komise / studijní oddělení Polarita s.r.o.; tříletá platnost se počítá vždy od <strong>data prvního vydání originálu dokladu</strong> (dotisk ani stažení informativního PDF platnost neposouvá) a veřejné QR ověření kontroluje aktuální platnost, případnou expiraci i živý výsledek v Moodle.</li>
   </ol>
 </div>
 HTML;
@@ -2463,7 +2499,7 @@ function polarita_build_certificate_layout(array $courseData, string $shortname,
             ['Kurz', 'text', 'splnil(a) online přípravu a prezenční přezkoušení v programu: ' . $courseName, 86, 11],
             ['Odborná kvalifikace', 'text', $qualDetail, 100, 10],
             ['Kód programu', 'text', 'Kód programu: ' . $shortname . ' · Forma: online příprava + prezenční komisionální zkouška', 112, 10],
-            ['Popisek data vydání', 'text', 'Datum vydání informativního PDF (tříletá platnost se počítá od data zkoušky uvedeného na originálu a QR ověření):', 124, 9],
+            ['Popisek data vydání', 'text', 'Datum vydání informativního PDF (tříletá platnost se počítá od data prvního vydání originálu dokladu v QR ověření):', 124, 9],
             ['Datum vydání', 'date', '', 132, 11],
             ['Upozornění k originálu', 'text', 'Upozornění: Tento výstup z portálu Elektro Akademie Polarita slouží výhradně jako informativní náhled a potvrzení z e-learningu a nenahrazuje podepsaný originál dokladu o odborné způsobilosti. Podepsaný originál osvědčení se všemi náležitostmi (včetně data zkoušky, přesného data konce platnosti a kvalifikovaného podpisu předsedy komise) vystavuje a předává zkušební komise / studijní oddělení Polarita s.r.o. (info@polarita.cz, +420 217 217 314).', 145, 9],
             ['Zkušební komise', 'text', 'Zkušební komise Polarita s.r.o.: předseda Václav Šercl, členové Martin Pokorný a Lukáš Král', 179, 9],
@@ -2737,6 +2773,1542 @@ function polarita_ensure_certificate(stdClass $course, array $courseData, stdCla
     return $cert;
 }
 
+/**
+ * Vrati kanonicky zdrojovy kod verejneho QR overovaciho endpointu mod/customcert/verify_certificate.php (A8).
+ *
+ * Pravidla vlny I-2:
+ * - U kurzu s komisionalni zkouskou (AKAD-E2A-ELEKTRO, AKAD-E2A-VEDOUCI nebo modul offlinequiz) NIKDY nestaci
+ *   samotna znamka v grade_grades bez zaznamu o vyhodnocene prezencni zkousce (offlinequiz_results se status='complete'
+ *   nebo schvaleneho zaznamu komisionalniho protokolu).
+ * - Datum zkousky u komisionalnich kurzu se NIKDY neprebira z online pripravneho/cvicneho testu (quiz_attempts).
+ * - U online kurzu bez komise se vylucuji nehodnocene cvicne testy (q.grade > 0).
+ */
+function polarita_get_verify_certificate_php_source(): string {
+    return <<<'VERIFYPHP'
+<?php
+// Polarita s.r.o. — živé QR ověření potvrzení Moodle (oddělení pravosti vydání od aktuální platnosti,
+// povinný záznam prezenční zkoušky / komisionálního protokolu pro E2A/VED, kontrola 3leté expirace
+// a živé známky >= 80 % zpětně pro stará i nová PDF, bez citlivých PII).
+
+// @codingStandardsIgnoreLine
+if (!defined('POLARITA_VERIFY_LIB_ONLY') || !POLARITA_VERIFY_LIB_ONLY) {
+    require_once(__DIR__ . '/../../config.php');
+}
+
+use mod_customcert\helper;
+use mod_customcert\page_helper;
+use mod_customcert\verify_certificate_form;
+
+if (!function_exists('polarita_parse_strict_iso_date')) {
+    /**
+     * Přísně ověří skutečné kalendářní datum YYYY-MM-DD (odmítá neexistující data jako 2026-02-31 nebo 2026-11-31).
+     */
+    function polarita_parse_strict_iso_date(string $raw, DateTimeZone $tz): ?DateTimeImmutable {
+        $clean = trim($raw);
+        if (!preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $clean, $m)) {
+            return null;
+        }
+        $year = (int)$m[1];
+        $month = (int)$m[2];
+        $day = (int)$m[3];
+        if (!checkdate($month, $day, $year)) {
+            return null;
+        }
+        $dt = DateTimeImmutable::createFromFormat('!Y-m-d', $clean, $tz);
+        if (!$dt || $dt->format('Y-m-d') !== $clean) {
+            return null;
+        }
+        return $dt->setTime(9, 0, 0);
+    }
+}
+
+if (!function_exists('polarita_add_three_years_prague')) {
+    function polarita_add_three_years_prague(DateTimeImmutable $anchor): DateTimeImmutable {
+        $end = $anchor->modify('+3 years');
+        if ($anchor->format('m') !== $end->format('m')) {
+            $end = $end->modify('-1 day');
+        }
+        return $end;
+    }
+}
+
+if (!function_exists('polarita_load_commission_protocol_record')) {
+    /**
+     * Načte záznam komisionálního protokolu z konfigurace polarita_akademie BEZ zahození záporných nebo neúplných záznamů.
+     *
+     * Uzavřený kladný protokol vyžaduje:
+     * - neprázdné číslo protokolu a platné datum zkoušky YYYY-MM-DD,
+     * - výslovný celkový výrok PROSPĚL (záporný výrok NEPROSPĚL se vždy zachová a blokuje platnost),
+     * - písemnou část >= 80 % (a při doloženém počtu otázek >= 10 otázek),
+     * - ústní část >= 80 % a explicitní oral_passed === true.
+     *
+     * @return array<string, mixed>|null
+     */
+    function polarita_load_commission_protocol_record(stdClass $issue): ?array {
+        $keys = [
+            'commission_protocol_' . (string)$issue->code,
+            'commission_protocol_user_' . (int)$issue->courseid . '_' . (int)$issue->userid,
+        ];
+        foreach ($keys as $cfgKey) {
+            $raw = (string)(get_config('polarita_akademie', $cfgKey) ?: '');
+            if ($raw === '') {
+                continue;
+            }
+            $decoded = json_decode($raw, true);
+            if (!is_array($decoded)) {
+                return [
+                    'found' => true,
+                    'complete' => false,
+                    'passed' => false,
+                    'is_negative' => false,
+                    'protocol_no' => '',
+                    'exam_date' => '',
+                    'first_issue_date' => '',
+                    'reprint_date' => '',
+                    'written_pct' => null,
+                    'written_total' => null,
+                    'oral_pct' => null,
+                    'oral_passed' => null,
+                    'verdict' => '',
+                    'errors' => ['Záznam komisionálního protokolu má neplatný formát JSON.'],
+                ];
+            }
+
+            $protocolNo = trim((string)($decoded['cislo_protokolu'] ?? $decoded['protocol_no'] ?? ''));
+            $examDateStr = trim((string)($decoded['provedeno'] ?? $decoded['exam_date'] ?? ''));
+            $firstIssueStr = trim((string)($decoded['datum_prvniho_vydani'] ?? $decoded['datum_vydani'] ?? ''));
+            $reprintStr = trim((string)($decoded['datum_dotisku'] ?? ''));
+            $isReprintFlag = !empty($decoded['je_dotisk']);
+            $tz = new DateTimeZone('Europe/Prague');
+
+            $verdictRaw = trim((string)($decoded['celkovy_vyrok'] ?? $decoded['verdict'] ?? ''));
+            $verdictNorm = mb_strtoupper($verdictRaw, 'UTF-8');
+            $verdictPass = in_array($verdictNorm, ['PROSPĚL', 'PROSPEL', 'PASS', 'PASSED'], true);
+            $verdictFail = in_array($verdictNorm, ['NEPROSPĚL', 'NEPROSPEL', 'FAIL', 'FAILED', 'NEVYHOVĚL', 'NEVYHOVEL'], true);
+
+            // Písemná část: přísná kontrola rozsahů, celkem_otazek >= 10, 0 <= spravne <= celkem, 0 <= body <= max,
+            // 0 <= skore_pct <= 100 a bezrozpornosti mezi otázkami, body a procenty (a min. 80 % správných odpovědí i bodů).
+            $writtenTotal = null;
+            $writtenCountPct = null;
+            $writtenPointsPct = null;
+            $writtenPct = null;
+            $errors = [];
+            $isNegative = $verdictFail;
+            $isIncomplete = false;
+
+            $hasSpr = array_key_exists('spravne_odpovedi', $decoded) && $decoded['spravne_odpovedi'] !== null && $decoded['spravne_odpovedi'] !== '';
+            $hasCel = array_key_exists('celkem_otazek', $decoded) && $decoded['celkem_otazek'] !== null && $decoded['celkem_otazek'] !== '';
+            if ($hasSpr && !$hasCel) {
+                $errors[] = 'Protokol uvádí spravne_odpovedi bez celkem_otazek.';
+                $isNegative = true;
+            }
+            if ($hasCel) {
+                if (!is_numeric($decoded['celkem_otazek']) || (float)$decoded['celkem_otazek'] != (float)(int)$decoded['celkem_otazek']) {
+                    $errors[] = 'Pole celkem_otazek musí být celé číslo.';
+                    $isNegative = true;
+                } else {
+                    $writtenTotal = (int)$decoded['celkem_otazek'];
+                    if ($writtenTotal < 10) {
+                        $errors[] = sprintf('Písemná část komisionální zkoušky musí obsahovat alespoň 10 otázek (zjištěno %d).', $writtenTotal);
+                        $isNegative = true;
+                    }
+                    if ($hasSpr) {
+                        if (!is_numeric($decoded['spravne_odpovedi']) || (float)$decoded['spravne_odpovedi'] != (float)(int)$decoded['spravne_odpovedi']) {
+                            $errors[] = 'Pole spravne_odpovedi musí být celé číslo.';
+                            $isNegative = true;
+                        } else {
+                            $sprInt = (int)$decoded['spravne_odpovedi'];
+                            if ($sprInt < 0 || $sprInt > $writtenTotal) {
+                                $errors[] = sprintf('Neplatný počet správných odpovědí (%d/%d — mimo povolený rozsah 0..%d).', $sprInt, $writtenTotal, $writtenTotal);
+                                $isNegative = true;
+                            } elseif ($writtenTotal > 0) {
+                                $writtenCountPct = ((float)$sprInt / (float)$writtenTotal) * 100.0;
+                                if ($writtenCountPct + 1e-6 < 80.0) {
+                                    $errors[] = sprintf('Podíl správných odpovědí v písemné části (%d/%d = %.2f %%) nesplňuje povinnou hranici 80 %%.', $sprInt, $writtenTotal, $writtenCountPct);
+                                    $isNegative = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            $hasBodyDos = array_key_exists('pisemna_body_dosazene', $decoded) && $decoded['pisemna_body_dosazene'] !== null && $decoded['pisemna_body_dosazene'] !== '';
+            $hasBodyMax = array_key_exists('pisemna_body_max', $decoded) && $decoded['pisemna_body_max'] !== null && $decoded['pisemna_body_max'] !== '';
+            if ($hasBodyDos || $hasBodyMax) {
+                if (!$hasBodyDos || !$hasBodyMax || !is_numeric($decoded['pisemna_body_dosazene']) || !is_numeric($decoded['pisemna_body_max'])) {
+                    $errors[] = 'Písemné body musí obsahovat obě číselné hodnoty (pisemna_body_dosazene i pisemna_body_max).';
+                    $isNegative = true;
+                } else {
+                    $bDos = (float)$decoded['pisemna_body_dosazene'];
+                    $bMax = (float)$decoded['pisemna_body_max'];
+                    if (!$hasCel || $writtenTotal === null || $writtenTotal < 10) {
+                        $errors[] = 'Při bodovém hodnocení písemné části musí být explicitně doložen počet otázek (celkem_otazek >= 10).';
+                        $isNegative = true;
+                    }
+                    if ($bMax <= 0.0 || $bDos < 0.0 || $bDos > $bMax + 1e-6) {
+                        $errors[] = sprintf('Neplatný rozsah písemných bodů (%.2f / %.2f — mimo 0..max).', $bDos, $bMax);
+                        $isNegative = true;
+                    } else {
+                        $writtenPointsPct = ($bDos / $bMax) * 100.0;
+                        if ($hasCel && $hasSpr && $writtenTotal !== null && abs($bMax - (float)$writtenTotal) < 1e-6
+                                && is_numeric($decoded['spravne_odpovedi']) && abs($bDos - (float)$decoded['spravne_odpovedi']) > 1e-6) {
+                            $errors[] = sprintf(
+                                'Rozpor mezi počtem správných odpovědí (%d/%d) a body jednobodového archu (%.2f/%.2f).',
+                                (int)$decoded['spravne_odpovedi'],
+                                $writtenTotal,
+                                $bDos,
+                                $bMax
+                            );
+                            $isNegative = true;
+                        }
+                        if ($writtenPointsPct + 1e-6 < 80.0) {
+                            $errors[] = sprintf('Bodový výsledek písemné části (%.2f/%.2f = %.2f %%) nesplňuje povinnou hranici 80 %%.', $bDos, $bMax, $writtenPointsPct);
+                            $isNegative = true;
+                        }
+                    }
+                }
+            }
+
+            if ($writtenPointsPct !== null) {
+                $writtenPct = $writtenPointsPct;
+            } elseif ($writtenCountPct !== null) {
+                $writtenPct = $writtenCountPct;
+            }
+
+            if (array_key_exists('skore_pct', $decoded) && $decoded['skore_pct'] !== null && $decoded['skore_pct'] !== '') {
+                if (!is_numeric($decoded['skore_pct'])) {
+                    $errors[] = 'Pole skore_pct v protokolu musí být číslo.';
+                    $isNegative = true;
+                } else {
+                    $manualWritten = (float)$decoded['skore_pct'];
+                    if ($manualWritten < 0.0 || $manualWritten > 100.0) {
+                        $errors[] = sprintf('Písemné skore_pct (%.2f %%) je mimo platný rozsah 0 až 100 %%.', $manualWritten);
+                        $isNegative = true;
+                    }
+                    if ($writtenPointsPct !== null && abs($manualWritten - $writtenPointsPct) > 0.05) {
+                        $errors[] = sprintf('Rozporné písemné skóre v protokolu (%.2f %% vs. %.2f %% z bodů).', $manualWritten, $writtenPointsPct);
+                        $isNegative = true;
+                    } elseif ($writtenPointsPct === null && $writtenCountPct !== null && abs($manualWritten - $writtenCountPct) > 0.05) {
+                        $errors[] = sprintf('Rozporné písemné skóre v protokolu (%.2f %% vs. %.2f %% z počtu otázek).', $manualWritten, $writtenCountPct);
+                        $isNegative = true;
+                    }
+                    if ($writtenPct === null) {
+                        $writtenPct = $manualWritten;
+                    }
+                }
+            }
+
+            // Ústní část: vyžaduje explicitní oral_passed === true, 0 <= ustni_vyhovujici <= ustni_celkem, 0 <= pct <= 100 a >= 80 %.
+            $oralPct = null;
+            $hasOralVyh = array_key_exists('ustni_vyhovujici', $decoded) && $decoded['ustni_vyhovujici'] !== null && $decoded['ustni_vyhovujici'] !== '';
+            $hasOralCel = array_key_exists('ustni_celkem', $decoded) && $decoded['ustni_celkem'] !== null && $decoded['ustni_celkem'] !== '';
+            if ($hasOralVyh || $hasOralCel) {
+                if (!$hasOralVyh || !$hasOralCel || !is_numeric($decoded['ustni_vyhovujici']) || !is_numeric($decoded['ustni_celkem'])) {
+                    $errors[] = 'Ústní počty musí obsahovat obě celá čísla (ustni_vyhovujici i ustni_celkem).';
+                    $isNegative = true;
+                } else {
+                    $oVyh = (int)$decoded['ustni_vyhovujici'];
+                    $oCel = (int)$decoded['ustni_celkem'];
+                    if ($oCel <= 0 || $oVyh < 0 || $oVyh > $oCel) {
+                        $errors[] = sprintf('Neplatný počet ústních odpovědí (%d/%d — mimo povolený rozsah 0..%d).', $oVyh, $oCel, $oCel);
+                        $isNegative = true;
+                    } else {
+                        $oralPct = ((float)$oVyh / (float)$oCel) * 100.0;
+                    }
+                }
+            }
+            if (array_key_exists('ustni_skore_pct', $decoded) && $decoded['ustni_skore_pct'] !== null && $decoded['ustni_skore_pct'] !== '') {
+                if (!is_numeric($decoded['ustni_skore_pct'])) {
+                    $errors[] = 'Pole ustni_skore_pct v protokolu musí být číslo.';
+                    $isNegative = true;
+                } else {
+                    $manualOral = (float)$decoded['ustni_skore_pct'];
+                    if ($manualOral < 0.0 || $manualOral > 100.0) {
+                        $errors[] = sprintf('Ústní skóre ustni_skore_pct (%.2f %%) je mimo platný rozsah 0 až 100 %%.', $manualOral);
+                        $isNegative = true;
+                    }
+                    if ($oralPct !== null && abs($manualOral - $oralPct) > 0.05) {
+                        $errors[] = sprintf('Rozporné ústní skóre v protokolu (%.2f %% vs. %.2f %%).', $manualOral, $oralPct);
+                        $isNegative = true;
+                    }
+                    if ($oralPct === null) {
+                        $oralPct = $manualOral;
+                    }
+                }
+            }
+
+            $oralPassed = null;
+            if (array_key_exists('oral_passed', $decoded) && $decoded['oral_passed'] !== null) {
+                if (is_bool($decoded['oral_passed'])) {
+                    $oralPassed = $decoded['oral_passed'];
+                } else {
+                    $rawOp = strtolower(trim((string)$decoded['oral_passed']));
+                    if (in_array($rawOp, ['1', 'true', 'yes', 'ano'], true)) {
+                        $oralPassed = true;
+                    } elseif (in_array($rawOp, ['0', 'false', 'no', 'ne'], true)) {
+                        $oralPassed = false;
+                    }
+                }
+            }
+
+            if ($protocolNo === '') {
+                $errors[] = 'Komisionální protokol postrádá číslo protokolu.';
+                $isIncomplete = true;
+            }
+            if ($examDateStr === '' || polarita_parse_strict_iso_date($examDateStr, $tz) === null) {
+                $errors[] = 'Komisionální protokol postrádá platné skutečné kalendářní datum zkoušky (YYYY-MM-DD).';
+                $isNegative = $examDateStr !== '' ? true : $isNegative;
+                if ($examDateStr === '') {
+                    $isIncomplete = true;
+                }
+            }
+            if ($isReprintFlag && ($firstIssueStr === '' || $reprintStr === '')) {
+                $errors[] = 'Dotisk protokolu (je_dotisk=true) vyžaduje vyplnění obou platných dat (datum_prvniho_vydani i datum_dotisku).';
+                $isNegative = true;
+            }
+            if ($reprintStr !== '' && $firstIssueStr === '') {
+                $errors[] = 'Dotisk protokolu (datum_dotisku) vyžaduje doložené původní datum prvního vydání (datum_prvniho_vydani).';
+                $isNegative = true;
+            }
+            if ($firstIssueStr !== '' && polarita_parse_strict_iso_date($firstIssueStr, $tz) === null) {
+                $errors[] = 'Komisionální protokol obsahuje neexistující kalendářní datum prvního vydání (' . $firstIssueStr . ').';
+                $isNegative = true;
+            }
+            if ($reprintStr !== '' && polarita_parse_strict_iso_date($reprintStr, $tz) === null) {
+                $errors[] = 'Komisionální protokol obsahuje neexistující kalendářní datum dotisku (' . $reprintStr . ').';
+                $isNegative = true;
+            }
+            if ($verdictFail) {
+                $errors[] = 'Komisionální protokol eviduje záporný výrok NEPROSPĚL.';
+                $isNegative = true;
+            } elseif (!$verdictPass) {
+                $errors[] = 'Komisionální protokol neobsahuje platný celkový výrok PROSPĚL.';
+                $isIncomplete = true;
+            }
+            if ($writtenPct === null) {
+                $errors[] = 'Komisionální protokol postrádá vyhodnocený výsledek písemné části.';
+                $isIncomplete = true;
+            } elseif ($writtenPct + 1e-6 < 80.0) {
+                $errors[] = sprintf('Písemná část v komisionálním protokolu (%.2f %%) nesplňuje povinnou hranici 80 %%.', $writtenPct);
+                $isNegative = true;
+            }
+            if ($oralPassed === false) {
+                $errors[] = 'Ústní část v komisionálním protokolu je označena jako neúspěšná (oral_passed=false).';
+                $isNegative = true;
+            } elseif ($oralPassed !== true) {
+                $errors[] = 'Komisionální protokol postrádá výslovné potvrzení úspěšnosti ústní části (oral_passed=true).';
+                $isIncomplete = true;
+            }
+            if ($oralPct === null) {
+                $errors[] = 'Komisionální protokol postrádá číselné hodnocení ústní části (ustni_skore_pct nebo počty).';
+                $isIncomplete = true;
+            } elseif ($oralPct + 1e-6 < 80.0) {
+                $errors[] = sprintf('Ústní část v komisionálním protokolu (%.2f %%) nesplňuje povinnou hranici 80 %%.', $oralPct);
+                $isNegative = true;
+            }
+
+            return [
+                'found' => true,
+                'complete' => !$isIncomplete,
+                'passed' => empty($errors) && $verdictPass && !$isNegative && !$isIncomplete,
+                'is_negative' => $isNegative,
+                'is_incomplete' => $isIncomplete,
+                'protocol_no' => $protocolNo,
+                'exam_date' => $examDateStr,
+                'first_issue_date' => $firstIssueStr,
+                'reprint_date' => $reprintStr,
+                'is_reprint_flag' => $isReprintFlag,
+                'written_pct' => $writtenPct,
+                'written_total' => $writtenTotal,
+                'oral_pct' => $oralPct,
+                'oral_passed' => $oralPassed,
+                'verdict' => $verdictNorm,
+                'errors' => $errors,
+            ];
+        }
+        return null;
+    }
+}
+
+if (!function_exists('polarita_evaluate_customcert_issue')) {
+    /**
+     * Vyhodnotí pravost vydání, aktuální živou známku v Moodle (>= 80 %), existenci záznamu prezenční
+     * zkoušky / komisionálního protokolu (pro E2A/VED), stav odvolání a 3letou platnost.
+     *
+     * @return array<string, mixed>
+     */
+    function polarita_evaluate_customcert_issue(moodle_database $DB, stdClass $issue, ?DateTimeImmutable $nowOverride = null): array {
+        $tz = new DateTimeZone('Europe/Prague');
+        $now = ($nowOverride ?? new DateTimeImmutable('now', $tz))->setTimezone($tz);
+        $todayIso = $now->format('Y-m-d');
+
+        $courseShortname = (string)($issue->courseshortname ?? '');
+        $isE2A = in_array($courseShortname, ['AKAD-E2A-ELEKTRO', 'AKAD-E2A-VEDOUCI'], true);
+        $hasOfflineExam = $isE2A || $DB->record_exists('offlinequiz', ['course' => (int)$issue->courseid]);
+
+        $revocationReasons = [];
+        $missingProtocolOnly = false;
+        $explicitRevoked = (string)(get_config('polarita_akademie', 'cert_revoked_' . (string)$issue->code) ?: '');
+        if ($explicitRevoked !== '') {
+            $revocationReasons[] = 'Potvrzení bylo odvoláno / zneplatněno: ' . $explicitRevoked;
+        }
+
+        // 1. Kontrola všech živých podmínek dostupnosti (známky >= 80 % v online testu i prezenční zkoušce).
+        $modId = (int)$DB->get_field('modules', 'id', ['name' => 'customcert']);
+        $cm = $modId ? $DB->get_record('course_modules', ['module' => $modId, 'instance' => (int)$issue->certificateid]) : false;
+        $checkedGradeItemIds = [];
+
+        if ($cm && !empty($cm->availability)) {
+            $avail = json_decode((string)$cm->availability, true);
+            $conditions = is_array($avail['c'] ?? null) ? $avail['c'] : [];
+            foreach ($conditions as $cond) {
+                if (!is_array($cond)) {
+                    continue;
+                }
+                if (($cond['type'] ?? '') === 'grade' && !empty($cond['id'])) {
+                    $giId = (int)$cond['id'];
+                    $minPct = isset($cond['min']) ? (float)$cond['min'] : 80.0;
+                    $checkedGradeItemIds[$giId] = true;
+                    $gi = $DB->get_record('grade_items', ['id' => $giId]);
+                    if ($gi) {
+                        $gg = $DB->get_record('grade_grades', ['itemid' => $giId, 'userid' => (int)$issue->userid]);
+                        $gMax = (float)($gi->grademax ?: 100.0);
+                        $livePct = ($gg && $gg->finalgrade !== null && $gMax > 0.0)
+                            ? (((float)$gg->finalgrade / $gMax) * 100.0)
+                            : null;
+                        if ($livePct === null) {
+                            $revocationReasons[] = 'Aktuální hodnocení v modulu „' . (string)$gi->itemname . '“ chybí nebo bylo odebráno.';
+                        } elseif ($livePct + 1e-6 < $minPct) {
+                            $revocationReasons[] = sprintf(
+                                'Aktuální živá známka v modulu „%s“ (%.2f %%) je pod povinnou hranicí %.0f %%.',
+                                (string)$gi->itemname,
+                                $livePct,
+                                $minPct
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Pojistná kontrola živých známek offlinequiz / quiz v kurzu i u starších certifikátů bez availability JSON.
+        $gradeItems = $DB->get_records_sql(
+            "SELECT id, itemmodule, iteminstance, itemname, gradetype, grademax, gradepass
+               FROM {grade_items}
+              WHERE courseid = :cid
+                AND itemtype = 'mod'
+                AND itemmodule IN ('offlinequiz', 'quiz')
+                AND gradetype = 1
+                AND gradepass > 0",
+            ['cid' => (int)$issue->courseid]
+        );
+        foreach ($gradeItems as $gi) {
+            if (isset($checkedGradeItemIds[(int)$gi->id])) {
+                continue;
+            }
+            $gg = $DB->get_record('grade_grades', ['itemid' => (int)$gi->id, 'userid' => (int)$issue->userid]);
+            $gMax = (float)($gi->grademax ?: 100.0);
+            $passPct = ($gMax > 0.0) ? (((float)$gi->gradepass / $gMax) * 100.0) : 80.0;
+            $livePct = ($gg && $gg->finalgrade !== null && $gMax > 0.0)
+                ? (((float)$gg->finalgrade / $gMax) * 100.0)
+                : null;
+            if ($livePct === null || $livePct + 1e-6 < $passPct) {
+                $revocationReasons[] = sprintf(
+                    'Aktuální živá známka v modulu „%s“ (%s) nesplňuje povinnou hranici %.0f %%.',
+                    (string)$gi->itemname,
+                    $livePct === null ? 'bez známky' : sprintf('%.2f %%', $livePct),
+                    $passPct
+                );
+            }
+        }
+
+        // 3. Oddělené určení skutečného data zkoušky (datum_zkousky) od data vydání PDF (datum_vydani)
+        //    a povinné doložení uzavřeného komisionálního protokolu (písemná + ústní část + výrok) u E2A/VED kurzů.
+        $issueTs = (int)$issue->timecreated;
+        $examTs = null;
+        $firstIssueDt = null;
+        $reprintDt = null;
+        $protocolRecord = null;
+        $hasEvaluatedOfflineExam = false;
+        $examEvidenceSource = 'none';
+        $negativeProtocol = false;
+        $futureDateError = false;
+
+        if ($hasOfflineExam) {
+            $protocolRecord = polarita_load_commission_protocol_record($issue);
+            $oqRes = $DB->get_records_sql(
+                "SELECT r.id, r.offlinequizid, r.offlinegroupid, r.timefinish, r.sumgrades, og.sumgrades AS maxsumgrades, oq.grade AS oqgrade
+                   FROM {offlinequiz_results} r
+                   JOIN {offlinequiz} oq ON oq.id = r.offlinequizid
+                   LEFT JOIN {offlinequiz_groups} og ON og.id = r.offlinegroupid
+                  WHERE oq.course = :cid
+                    AND r.userid = :uid
+                    AND r.status = 'complete'
+                    AND r.preview = 0
+                    AND r.timefinish > 0
+                  ORDER BY r.timefinish DESC",
+                ['cid' => (int)$issue->courseid, 'uid' => (int)$issue->userid],
+                0,
+                1
+            );
+            if ($oqRes) {
+                $oqRow = reset($oqRes);
+                $hasEvaluatedOfflineExam = true;
+                $examEvidenceSource = 'offlinequiz_results_only';
+                if (!empty($oqRow->offlinegroupid)) {
+                    $qCount = (int)$DB->count_records('offlinequiz_group_questions', [
+                        'offlinequizid' => (int)$oqRow->offlinequizid,
+                        'offlinegroupid' => (int)$oqRow->offlinegroupid,
+                    ]);
+                    if ($qCount > 0 && $qCount < 10) {
+                        $revocationReasons[] = sprintf(
+                            'Písemný zkušební arch obsahuje pouze %d otázek (povinné minimum je 10 otázek).',
+                            $qCount
+                        );
+                    }
+                }
+                if ($oqRow->sumgrades !== null && (float)$oqRow->maxsumgrades > 0.0) {
+                    $oqPct = ((float)$oqRow->sumgrades / (float)$oqRow->maxsumgrades) * 100.0;
+                    if ($oqPct + 1e-6 < 80.0) {
+                        $revocationReasons[] = sprintf(
+                            'Vyhodnocený výsledek prezenčního archu (%.2f %%) nedosahuje povinné hranice 80 %%.',
+                            $oqPct
+                        );
+                    }
+                }
+            }
+
+            // Tvrdá pojistka A8: pro komisionální kurz (E2A/VED) NIKDY nestačí samotná známka v grade_grades
+            // ani samotný písemný arch offlinequiz_results bez uzavřeného komisionálního protokolu (s písemnou i ústní částí).
+            // Záporný protokol (NEPROSPĚL / oral_passed=false / < 80 %) se NIKDY nezahazuje!
+            if ($protocolRecord === null) {
+                $hadOtherRevocations = !empty($revocationReasons);
+                $revocationReasons[] = $hasEvaluatedOfflineExam
+                    ? 'Je evidován pouze písemný arch bez uzavřeného komisionálního protokolu (chybí uzavření komise a ústní část) — doklad dosud není platný.'
+                    : 'Chybí záznam o uzavřeném komisionálním protokolu (písemná i ústní část zkoušky) — samotná známka v přehledu nestačí k platnosti dokladu.';
+                if (!$hadOtherRevocations) {
+                    $missingProtocolOnly = true;
+                }
+            } else {
+                $examEvidenceSource = $hasEvaluatedOfflineExam ? 'offlinequiz_and_protocol' : 'commission_protocol';
+                if (!empty($protocolRecord['exam_date'])) {
+                    $protDt = polarita_parse_strict_iso_date((string)$protocolRecord['exam_date'], $tz);
+                    if ($protDt !== null) {
+                        $examTs = $protDt->getTimestamp();
+                    } else {
+                        $revocationReasons[] = 'Neplatné kalendářní datum zkoušky v evidovaném komisionálním protokolu.';
+                    }
+                }
+                if (!empty($protocolRecord['first_issue_date'])) {
+                    $parsedFirstDt = polarita_parse_strict_iso_date((string)$protocolRecord['first_issue_date'], $tz);
+                    if ($parsedFirstDt === null) {
+                        $revocationReasons[] = 'Neplatné kalendářní datum prvního vydání v evidovaném komisionálním protokolu.';
+                    } else {
+                        $firstIssueDt = $parsedFirstDt;
+                        if ($examTs !== null && !empty($protocolRecord['exam_date']) && (string)$protocolRecord['first_issue_date'] < (string)$protocolRecord['exam_date']) {
+                            $revocationReasons[] = 'Datum prvního vydání v protokolu nesmí předcházet datu zkoušky.';
+                        }
+                        if ((string)$protocolRecord['first_issue_date'] > $todayIso) {
+                            $revocationReasons[] = sprintf(
+                                'Datum prvního vydání dokladu (%s) leží v budoucnosti vůči dnešnímu dni (%s).',
+                                (string)$protocolRecord['first_issue_date'],
+                                $todayIso
+                            );
+                            $futureDateError = true;
+                        }
+                    }
+                }
+                if (!empty($protocolRecord['is_reprint_flag']) && ($firstIssueDt === null || empty($protocolRecord['reprint_date']))) {
+                    $revocationReasons[] = 'Dotisk v evidovaném protokolu (je_dotisk=true) vyžaduje platné datum prvního vydání i datum dotisku.';
+                }
+                if (!empty($protocolRecord['reprint_date'])) {
+                    $parsedReprintDt = polarita_parse_strict_iso_date((string)$protocolRecord['reprint_date'], $tz);
+                    if ($parsedReprintDt === null) {
+                        $revocationReasons[] = 'Neplatné kalendářní datum dotisku v evidovaném komisionálním protokolu.';
+                    } elseif ($firstIssueDt === null) {
+                        $revocationReasons[] = 'Dotisk v evidovaném protokolu vyžaduje doložení původního data prvního vydání (datum_prvniho_vydani).';
+                    } else {
+                        $reprintDt = $parsedReprintDt;
+                        if ((string)$protocolRecord['reprint_date'] < $firstIssueDt->format('Y-m-d')) {
+                            $revocationReasons[] = 'Datum dotisku v protokolu nesmí předcházet datu prvního vydání.';
+                        }
+                        if ((string)$protocolRecord['reprint_date'] > $todayIso) {
+                            $revocationReasons[] = sprintf(
+                                'Datum dotisku dokladu (%s) leží v budoucnosti vůči dnešnímu dni (%s).',
+                                (string)$protocolRecord['reprint_date'],
+                                $todayIso
+                            );
+                            $futureDateError = true;
+                        }
+                    }
+                }
+                if (!$protocolRecord['passed']) {
+                    $hadOtherRevocations = !empty($revocationReasons);
+                    foreach ((array)$protocolRecord['errors'] as $pErr) {
+                        $revocationReasons[] = (string)$pErr;
+                    }
+                    if (!empty($protocolRecord['is_negative'])) {
+                        $negativeProtocol = true;
+                        $missingProtocolOnly = false;
+                    } elseif (!empty($protocolRecord['is_incomplete']) && !$hadOtherRevocations) {
+                        $missingProtocolOnly = true;
+                    }
+                }
+            }
+        } else {
+            // Pro čistě online kurzy bez prezenční komise se bere výhradně hodnocený test (q.grade > 0), nikdy cvičný test.
+            $qaRes = $DB->get_records_sql(
+                "SELECT qa.timefinish
+                   FROM {quiz_attempts} qa
+                   JOIN {quiz} q ON q.id = qa.quiz
+                  WHERE q.course = :cid
+                    AND q.grade > 0
+                    AND qa.userid = :uid
+                    AND qa.state = 'finished'
+                    AND qa.timefinish > 0
+                  ORDER BY qa.sumgrades DESC, qa.timefinish DESC",
+                ['cid' => (int)$issue->courseid, 'uid' => (int)$issue->userid],
+                0,
+                1
+            );
+            if ($qaRes) {
+                $examTs = (int)reset($qaRes)->timefinish;
+                $examEvidenceSource = 'quiz_attempts';
+            } elseif ($issueTs > 0) {
+                $examTs = $issueTs;
+                $examEvidenceSource = 'customcert_issue';
+            }
+        }
+
+        $issueDt = (new DateTimeImmutable('@' . max(0, $issueTs)))->setTimezone($tz);
+        $examDt = null;
+        $validityAnchorDt = null;
+        $validUntilDt = null;
+        if ($examTs !== null && $examTs > 0) {
+            $effectiveExamTs = (!$hasOfflineExam && $issueTs > 0 && $issueTs < $examTs) ? $issueTs : $examTs;
+            $examDt = (new DateTimeImmutable('@' . $effectiveExamTs))->setTimezone($tz);
+            // Tříletá platnost se počítá od data prvního vydání (pokud je evidováno v protokolu), jinak od data zkoušky;
+            // případný dotisk tříletou platnost NIKDY neposouvá.
+            $validityAnchorDt = $firstIssueDt ?? $examDt;
+            $validUntilDt = polarita_add_three_years_prague($validityAnchorDt);
+
+            // Dolní mez data zkoušky: zkouška s datem v budoucnosti nemůže být dnes platná!
+            if ($examDt->format('Y-m-d') > $todayIso) {
+                $hadOtherRevocations = !empty($revocationReasons);
+                $revocationReasons[] = sprintf(
+                    'Datum zkoušky (%s) leží v budoucnosti vůči dnešnímu dni (%s) — doklad dosud není platný.',
+                    $examDt->format('d. m. Y'),
+                    $now->format('d. m. Y')
+                );
+                if (!$hadOtherRevocations) {
+                    $futureDateError = true;
+                }
+            }
+        }
+
+        $isRevoked = !empty($revocationReasons);
+        $isExpired = ($validUntilDt !== null && $todayIso > $validUntilDt->format('Y-m-d'));
+
+        if ($isRevoked) {
+            if ($negativeProtocol) {
+                $statusCode = ($protocolRecord !== null && ($protocolRecord['verdict'] ?? '') === 'NEPROSPĚL')
+                    ? 'neprospel'
+                    : 'zneplatneno_odvolano';
+                $statusLabel = ($statusCode === 'neprospel')
+                    ? 'NEPLATNÉ — NEPROSPĚL U KOMISE'
+                    : 'ZNEPLATNĚNO / ODVOLÁNO';
+            } elseif ($futureDateError) {
+                $statusCode = 'budouci_datum_zkousky';
+                $statusLabel = 'NEPLATNÉ — BUDOUCÍ DATUM ZKOUŠKY';
+            } elseif ($missingProtocolOnly) {
+                $statusCode = 'chybi_protokol';
+                $statusLabel = 'NEPLATNÉ — CHYBÍ UZAVŘENÝ KOMISIONÁLNÍ PROTOKOL';
+            } else {
+                $statusCode = 'zneplatneno_odvolano';
+                $statusLabel = 'ZNEPLATNĚNO / ODVOLÁNO';
+            }
+            $isValid = false;
+            $reason = implode(' ', $revocationReasons);
+        } elseif ($isExpired && $validityAnchorDt !== null && $validUntilDt !== null) {
+            $statusCode = 'platnost_vyprsela';
+            $statusLabel = 'PLATNOST VYPRŠELA';
+            $isValid = false;
+            $anchorLabel = ($firstIssueDt !== null) ? 'prvního vydání' : 'data zkoušky';
+            $reason = sprintf(
+                'Tříletá platnost počítaná od %s (%s) uplynula dne %s.',
+                $anchorLabel,
+                $validityAnchorDt->format('d. m. Y'),
+                $validUntilDt->format('d. m. Y')
+            );
+        } else {
+            $statusCode = 'platne';
+            $statusLabel = $isE2A ? 'PLATNÉ INFORMATIVNÍ POTVRZENÍ' : 'PLATNÉ POTVRZENÍ';
+            $isValid = true;
+            $reason = 'Pravost vydání ověřena, uzavřený komisionální protokol / hodnocení v Moodle splňuje požadované hranice a tříletá lhůta je platná.';
+        }
+
+        $effectiveFirstIssueDt = $firstIssueDt ?? $issueDt;
+        return [
+            'issued' => true,
+            'valid' => $isValid,
+            'revoked' => $isRevoked,
+            'expired' => $isExpired,
+            'is_e2a' => $isE2A,
+            'has_offline_exam_record' => $hasEvaluatedOfflineExam,
+            'has_commission_protocol' => ($protocolRecord !== null && !empty($protocolRecord['passed'])),
+            'exam_evidence_source' => $examEvidenceSource,
+            'status_code' => $statusCode,
+            'status_label' => $statusLabel,
+            'reason' => $reason,
+            'code' => (string)$issue->code,
+            'course_shortname' => $courseShortname,
+            'course_fullname' => (string)$issue->coursefullname,
+            'certificate_name' => (string)$issue->certificatename,
+            'datum_zkousky_iso' => $examDt ? $examDt->format('Y-m-d') : null,
+            'datum_zkousky_cz' => $examDt ? $examDt->format('d. m. Y') : 'Nedoloženo (chybí uzavřený komisionální protokol)',
+            'datum_prvniho_vydani_iso' => $effectiveFirstIssueDt->format('Y-m-d'),
+            'datum_prvniho_vydani_cz' => $effectiveFirstIssueDt->format('d. m. Y'),
+            'datum_vydani_iso' => $effectiveFirstIssueDt->format('Y-m-d'),
+            'datum_vydani_cz' => $effectiveFirstIssueDt->format('d. m. Y'),
+            'datum_vydani_pdf_iso' => $issueDt->format('Y-m-d'),
+            'datum_vydani_pdf_cz' => $issueDt->format('d. m. Y'),
+            'datum_dotisku_iso' => $reprintDt ? $reprintDt->format('Y-m-d') : null,
+            'datum_dotisku_cz' => $reprintDt ? $reprintDt->format('d. m. Y') : null,
+            'validity_anchor' => ($firstIssueDt !== null) ? 'first_issue_date' : 'exam_date',
+            'platnost_do_iso' => $validUntilDt ? $validUntilDt->format('Y-m-d') : null,
+            'platnost_do_cz' => $validUntilDt ? $validUntilDt->format('d. m. Y') : 'Nedoloženo',
+        ];
+    }
+}
+
+if (!function_exists('polarita_can_download_customcert')) {
+    /**
+     * Jednotná brána pro stažení studentského PDF v mod/customcert/view.php (konzistentní s QR ověřením).
+     *
+     * U komisionálních kurzů (E2A/VED) nesmí student stáhnout PDF potvrzující splnění prezenční zkoušky,
+     * dokud není evidován platný uzavřený komisionální protokol (písemná >= 80 %, ústní >= 80 %, oral_passed=true,
+     * výrok PROSPĚL, datum zkoušky <= dnes) a aktuální živé známky v Moodle >= 80 %.
+     *
+     * @return array{allowed: bool, status_code: string, status_label: string, reason: string}
+     */
+    function polarita_can_download_customcert(
+        moodle_database $DB,
+        stdClass $course,
+        stdClass $customcert,
+        int $userid,
+        ?DateTimeImmutable $nowOverride = null
+    ): array {
+        $courseShortname = (string)($course->shortname ?? '');
+        $isE2A = in_array($courseShortname, ['AKAD-E2A-ELEKTRO', 'AKAD-E2A-VEDOUCI'], true);
+        $hasOfflineExam = $isE2A || $DB->record_exists('offlinequiz', ['course' => (int)$course->id]);
+        if (!$hasOfflineExam) {
+            return [
+                'allowed' => true,
+                'status_code' => 'platne',
+                'status_label' => 'PLATNÉ POTVRZENÍ',
+                'reason' => 'Online kurz bez prezenční komisionální zkoušky.',
+            ];
+        }
+
+        $existingIssue = $DB->get_record('customcert_issues', [
+            'customcertid' => (int)$customcert->id,
+            'userid' => $userid,
+        ]);
+        $probeIssue = (object)[
+            'id' => $existingIssue ? (int)$existingIssue->id : 0,
+            'code' => $existingIssue ? (string)$existingIssue->code : ('PENDING-' . (int)$course->id . '-' . $userid),
+            'userid' => $userid,
+            'courseid' => (int)$course->id,
+            'courseshortname' => $courseShortname,
+            'coursefullname' => (string)($course->fullname ?? $courseShortname),
+            'certificateid' => (int)$customcert->id,
+            'certificatename' => (string)($customcert->name ?? ''),
+            'verifyany' => (int)($customcert->verifyany ?? 1),
+            'timecreated' => $existingIssue ? (int)$existingIssue->timecreated : time(),
+        ];
+        $eval = polarita_evaluate_customcert_issue($DB, $probeIssue, $nowOverride);
+        return [
+            'allowed' => (bool)$eval['valid'],
+            'status_code' => (string)$eval['status_code'],
+            'status_label' => (string)$eval['status_label'],
+            'reason' => (string)$eval['reason'],
+        ];
+    }
+}
+
+if (defined('POLARITA_VERIFY_LIB_ONLY') && POLARITA_VERIFY_LIB_ONLY) {
+    return;
+}
+
+$contextid = optional_param('contextid', context_system::instance()->id, PARAM_INT);
+$code = optional_param('code', '', PARAM_ALPHANUMEXT);
+$qrcode = optional_param('qrcode', false, PARAM_BOOL);
+
+$context = context::instance_by_id($contextid);
+$pageurl = new moodle_url('/mod/customcert/verify_certificate.php', ['contextid' => $contextid]);
+if ($code) {
+    $pageurl->param('code', $code);
+}
+
+if ($context->contextlevel != CONTEXT_SYSTEM) {
+    $cm = get_coursemodule_from_id('customcert', $context->instanceid, 0, false, MUST_EXIST);
+    $course = $DB->get_record('course', ['id' => $cm->course], '*', MUST_EXIST);
+    $customcert = $DB->get_record('customcert', ['id' => $cm->instance], '*', MUST_EXIST);
+
+    if (!$customcert->verifyany) {
+        require_login($course, false, $cm);
+        require_capability('mod/customcert:verifycertificate', $context);
+    } else {
+        $PAGE->set_cm($cm, $course);
+    }
+
+    $title = $customcert->name;
+    $checkallofsite = false;
+} else {
+    $title = $SITE->fullname;
+    $checkallofsite = true;
+}
+
+page_helper::page_setup($pageurl, $context, $title);
+$PAGE->activityheader->set_attrs(['hidecompletion' => true, 'description' => '']);
+
+if ($context->contextlevel == CONTEXT_SYSTEM) {
+    $PAGE->navbar->add(get_string('verifycertificate', 'customcert'));
+}
+
+if ($checkallofsite) {
+    $verifyallcertificates = get_config('customcert', 'verifyallcertificates');
+    $canverifyallcertificates = has_capability('mod/customcert:verifyallcertificates', $context);
+    if (!$verifyallcertificates && !$canverifyallcertificates) {
+        echo $OUTPUT->header();
+        echo $OUTPUT->notification(get_string('cannotverifyallcertificates', 'customcert'));
+        echo $OUTPUT->footer();
+        exit();
+    }
+}
+
+$form = new verify_certificate_form($pageurl);
+$evaluations = [];
+$lookupDone = false;
+
+if ($code) {
+    $lookupDone = true;
+    $userfields = helper::get_all_user_name_fields('u');
+    $sql = "SELECT ci.id, ci.code, u.id AS userid, $userfields, co.id AS courseid,
+                   co.shortname AS courseshortname, co.fullname AS coursefullname,
+                   c.id AS certificateid, c.name AS certificatename, c.verifyany, ci.timecreated
+              FROM {customcert} c
+              JOIN {customcert_issues} ci ON c.id = ci.customcertid
+              JOIN {course} co ON c.course = co.id
+              JOIN {user} u ON ci.userid = u.id
+             WHERE ci.code = :code";
+
+    if ($checkallofsite) {
+        if (!$canverifyallcertificates) {
+            $sql .= " AND c.verifyany = 1";
+        }
+        $params = ['code' => $code];
+    } else {
+        $sql .= " AND c.id = :customcertid";
+        $params = ['code' => $code, 'customcertid' => $customcert->id];
+    }
+
+    if ($issues = $DB->get_records_sql($sql, $params)) {
+        foreach ($issues as $issue) {
+            $evaluations[] = polarita_evaluate_customcert_issue($DB, $issue);
+        }
+    }
+}
+
+echo $OUTPUT->header();
+if (!$qrcode) {
+    echo $form->display();
+}
+
+if ($lookupDone) {
+    $esc = static fn(string $s): string => htmlspecialchars($s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    if (empty($evaluations)) {
+        echo '<div class="alert alert-danger" role="alert">';
+        echo '<h4>DOKLAD NENALEZEN / NEBYLO OVĚŘENO</h4>';
+        echo '<p>Zadaný ověřovací kód <code>' . $esc($code) . '</code> nebyl v evidenci portálu Elektro Akademie Polarita nalezen.</p>';
+        echo '</div>';
+    } else {
+        foreach ($evaluations as $ev) {
+            $alertClass = $ev['valid'] ? 'alert-success' : 'alert-danger';
+            echo '<div class="alert ' . $alertClass . ' polarita-qr-verify-card" data-status="' . $esc((string)$ev['status_code']) . '" data-evidence="' . $esc((string)$ev['exam_evidence_source']) . '" role="alert">';
+            echo '<h4 style="margin-top:0">' . $esc((string)$ev['status_label']) . '</h4>';
+            echo '<p><strong>Pravost vydání:</strong> Vydání potvrzeno portálem Elektro Akademie Polarita (kód <code>' . $esc((string)$ev['code']) . '</code>).</p>';
+            echo '<p><strong>Aktuální platnost:</strong> <strong>' . $esc((string)$ev['status_label']) . '</strong> — ' . $esc((string)$ev['reason']) . '</p>';
+            echo '<ul>';
+            echo '<li><strong>Kurz / program:</strong> ' . $esc((string)$ev['course_fullname']) . ' (<code>' . $esc((string)$ev['course_shortname']) . '</code>)</li>';
+            echo '<li><strong>Datum zkoušky:</strong> ' . $esc((string)$ev['datum_zkousky_cz']) . '</li>';
+            echo '<li><strong>Datum prvního vydání:</strong> ' . $esc((string)($ev['datum_prvniho_vydani_cz'] ?? $ev['datum_vydani_cz'])) . '</li>';
+            if (!empty($ev['datum_dotisku_cz'])) {
+                echo '<li><strong>Datum dotisku:</strong> ' . $esc((string)$ev['datum_dotisku_cz']) . ' (platnost beze změny)</li>';
+            }
+            $validityBasisLabel = (($ev['validity_anchor'] ?? 'exam_date') === 'first_issue_date')
+                ? '3 roky od prvního vydání'
+                : '3 roky od data zkoušky';
+            echo '<li><strong>Platnost do (' . $esc($validityBasisLabel) . '):</strong> ' . $esc((string)$ev['platnost_do_cz']) . '</li>';
+            echo '<li><strong>Vydavatel:</strong> Polarita s.r.o. (IČO 14180324)</li>';
+            echo '</ul>';
+            if (!empty($ev['is_e2a'])) {
+                echo '<p><small><strong>Upozornění:</strong> Stažené PDF z portálu Moodle je pouze informativní náhled o absolvování e-learningu a výsledku přezkoušení a <strong>nenahrazuje podepsaný originál osvědčení</strong> o odborné způsobilosti, který vystavuje a předává zkušební komise / studijní oddělení Polarita s.r.o. Veřejné QR ověření z důvodu ochrany osobních údajů nezveřejňuje citlivé osobní údaje (datum/místo narození, bydliště).</small></p>';
+            } else {
+                echo '<p><small>Veřejné QR ověření z důvodu ochrany osobních údajů nezveřejňuje citlivé osobní údaje (datum/místo narození, bydliště).</small></p>';
+            }
+            echo '</div>';
+        }
+    }
+}
+
+echo $OUTPUT->footer();
+VERIFYPHP . "\n";
+}
+
+/**
+ * Idempotentne vlozi serverovou branu do mod/customcert/view.php, aby studentske PDF pro komisionalni kurzy
+ * neslo zobrazit ani stahnout (vcetne primeho POST downloadown=1) bez uzavreneho kladneho komisionalniho protokolu.
+ */
+function polarita_ensure_customcert_view_guard(): bool {
+    global $CFG;
+    $targets = [
+        $CFG->dirroot . '/mod/customcert/view.php',
+        '/opt/polarita-akademie/current/public/mod/customcert/view.php',
+    ];
+    $marker = 'POLARITA_COMMISSION_DOWNLOAD_GUARD_V1';
+    $guardBlock = <<<'GUARDPHP'
+// POLARITA_COMMISSION_DOWNLOAD_GUARD_V1: sjednocení práva ke stažení PDF s uzavřeným komisionálním protokolem a QR ověřením.
+$polaritaDownloadGuard = ['allowed' => true, 'status_code' => 'platne', 'status_label' => '', 'reason' => ''];
+if (!$canmanage) {
+    if (!defined('POLARITA_VERIFY_LIB_ONLY')) {
+        define('POLARITA_VERIFY_LIB_ONLY', true);
+    }
+    $polaritaVerifyLib = __DIR__ . '/verify_certificate.php';
+    if (is_file($polaritaVerifyLib)) {
+        require_once($polaritaVerifyLib);
+        if (function_exists('polarita_can_download_customcert')) {
+            $polaritaDownloadGuard = polarita_can_download_customcert($DB, $course, $customcert, (int)$USER->id);
+        }
+    }
+}
+if (!$canmanage && empty($polaritaDownloadGuard['allowed'])) {
+    if ($downloadown) {
+        http_response_code(403);
+        echo $OUTPUT->header();
+        echo '<div class="alert alert-danger polarita-download-blocked" data-polarita-download-blocked="'
+            . s((string)$polaritaDownloadGuard['status_code']) . '" role="alert">';
+        echo '<h4>' . s((string)$polaritaDownloadGuard['status_label']) . '</h4>';
+        echo '<p>Stažení informativního PDF není povoleno bez uzavřeného vyhovujícího komisionálního protokolu: '
+            . s((string)$polaritaDownloadGuard['reason']) . '</p>';
+        echo '</div>';
+        echo $OUTPUT->footer($course);
+        exit();
+    }
+    $canreceive = false;
+    $polaritaGuardNoticeHtml = '<div class="alert alert-warning polarita-download-blocked" data-polarita-download-blocked="'
+        . s((string)$polaritaDownloadGuard['status_code']) . '" role="alert">'
+        . '<strong>' . s((string)$polaritaDownloadGuard['status_label']) . ':</strong> '
+        . s((string)$polaritaDownloadGuard['reason'])
+        . '</div>';
+} else {
+    $polaritaGuardNoticeHtml = '';
+}
+GUARDPHP;
+
+    $updatedAny = false;
+    foreach (array_unique($targets) as $target) {
+        if (!is_file($target) || !is_writable($target)) {
+            continue;
+        }
+        $src = (string)@file_get_contents($target);
+        if ($src === '' || str_contains($src, $marker)) {
+            continue;
+        }
+        $anchor1 = "if (!\$downloadown && !\$downloadissue) {";
+        $anchor2 = "echo \$issuehtml;";
+        if (!str_contains($src, $anchor1) || !str_contains($src, $anchor2)) {
+            continue;
+        }
+        $patched = str_replace($anchor1, $guardBlock . "\n\n" . $anchor1, $src);
+        $patched = str_replace($anchor2, "echo \$polaritaGuardNoticeHtml;\n    " . $anchor2, $patched);
+        if ($patched !== $src && @file_put_contents($target, $patched) !== false) {
+            $updatedAny = true;
+        }
+    }
+    return $updatedAny;
+}
+
+/**
+ * Vrati zdrojovy kod bezpecneho CLI pomocnika pro provozni zapis uzavreneho komisionalniho protokolu do Moodle.
+ */
+function polarita_get_publish_protocol_php_source(): string {
+    return <<<'PUBPHP'
+<?php
+// Polarita s.r.o. — provozní zápis uzavřeného komisionálního protokolu do Moodle (STDIN JSON -> mdl_config_plugins).
+define('CLI_SCRIPT', true);
+define('POLARITA_VERIFY_LIB_ONLY', true);
+
+$configCandidates = [
+    '/opt/polarita-akademie/current/public/config.php',
+    __DIR__ . '/../../config.php',
+];
+$configLoaded = false;
+foreach ($configCandidates as $cfgPath) {
+    if (is_file($cfgPath)) {
+        require_once($cfgPath);
+        $configLoaded = true;
+        break;
+    }
+}
+if (!$configLoaded) {
+    fwrite(STDERR, "Chybi config.php Moodle.\n");
+    exit(1);
+}
+$verifyLib = $CFG->dirroot . '/mod/customcert/verify_certificate.php';
+if (is_file($verifyLib)) {
+    require_once($verifyLib);
+}
+
+$rawStdin = stream_get_contents(STDIN);
+$data = json_decode((string)$rawStdin, true);
+if (!is_array($data)) {
+    fwrite(STDERR, "Vstup na STDIN musi byt platny JSON objekt protokolu.\n");
+    exit(1);
+}
+
+$resolveOnly = in_array('--resolve-identity', (array)($argv ?? []), true) || !empty($data['resolve_identity_only']);
+$restoreMode = in_array('--restore-snapshot', (array)($argv ?? []), true) || !empty($data['restore_snapshot_only']);
+if ($restoreMode) {
+    $snap = $data['snapshot'] ?? null;
+    if (!is_array($snap)) {
+        fwrite(STDERR, "Chybi platny objekt snapshot pro obnovu.\n");
+        exit(1);
+    }
+    $restoredKeys = [];
+    foreach ($snap as $k => $v) {
+        $keyName = trim((string)$k);
+        if (!preg_match('/^commission_protocol_(?:history_)?(?:user_\d+_\d+|[A-Za-z0-9_-]+)$/', $keyName)) {
+            fwrite(STDERR, "Nepovoleny klic ve snapshotu: {$keyName}\n");
+            exit(1);
+        }
+        if ($v === null) {
+            unset_config($keyName, 'polarita_akademie');
+        } else {
+            set_config($keyName, (string)$v, 'polarita_akademie');
+        }
+        $restoredKeys[] = $keyName;
+    }
+    cache_helper::purge_by_definition('core', 'config');
+    echo json_encode([
+        'status' => 'restored',
+        'restored_keys' => $restoredKeys,
+    ], JSON_UNESCAPED_UNICODE) . "\n";
+    exit(0);
+}
+$tz = new DateTimeZone('Europe/Prague');
+$courseCode = strtoupper(trim((string)($data['course_code'] ?? '')));
+if (!in_array($courseCode, ['AKAD-E2A-ELEKTRO', 'AKAD-E2A-VEDOUCI'], true)) {
+    fwrite(STDERR, "Nepovoleny kurz pro komisionalni protokol: {$courseCode}\n");
+    exit(1);
+}
+
+$course = $DB->get_record('course', ['shortname' => $courseCode]);
+if (!$course) {
+    fwrite(STDERR, "Kurz {$courseCode} nebyl v Moodle nalezen.\n");
+    exit(1);
+}
+
+// Přísné rozlišení existujícího Moodle uživatele a konzistence všech zadaných identifikátorů i overeni_kod v customcert_issues!
+$userRecord = null;
+if (!empty($data['moodle_userid']) && is_numeric($data['moodle_userid'])) {
+    $u = $DB->get_record('user', ['id' => (int)$data['moodle_userid'], 'deleted' => 0]);
+    if (!$u) {
+        fwrite(STDERR, "Uzivatel moodle_userid=" . (int)$data['moodle_userid'] . " nebyl v Moodle nalezen.\n");
+        exit(1);
+    }
+    $userRecord = $u;
+}
+if (!empty($data['moodle_username'])) {
+    $u = $DB->get_record('user', ['username' => trim((string)$data['moodle_username']), 'deleted' => 0]);
+    if (!$u) {
+        fwrite(STDERR, "Uzivatel moodle_username=" . trim((string)$data['moodle_username']) . " nebyl v Moodle nalezen.\n");
+        exit(1);
+    }
+    if ($userRecord !== null && (int)$userRecord->id !== (int)$u->id) {
+        fwrite(STDERR, "Rozpor mezi moodle_userid a moodle_username.\n");
+        exit(1);
+    }
+    $userRecord = $u;
+}
+$requestedEmail = strtolower(trim((string)($data['participant_email'] ?? '')));
+if ($requestedEmail !== '') {
+    $emUsers = $DB->get_records_sql("SELECT * FROM {user} WHERE deleted = 0 AND LOWER(email) = :em", ['em' => $requestedEmail]);
+    if (count($emUsers) > 1) {
+        fwrite(STDERR, "Nejednoznacny e-mail {$requestedEmail} v Moodle (nalezeno vice uzivatelu).\n");
+        exit(1);
+    }
+    if (count($emUsers) === 1) {
+        $u = reset($emUsers);
+        if ($userRecord !== null && (int)$userRecord->id !== (int)$u->id) {
+            fwrite(STDERR, "Rozpor mezi zadanym e-mailem a Moodle uzivatelem.\n");
+            exit(1);
+        }
+        $userRecord = $u;
+    } else {
+        fwrite(STDERR, "Uzivatel s e-mailem {$requestedEmail} nebyl v Moodle nalezen nebo neodpovida Moodle uctu.\n");
+        exit(1);
+    }
+}
+
+$codesToWrite = [];
+$explicitCode = trim((string)($data['overeni_kod'] ?? ''));
+if ($explicitCode !== '') {
+    $ciRow = $DB->get_record_sql(
+        "SELECT ci.id, ci.code, ci.userid, c.course AS courseid
+           FROM {customcert_issues} ci
+           JOIN {customcert} c ON c.id = ci.customcertid
+          WHERE ci.code = :code",
+        ['code' => $explicitCode]
+    );
+    if (!$ciRow) {
+        fwrite(STDERR, "Zadany overeni_kod '{$explicitCode}' neexistuje v mdl_customcert_issues — publikace odmitnuta.\n");
+        exit(1);
+    }
+    if ((int)$ciRow->courseid !== (int)$course->id) {
+        fwrite(STDERR, "Zadany overeni_kod '{$explicitCode}' nepatri ke kurzu {$courseCode}.\n");
+        exit(1);
+    }
+    if ($userRecord !== null && (int)$userRecord->id !== (int)$ciRow->userid) {
+        fwrite(STDERR, "Zadany overeni_kod '{$explicitCode}' patri jinemu Moodle uzivateli.\n");
+        exit(1);
+    }
+    if ($userRecord === null) {
+        $u = $DB->get_record('user', ['id' => (int)$ciRow->userid, 'deleted' => 0]);
+        if (!$u) {
+            fwrite(STDERR, "Uzivatel svazany s overeni_kod '{$explicitCode}' neexistuje.\n");
+            exit(1);
+        }
+        $userRecord = $u;
+    }
+    $codesToWrite[] = (string)$ciRow->code;
+}
+
+$requestedUc = trim((string)($data['ucastnik_kod'] ?? ''));
+if ($userRecord === null && $requestedUc !== '') {
+    $idnUsers = $DB->get_records_sql("SELECT * FROM {user} WHERE deleted = 0 AND LOWER(idnumber) = :idn", ['idn' => strtolower($requestedUc)]);
+    if (count($idnUsers) === 1) {
+        $userRecord = reset($idnUsers);
+    } elseif (count($idnUsers) > 1) {
+        fwrite(STDERR, "Nejednoznacny ucastnik_kod/idnumber '{$requestedUc}' v Moodle.\n");
+        exit(1);
+    }
+}
+
+if ($userRecord === null) {
+    fwrite(STDERR, "Nepodarilo se jednoznacne urcit existujiciho Moodle studenta — publikace odmitnuta.\n");
+    exit(1);
+}
+$userid = (int)$userRecord->id;
+$resolvedEmail = strtolower(trim((string)($userRecord->email ?? '')));
+if ($requestedEmail !== '' && $resolvedEmail !== $requestedEmail) {
+    fwrite(STDERR, "Rozpor mezi zadanym e-mailem ({$requestedEmail}) a skutecnym e-mailem Moodle uzivatele ({$resolvedEmail}).\n");
+    exit(1);
+}
+
+// Ověř, že student patří ke kurzu (zápis v kurzu, existující issue, nebo známka/arch v kurzu).
+$inCourse = $DB->record_exists_sql(
+    "SELECT 1 FROM {user_enrolments} ue JOIN {enrol} e ON e.id = ue.enrolid WHERE e.courseid = :cid AND ue.userid = :uid",
+    ['cid' => (int)$course->id, 'uid' => $userid]
+) || $DB->record_exists_sql(
+    "SELECT 1 FROM {customcert_issues} ci JOIN {customcert} c ON c.id = ci.customcertid WHERE c.course = :cid AND ci.userid = :uid",
+    ['cid' => (int)$course->id, 'uid' => $userid]
+) || $DB->record_exists_sql(
+    "SELECT 1 FROM {grade_grades} gg JOIN {grade_items} gi ON gi.id = gg.itemid WHERE gi.courseid = :cid AND gg.userid = :uid",
+    ['cid' => (int)$course->id, 'uid' => $userid]
+);
+if (!$inCourse) {
+    fwrite(STDERR, "Moodle uzivatel ID {$userid} neni zapsan v kurzu {$courseCode} ani v nem nema evidovany vysledek.\n");
+    exit(1);
+}
+
+$certIssues = $DB->get_records_sql(
+    "SELECT ci.code
+       FROM {customcert_issues} ci
+       JOIN {customcert} c ON c.id = ci.customcertid
+      WHERE c.course = :cid AND ci.userid = :uid
+   ORDER BY ci.id ASC",
+    ['cid' => (int)$course->id, 'uid' => $userid]
+);
+$certCodes = [];
+foreach ($certIssues as $ciRow) {
+    if (!empty($ciRow->code)) {
+        $certCodes[] = (string)$ciRow->code;
+        $codesToWrite[] = (string)$ciRow->code;
+    }
+}
+$certCodes = array_values(array_unique($certCodes));
+$codesToWrite = array_values(array_unique($codesToWrite));
+
+// Načti dosavadní záznam a historii pro (courseid, userid) včetně případného dříve uloženého ucastnik_kod
+$uKey = 'commission_protocol_user_' . (int)$course->id . '_' . $userid;
+$histKey = 'commission_protocol_history_user_' . (int)$course->id . '_' . $userid;
+$existingRaw = (string)(get_config('polarita_akademie', $uKey) ?: '');
+$existingRec = $existingRaw !== '' ? json_decode($existingRaw, true) : null;
+if (!is_array($existingRec)) {
+    foreach ($codesToWrite as $codeVal) {
+        $cRaw = (string)(get_config('polarita_akademie', 'commission_protocol_' . $codeVal) ?: '');
+        if ($cRaw !== '') {
+            $cDec = json_decode($cRaw, true);
+            if (is_array($cDec)) {
+                $existingRec = $cDec;
+                break;
+            }
+        }
+    }
+}
+$histRaw = (string)(get_config('polarita_akademie', $histKey) ?: '');
+$history = $histRaw !== '' ? json_decode($histRaw, true) : [];
+if (!is_array($history)) {
+    $history = [];
+}
+
+$knownUcMap = [];
+$collectUc = static function ($val) use (&$knownUcMap): void {
+    $v = trim((string)$val);
+    if ($v !== '') {
+        $k = strtolower($v);
+        if (!isset($knownUcMap[$k])) {
+            $knownUcMap[$k] = $v;
+        }
+    }
+};
+if (is_array($existingRec) && !empty($existingRec['ucastnik_kod'])) {
+    $collectUc($existingRec['ucastnik_kod']);
+}
+foreach ($history as $hEntry) {
+    if (is_array($hEntry) && !empty($hEntry['ucastnik_kod'])) {
+        $collectUc($hEntry['ucastnik_kod']);
+    }
+}
+$userIdnumber = trim((string)($userRecord->idnumber ?? ''));
+if ($userIdnumber !== '') {
+    $collectUc($userIdnumber);
+}
+if ($requestedUc !== '') {
+    $reqUcLower = strtolower($requestedUc);
+    foreach ($knownUcMap as $kLower => $kVal) {
+        if ($kLower !== $reqUcLower) {
+            fwrite(STDERR, "Rozpor mezi zadanym ucastnik_kod '{$requestedUc}' a drive evidovanym kodem '{$kVal}' pro Moodle uzivatele ID {$userid}.\n");
+            exit(1);
+        }
+    }
+}
+$knownUcastnikKody = array_values($knownUcMap);
+$resolvedUc = $requestedUc !== '' ? $requestedUc : (count($knownUcastnikKody) === 1 ? $knownUcastnikKody[0] : '');
+
+if ($resolveOnly) {
+    echo json_encode([
+        'status' => 'ok',
+        'resolve_only' => true,
+        'course_id' => (int)$course->id,
+        'course_code' => $courseCode,
+        'userid' => $userid,
+        'username' => trim((string)($userRecord->username ?? '')),
+        'user_email' => $resolvedEmail,
+        'idnumber' => $userIdnumber,
+        'ucastnik_kod' => $resolvedUc,
+        'known_ucastnik_kody' => $knownUcastnikKody,
+        'cert_codes' => $certCodes,
+    ], JSON_UNESCAPED_UNICODE) . "\n";
+    exit(0);
+}
+
+$protocolNo = trim((string)($data['cislo_protokolu'] ?? ''));
+$examDateStr = trim((string)($data['provedeno'] ?? ''));
+$firstIssueStr = trim((string)($data['datum_prvniho_vydani'] ?? $data['datum_vydani'] ?? ''));
+$reprintStr = trim((string)($data['datum_dotisku'] ?? ''));
+$isReprintFlag = !empty($data['je_dotisk']);
+$verdictRaw = trim((string)($data['celkovy_vyrok'] ?? ''));
+$verdictNorm = mb_strtoupper($verdictRaw, 'UTF-8');
+$examiner = trim((string)($data['overil_komisar'] ?? ''));
+$allowSupersede = !empty($data['allow_supersede']);
+$supersedeReason = trim((string)($data['supersede_reason'] ?? ''));
+
+if ($protocolNo === '') {
+    fwrite(STDERR, "Chybi cislo_protokolu.\n");
+    exit(1);
+}
+if ($examiner === '') {
+    fwrite(STDERR, "Chybi povinny hodnotitel komise (overil_komisar) — nelze publikovat protokol.\n");
+    exit(1);
+}
+$examDt = function_exists('polarita_parse_strict_iso_date') ? polarita_parse_strict_iso_date($examDateStr, $tz) : null;
+if ($examDt === null) {
+    fwrite(STDERR, "Neplatne kalendarni datum provedeno: {$examDateStr}\n");
+    exit(1);
+}
+if (!in_array($verdictNorm, ['PROSPĚL', 'PROSPEL', 'NEPROSPĚL', 'NEPROSPEL'], true)) {
+    fwrite(STDERR, "Neplatny celkovy_vyrok: {$verdictRaw}\n");
+    exit(1);
+}
+$verdictCanonical = in_array($verdictNorm, ['PROSPĚL', 'PROSPEL'], true) ? 'PROSPĚL' : 'NEPROSPĚL';
+
+// Nikdy nedopočítávat chybějící oral_passed na true!
+if (!array_key_exists('oral_passed', $data) || $data['oral_passed'] === null) {
+    fwrite(STDERR, "Chybi explicitni pole oral_passed — nelze jej dopocitat.\n");
+    exit(1);
+}
+$oralPassedVal = null;
+if (is_bool($data['oral_passed'])) {
+    $oralPassedVal = $data['oral_passed'];
+} else {
+    $rawOp = strtolower(trim((string)$data['oral_passed']));
+    if (in_array($rawOp, ['1', 'true', 'yes', 'ano'], true)) {
+        $oralPassedVal = true;
+    } elseif (in_array($rawOp, ['0', 'false', 'no', 'ne'], true)) {
+        $oralPassedVal = false;
+    }
+}
+if ($oralPassedVal === null) {
+    fwrite(STDERR, "Neplatna hodnota oral_passed.\n");
+    exit(1);
+}
+if ($verdictCanonical === 'PROSPĚL' && $oralPassedVal !== true) {
+    fwrite(STDERR, "Kladny protokol PROSPEL vyzaduje explicitni oral_passed=true.\n");
+    exit(1);
+}
+
+if (($isReprintFlag || $reprintStr !== '') && ($firstIssueStr === '' || $reprintStr === '')) {
+    fwrite(STDERR, "Dotisk protokolu vyzaduje datum_prvniho_vydani i datum_dotisku.\n");
+    exit(1);
+}
+if ($firstIssueStr !== '' && polarita_parse_strict_iso_date($firstIssueStr, $tz) === null) {
+    fwrite(STDERR, "Neplatne kalendarni datum_prvniho_vydani: {$firstIssueStr}\n");
+    exit(1);
+}
+if ($reprintStr !== '' && polarita_parse_strict_iso_date($reprintStr, $tz) === null) {
+    fwrite(STDERR, "Neplatne kalendarni datum_dotisku: {$reprintStr}\n");
+    exit(1);
+}
+if ($firstIssueStr !== '' && $firstIssueStr < $examDateStr) {
+    fwrite(STDERR, "datum_prvniho_vydani nesmi predchazet datu zkousky.\n");
+    exit(1);
+}
+if ($reprintStr !== '' && $firstIssueStr !== '' && $reprintStr < $firstIssueStr) {
+    fwrite(STDERR, "datum_dotisku nesmi predchazet datu prvniho vydani.\n");
+    exit(1);
+}
+if ($allowSupersede && $supersedeReason === '') {
+    fwrite(STDERR, "Rizeny opravny/storno prepis (allow_supersede) vyzaduje duvod (supersede_reason).\n");
+    exit(1);
+}
+
+$computeEffectiveDate = static function (array $rec): string {
+    $dates = [];
+    foreach (['provedeno', 'exam_date', 'datum_prvniho_vydani', 'datum_vydani', 'datum_dotisku'] as $dk) {
+        $v = trim((string)($rec[$dk] ?? ''));
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $v)) {
+            $dates[] = $v;
+        }
+    }
+    return empty($dates) ? '' : max($dates);
+};
+
+$newEffectiveDate = max(array_filter([$examDateStr, $firstIssueStr, $reprintStr]));
+
+// Hloubková kontrola 15denního odstupu i proti historii protokolů v Moodle
+if ($verdictCanonical === 'PROSPĚL') {
+    $priorEntries = $history;
+    if (is_array($existingRec)) {
+        $priorEntries[] = $existingRec;
+    }
+    foreach ($priorEntries as $pe) {
+        if (!is_array($pe)) {
+            continue;
+        }
+        $peVerdict = mb_strtoupper(trim((string)($pe['celkovy_vyrok'] ?? $pe['verdict'] ?? '')), 'UTF-8');
+        if (!in_array($peVerdict, ['NEPROSPĚL', 'NEPROSPEL', 'FAIL', 'FAILED'], true)) {
+            continue;
+        }
+        $peDateStr = trim((string)($pe['provedeno'] ?? $pe['exam_date'] ?? ''));
+        $peDt = polarita_parse_strict_iso_date($peDateStr, $tz);
+        if ($peDt !== null) {
+            $gapDays = (int)$peDt->diff($examDt)->format('%r%a');
+            if ($gapDays >= 0 && $gapDays < 15) {
+                fwrite(STDERR, "Poruseni 15denniho odstupu v Moodle: predchozi NEPROSPEL dne {$peDateStr}, novy pokus {$examDateStr} ({$gapDays} dnu < 15).\n");
+                exit(1);
+            }
+        }
+    }
+}
+
+$nextVersionSeq = 1;
+if (is_array($existingRec)) {
+    $exExamDate = trim((string)($existingRec['provedeno'] ?? $existingRec['exam_date'] ?? ''));
+    $exEffectiveDate = $computeEffectiveDate($existingRec);
+    $exVerdict = mb_strtoupper(trim((string)($existingRec['celkovy_vyrok'] ?? $existingRec['verdict'] ?? '')), 'UTF-8');
+    $exIsPass = in_array($exVerdict, ['PROSPĚL', 'PROSPEL', 'PASS', 'PASSED'], true);
+    $nextVersionSeq = max(1, (int)($existingRec['version_seq'] ?? 1)) + 1;
+
+    if ($exExamDate !== '' && $examDateStr < $exExamDate) {
+        fwrite(STDERR, "Zastaraly protokol ({$examDateStr}) nesmi prepsat novejsi evidovany protokol ({$exExamDate}).\n");
+        exit(1);
+    }
+    if ($exExamDate !== '' && $examDateStr === $exExamDate) {
+        if ($exEffectiveDate !== '' && $newEffectiveDate < $exEffectiveDate) {
+            fwrite(STDERR, "Protokol se starsim datem vydani/dotisku ({$newEffectiveDate}) nesmi prepsat novejsi zaznam ({$exEffectiveDate}).\n");
+            exit(1);
+        }
+        if ($exIsPass && $verdictCanonical !== 'PROSPĚL' && !$allowSupersede) {
+            fwrite(STDERR, "Platny protokol PROSPEL ({$exExamDate}) nelze tise prepsat na NEPROSPEL bez rizeneho storno rezimu (allow_supersede + supersede_reason).\n");
+            exit(1);
+        }
+    }
+}
+
+$record = [
+    'cislo_protokolu' => $protocolNo,
+    'provedeno' => $examDateStr,
+    'celkovy_vyrok' => $verdictCanonical,
+    'skore_pct' => (float)($data['skore_pct'] ?? 0),
+    'oral_passed' => $oralPassedVal,
+    'overil_komisar' => $examiner,
+    'version_seq' => $nextVersionSeq,
+    'published_at' => (new DateTimeImmutable('now', $tz))->format(DateTimeInterface::ATOM),
+];
+if ($firstIssueStr !== '') {
+    $record['datum_prvniho_vydani'] = $firstIssueStr;
+}
+if ($reprintStr !== '') {
+    $record['datum_dotisku'] = $reprintStr;
+    $record['je_dotisk'] = true;
+}
+if ($allowSupersede) {
+    $record['allow_supersede'] = true;
+    $record['supersede_reason'] = $supersedeReason;
+}
+foreach (['spravne_odpovedi', 'celkem_otazek', 'pisemna_body_dosazene', 'pisemna_body_max', 'ustni_vyhovujici', 'ustni_celkem', 'ustni_skore_pct', 'ucastnik_kod', 'spis'] as $optK) {
+    if (array_key_exists($optK, $data) && $data[$optK] !== null && $data[$optK] !== '') {
+        $record[$optK] = $data[$optK];
+    }
+}
+
+// Tvrdá pre-flight validace u PROSPĚL ještě PŘED jakýmkoli zápisem do Moodle!
+$encoded = json_encode($record, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+if ($verdictCanonical === 'PROSPĚL' && function_exists('polarita_load_commission_protocol_record')) {
+    $tmpKey = 'commission_protocol_PREFLIGHT_' . bin2hex(random_bytes(8));
+    set_config($tmpKey, $encoded, 'polarita_akademie');
+    $loaded = polarita_load_commission_protocol_record((object)[
+        'code' => substr($tmpKey, strlen('commission_protocol_')),
+        'courseid' => (int)$course->id,
+        'userid' => 0,
+    ]);
+    unset_config($tmpKey, 'polarita_akademie');
+    if (!$loaded || empty($loaded['passed'])) {
+        cache_helper::purge_by_definition('core', 'config');
+        $errMsg = $loaded ? implode('; ', (array)$loaded['errors']) : 'neplatny protokol';
+        fwrite(STDERR, "Kladny protokol PROSPEL neprosel prisnou validaci Moodle: {$errMsg}\n");
+        exit(1);
+    }
+}
+
+$previousSnapshot = [];
+$snapVal = static function (string $k): ?string {
+    $raw = get_config('polarita_akademie', $k);
+    return ($raw === false) ? null : (string)$raw;
+};
+$previousSnapshot[$uKey] = $snapVal($uKey);
+$previousSnapshot[$histKey] = $snapVal($histKey);
+foreach ($codesToWrite as $codeVal) {
+    $cKey = 'commission_protocol_' . $codeVal;
+    $previousSnapshot[$cKey] = $snapVal($cKey);
+}
+
+$writtenKeys = [];
+set_config($uKey, $encoded, 'polarita_akademie');
+$writtenKeys[] = $uKey;
+foreach ($codesToWrite as $codeVal) {
+    $cKey = 'commission_protocol_' . $codeVal;
+    set_config($cKey, $encoded, 'polarita_akademie');
+    $writtenKeys[] = $cKey;
+}
+$history[] = $record;
+set_config($histKey, json_encode($history, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR), 'polarita_akademie');
+cache_helper::purge_by_definition('core', 'config');
+
+echo json_encode([
+    'status' => 'ok',
+    'course_id' => (int)$course->id,
+    'course_code' => $courseCode,
+    'userid' => $userid,
+    'user_email' => strtolower(trim((string)($userRecord->email ?? ''))),
+    'protocol_no' => $protocolNo,
+    'verdict' => $verdictCanonical,
+    'version_seq' => $nextVersionSeq,
+    'written_keys' => $writtenKeys,
+    'previous_snapshot' => $previousSnapshot,
+], JSON_UNESCAPED_UNICODE) . "\n";
+PUBPHP . "\n";
+}
+
+/**
+ * Idempotentne synchronizuje pomocnik /etc/polarita-akademie/polarita-zapis-protokol.php.
+ */
+function polarita_ensure_publish_protocol_helper(): bool {
+    $source = polarita_get_publish_protocol_php_source();
+    $target = '/etc/polarita-akademie/polarita-zapis-protokol.php';
+    $dir = dirname($target);
+    if (!is_dir($dir) || !is_writable($dir)) {
+        return false;
+    }
+    if (file_exists($target) && !is_writable($target)) {
+        return false;
+    }
+    $current = file_exists($target) ? @file_get_contents($target) : false;
+    if ($current !== $source) {
+        return @file_put_contents($target, $source) !== false;
+    }
+    return false;
+}
+
+/**
+ * Idempotentne synchronizuje verify_certificate.php, zapisovac protokolu a download guard ve view.php.
+ */
+function polarita_ensure_verify_certificate_endpoint(): bool {
+    global $CFG;
+    $source = polarita_get_verify_certificate_php_source();
+    $targets = [
+        $CFG->dirroot . '/mod/customcert/verify_certificate.php',
+        '/opt/polarita-akademie/current/public/mod/customcert/verify_certificate.php',
+        '/etc/polarita-akademie/polarita-verify-certificate.php',
+    ];
+    $updatedAny = false;
+    foreach (array_unique($targets) as $target) {
+        $dir = dirname($target);
+        if (!is_dir($dir) || !is_writable($dir)) {
+            continue;
+        }
+        if (file_exists($target) && !is_writable($target)) {
+            continue;
+        }
+        $current = file_exists($target) ? @file_get_contents($target) : false;
+        if ($current !== $source) {
+            if (@file_put_contents($target, $source) !== false) {
+                $updatedAny = true;
+            }
+        }
+    }
+    if (polarita_ensure_customcert_view_guard()) {
+        $updatedAny = true;
+    }
+    if (polarita_ensure_publish_protocol_helper()) {
+        $updatedAny = true;
+    }
+    return $updatedAny;
+}
+
 $admin = get_complete_user_data('username', 'spravce') ?: get_admin();
 if (!$admin || !is_siteadmin($admin)) {
     throw new RuntimeException('Chybi ucet spravce Moodle.');
@@ -2749,6 +4321,7 @@ foreach ($payload['question_categories'] as $cat) {
 }
 
 polarita_configure_site();
+polarita_ensure_verify_certificate_endpoint();
 
 $studentRoleId = (int)$DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
 

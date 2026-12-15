@@ -16,10 +16,28 @@ ALTER TABLE polarita_test_spisy.prijem_sanonu
     ADD COLUMN IF NOT EXISTS dokument bigint CHECK (dokument > 0),
     ADD COLUMN IF NOT EXISTS stav text NOT NULL DEFAULT 'v-karantene'
         CHECK (stav IN ('v-karantene','odmitnuto','ocr-hotovo','ke-kontrole')),
-    ADD COLUMN IF NOT EXISTS druh_dokumentu text NOT NULL DEFAULT 'revizni-zprava'
-        CHECK (druh_dokumentu IN ('revizni-zprava','revize','faktura','objednavka','priloha','neovereno','jiny'));
+    ADD COLUMN IF NOT EXISTS druh_dokumentu text DEFAULT NULL
+        CHECK (druh_dokumentu IN ('revizni-zprava','revize','faktura','objednavka','priloha','neovereno','jiny')),
+    ADD COLUMN IF NOT EXISTS druh_potvrzen boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS druh_zdroj text NOT NULL DEFAULT 'neklasifikovano'
+        CHECK (druh_zdroj IN ('neklasifikovano','legacy-auto','potvrzeno-technikem')),
+    ADD COLUMN IF NOT EXISTS vice_zarizeni boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS rozsah_zarizeni text[] NOT NULL DEFAULT ARRAY[]::text[];
+ALTER TABLE polarita_test_spisy.prijem_sanonu
+    ALTER COLUMN druh_dokumentu DROP NOT NULL,
+    ALTER COLUMN druh_dokumentu DROP DEFAULT;
+
+-- Migrace historických nepotvrzených řádků (bez výmazu dat, ale bez automatického schválení).
+UPDATE polarita_test_spisy.prijem_sanonu
+   SET druh_zdroj = 'legacy-auto',
+       druh_potvrzen = false
+ WHERE druh_dokumentu IS NOT NULL
+   AND druh_potvrzen = false
+   AND druh_zdroj = 'neklasifikovano';
+
 CREATE OR REPLACE VIEW polarita_test_spisy.potvrzeni_sanonu AS
-SELECT p.priloha,k.case_id,p.prijato,p.prijato + interval '48 hours' AS termin,p.bajtu,p.stav,p.dokument,p.druh_dokumentu
+SELECT p.priloha,k.case_id,p.prijato,p.prijato + interval '48 hours' AS termin,p.bajtu,p.stav,p.dokument,p.druh_dokumentu,
+       p.druh_potvrzen,p.druh_zdroj,p.vice_zarizeni,p.rozsah_zarizeni
 FROM polarita_test_spisy.prijem_sanonu p JOIN polarita_test_spisy.karty k ON k.pozadavek=p.spis;
 
 CREATE OR REPLACE FUNCTION polarita_test_spisy.prijmi_sanon(kod text,id uuid,sha text,velikost integer)
@@ -62,16 +80,48 @@ END $$;
 REVOKE ALL ON FUNCTION polarita_test_spisy.uzavri_ocr(uuid,text,text,text,bigint,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION polarita_test_spisy.uzavri_ocr(uuid,text,text,text,bigint,text) TO pol_prijem_sanonu;
 
-CREATE OR REPLACE FUNCTION polarita_test_spisy.oznac_druh_sanonu(id uuid,kod text,druh text)
+CREATE OR REPLACE FUNCTION polarita_test_spisy.oznac_druh_sanonu(
+    id uuid,kod text,druh text,povolit_vice boolean,rozsah text[]
+)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+DECLARE
+    eff_vice boolean := coalesce(povolit_vice, false);
+    eff_rozsah text[] := ARRAY[]::text[];
+    polozka text;
 BEGIN
     IF druh IS NULL OR druh NOT IN ('revizni-zprava','revize','faktura','objednavka','priloha','neovereno','jiny') THEN
         RETURN false;
     END IF;
-    UPDATE polarita_test_spisy.prijem_sanonu p SET druh_dokumentu=druh
-        FROM polarita_test_spisy.karty k WHERE p.priloha=id AND p.spis=k.pozadavek AND k.case_id=kod;
+    IF eff_vice THEN
+        IF rozsah IS NULL OR cardinality(rozsah) < 1 THEN
+            RETURN false;
+        END IF;
+        FOREACH polozka IN ARRAY rozsah LOOP
+            IF polozka IS NULL OR polozka !~ '^[A-Z0-9][A-Z0-9_/-]{0,96}$' THEN
+                RETURN false;
+            END IF;
+        END LOOP;
+        eff_rozsah := rozsah;
+    END IF;
+    UPDATE polarita_test_spisy.prijem_sanonu p
+       SET druh_dokumentu = druh,
+           druh_potvrzen = true,
+           druh_zdroj = 'potvrzeno-technikem',
+           vice_zarizeni = eff_vice,
+           rozsah_zarizeni = eff_rozsah
+      FROM polarita_test_spisy.karty k
+     WHERE p.priloha = id AND p.spis = k.pozadavek AND k.case_id = kod;
     RETURN FOUND;
 END $$;
+
+CREATE OR REPLACE FUNCTION polarita_test_spisy.oznac_druh_sanonu(id uuid,kod text,druh text)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $$
+BEGIN
+    RETURN polarita_test_spisy.oznac_druh_sanonu(id, kod, druh, false, ARRAY[]::text[]);
+END $$;
+
 REVOKE ALL ON FUNCTION polarita_test_spisy.oznac_druh_sanonu(uuid,text,text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION polarita_test_spisy.oznac_druh_sanonu(uuid,text,text) TO pol_prijem_sanonu,pol_metadata_api;
+REVOKE ALL ON FUNCTION polarita_test_spisy.oznac_druh_sanonu(uuid,text,text,boolean,text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION polarita_test_spisy.oznac_druh_sanonu(uuid,text,text,boolean,text[]) TO pol_prijem_sanonu,pol_metadata_api;
 COMMIT;

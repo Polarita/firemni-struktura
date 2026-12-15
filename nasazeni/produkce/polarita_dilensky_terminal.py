@@ -2,7 +2,7 @@
 """Dílenský terminál rozváděčů a půjčovna měřidel/elektrocentrál (S4 / Blok 16, krok M-14).
 
 Čistý Python 3.10+ (pouze standardní knihovna), bez externích závislostí.
-Implementuje specifikaci `balicky/S4-dilensky-terminal-a-pujcovna/README.md` (`Polarita-5.3`):
+Implementuje specifikaci `balicky/S4-dilensky-terminal-a-pujcovna/README.md` (`Polarita-5.4`):
   1. Dílenský kiosk kompletace a kusového ověření rozváděčů dle platné normy pro
      rozváděče nízkého napětí (registr `3502`, bez oteplení v kusové zkoušce):
      - operace `Start / Pauza / Stop` ke spisu `POL-RRRR-NNNNN` (max 1 běžící na osobu),
@@ -31,14 +31,20 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 from html import escape
 import json
+import os
 from pathlib import Path
 import re
+import secrets
+import socket
+import subprocess
 import sys
-from typing import Any
+import tempfile
+from typing import Any, Sequence
+from urllib.parse import parse_qs, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 PRAGUE_TZ = ZoneInfo("Europe/Prague")
-RELEASE_TAG = "Polarita-5.3"
+RELEASE_TAG = "Polarita-5.4"
 
 CASE_ID_RE = re.compile(r"^POL-[0-9]{4}-[0-9]{5}$")
 INSTRUMENT_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{2,47}$")
@@ -267,6 +273,1171 @@ class SwitchboardUnit:
             }
 
 
+# Specifikace standardní QR matice (Model 2, úroveň korekce chyb M, verze 1–10, bez externích závislostí).
+_QR_M_SPECS: tuple[dict[str, Any] | None, ...] = (
+    None,
+    {"ver": 1, "total": 26, "ec_per_block": 10, "g1_blocks": 1, "g1_data": 16, "g2_blocks": 0, "g2_data": 0, "align": ()},
+    {"ver": 2, "total": 44, "ec_per_block": 16, "g1_blocks": 1, "g1_data": 28, "g2_blocks": 0, "g2_data": 0, "align": (6, 18)},
+    {"ver": 3, "total": 70, "ec_per_block": 26, "g1_blocks": 1, "g1_data": 44, "g2_blocks": 0, "g2_data": 0, "align": (6, 22)},
+    {"ver": 4, "total": 100, "ec_per_block": 18, "g1_blocks": 2, "g1_data": 32, "g2_blocks": 0, "g2_data": 0, "align": (6, 26)},
+    {"ver": 5, "total": 134, "ec_per_block": 24, "g1_blocks": 2, "g1_data": 43, "g2_blocks": 0, "g2_data": 0, "align": (6, 30)},
+    {"ver": 6, "total": 172, "ec_per_block": 16, "g1_blocks": 4, "g1_data": 27, "g2_blocks": 0, "g2_data": 0, "align": (6, 34)},
+    {"ver": 7, "total": 196, "ec_per_block": 18, "g1_blocks": 4, "g1_data": 31, "g2_blocks": 0, "g2_data": 0, "align": (6, 22, 38)},
+    {"ver": 8, "total": 242, "ec_per_block": 22, "g1_blocks": 2, "g1_data": 38, "g2_blocks": 2, "g2_data": 39, "align": (6, 24, 42)},
+    {"ver": 9, "total": 292, "ec_per_block": 22, "g1_blocks": 3, "g1_data": 36, "g2_blocks": 2, "g2_data": 37, "align": (6, 26, 46)},
+    {"ver": 10, "total": 346, "ec_per_block": 26, "g1_blocks": 4, "g1_data": 43, "g2_blocks": 1, "g2_data": 44, "align": (6, 28, 50)},
+)
+_QR_VERSION_BITS: dict[int, int] = {
+    7: 0x07C94,
+    8: 0x085BC,
+    9: 0x09A99,
+    10: 0x0A4D3,
+}
+_PRINTER_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{2,63}$")
+_SIMULATED_PRINTER_RE = re.compile(
+    r"(?i)(?:^|[-_:/.\s])(?:sim|simul\w*|fake|mock|dummy|placeholder|none|null|todo|xxx+)(?:$|[-_:/.\s])|^0+$|^n/?a$"
+)
+
+
+def _qr_gf_mul(a: int, b: int) -> int:
+    res = 0
+    x = a & 0xFF
+    y = b & 0xFF
+    for _ in range(8):
+        if y & 1:
+            res ^= x
+        hi = x & 0x80
+        x = (x << 1) & 0xFF
+        if hi:
+            x ^= 0x1D
+        y >>= 1
+    return res
+
+
+def _qr_rs_generator(degree: int) -> list[int]:
+    poly = [1]
+    root = 1
+    for _ in range(degree):
+        nxt = [0] * (len(poly) + 1)
+        for j, coeff in enumerate(poly):
+            nxt[j] ^= coeff
+            nxt[j + 1] ^= _qr_gf_mul(coeff, root)
+        poly = nxt
+        root = _qr_gf_mul(root, 2)
+    return poly
+
+
+def _qr_rs_remainder(data: list[int], ec_len: int) -> list[int]:
+    gen = _qr_rs_generator(ec_len)
+    rem = [0] * ec_len
+    for byte_val in data:
+        factor = byte_val ^ rem.pop(0)
+        rem.append(0)
+        for j in range(ec_len):
+            rem[j] ^= _qr_gf_mul(gen[j + 1], factor)
+    return rem
+
+
+def _qr_format_bits_m(mask: int) -> int:
+    data = mask & 7  # ECC M = 00 -> (0 << 3) | mask
+    rem = data << 10
+    for i in range(4, -1, -1):
+        if rem & (1 << (i + 10)):
+            rem ^= 0x537 << i
+    return ((data << 10) | rem) ^ 0x5412
+
+
+def _qr_mask_condition(mask: int, r: int, c: int) -> bool:
+    if mask == 0:
+        return (r + c) % 2 == 0
+    if mask == 1:
+        return r % 2 == 0
+    if mask == 2:
+        return c % 3 == 0
+    if mask == 3:
+        return (r + c) % 3 == 0
+    if mask == 4:
+        return ((r // 2) + (c // 3)) % 2 == 0
+    if mask == 5:
+        return ((r * c) % 2) + ((r * c) % 3) == 0
+    if mask == 6:
+        return (((r * c) % 2) + ((r * c) % 3)) % 2 == 0
+    return (((r + c) % 2) + ((r * c) % 3)) % 2 == 0
+
+
+def _qr_penalty_score(mat: list[list[int]]) -> int:
+    n = len(mat)
+    score = 0
+    dark = 0
+    for r in range(n):
+        run_color = mat[r][0]
+        run_len = 1
+        for c in range(1, n):
+            if mat[r][c] == run_color:
+                run_len += 1
+            else:
+                if run_len >= 5:
+                    score += 3 + (run_len - 5)
+                run_color = mat[r][c]
+                run_len = 1
+        if run_len >= 5:
+            score += 3 + (run_len - 5)
+    for c in range(n):
+        run_color = mat[0][c]
+        run_len = 1
+        for r in range(1, n):
+            if mat[r][c] == run_color:
+                run_len += 1
+            else:
+                if run_len >= 5:
+                    score += 3 + (run_len - 5)
+                run_color = mat[r][c]
+                run_len = 1
+        if run_len >= 5:
+            score += 3 + (run_len - 5)
+    for r in range(n - 1):
+        for c in range(n - 1):
+            v = mat[r][c]
+            if v == mat[r][c + 1] == mat[r + 1][c] == mat[r + 1][c + 1]:
+                score += 3
+    p1 = (1, 0, 1, 1, 1, 0, 1, 0, 0, 0, 0)
+    p2 = (0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1)
+    for r in range(n):
+        row = mat[r]
+        for c in range(n - 10):
+            seg = tuple(row[c : c + 11])
+            if seg == p1 or seg == p2:
+                score += 40
+    for c in range(n):
+        for r in range(n - 10):
+            seg = tuple(mat[r + k][c] for k in range(11))
+            if seg == p1 or seg == p2:
+                score += 40
+    for r in range(n):
+        dark += sum(mat[r])
+    pct = abs((dark * 100) // (n * n) - 50)
+    score += (pct // 5) * 10
+    return score
+
+
+def encode_qr_matrix(text: str) -> tuple[list[list[int]], int]:
+    """Vytvoří standardní QR matici (Model 2, Byte mód, ECC M, verze 1–10)."""
+    payload_bytes = list(str(text or "").encode("utf-8"))
+    spec: dict[str, Any] | None = None
+    for v in range(1, len(_QR_M_SPECS)):
+        cand = _QR_M_SPECS[v]
+        assert cand is not None
+        total_data = cand["g1_blocks"] * cand["g1_data"] + cand["g2_blocks"] * cand["g2_data"]
+        count_bits = 16 if v >= 10 else 8
+        if 4 + count_bits + len(payload_bytes) * 8 <= total_data * 8:
+            spec = cand
+            break
+    if spec is None:
+        raise TerminalProblem(422, "Text pro QR kód štítku překročil kapacitu QR verze 10.", error_code="QR_PRILIS_DLOUHY")
+
+    total_data = spec["g1_blocks"] * spec["g1_data"] + spec["g2_blocks"] * spec["g2_data"]
+    bits: list[int] = []
+
+    def push_bits(val: int, length: int) -> None:
+        for shift in range(length - 1, -1, -1):
+            bits.append((val >> shift) & 1)
+
+    push_bits(0b0100, 4)  # Byte mode
+    push_bits(len(payload_bytes), 16 if spec["ver"] >= 10 else 8)
+    for b in payload_bytes:
+        push_bits(b, 8)
+    max_bits = total_data * 8
+    bits.extend([0] * min(4, max_bits - len(bits)))
+    while len(bits) % 8 != 0:
+        bits.append(0)
+
+    data_codewords: list[int] = []
+    for i in range(0, len(bits), 8):
+        val = 0
+        for j in range(8):
+            val = (val << 1) | bits[i + j]
+        data_codewords.append(val)
+    pad_toggle = 0
+    while len(data_codewords) < total_data:
+        data_codewords.append(0xEC if pad_toggle % 2 == 0 else 0x11)
+        pad_toggle += 1
+
+    blocks: list[tuple[list[int], list[int]]] = []
+    offset = 0
+    for _ in range(spec["g1_blocks"]):
+        chunk = data_codewords[offset : offset + spec["g1_data"]]
+        offset += spec["g1_data"]
+        blocks.append((chunk, _qr_rs_remainder(chunk, spec["ec_per_block"])))
+    for _ in range(spec["g2_blocks"]):
+        chunk = data_codewords[offset : offset + spec["g2_data"]]
+        offset += spec["g2_data"]
+        blocks.append((chunk, _qr_rs_remainder(chunk, spec["ec_per_block"])))
+
+    interleaved: list[int] = []
+    max_data_len = max(spec["g1_data"], spec["g2_data"])
+    for i in range(max_data_len):
+        for blk_data, _ in blocks:
+            if i < len(blk_data):
+                interleaved.append(blk_data[i])
+    for i in range(spec["ec_per_block"]):
+        for _, blk_ec in blocks:
+            interleaved.append(blk_ec[i])
+
+    size = spec["ver"] * 4 + 17
+    mat = [[0] * size for _ in range(size)]
+    is_func = [[False] * size for _ in range(size)]
+
+    def set_func(r: int, c: int, dark: bool) -> None:
+        if 0 <= r < size and 0 <= c < size:
+            mat[r][c] = 1 if dark else 0
+            is_func[r][c] = True
+
+    def draw_finder(top: int, left: int) -> None:
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = top + dr, left + dc
+                if not (0 <= r < size and 0 <= c < size):
+                    continue
+                in_outer = 0 <= dr <= 6 and 0 <= dc <= 6
+                dark = in_outer and (
+                    dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4)
+                )
+                set_func(r, c, dark)
+
+    draw_finder(0, 0)
+    draw_finder(0, size - 7)
+    draw_finder(size - 7, 0)
+
+    for i in range(8, size - 8):
+        set_func(6, i, (i % 2) == 0)
+        set_func(i, 6, (i % 2) == 0)
+
+    align = spec["align"]
+    for i, ar in enumerate(align):
+        for j, ac in enumerate(align):
+            if (i == 0 and j == 0) or (i == 0 and j == len(align) - 1) or (i == len(align) - 1 and j == 0):
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    set_func(ar + dr, ac + dc, max(abs(dr), abs(dc)) != 1)
+
+    for i in range(9):
+        if i != 6:
+            set_func(8, i, False)
+            set_func(i, 8, False)
+    for i in range(size - 8, size):
+        set_func(8, i, False)
+        set_func(i, 8, False)
+    set_func(size - 8, 8, True)
+
+    if spec["ver"] >= 7 and spec["ver"] in _QR_VERSION_BITS:
+        v_bits = _QR_VERSION_BITS[spec["ver"]]
+        for i in range(18):
+            bit = ((v_bits >> i) & 1) == 1
+            a = i // 3
+            b = size - 11 + (i % 3)
+            set_func(a, b, bit)
+            set_func(b, a, bit)
+
+    bit_stream: list[int] = []
+    for cw in interleaved:
+        for shift in range(7, -1, -1):
+            bit_stream.append((cw >> shift) & 1)
+
+    bit_idx = 0
+    upward = True
+    right = size - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        for step in range(size):
+            r = (size - 1 - step) if upward else step
+            for dx in range(2):
+                c = right - dx
+                if not is_func[r][c]:
+                    mat[r][c] = bit_stream[bit_idx] if bit_idx < len(bit_stream) else 0
+                    bit_idx += 1
+        upward = not upward
+        right -= 2
+
+    def write_format(target: list[list[int]], mask: int) -> None:
+        fmt = _qr_format_bits_m(mask)
+        for i in range(6):
+            target[8][i] = (fmt >> (14 - i)) & 1
+        target[8][7] = (fmt >> 8) & 1
+        target[8][8] = (fmt >> 7) & 1
+        target[7][8] = (fmt >> 6) & 1
+        for i in range(9, 15):
+            target[14 - i][8] = (fmt >> (14 - i)) & 1
+        for i in range(8):
+            target[8][size - 1 - i] = (fmt >> i) & 1
+        for i in range(8, 15):
+            target[size - 15 + i][8] = (fmt >> i) & 1
+        target[size - 8][8] = 1
+
+    best_mat: list[list[int]] | None = None
+    best_score: int | None = None
+    for mask in range(8):
+        cand = [row[:] for row in mat]
+        for r in range(size):
+            for c in range(size):
+                if not is_func[r][c] and _qr_mask_condition(mask, r, c):
+                    cand[r][c] ^= 1
+        write_format(cand, mask)
+        sc = _qr_penalty_score(cand)
+        if best_score is None or sc < best_score:
+            best_score = sc
+            best_mat = cand
+    assert best_mat is not None
+    return best_mat, int(spec["ver"])
+
+
+def _qr_matrix_to_svg_path(
+    matrix: list[list[int]],
+    *,
+    x_mm: float,
+    y_mm: float,
+    box_size_mm: float,
+    quiet_modules: int = 4,
+) -> tuple[str, float]:
+    """Převede QR matici na vektorovou SVG cestu přesně uvnitř zadaného čtverce včetně tiché zóny."""
+    n = len(matrix)
+    total_modules = n + 2 * quiet_modules
+    mod = box_size_mm / float(total_modules)
+    parts: list[str] = []
+    for r, row in enumerate(matrix):
+        c = 0
+        while c < n:
+            if row[c]:
+                start = c
+                while c < n and row[c]:
+                    c += 1
+                run_w = (c - start) * mod
+                mx = x_mm + (start + quiet_modules) * mod
+                my = y_mm + (r + quiet_modules) * mod
+                parts.append(f"M{mx:.4f} {my:.4f}h{run_w:.4f}v{mod:.4f}h-{run_w:.4f}z")
+            else:
+                c += 1
+    return "".join(parts), mod
+
+
+def _estimate_text_width_mm(text: str, font_size_mm: float, *, mono: bool = False, bold: bool = False) -> float:
+    """Konzervativní horní odhad šířky textu v mm pro DejaVu Sans / DejaVu Sans Mono."""
+    if not text:
+        return 0.0
+    if mono:
+        factor = 0.66 if bold else 0.63
+        return len(text) * font_size_mm * factor
+    wide_chars = frozenset("WMmw@%—…")
+    narrow_chars = frozenset("ilI1.,:;|!' -/()[]")
+    units = 0.0
+    for ch in text:
+        if ch in wide_chars:
+            units += 1.12
+        elif ch in narrow_chars:
+            units += 0.42
+        elif ch.isupper():
+            units += 0.86
+        else:
+            units += 0.68
+    bold_mult = 1.09 if bold else 1.0
+    return units * font_size_mm * bold_mult * 1.04
+
+
+def _wrap_lossless_proportional(
+    text: str,
+    max_width_mm: float,
+    font_size_mm: float,
+    *,
+    max_lines: int = 2,
+    mono: bool = False,
+    bold: bool = False,
+) -> list[str] | None:
+    """Bezztrátové zalomení textu do max_lines řádků bez výpustky a bez ztráty znaků."""
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return [""]
+    if _estimate_text_width_mm(cleaned, font_size_mm, mono=mono, bold=bold) <= max_width_mm:
+        return [cleaned]
+    if max_lines <= 1:
+        return None
+    lines: list[str] = []
+    rest = cleaned
+    while rest:
+        if len(lines) >= max_lines:
+            return None
+        if _estimate_text_width_mm(rest, font_size_mm, mono=mono, bold=bold) <= max_width_mm:
+            lines.append(rest)
+            break
+        if len(lines) == max_lines - 1:
+            return None
+        # Najdeme nejdelší prefix, který se vejde do max_width_mm.
+        hi = len(rest)
+        lo = 1
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if _estimate_text_width_mm(rest[:mid], font_size_mm, mono=mono, bold=bold) <= max_width_mm:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best < 4:
+            return None
+        # Preferujeme čistý zlom za mezerou nebo oddělovačem (-, _, /, —), bez ztráty znaků.
+        cut = best
+        drop_space = False
+        for idx in range(best, max(3, best - 18), -1):
+            ch = rest[idx - 1]
+            if ch == " ":
+                cut = idx - 1
+                drop_space = True
+                break
+            if ch in ("-", "_", "/", "—"):
+                cut = idx
+                break
+        if cut < 3:
+            cut = best
+            drop_space = False
+        line_part = rest[:cut]
+        if not line_part or _estimate_text_width_mm(line_part, font_size_mm, mono=mono, bold=bold) > max_width_mm:
+            return None
+        lines.append(line_part)
+        rest = rest[cut + 1 :].lstrip() if drop_space else rest[cut:]
+    if not lines or any(_estimate_text_width_mm(ln, font_size_mm, mono=mono, bold=bold) > max_width_mm for ln in lines):
+        return None
+    return lines
+
+
+def _layout_lossless_text(
+    text: str,
+    *,
+    field_label: str,
+    max_width_mm: float,
+    single_line_sizes: tuple[float, ...],
+    multi_line_sizes: tuple[float, ...],
+    max_lines: int = 2,
+    mono: bool = False,
+    bold: bool = False,
+) -> tuple[list[str], float]:
+    """Rozloží povinný údaj štítku (výrobce, typ, norma) BEZ výpustky; pokud se nevejde, odmítne 422."""
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return [""], single_line_sizes[0]
+    for fs in single_line_sizes:
+        if _estimate_text_width_mm(cleaned, fs, mono=mono, bold=bold) <= max_width_mm:
+            return [cleaned], fs
+    for fs in multi_line_sizes:
+        wrapped = _wrap_lossless_proportional(
+            cleaned,
+            max_width_mm,
+            fs,
+            max_lines=max_lines,
+            mono=mono,
+            bold=bold,
+        )
+        if wrapped is not None:
+            return wrapped, fs
+    raise TerminalProblem(
+        422,
+        f"Údaj '{field_label}' ({cleaned}) se nevejde v plném znění na štítek 100×60 mm bez zkrácení.",
+        error_code="TEXT_STITKU_PRILIS_DLOUHY",
+        details={"field": field_label, "value": cleaned},
+    )
+
+
+def _wrap_exact_text(text: str, max_width_mm: float, font_size_mm: float, max_lines: int) -> list[str] | None:
+    """Zalomení identifikátoru do max_lines řádků BEZ jakékoli ztráty znaků."""
+    if _estimate_text_width_mm(text, font_size_mm, mono=True) <= max_width_mm:
+        return [text]
+    if max_lines <= 1:
+        return None
+    max_chars = int(max_width_mm / (font_size_mm * 0.63))
+    if max_chars < 6:
+        return None
+    lines: list[str] = []
+    rest = text
+    while rest:
+        if len(lines) >= max_lines:
+            return None
+        if len(rest) <= max_chars:
+            lines.append(rest)
+            break
+        if len(lines) == max_lines - 1:
+            return None
+        # Preferujeme čistý zlom za oddělovačem, ale nikdy nevynecháme jediný znak.
+        cut = max_chars
+        for sep_idx in range(max_chars, max(6, max_chars - 14), -1):
+            if rest[sep_idx - 1] in ("-", "_", "/", " "):
+                cut = sep_idx
+                break
+        lines.append(rest[:cut])
+        rest = rest[cut:]
+    if "".join(lines) != text:
+        return None
+    if any(_estimate_text_width_mm(line, font_size_mm, mono=True) > max_width_mm for line in lines):
+        return None
+    return lines
+
+
+def _layout_identifier_lines(
+    prefix: str,
+    identifier: str,
+    *,
+    max_width_mm: float,
+    single_line_sizes: tuple[float, ...],
+    multi_line_sizes: tuple[float, ...],
+    max_lines: int = 2,
+) -> tuple[list[str], float]:
+    """Rozloží identifikační údaj (S/N, Spis, ID štítku) v PLNÉM znění bez zkrácení; jinak odmítne 422."""
+    raw_id = str(identifier or "")
+    full = f"{prefix}{raw_id}"
+    for fs in single_line_sizes:
+        if _estimate_text_width_mm(full, fs, mono=True) <= max_width_mm:
+            return [full], fs
+    for fs in multi_line_sizes:
+        wrapped = _wrap_exact_text(full, max_width_mm, fs, max_lines=max_lines)
+        if wrapped is not None:
+            return wrapped, fs
+    raise TerminalProblem(
+        422,
+        f"Identifikátor '{raw_id}' nelze v plném znění bez zkrácení umístit na štítek 100×60 mm.",
+        error_code="IDENTIFIKATOR_PRILIS_DLOUHY",
+        details={"identifier": raw_id, "prefix": prefix},
+    )
+
+
+def _validate_printer_job_id(printer_job_id: str) -> str:
+    """Ověří reálné neprázdné potvrzení tiskárny a odmítne simulované/placeholder hodnoty."""
+    cleaned = str(printer_job_id or "").strip()
+    if not cleaned:
+        raise TerminalProblem(
+            422,
+            "Potvrzení fyzického tisku vyžaduje identifikátor tiskové úlohy / stroje (printer_job_id).",
+            error_code="CHYBI_POTVRZENI_TISKU",
+        )
+    if _SIMULATED_PRINTER_RE.search(cleaned) or not _PRINTER_JOB_ID_RE.fullmatch(cleaned):
+        raise TerminalProblem(
+            422,
+            f"Neplatné nebo simulované potvrzení tiskárny '{cleaned}' — vyžaduje se skutečné ID tiskové úlohy.",
+            error_code="NEPLATNE_POTVRZENI_TISKARNY",
+            details={"printer_job_id": cleaned},
+        )
+    return cleaned
+
+
+def _build_label_verify_url(*, label_id: str, version: int, serial_number: str) -> str:
+    """Sestaví URL-enkódovanou veřejnou ověřovací adresu konkrétní verze štítku bez údajů spisu."""
+    qs = urlencode(
+        {
+            "id": str(label_id),
+            "verze": str(int(version)),
+            "sn": str(serial_number),
+        }
+    )
+    return f"https://www.polarita.cz/dilna/stitek/overit?{qs}"
+
+
+PUBLIC_STATUS_MESSAGES: dict[str, str] = {
+    "PLATNY": "Štítek je platný a prošel výstupní kontrolou výrobce.",
+    "ZNEPLATNENO": "Tento štítek byl výrobcem zneplatněn — nepoužívejte jej a vyžádejte si náhradní štítek od výrobce.",
+    "CEKA_NA_VYSTUPNI_KONTROLU": "Štítek čeká na dokončení výstupní kontroly výrobce a není dosud uvolněn.",
+    "ZAMITNUTO_QC": "Štítek neprošel výstupní kontrolou výrobce a nebyl uvolněn k použití.",
+    "NEVYDANO": "Štítek nebyl dosud fyzicky vydán.",
+    "NENALEZENO": "Štítek nebyl v evidenci výrobce nalezen.",
+}
+
+
+def _sql_lit(val: Any) -> str:
+    if val is None:
+        return "NULL"
+    if isinstance(val, bool):
+        return "TRUE" if val else "FALSE"
+    if isinstance(val, int):
+        return str(val)
+    text = str(val).replace("\x00", "")
+    return "'" + text.replace("'", "''") + "'"
+
+
+class InMemoryLabelRegistryStore:
+    """In-memory úložiště veřejného registru štítků pro izolované testy (vč. sdílení přes restart služby)."""
+
+    def __init__(self) -> None:
+        self.rows: dict[tuple[str, int], dict[str, Any]] = {}
+
+    def ensure_table(self) -> None:
+        return None
+
+    def _apply_upsert_to_map(self, target_rows: dict[tuple[str, int], dict[str, Any]], record: dict[str, Any]) -> None:
+        key = (str(record["label_id"]), int(record["label_version"]))
+        new_unit = str(record.get("unit_id") or "")
+        new_mfr = str(record.get("manufacturer_name") or "")
+        new_status = str(record.get("status") or "READY_FOR_PRINT")
+        new_replaced = str(record.get("replaced_by_label_id") or "").strip() or None
+
+        # Ochrana proti přepisu jiným kusem/výrobcem, neměnnost stavu REVOKED a neměnnost replaced_by_label_id
+        for (lid, _ver), existing in target_rows.items():
+            if lid != key[0]:
+                continue
+            if existing.get("unit_id") != new_unit or existing.get("manufacturer_name") != new_mfr:
+                raise TerminalProblem(
+                    409,
+                    "Štítek s tímto ID již patří jinému kusu nebo výrobci a nelze jej přepsat.",
+                    error_code="STITEK_NELZE_PREPISOVAT",
+                    details={"label_id": key[0]},
+                )
+        existing_exact = target_rows.get(key)
+        if existing_exact is not None:
+            if existing_exact.get("status") == "REVOKED" and new_status != "REVOKED":
+                raise TerminalProblem(
+                    409,
+                    "Zneplatněný štítek (REVOKED) je trvale neměnný a nelze jej přepsat na platný stav.",
+                    error_code="STITEK_NELZE_PREPISOVAT",
+                    details={"label_id": key[0], "label_version": key[1]},
+                )
+            old_replaced = str(existing_exact.get("replaced_by_label_id") or "").strip() or None
+            if old_replaced and new_replaced and old_replaced != new_replaced:
+                raise TerminalProblem(
+                    409,
+                    "Jednou zapsaná vazba náhradního štítku (replaced_by_label_id) je trvale neměnná.",
+                    error_code="STITEK_NELZE_PREPISOVAT",
+                    details={"label_id": key[0], "label_version": key[1]},
+                )
+            eff_replaced = old_replaced or new_replaced
+            eff_revoked_at = existing_exact.get("revoked_at") or record.get("revoked_at")
+        else:
+            eff_replaced = new_replaced
+            eff_revoked_at = record.get("revoked_at")
+
+        # Ukládáme pouze veřejná ověřovací metadata (nikdy case_id ani interní důvody).
+        target_rows[key] = {
+            "label_id": key[0],
+            "label_version": key[1],
+            "label_type": str(record.get("label_type") or "CE_NAMEPLATE"),
+            "unit_id": new_unit,
+            "serial_number": str(record.get("serial_number") or ""),
+            "type_designation": str(record.get("type_designation") or ""),
+            "manufacturer_name": new_mfr,
+            "datum_vyroby": str(record.get("datum_vyroby") or ""),
+            "product_standard": str(record.get("product_standard") or ""),
+            "template_version": str(record.get("template_version") or ""),
+            "artwork_sha256": str(record.get("artwork_sha256") or ""),
+            "status": new_status,
+            "vystupni_kontrola_ok": bool(record.get("vystupni_kontrola_ok")),
+            "printed_at": record.get("printed_at"),
+            "revoked_at": eff_revoked_at,
+            "replaced_by_label_id": eff_replaced,
+            "nahrazuje_stitek_id": record.get("nahrazuje_stitek_id"),
+            "is_sample": bool(record.get("is_sample", False)),
+        }
+
+    def upsert_labels_atomic(self, records: Sequence[dict[str, Any]]) -> None:
+        if not records:
+            return
+        staged = deepcopy(self.rows)
+        for rec in records:
+            self._apply_upsert_to_map(staged, rec)
+        self.rows = staged
+
+    def upsert_label(self, record: dict[str, Any]) -> None:
+        self.upsert_labels_atomic([record])
+
+    def get_label(self, label_id: str, version: int | None = None) -> dict[str, Any] | None:
+        wanted = str(label_id or "").strip()
+        if version is not None:
+            row = self.rows.get((wanted, int(version)))
+            return dict(row) if row is not None else None
+        matches = [r for (lid, _v), r in self.rows.items() if lid == wanted]
+        if not matches:
+            return None
+        matches.sort(key=lambda r: int(r["label_version"]), reverse=True)
+        return dict(matches[0])
+
+    def list_labels(
+        self, *, unit_id: str | None = None, serial_number: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for row in self.rows.values():
+            if unit_id is not None and row.get("unit_id") != unit_id:
+                continue
+            if serial_number is not None and row.get("serial_number") != serial_number:
+                continue
+            out.append(dict(row))
+        out.sort(key=lambda r: (str(r.get("printed_at") or ""), int(r.get("label_version") or 0), str(r.get("label_id") or "")), reverse=True)
+        return out[:limit]
+
+    def delete_label(self, label_id: str, *, only_sample: bool = True) -> int:
+        to_del = [
+            k for k, r in self.rows.items()
+            if k[0] == label_id and (not only_sample or r.get("is_sample"))
+        ]
+        for k in to_del:
+            del self.rows[k]
+        return len(to_del)
+
+
+class LabelRegistryPgStore:
+    """Trvalý PostgreSQL registr štítků (`polarita_vlna34.dilna_stitky` v `db_erp_lhutnik`)."""
+
+    DDL_SQL = """
+CREATE SCHEMA IF NOT EXISTS polarita_vlna34;
+CREATE TABLE IF NOT EXISTS polarita_vlna34.dilna_stitky (
+    label_id TEXT NOT NULL,
+    label_version INTEGER NOT NULL DEFAULT 1 CHECK (label_version >= 1),
+    label_type TEXT NOT NULL DEFAULT 'CE_NAMEPLATE',
+    unit_id TEXT NOT NULL DEFAULT '',
+    serial_number TEXT NOT NULL,
+    type_designation TEXT NOT NULL DEFAULT '',
+    manufacturer_name TEXT NOT NULL DEFAULT '',
+    datum_vyroby TEXT NOT NULL DEFAULT '',
+    product_standard TEXT NOT NULL DEFAULT '',
+    template_version TEXT NOT NULL DEFAULT '',
+    artwork_sha256 TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'READY_FOR_PRINT',
+    vystupni_kontrola_ok BOOLEAN NOT NULL DEFAULT FALSE,
+    printed_at TEXT,
+    revoked_at TEXT,
+    replaced_by_label_id TEXT,
+    nahrazuje_stitek_id TEXT,
+    is_sample BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (label_id, label_version)
+);
+CREATE INDEX IF NOT EXISTS dilna_stitky_sn_idx ON polarita_vlna34.dilna_stitky (serial_number);
+CREATE UNIQUE INDEX IF NOT EXISTS dilna_stitky_unit_type_ver_uq
+    ON polarita_vlna34.dilna_stitky (unit_id, label_type, label_version)
+    WHERE unit_id <> '';
+"""
+
+    def __init__(self, *, vm: str = "postgres-test", database: str = "db_erp_lhutnik", timeout: float = 25.0) -> None:
+        self.vm = vm
+        self.database = database
+        self.timeout = timeout
+        self._table_ready = False
+
+    def _run_psql(self, sql: str) -> str:
+        cmd = [
+            "incus",
+            "exec",
+            "-T",
+            self.vm,
+            "--",
+            "runuser",
+            "-u",
+            "postgres",
+            "--",
+            "psql",
+            "-XqAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-d",
+            self.database,
+        ]
+        done = subprocess.run(cmd, input=sql, capture_output=True, text=True, timeout=self.timeout)
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout or "").strip()
+            raise RuntimeError(f"PostgreSQL dotaz ({self.vm}/{self.database}) selhal: {detail}")
+        return done.stdout.strip()
+
+    def ensure_table(self) -> None:
+        if not self._table_ready:
+            self._run_psql(self.DDL_SQL)
+            self._table_ready = True
+
+    def _build_upsert_stmt(self, record: dict[str, Any]) -> str:
+        lid_lit = _sql_lit(record["label_id"])
+        ver_lit = _sql_lit(int(record["label_version"]))
+        return f"""
+    INSERT INTO polarita_vlna34.dilna_stitky (
+        label_id, label_version, label_type, unit_id, serial_number, type_designation,
+        manufacturer_name, datum_vyroby, product_standard, template_version, artwork_sha256,
+        status, vystupni_kontrola_ok, printed_at, revoked_at, replaced_by_label_id,
+        nahrazuje_stitek_id, is_sample, updated_at
+    ) VALUES (
+        {lid_lit}, {ver_lit},
+        {_sql_lit(record.get("label_type") or "CE_NAMEPLATE")}, {_sql_lit(record.get("unit_id") or "")},
+        {_sql_lit(record.get("serial_number") or "")}, {_sql_lit(record.get("type_designation") or "")},
+        {_sql_lit(record.get("manufacturer_name") or "")}, {_sql_lit(record.get("datum_vyroby") or "")},
+        {_sql_lit(record.get("product_standard") or "")}, {_sql_lit(record.get("template_version") or "")},
+        {_sql_lit(record.get("artwork_sha256") or "")}, {_sql_lit(record.get("status") or "READY_FOR_PRINT")},
+        {_sql_lit(bool(record.get("vystupni_kontrola_ok")))},
+        {_sql_lit(record.get("printed_at"))}, {_sql_lit(record.get("revoked_at"))},
+        {_sql_lit(record.get("replaced_by_label_id"))}, {_sql_lit(record.get("nahrazuje_stitek_id"))},
+        {_sql_lit(bool(record.get("is_sample", False)))}, now()
+    )
+    ON CONFLICT (label_id, label_version) DO UPDATE SET
+        label_type = EXCLUDED.label_type,
+        serial_number = EXCLUDED.serial_number,
+        type_designation = EXCLUDED.type_designation,
+        datum_vyroby = EXCLUDED.datum_vyroby,
+        product_standard = EXCLUDED.product_standard,
+        template_version = EXCLUDED.template_version,
+        artwork_sha256 = EXCLUDED.artwork_sha256,
+        status = EXCLUDED.status,
+        vystupni_kontrola_ok = EXCLUDED.vystupni_kontrola_ok,
+        printed_at = EXCLUDED.printed_at,
+        revoked_at = COALESCE(polarita_vlna34.dilna_stitky.revoked_at, EXCLUDED.revoked_at),
+        replaced_by_label_id = COALESCE(
+            NULLIF(polarita_vlna34.dilna_stitky.replaced_by_label_id, ''),
+            NULLIF(EXCLUDED.replaced_by_label_id, '')
+        ),
+        nahrazuje_stitek_id = EXCLUDED.nahrazuje_stitek_id,
+        is_sample = EXCLUDED.is_sample,
+        updated_at = now()
+    WHERE polarita_vlna34.dilna_stitky.unit_id = EXCLUDED.unit_id
+      AND polarita_vlna34.dilna_stitky.manufacturer_name = EXCLUDED.manufacturer_name
+      AND (polarita_vlna34.dilna_stitky.status <> 'REVOKED' OR EXCLUDED.status = 'REVOKED')
+      AND (
+          COALESCE(polarita_vlna34.dilna_stitky.replaced_by_label_id, '') = ''
+          OR COALESCE(EXCLUDED.replaced_by_label_id, '') = ''
+          OR polarita_vlna34.dilna_stitky.replaced_by_label_id = EXCLUDED.replaced_by_label_id
+      );
+    GET DIAGNOSTICS v_rc = ROW_COUNT;
+    IF v_rc <> 1 THEN
+        RAISE EXCEPTION 'STITEK_NELZE_PREPISOVAT:%:%', {lid_lit}, {ver_lit};
+    END IF;"""
+
+    def build_upsert_labels_sql(self, records: Sequence[dict[str, Any]]) -> str:
+        """Vrátí PL/pgSQL blok `DO ... END;` pro vložení do nadřazené atomické SQL transakce."""
+        if not records:
+            return ""
+        stmts = "\n".join(self._build_upsert_stmt(rec) for rec in records)
+        tag = f"$poltx_{secrets.token_hex(6)}$"
+        while tag in stmts:
+            tag = f"$poltx_{secrets.token_hex(6)}$"
+        return (
+            f"DO {tag}\n"
+            f"DECLARE\n"
+            f"    v_rc integer;\n"
+            f"BEGIN\n"
+            f"{stmts}\n"
+            f"END {tag};"
+        )
+
+    def upsert_labels_atomic(
+        self,
+        records: Sequence[dict[str, Any]],
+        *,
+        extra_sql_statements: Sequence[str] = (),
+        advisory_lock_key: str | None = None,
+        advisory_lock_keys: Sequence[str] = (),
+    ) -> None:
+        extras = [str(s).strip() for s in extra_sql_statements if str(s or "").strip()]
+        if not records and not extras:
+            return
+        self.ensure_table()
+        parts: list[str] = ["BEGIN;"]
+        lock_keys = sorted({k for k in ([advisory_lock_key] if advisory_lock_key else []) + list(advisory_lock_keys) if k})
+        for lk in lock_keys:
+            parts.append(f"SELECT pg_advisory_xact_lock(hashtextextended({_sql_lit(lk)}, 0));")
+        if records:
+            parts.append(self.build_upsert_labels_sql(records))
+        for stmt in extras:
+            parts.append(stmt if stmt.endswith(";") else stmt + ";")
+        parts.append("COMMIT;")
+        sql = "\n".join(parts) + "\n"
+        try:
+            self._run_psql(sql)
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "STITEK_NELZE_PREPISOVAT" in msg:
+                raise TerminalProblem(
+                    409,
+                    "Štítek nelze přepsat: je již trvale zneplatněn (REVOKED), má zapsanou náhradu, nebo patří jinému kusu/výrobci.",
+                    error_code="STITEK_NELZE_PREPISOVAT",
+                    details={"count": len(records), "detail": msg},
+                ) from exc
+            if "KUS_NELZE_PREPISOVAT" in msg:
+                raise TerminalProblem(
+                    409,
+                    "Rozváděč s tímto unit_id již patří jinému spisu nebo výrobci a nelze jej přepsat.",
+                    error_code="KUS_NELZE_PREPISOVAT",
+                    details={"detail": msg},
+                ) from exc
+            if "KONFLIKT_SOUBEZNEHO_ZAPISU" in msg or "dilna_stitky_unit_type_ver_uq" in msg:
+                raise TerminalProblem(
+                    409,
+                    "Souběžný zápis nebo duplicitní verze štítku pro tentýž kus byla odmítnuta — obnovte stav kusu.",
+                    error_code="KONFLIKT_SOUBEZNEHO_TISKU",
+                    details={"detail": msg},
+                ) from exc
+            if "NEJNOVJESI_OVERENI_NEVYHOVUJE" in msg:
+                raise TerminalProblem(
+                    422,
+                    "Nejnovější kusové ověření rozváděče v databázi nevyhovělo nebo nemá podepsané prohlášení — operace se štítkem je zablokována.",
+                    error_code="NEJNOVJESI_OVERENI_NEVYHOVUJE",
+                    details={"detail": msg},
+                ) from exc
+            raise
+
+    def upsert_label(self, record: dict[str, Any]) -> None:
+        self.upsert_labels_atomic([record])
+
+    def get_label(self, label_id: str, version: int | None = None) -> dict[str, Any] | None:
+        """Čistě READ-ONLY čtení štítku (žádné DDL / ensure_table — funguje i v default_transaction_read_only=on)."""
+        where = f"label_id = {_sql_lit(str(label_id or '').strip())}"
+        if version is not None:
+            where += f" AND label_version = {_sql_lit(int(version))}"
+        sql = f"""
+SELECT coalesce(
+    (SELECT row_to_json(t)::text FROM (
+        SELECT label_id, label_version, label_type, unit_id, serial_number, type_designation,
+               manufacturer_name, datum_vyroby, product_standard, template_version,
+               artwork_sha256, status, vystupni_kontrola_ok, printed_at, revoked_at,
+               replaced_by_label_id, nahrazuje_stitek_id, is_sample
+        FROM polarita_vlna34.dilna_stitky
+        WHERE {where}
+        ORDER BY label_version DESC
+        LIMIT 1
+    ) t),
+    ''
+);
+"""
+        try:
+            raw = self._run_psql(sql)
+        except RuntimeError as exc:
+            if "does not exist" in str(exc):
+                return None
+            raise
+        if not raw:
+            return None
+        return json.loads(raw)
+
+    def list_labels(
+        self, *, unit_id: str | None = None, serial_number: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Čistě READ-ONLY výpis štítků bez DDL."""
+        conds = ["TRUE"]
+        if unit_id is not None:
+            conds.append(f"unit_id = {_sql_lit(unit_id)}")
+        if serial_number is not None:
+            conds.append(f"serial_number = {_sql_lit(serial_number)}")
+        sql = f"""
+SELECT coalesce(
+    (SELECT json_agg(t)::text FROM (
+        SELECT label_id, label_version, label_type, unit_id, serial_number, type_designation,
+               manufacturer_name, datum_vyroby, product_standard, template_version,
+               artwork_sha256, status, vystupni_kontrola_ok, printed_at, revoked_at,
+               replaced_by_label_id, nahrazuje_stitek_id, is_sample
+        FROM polarita_vlna34.dilna_stitky
+        WHERE {' AND '.join(conds)}
+        ORDER BY updated_at DESC, label_version DESC
+        LIMIT {int(max(1, min(limit, 500)))}
+    ) t),
+    '[]'
+);
+"""
+        try:
+            raw = self._run_psql(sql)
+        except RuntimeError as exc:
+            if "does not exist" in str(exc):
+                return []
+            raise
+        if not raw:
+            return []
+        return json.loads(raw)
+
+    def delete_label(self, label_id: str, *, only_sample: bool = True) -> None:
+        self.ensure_table()
+        cond = f"label_id = {_sql_lit(label_id)}"
+        if only_sample:
+            cond += " AND is_sample = TRUE"
+        self._run_psql(f"DELETE FROM polarita_vlna34.dilna_stitky WHERE {cond};")
+
+
+def format_public_label_response(
+    record: dict[str, Any],
+    *,
+    prerequisites_valid: bool = True,
+) -> dict[str, Any]:
+    """Sestaví čistou veřejnou odpověď bez case_id a bez interního důvodu stažení."""
+    raw_status = str(record.get("status") or "")
+    if raw_status == "REVOKED":
+        stav = "ZNEPLATNENO"
+        valid = False
+    elif raw_status == "PRINTED" and record.get("vystupni_kontrola_ok") is True and prerequisites_valid:
+        stav = "PLATNY"
+        valid = True
+    elif raw_status == "AWAITING_QC":
+        stav = "CEKA_NA_VYSTUPNI_KONTROLU"
+        valid = False
+    elif raw_status == "QC_FAILED":
+        stav = "ZAMITNUTO_QC"
+        valid = False
+    else:
+        stav = "NEVYDANO"
+        valid = False
+
+    ver_num = int(record.get("label_version") or record.get("version") or 1)
+    label_id = str(record.get("label_id") or "")
+    sn = str(record.get("serial_number") or "")
+    return {
+        "label_id": label_id,
+        "label_type": str(record.get("label_type") or ""),
+        "version": ver_num,
+        "stav": stav,
+        "valid": valid,
+        "verejna_zprava": PUBLIC_STATUS_MESSAGES[stav],
+        "manufacturer_name": str(record.get("manufacturer_name") or ""),
+        "type_designation": str(record.get("type_designation") or ""),
+        "serial_number": sn,
+        "datum_vyroby": str(record.get("datum_vyroby") or ""),
+        "product_standard": str(record.get("product_standard") or ""),
+        "template_version": str(record.get("template_version") or ""),
+        "artwork_sha256": str(record.get("artwork_sha256") or ""),
+        "printed_at": record.get("printed_at"),
+        "revoked_at": record.get("revoked_at"),
+        "replaced_by_label_id": record.get("replaced_by_label_id") or None,
+        "nahrazuje_stitek_id": record.get("nahrazuje_stitek_id") or None,
+        "is_sample": bool(record.get("is_sample", False)),
+        "verify_path": "/dilna/stitek/overit?" + urlencode({"id": label_id, "verze": str(ver_num), "sn": sn}),
+    }
+
+
+def verify_label_from_store(
+    store: Any,
+    *,
+    label_id: str,
+    version: int | None = None,
+    serial_number: str | None = None,
+    artwork_sha256: str | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Veřejně ověří štítek z trvalého úložiště (bez interních detailů spisu ani důvodů stažení)."""
+    wanted_id = str(label_id or "").strip()
+    if not wanted_id:
+        return 400, {
+            "stav": "CHYBI_PARAMETR",
+            "valid": False,
+            "error_code": "CHYBI_ID_STITKU",
+            "verejna_zprava": "Zadejte identifikátor štítku (parametr id) nebo naskenujte QR kód na štítku.",
+        }
+    rec = store.get_label(wanted_id, version=version)
+    if rec is None:
+        return 404, {
+            "label_id": wanted_id,
+            "version": version,
+            "stav": "NENALEZENO",
+            "valid": False,
+            "error_code": "STITEK_NENALEZEN",
+            "verejna_zprava": PUBLIC_STATUS_MESSAGES["NENALEZENO"],
+        }
+    if serial_number is not None and str(serial_number) != str(rec.get("serial_number") or ""):
+        return 409, {
+            "label_id": wanted_id,
+            "stav": "NESOULAD",
+            "valid": False,
+            "error_code": "STITEK_SN_NESOUHLASI",
+            "verejna_zprava": "Sériové číslo v ověřovacím odkazu nesouhlasí se zaevidovaným štítkem.",
+        }
+    if artwork_sha256 is not None and str(artwork_sha256).strip().lower() != str(rec.get("artwork_sha256") or "").lower():
+        return 409, {
+            "label_id": wanted_id,
+            "stav": "NESOULAD",
+            "valid": False,
+            "error_code": "NESOULAD_OTISKU_GRAFIKY",
+            "verejna_zprava": "Otisk grafiky štítku nesouhlasí s evidovanou verzí.",
+        }
+    return 200, format_public_label_response(rec)
+
+
+def handle_public_label_verify(store: Any, target_url: str) -> tuple[int, dict[str, Any]]:
+    """Parsuje veřejný dotaz `/dilna/stitek/overit?id=...&verze=...&sn=...` a ověří jej proti úložišti."""
+    parsed = urlsplit(str(target_url or ""))
+    if parsed.path != "/dilna/stitek/overit":
+        return 404, {
+            "stav": "NENALEZENO",
+            "valid": False,
+            "error_code": "NEZNAMA_CESTA",
+            "verejna_zprava": "Neznámá ověřovací cesta.",
+        }
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    label_id = (params.get("id") or [""])[0]
+    ver_raw = (params.get("verze") or [None])[0]
+    sn_raw = (params.get("sn") or [None])[0]
+    sha_raw = (params.get("sha256") or [None])[0]
+    version: int | None = None
+    if ver_raw not in (None, ""):
+        try:
+            version = int(ver_raw)
+        except ValueError:
+            return 400, {
+                "stav": "CHYBA_VSTUPU",
+                "valid": False,
+                "error_code": "NEPLATNA_VERZE",
+                "verejna_zprava": "Parametr verze štítku musí být celé číslo.",
+            }
+    return verify_label_from_store(
+        store,
+        label_id=label_id,
+        version=version,
+        serial_number=sn_raw,
+        artwork_sha256=sha_raw,
+    )
+
+
+def render_label_verify_html(status_code: int, payload: dict[str, Any]) -> str:
+    """Vykreslí přehlednou veřejnou HTML stránku ověření štítku rozváděče."""
+    stav = str(payload.get("stav") or "NENALEZENO")
+    msg = str(payload.get("verejna_zprava") or PUBLIC_STATUS_MESSAGES.get(stav, ""))
+    badge_colors = {
+        "PLATNY": ("#166534", "#dcfce7", "#86efac"),
+        "ZNEPLATNENO": ("#991b1b", "#fee2e2", "#fca5a5"),
+        "CEKA_NA_VYSTUPNI_KONTROLU": ("#92400e", "#fef3c7", "#fcd34d"),
+        "ZAMITNUTO_QC": ("#991b1b", "#fee2e2", "#fca5a5"),
+        "NEVYDANO": ("#334155", "#f1f5f9", "#cbd5e1"),
+        "NENALEZENO": ("#991b1b", "#fef2f2", "#fecaca"),
+    }
+    fg, bg, br = badge_colors.get(stav, ("#334155", "#f1f5f9", "#cbd5e1"))
+    rows_html: list[str] = []
+    field_map = (
+        ("ID štítku", "label_id"),
+        ("Verze štítku", "version"),
+        ("Výrobce", "manufacturer_name"),
+        ("Typ rozváděče", "type_designation"),
+        ("Sériové číslo (S/N)", "serial_number"),
+        ("Datum výroby", "datum_vyroby"),
+        ("Výrobková norma", "product_standard"),
+        ("Šablona", "template_version"),
+        ("Nahrazen štítkem", "replaced_by_label_id"),
+        ("Nahrazuje štítek", "nahrazuje_stitek_id"),
+        ("Otisk grafiky (SHA-256)", "artwork_sha256"),
+    )
+    for label, key in field_map:
+        val = payload.get(key)
+        if val not in (None, ""):
+            rows_html.append(
+                f"<tr><th>{escape(label)}</th><td><code>{escape(str(val))}</code></td></tr>"
+            )
+    sample_note = (
+        '<p class="sample">Upozornění: tento záznam je označen jako zkušební vzor (is_sample).</p>'
+        if payload.get("is_sample")
+        else ""
+    )
+    table_block = f"<table><tbody>{''.join(rows_html)}</tbody></table>" if rows_html else ""
+    return (
+        "<!doctype html>\n"
+        '<html lang="cs"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>Ověření výrobního štítku · {escape(stav)} · Polarita s.r.o.</title>"
+        "<style>"
+        "body{font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:24px}"
+        ".card{max-width:680px;margin:0 auto;background:#fff;border:1px solid #cbd5e1;border-radius:12px;padding:24px;box-shadow:0 2px 10px rgba(15,23,42,.05)}"
+        f".badge{{display:inline-block;padding:6px 12px;border-radius:999px;font-weight:700;font-size:14px;color:{fg};background:{bg};border:1px solid {br}}}"
+        "h1{font-size:20px;margin:0 0 12px}p.msg{font-size:15px;line-height:1.5;margin:14px 0}"
+        "table{width:100%;border-collapse:collapse;margin-top:14px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #e2e8f0;font-size:14px}"
+        "th{color:#475569;width:38%}code{word-break:break-all;font-size:13px}"
+        ".sample{margin-top:14px;padding:8px 12px;background:#fffbeb;border:1px solid #fcd34d;border-radius:8px;font-size:13px;color:#92400e}"
+        ".foot{margin-top:18px;font-size:12px;color:#64748b}"
+        "</style></head><body><main class=\"card\">"
+        "<h1>Ověření výrobního štítku rozváděče · Polarita s.r.o.</h1>"
+        f'<div class="badge" data-status="{escape(stav)}" data-http="{int(status_code)}">{escape(stav)}</div>'
+        f'<p class="msg">{escape(msg)}</p>'
+        f"{sample_note}{table_block}"
+        '<p class="foot">Veřejné ověření pravosti štítku. Neobsahuje citlivé údaje zakázky ani spisu.</p>'
+        "</main></body></html>\n"
+    )
+
+
 def _render_label_artwork_svg(
     *,
     label_id: str,
@@ -276,41 +1447,225 @@ def _render_label_artwork_svg(
     datum_vyroby: str,
     product_standard: str,
     template_version: str,
+    label_version: int = 1,
     nahrazuje_stitek_id: str = "",
 ) -> tuple[bytes, str]:
-    """Vygeneruje skutečný tiskový soubor štítku (SVG v měřítku 1:1 v mm) a jeho grafický SHA-256."""
-    qr_target = f"https://polarita.cz/lhutnik/spisy?spis={unit.case_id}&amp;sn={unit.serial_number}"
-    reprint_line = (
-        f'<text x="5" y="54" font-family="monospace" font-size="2.6" fill="#334155">'
-        f'Dotisk — nahrazuje: {escape(nahrazuje_stitek_id)}</text>'
-        if nahrazuje_stitek_id
-        else ""
+    """Vygeneruje skutečný tiskový soubor štítku (SVG 100×60 mm v měřítku 1:1 s reálným QR, bez výpustek)."""
+    left_w = 60.5    # Striktně uvnitř x = 4..64.5 mm (< 66 mm i v reálném DejaVu Sans, 5.5 mm od QR 70 mm)
+    bottom_w = 90.5  # Striktně uvnitř x = 4..94.5 mm (< 96 mm uvnitř 100 mm štítku)
+
+    # Výrobce, typ, norma i identifikátory NIKDY nezkracujeme výpustkou '…' — bezztrátové zalomení nebo 422.
+    mfr_lines, fs_mfr = _layout_lossless_text(
+        manufacturer_name,
+        field_label="manufacturer_name",
+        max_width_mm=left_w,
+        single_line_sizes=(3.0, 2.7, 2.4, 2.15),
+        multi_line_sizes=(2.45, 2.2, 1.95, 1.75),
+        max_lines=2,
+        bold=True,
     )
+    typ_lines, fs_typ = _layout_lossless_text(
+        f"Typ: {unit.type_designation}",
+        field_label="type_designation",
+        max_width_mm=left_w,
+        single_line_sizes=(2.3, 2.1, 1.9),
+        multi_line_sizes=(2.05, 1.85, 1.7, 1.55),
+        max_lines=2,
+    )
+    druh_lines, fs_druh = _layout_lossless_text(
+        f"Štítek: {label_type} · V{int(label_version)}",
+        field_label="label_type",
+        max_width_mm=left_w,
+        single_line_sizes=(2.1, 1.9, 1.75),
+        multi_line_sizes=(1.75,),
+        max_lines=1,
+    )
+    sn_lines, fs_sn = _layout_identifier_lines(
+        "S/N: ",
+        unit.serial_number,
+        max_width_mm=left_w,
+        single_line_sizes=(2.2, 2.0),
+        multi_line_sizes=(2.0, 1.85, 1.7, 1.55),
+        max_lines=2,
+    )
+    spis_lines, fs_spis = _layout_identifier_lines(
+        "Spis: ",
+        unit.case_id,
+        max_width_mm=left_w,
+        single_line_sizes=(2.15, 1.95, 1.8),
+        multi_line_sizes=(1.8, 1.65),
+        max_lines=2,
+    )
+    el_lines, fs_el = _layout_lossless_text(
+        f"Un: {unit.rated_voltage} | InA: {unit.rated_current}",
+        field_label="electrical_params",
+        max_width_mm=left_w,
+        single_line_sizes=(2.05, 1.9, 1.75),
+        multi_line_sizes=(1.8, 1.65),
+        max_lines=2,
+    )
+    ip_dt_lines, fs_ip_dt = _layout_lossless_text(
+        f"Krytí: {unit.ip_rating} | Výroba: {datum_vyroby}",
+        field_label="ip_and_date",
+        max_width_mm=left_w,
+        single_line_sizes=(2.05, 1.9, 1.75),
+        multi_line_sizes=(1.8, 1.65),
+        max_lines=2,
+    )
+    norm_lines, fs_norm = _layout_lossless_text(
+        f"Norma: {product_standard}",
+        field_label="product_standard",
+        max_width_mm=left_w,
+        single_line_sizes=(2.0, 1.85, 1.7),
+        multi_line_sizes=(1.85, 1.7, 1.55, 1.45),
+        max_lines=2,
+    )
+
+    # Identifikátory ve spodní liště NIKDY nezkracujeme — zalomení nebo zmenšení písma, jinak 422.
+    id_lines, fs_id = _layout_identifier_lines(
+        "ID: ",
+        label_id,
+        max_width_mm=bottom_w,
+        single_line_sizes=(1.9, 1.75, 1.65, 1.55),
+        multi_line_sizes=(1.65, 1.55),
+        max_lines=2,
+    )
+    tpl_lines, fs_tpl = _layout_lossless_text(
+        f"Šablona: {template_version}",
+        field_label="template_version",
+        max_width_mm=bottom_w,
+        single_line_sizes=(1.85, 1.7, 1.55),
+        multi_line_sizes=(1.55,),
+        max_lines=1,
+        mono=True,
+    )
+    reprint_lines: list[str] = []
+    fs_reprint = 1.75
+    if nahrazuje_stitek_id:
+        reprint_lines, fs_reprint = _layout_identifier_lines(
+            "Nahrazuje: ",
+            nahrazuje_stitek_id,
+            max_width_mm=bottom_w,
+            single_line_sizes=(1.8, 1.65, 1.55, 1.45),
+            multi_line_sizes=(1.55,),
+            max_lines=1,
+        )
+
+    qr_payload = _build_label_verify_url(
+        label_id=label_id,
+        version=label_version,
+        serial_number=unit.serial_number,
+    )
+    qr_matrix, qr_version = encode_qr_matrix(qr_payload)
+    qr_n = len(qr_matrix)
+    qr_x, qr_y, qr_size, qr_quiet = 70.0, 8.0, 26.0, 4
+    qr_path_d, qr_mod_mm = _qr_matrix_to_svg_path(
+        qr_matrix,
+        x_mm=qr_x,
+        y_mm=qr_y,
+        box_size_mm=qr_size,
+        quiet_modules=qr_quiet,
+    )
+
+    left_svg_lines: list[str] = []
+    y_cursor = 6.8
+
+    def _emit_block(lines: list[str], fs: float, *, family: str = "sans-serif", fill: str = "#0f172a", bold: bool = False, gap_after: float = 1.05) -> None:
+        nonlocal y_cursor
+        w_attr = ' font-weight="bold"' if bold else ""
+        line_step = round(max(fs * 1.22, 2.2), 2)
+        for idx, text_line in enumerate(lines):
+            left_svg_lines.append(
+                f'    <text x="4" y="{y_cursor:.2f}" font-family="{family}" font-size="{fs:.2f}"{w_attr} fill="{fill}">{escape(text_line)}</text>'
+            )
+            y_cursor = round(y_cursor + (line_step if idx + 1 < len(lines) else line_step + gap_after), 2)
+
+    _emit_block(mfr_lines, fs_mfr, bold=True, gap_after=0.95)
+    _emit_block(typ_lines, fs_typ, gap_after=0.75)
+    _emit_block(druh_lines, fs_druh, fill="#334155", gap_after=0.75)
+    _emit_block(sn_lines, fs_sn, family="monospace", gap_after=0.75)
+    _emit_block(spis_lines, fs_spis, family="monospace", gap_after=0.75)
+    _emit_block(el_lines, fs_el, gap_after=0.75)
+    _emit_block(ip_dt_lines, fs_ip_dt, gap_after=0.75)
+    _emit_block(norm_lines, fs_norm, gap_after=0.0)
+
+    bottom_svg_lines: list[str] = [
+        f'    <text x="4" y="50.2" font-family="monospace" font-size="{fs_tpl:.2f}" fill="#334155">{escape(tpl_lines[0])}</text>',
+    ]
+    if len(id_lines) == 1:
+        bottom_svg_lines.append(
+            f'    <text x="4" y="53.3" font-family="monospace" font-size="{fs_id:.2f}" fill="#0f172a">{escape(id_lines[0])}</text>'
+        )
+        if reprint_lines:
+            bottom_svg_lines.append(
+                f'    <text x="4" y="56.3" font-family="monospace" font-size="{fs_reprint:.2f}" fill="#475569">{escape(reprint_lines[0])}</text>'
+            )
+        else:
+            bottom_svg_lines.append(
+                '    <text x="4" y="56.3" font-family="monospace" font-size="1.75" fill="#475569">Ověření platnosti: www.polarita.cz/dilna/stitek/overit</text>'
+            )
+    else:
+        bottom_svg_lines.append(
+            f'    <text x="4" y="53.1" font-family="monospace" font-size="{fs_id:.2f}" fill="#0f172a">{escape(id_lines[0])}</text>'
+        )
+        bottom_svg_lines.append(
+            f'    <text x="4" y="56.1" font-family="monospace" font-size="{fs_id:.2f}" fill="#0f172a">{escape(id_lines[1])}</text>'
+        )
+
     svg = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="60mm" viewBox="0 0 100 60">\n'
+        '  <defs>\n'
+        '    <clipPath id="label-left-col"><rect x="4" y="3" width="62" height="43.5"/></clipPath>\n'
+        '    <clipPath id="label-bottom-bar"><rect x="4" y="47.5" width="92" height="10.5"/></clipPath>\n'
+        '  </defs>\n'
         '  <rect x="1" y="1" width="98" height="58" rx="2" fill="#ffffff" stroke="#0f172a" stroke-width="0.6"/>\n'
-        f'  <text x="5" y="9" font-family="sans-serif" font-size="4.2" font-weight="bold" fill="#0f172a">{escape(manufacturer_name)}</text>\n'
-        f'  <text x="5" y="15" font-family="sans-serif" font-size="3.2" fill="#0f172a">Typ: {escape(unit.type_designation)} | {escape(label_type)}</text>\n'
-        f'  <text x="5" y="21" font-family="monospace" font-size="3.1" fill="#0f172a">S/N: {escape(unit.serial_number)} | Spis: {escape(unit.case_id)}</text>\n'
-        f'  <text x="5" y="27" font-family="sans-serif" font-size="2.9" fill="#0f172a">Un: {escape(unit.rated_voltage)} | InA: {escape(unit.rated_current)} | {escape(unit.ip_rating)}</text>\n'
-        f'  <text x="5" y="33" font-family="sans-serif" font-size="2.9" fill="#0f172a">Datum výroby: {escape(datum_vyroby)}</text>\n'
-        f'  <text x="5" y="39" font-family="sans-serif" font-size="2.8" fill="#0f172a">Výrobková norma: {escape(product_standard)}</text>\n'
-        f'  <text x="5" y="45" font-family="monospace" font-size="2.6" fill="#475569">Šablona: {escape(template_version)} | ID: {escape(label_id)}</text>\n'
-        f'  <rect x="75" y="12" width="20" height="20" fill="#f8fafc" stroke="#0f172a" stroke-width="0.4"/>\n'
-        f'  <text x="85" y="23" text-anchor="middle" font-family="monospace" font-size="2.4" fill="#0f172a">QR</text>\n'
-        f'  <metadata data-qr-url="{qr_target}" data-template-version="{escape(template_version)}" data-label-id="{escape(label_id)}"/>\n'
-        f'  {reprint_line}\n'
+        '  <g id="label-text-left" clip-path="url(#label-left-col)">\n'
+        + "\n".join(left_svg_lines)
+        + '\n  </g>\n'
+        f'  <rect x="{qr_x:.0f}" y="{qr_y:.0f}" width="{qr_size:.0f}" height="{qr_size:.0f}" fill="#ffffff" stroke="#cbd5e1" stroke-width="0.25"/>\n'
+        f'  <g id="qr-code" data-qr-version="{qr_version}" data-qr-modules="{qr_n}" data-qr-ecc="M" data-qr-quiet="{qr_quiet}" data-qr-box="70,8,26,26" data-qr-module-mm="{qr_mod_mm:.6f}">\n'
+        f'    <path fill="#0f172a" d="{qr_path_d}"/>\n'
+        '  </g>\n'
+        '  <text x="83" y="38.0" text-anchor="middle" font-family="sans-serif" font-size="1.85" fill="#475569">Ověření štítku</text>\n'
+        '  <line x1="4" y1="47.0" x2="96" y2="47.0" stroke="#cbd5e1" stroke-width="0.25"/>\n'
+        '  <g id="label-bottom-meta" clip-path="url(#label-bottom-bar)">\n'
+        + "\n".join(bottom_svg_lines)
+        + '\n  </g>\n'
+        f'  <metadata data-qr-url="{escape(qr_payload)}" data-template-version="{escape(template_version)}" data-label-id="{escape(label_id)}" data-label-version="{int(label_version)}"/>\n'
         '</svg>\n'
     ).encode("utf-8")
     return svg, hashlib.sha256(svg).hexdigest()
 
 
+_DEFAULT_LABEL_STORE = object()
+
+
+def _resolve_default_label_store() -> Any:
+    mode = os.environ.get("POLARITA_LABEL_STORE_MODE", "").strip().lower()
+    if mode == "memory":
+        return InMemoryLabelRegistryStore()
+    if mode == "pg" or socket.gethostname().split(".")[0] == "polarita-hq":
+        return LabelRegistryPgStore()
+    return InMemoryLabelRegistryStore()
+
+
 class WorkshopTerminalService:
     """Dílenský kiosk kompletace, kusového ověření a tisku štítků CE / PHE (`S4`)."""
 
-    def __init__(self, standards_register_ref: str = "registr-csn-3502/2026.1") -> None:
+    def __init__(
+        self,
+        standards_register_ref: str = "registr-csn-3502/2026.1",
+        *,
+        label_spool_dir: Path | str | None = None,
+        label_store: Any = _DEFAULT_LABEL_STORE,
+        is_sample_mode: bool = False,
+    ) -> None:
         self.standards_register_ref = standards_register_ref
+        self._custom_label_spool_dir: Path | None = Path(label_spool_dir) if label_spool_dir is not None else None
+        self._auto_label_spool_dir: Path | None = None
+        self.label_store = _resolve_default_label_store() if label_store is _DEFAULT_LABEL_STORE else label_store
+        self.is_sample_mode = bool(is_sample_mode)
         self.standards_not_applicable_allowlist: dict[str, set[str]] = {
             "ROZVADEC-NN-BYTOVY": {"MECHANICAL_OPERATION"},
             "ROZVADEC-NN-STAVENISTNI": set(),
@@ -750,6 +2105,53 @@ class WorkshopTerminalService:
         self.protocols.append(protocol_record)
 
         if any_fail:
+            now_ts = _now_iso()
+            fail_reason = "Nové kusové ověření rozváděče nevyhovělo (CLOSED_FAIL)."
+            staged_fail_jobs: dict[str, dict[str, Any]] = {}
+            revoked_on_fail: list[dict[str, Any]] = []
+            for ltype, orig_job in unit.label_jobs.items():
+                cand = deepcopy(orig_job)
+                prev_status = cand.get("status")
+                if prev_status == "READY":
+                    cand["status"] = "BLOCKED"
+                elif prev_status in {"READY_FOR_PRINT", "AWAITING_QC", "QC_FAILED", "PRINTED"}:
+                    cand["status"] = "REVOKED"
+                    cand["stav_cz"] = "ZNEPLATNENO"
+                    cand["revoked_at"] = now_ts
+                    cand["revoked_by_person_no"] = ver["verifier_person_no"]
+                    cand["revoke_reason"] = fail_reason
+                    cand["recall"] = {
+                        "required": True,
+                        "status": "PENDING_REMOVAL",
+                        "old_label_id": cand.get("label_id", ""),
+                        "old_artwork_sha256": cand.get("artwork_sha256", ""),
+                        "reason": fail_reason,
+                        "removed_at": None,
+                        "removed_by_person_no": None,
+                        "disposal_note": "",
+                        "photo_ref": "",
+                        "replaced_by_label_id": None,
+                    }
+                    revoked_on_fail.append(deepcopy(cand))
+                staged_fail_jobs[ltype] = cand
+
+            to_sync_fail = [
+                cand for cand in staged_fail_jobs.values()
+                if cand.get("label_id") and cand.get("status") in {"REVOKED", "BLOCKED"}
+            ]
+            self._sync_labels_to_store_atomic(unit, to_sync_fail)
+
+            for ltype, cand in staged_fail_jobs.items():
+                unit.label_jobs[ltype] = cand
+            for snap in revoked_on_fail:
+                unit.label_history.append(deepcopy(snap))
+                self.revoked_labels.append(deepcopy(snap))
+            for decl in self.declarations.values():
+                if decl["unit_id"] == unit.unit_id and decl["status"] != "REVOKED":
+                    decl["status"] = "REVOKED"
+                    decl["revoke_reason"] = fail_reason
+            if unit.passport_ref:
+                unit.revoked_passport_ref = unit.passport_ref
             unit.status = "VERIFIED_FAIL"
             return {
                 "verification_id": ver["verification_id"],
@@ -759,11 +2161,12 @@ class WorkshopTerminalService:
                 "protocol": protocol_record,
                 "declaration": None,
                 "label_jobs": unit.label_jobs,
+                "revoked_labels": revoked_on_fail,
             }
 
         unit.status = "VERIFIED_PASS"
         unit.passport_ref = f"PAS-{unit.serial_number}-{ver['verification_id']}"
-        dec_id = f"DECL-{len(self.declarations) + 1:05d}"
+        dec_id = f"DECL-{ver['verification_id']}-{secrets.token_hex(3).upper()}"
         decl = {
             "declaration_id": dec_id,
             "unit_id": unit.unit_id,
@@ -852,47 +2255,64 @@ class WorkshopTerminalService:
             raise TerminalProblem(409, "Lze zneplatnit pouze uzavřené vyhovující ověření.", error_code="NEPLATNY_STAV")
 
         unit = self.units[ver["unit_id"]]
-        ver["status"] = "VOIDED"
-        ver["void_reason"] = reason.strip()
-
-        for decl in self.declarations.values():
-            if decl["verification_id"] == verification_id and decl["status"] != "REVOKED":
-                decl["status"] = "REVOKED"
-                decl["revoke_reason"] = reason.strip()
-
-        revoked_now: list[dict[str, Any]] = []
         now_ts = _now_iso()
-        for job in unit.label_jobs.values():
-            prev_status = job.get("status")
+        clean_reason = reason.strip()
+
+        # PERSIST-FIRST: připravíme kandidátní stavy bez mutace paměti a NEJPRVE uložíme REVOKED do label_store!
+        staged_jobs: dict[str, dict[str, Any]] = {}
+        revoked_now: list[dict[str, Any]] = []
+        for ltype, orig_job in unit.label_jobs.items():
+            cand = deepcopy(orig_job)
+            prev_status = cand.get("status")
             if prev_status == "READY":
-                job["status"] = "BLOCKED"
+                cand["status"] = "BLOCKED"
             elif prev_status == "READY_FOR_PRINT":
-                job["status"] = "BLOCKED"
-                job["cancelled_before_print"] = True
-                job["cancel_reason"] = reason.strip()
-            elif prev_status == "PRINTED":
-                job["status"] = "REVOKED"
-                job["stav_cz"] = "ZNEPLATNENO"
-                job["revoked_at"] = now_ts
-                job["revoked_by_person_no"] = confirmed_by_person_no
-                job["revoke_reason"] = reason.strip()
-                recall_entry = {
+                cand["status"] = "BLOCKED"
+                cand["cancelled_before_print"] = True
+                cand["cancel_reason"] = clean_reason
+            elif prev_status in {"PRINTED", "AWAITING_QC", "QC_FAILED"}:
+                cand["status"] = "REVOKED"
+                cand["stav_cz"] = "ZNEPLATNENO"
+                cand["revoked_at"] = now_ts
+                cand["revoked_by_person_no"] = confirmed_by_person_no
+                cand["revoke_reason"] = clean_reason
+                cand["recall"] = {
                     "required": True,
                     "status": "PENDING_REMOVAL",
-                    "old_label_id": job.get("label_id", ""),
-                    "old_artwork_sha256": job.get("artwork_sha256", ""),
-                    "reason": reason.strip(),
+                    "old_label_id": cand.get("label_id", ""),
+                    "old_artwork_sha256": cand.get("artwork_sha256", ""),
+                    "reason": clean_reason,
                     "removed_at": None,
                     "removed_by_person_no": None,
                     "disposal_note": "",
                     "photo_ref": "",
                     "replaced_by_label_id": None,
                 }
-                job["recall"] = recall_entry
-                snapshot = deepcopy(job)
-                unit.label_history.append(snapshot)
-                self.revoked_labels.append(snapshot)
-                revoked_now.append(snapshot)
+                revoked_now.append(deepcopy(cand))
+            staged_jobs[ltype] = cand
+
+        # Atomický zápis všech zneplatněných/blokovaných štítků v JEDNÉ SQL transakci PŘED mutací paměti (fail-closed!).
+        to_sync = [
+            cand
+            for cand in staged_jobs.values()
+            if cand.get("label_id") and cand.get("status") in {"REVOKED", "BLOCKED"}
+        ]
+        self._sync_labels_to_store_atomic(unit, to_sync)
+
+        # Teprve po potvrzeném zápisu do registru přepíšeme lokální stav v paměti.
+        ver["status"] = "VOIDED"
+        ver["void_reason"] = clean_reason
+        for decl in self.declarations.values():
+            if decl["verification_id"] == verification_id and decl["status"] != "REVOKED":
+                decl["status"] = "REVOKED"
+                decl["revoke_reason"] = clean_reason
+
+        for ltype, cand in staged_jobs.items():
+            unit.label_jobs[ltype] = cand
+        for snapshot in revoked_now:
+            unit.label_history.append(deepcopy(snapshot))
+            self.revoked_labels.append(deepcopy(snapshot))
+
         unit.revoked_passport_ref = unit.passport_ref
         unit.status = "IN_VERIFICATION"
         return {
@@ -902,15 +2322,93 @@ class WorkshopTerminalService:
             "revoked_labels": revoked_now,
         }
 
+    def _latest_unit_verification(self, unit: SwitchboardUnit) -> dict[str, Any] | None:
+        unit_vers = [
+            (idx, v)
+            for idx, v in enumerate(self.verifications.values())
+            if v.get("unit_id") == unit.unit_id
+        ]
+        if not unit_vers:
+            return None
+        unit_vers.sort(key=lambda pair: (str(pair[1].get("closed_at") or pair[1].get("opened_at") or ""), pair[0]))
+        return unit_vers[-1][1]
+
     def _has_valid_label_prerequisites(self, unit: SwitchboardUnit) -> bool:
-        has_signed_decl = any(
+        latest_ver = self._latest_unit_verification(unit)
+        if latest_ver is None or latest_ver.get("status") != "CLOSED_PASS":
+            return False
+        latest_vid = latest_ver.get("verification_id")
+        has_signed_latest_decl = any(
             d["unit_id"] == unit.unit_id
+            and d["verification_id"] == latest_vid
             and d["status"] == "SIGNED"
-            and self.verifications[d["verification_id"]]["status"] == "CLOSED_PASS"
             for d in self.declarations.values()
         )
         passport_valid = bool(unit.passport_ref) and unit.passport_ref != unit.revoked_passport_ref
-        return has_signed_decl and passport_valid
+        return has_signed_latest_decl and passport_valid
+
+    def _assert_valid_label_prerequisites(self, unit: SwitchboardUnit) -> None:
+        if self._has_valid_label_prerequisites(unit):
+            return
+        latest_ver = self._latest_unit_verification(unit)
+        if latest_ver is not None and latest_ver.get("status") in {"CLOSED_FAIL", "BLOCKED", "VOIDED"}:
+            raise TerminalProblem(
+                422,
+                f"Nejnovější kusové ověření '{latest_ver.get('verification_id')}' rozváděče nevyhovělo nebo bylo zneplatněno ({latest_ver.get('status')}) — operace se štítkem je zablokována.",
+                error_code="NEJNOVJESI_OVERENI_NEVYHOVUJE",
+            )
+        raise TerminalProblem(
+            422,
+            "Tisk nebo uvolnění štítku CE/PHE je zablokováno: chybí platné nejnovější ověření, pas nebo podepsané prohlášení 1001.",
+            error_code="TISK_ZABLOKOVAN",
+        )
+
+    def _build_store_record(self, unit: SwitchboardUnit, job: dict[str, Any]) -> dict[str, Any]:
+        recall = job.get("recall") if isinstance(job.get("recall"), dict) else {}
+        return {
+            "label_id": job["label_id"],
+            "label_version": int(job.get("version") or 1),
+            "label_type": job.get("label_type", "CE_NAMEPLATE"),
+            "unit_id": unit.unit_id,
+            "serial_number": unit.serial_number,
+            "type_designation": unit.type_designation,
+            "manufacturer_name": job.get("manufacturer_name", unit.manufacturer_name),
+            "datum_vyroby": job.get("datum_vyroby", unit.datum_vyroby),
+            "product_standard": job.get("product_standard", unit.product_standard),
+            "template_version": job.get("template_version", unit.template_version),
+            "artwork_sha256": job.get("artwork_sha256", ""),
+            "status": job.get("status", "READY_FOR_PRINT"),
+            "vystupni_kontrola_ok": bool(job.get("vystupni_kontrola_ok", False)),
+            "printed_at": job.get("printed_at"),
+            "revoked_at": job.get("revoked_at"),
+            "replaced_by_label_id": recall.get("replaced_by_label_id"),
+            "nahrazuje_stitek_id": job.get("nahrazuje_stitek_id") or None,
+            "is_sample": self.is_sample_mode,
+        }
+
+    def _sync_labels_to_store_atomic(self, unit: SwitchboardUnit, jobs: Sequence[dict[str, Any]]) -> None:
+        if self.label_store is None:
+            return
+        records = [self._build_store_record(unit, j) for j in jobs if j.get("label_id")]
+        if not records:
+            return
+        if hasattr(self.label_store, "upsert_labels_atomic"):
+            self.label_store.upsert_labels_atomic(records)
+        else:
+            for rec in records:
+                self.label_store.upsert_label(rec)
+
+    def _sync_label_to_store(self, unit: SwitchboardUnit, job: dict[str, Any]) -> None:
+        self._sync_labels_to_store_atomic(unit, [job])
+
+    def _resolve_label_output_dir(self, output_dir: Path | str | None) -> Path:
+        if output_dir is not None:
+            return Path(output_dir)
+        if self._custom_label_spool_dir is not None:
+            return self._custom_label_spool_dir
+        if self._auto_label_spool_dir is None:
+            self._auto_label_spool_dir = Path(tempfile.mkdtemp(prefix="polarita_s4_labels_"))
+        return self._auto_label_spool_dir
 
     def print_label(
         self,
@@ -927,12 +2425,15 @@ class WorkshopTerminalService:
         confirm_physical_print: bool = False,
         printer_job_id: str | None = None,
         photo_ref: str = "",
+        vystupni_kontrola_ok: bool | None = None,
+        kontrolor_person_no: int | None = None,
+        vystupni_kontrola_poznamka: str = "",
     ) -> dict[str, Any]:
-        """Připraví skutečný tiskový soubor štítku (SVG) a přepne úlohu do `READY_FOR_PRINT` (Š1).
+        """Připraví skutečný tiskový soubor štítku (SVG 100×60 mm s QR) na disku a přepne úlohu do `READY_FOR_PRINT` (Š1).
 
-        Bez reálného tiskového souboru a potvrzení fyzického tisku (`confirm_label_printed` /
-        `confirm_physical_print=True` s `printer_job_id`) se úloha NESMÍ přepnout do `PRINTED`
-        a kus do `LABELLED`.
+        Bez reálného tiskového souboru na disku, potvrzení tiskárny (`printer_job_id`) a výslovné
+        výstupní kontroly kusu (`vystupni_kontrola_ok=True` + `kontrolor_person_no`) se úloha NESMÍ
+        přepnout do `PRINTED` ani kus do `LABELLED`.
         """
         unit = self.units.get(unit_id)
         if unit is None:
@@ -942,10 +2443,11 @@ class WorkshopTerminalService:
         if job is None:
             raise TerminalProblem(400, f"Neznámý typ štítku '{label_type}'.", error_code="NEPLATNY_STITEK")
 
-        if job["status"] != "READY" or not self._has_valid_label_prerequisites(unit):
+        self._assert_valid_label_prerequisites(unit)
+        if job["status"] != "READY":
             raise TerminalProblem(
                 422,
-                "Tisk štítku CE/PHE je zablokován: chybí platné ověření, pas nebo podepsané prohlášení 1001 (příp. chybí řízený dotisk).",
+                "Tisk štítku CE/PHE je zablokován: úloha není ve stavu READY (příp. chybí řízený dotisk).",
                 error_code="TISK_ZABLOKOVAN",
             )
 
@@ -960,7 +2462,15 @@ class WorkshopTerminalService:
         if not eff_standard:
             raise TerminalProblem(422, "Chybí povinné označení výrobkové normy.", error_code="CHYBI_VYROBKOVA_NORMA")
 
-        eff_manufacturer = str(manufacturer_name if manufacturer_name is not None else unit.manufacturer_name).strip()
+        unit_mfr = str(unit.manufacturer_name or "").strip()
+        req_mfr = str(manufacturer_name or "").strip() if manufacturer_name is not None else ""
+        if unit_mfr and req_mfr and req_mfr.casefold() != unit_mfr.casefold():
+            raise TerminalProblem(
+                409,
+                f"Výrobce '{req_mfr}' zadaný při tisku nesouhlasí s ověřeným výrobcem kusu '{unit_mfr}' — přepis identity výrobce je zakázán.",
+                error_code="ROZPOR_IDENTITY_KUSU",
+            )
+        eff_manufacturer = unit_mfr or req_mfr
         if not eff_manufacturer:
             if unit.is_external_order:
                 raise TerminalProblem(
@@ -972,7 +2482,9 @@ class WorkshopTerminalService:
 
         self._label_seq += 1
         version = int(job.get("version") or 1)
-        label_id = f"LBL-{unit.serial_number}-{label_type}-V{version}-{self._label_seq:04d}"
+        uid_tag = hashlib.sha256(f"{unit.unit_id}|{eff_manufacturer}".encode("utf-8")).hexdigest()[:4].upper()
+        nonce = secrets.token_hex(4).upper()
+        label_id = f"LBL-{unit.serial_number}-{label_type}-V{version}-{uid_tag}{nonce}"
         replaces_id = str(job.get("nahrazuje_stitek_id") or "")
 
         svg_bytes, artwork_sha256 = _render_label_artwork_svg(
@@ -983,37 +2495,48 @@ class WorkshopTerminalService:
             datum_vyroby=eff_date,
             product_standard=eff_standard,
             template_version=eff_template,
+            label_version=version,
             nahrazuje_stitek_id=replaces_id,
         )
 
-        print_file_path = ""
-        if output_dir is not None:
-            out_path = Path(output_dir)
-            out_path.mkdir(parents=True, exist_ok=True)
-            target_file = out_path / f"{label_id}.svg"
-            target_file.write_bytes(svg_bytes)
-            if hashlib.sha256(target_file.read_bytes()).hexdigest() != artwork_sha256:
-                raise TerminalProblem(500, "Ověření SHA-256 zapsaného tiskového souboru selhalo.", error_code="CHYBA_TISKOVEHO_SOUBORU")
-            print_file_path = str(target_file)
+        out_path = self._resolve_label_output_dir(output_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        target_file = out_path / f"{label_id}.svg"
+        target_file.write_bytes(svg_bytes)
+        if hashlib.sha256(target_file.read_bytes()).hexdigest() != artwork_sha256:
+            raise TerminalProblem(500, "Ověření SHA-256 zapsaného tiskového souboru selhalo.", error_code="CHYBA_TISKOVEHO_SOUBORU")
+        print_file_path = str(target_file)
 
-        job["label_id"] = label_id
-        job["version"] = version
-        job["status"] = "READY_FOR_PRINT"
-        job["render_state"] = "RENDERED"
-        job["rendered_by_person_no"] = person
-        job["rendered_at"] = _now_iso()
-        job["station_code"] = station_code
-        job["template_version"] = eff_template
-        job["datum_vyroby"] = eff_date
-        job["product_standard"] = eff_standard
-        job["manufacturer_name"] = eff_manufacturer
-        job["print_file_name"] = f"{label_id}.svg"
-        job["print_file_mime"] = "image/svg+xml"
-        job["print_file_size_bytes"] = len(svg_bytes)
-        job["print_file_path"] = print_file_path
-        job["print_file_svg"] = svg_bytes.decode("utf-8")
-        job["artwork_sha256"] = artwork_sha256
-        job["payload_hash"] = artwork_sha256
+        candidate_job = deepcopy(job)
+        candidate_job["label_id"] = label_id
+        candidate_job["version"] = version
+        candidate_job["status"] = "READY_FOR_PRINT"
+        candidate_job["render_state"] = "RENDERED"
+        candidate_job["rendered_by_person_no"] = person
+        candidate_job["rendered_at"] = _now_iso()
+        candidate_job["station_code"] = station_code
+        candidate_job["template_version"] = eff_template
+        candidate_job["datum_vyroby"] = eff_date
+        candidate_job["product_standard"] = eff_standard
+        candidate_job["manufacturer_name"] = eff_manufacturer
+        candidate_job["print_file_name"] = f"{label_id}.svg"
+        candidate_job["print_file_mime"] = "image/svg+xml"
+        candidate_job["print_file_size_bytes"] = len(svg_bytes)
+        candidate_job["print_file_path"] = print_file_path
+        candidate_job["artwork_path"] = print_file_path
+        candidate_job["print_file_svg"] = svg_bytes.decode("utf-8")
+        candidate_job["artwork_sha256"] = artwork_sha256
+        candidate_job["payload_hash"] = artwork_sha256
+        candidate_job["verify_url"] = _build_label_verify_url(
+            label_id=label_id,
+            version=version,
+            serial_number=unit.serial_number,
+        )
+
+        # PERSIST-FIRST: nejprve potvrzený zápis do registru, až poté lokální mutace!
+        self._sync_label_to_store(unit, candidate_job)
+        job.clear()
+        job.update(candidate_job)
 
         if confirm_physical_print:
             return self.confirm_label_printed(
@@ -1024,8 +2547,50 @@ class WorkshopTerminalService:
                 printer_job_id=str(printer_job_id or ""),
                 station_code=station_code,
                 photo_ref=photo_ref,
+                vystupni_kontrola_ok=vystupni_kontrola_ok,
+                kontrolor_person_no=kontrolor_person_no,
+                vystupni_kontrola_poznamka=vystupni_kontrola_poznamka,
             )
         return job
+
+    def _verify_label_disk_file(self, job: dict[str, Any]) -> tuple[bytes, str]:
+        artwork_path_raw = str(job.get("artwork_path") or job.get("print_file_path") or "").strip()
+        if not artwork_path_raw:
+            job["last_confirm_error"] = "TISKOVY_SOUBOR_CHYBI"
+            raise TerminalProblem(
+                409,
+                "Nelze potvrdit tisk: chybí cesta k vygenerovanému tiskovému souboru na disku (artwork_path).",
+                error_code="TISKOVY_SOUBOR_CHYBI",
+            )
+        artwork_file = Path(artwork_path_raw)
+        if not artwork_file.is_file():
+            job["last_confirm_error"] = "TISKOVY_SOUBOR_CHYBI"
+            raise TerminalProblem(
+                409,
+                f"Nelze potvrdit tisk: tiskový soubor '{artwork_file.name}' na disku neexistuje nebo byl odstraněn.",
+                error_code="TISKOVY_SOUBOR_CHYBI",
+                details={"artwork_path": artwork_path_raw},
+            )
+        disk_bytes = artwork_file.read_bytes()
+        if len(disk_bytes) == 0:
+            job["last_confirm_error"] = "TISKOVY_SOUBOR_PRAZDNY"
+            raise TerminalProblem(
+                422,
+                f"Nelze potvrdit tisk: tiskový soubor '{artwork_file.name}' na disku je prázdný (0 B).",
+                error_code="TISKOVY_SOUBOR_PRAZDNY",
+                details={"artwork_path": artwork_path_raw},
+            )
+        expected_sha = str(job["artwork_sha256"]).strip().lower()
+        disk_sha256 = hashlib.sha256(disk_bytes).hexdigest()
+        if disk_sha256 != expected_sha:
+            job["last_confirm_error"] = "TISKOVY_SOUBOR_ZMENEN"
+            raise TerminalProblem(
+                422,
+                "Nelze potvrdit tisk: tiskový soubor na disku byl po vygenerování změněn (SHA-256 nesouhlasí).",
+                error_code="TISKOVY_SOUBOR_ZMENEN",
+                details={"expected_sha256": expected_sha, "disk_sha256": disk_sha256},
+            )
+        return disk_bytes, disk_sha256
 
     def confirm_label_printed(
         self,
@@ -1037,8 +2602,17 @@ class WorkshopTerminalService:
         printer_job_id: str,
         station_code: str = "KIOSK-101-01",
         photo_ref: str = "",
+        vystupni_kontrola_ok: bool | None = None,
+        kontrolor_person_no: int | None = None,
+        vystupni_kontrola_poznamka: str = "",
     ) -> dict[str, Any]:
-        """Potvrdí skutečnou fyzickou výrobu/tisk vygenerovaného štítku a teprve poté nastaví `PRINTED` / `LABELLED`."""
+        """Potvrdí tiskovou úlohu na fyzickém souboru.
+
+        (a) Bez výslovné výstupní kontroly (`vystupni_kontrola_ok=None`) zastaví úlohu v `AWAITING_QC`
+            (NIKDY automaticky neoznačí `vystupni_kontrola_ok=True`, `PRINTED` ani `LABELLED`).
+        (b) Do `PRINTED` / `LABELLED` přejde až po výslovném `vystupni_kontrola_ok=True` a zadaném
+            způsobilém kontrolorovi (`kontrolor_person_no`), buď přímo zde nebo krokem `record_label_output_qc`.
+        """
         unit = self.units.get(unit_id)
         if unit is None:
             raise TerminalProblem(404, f"Rozváděč '{unit_id}' nenalezen.", error_code="ROZVADEC_NENALEZEN")
@@ -1053,40 +2627,217 @@ class WorkshopTerminalService:
                 "Nelze potvrdit tisk: úloha nemá vygenerovaný tiskový soubor ve stavu READY_FOR_PRINT.",
                 error_code="CHYBI_TISKOVY_SOUBOR",
             )
-        if not str(printer_job_id or "").strip():
+
+        # (1) & (2) Tvrdá kontrola fyzické existence, nenulovosti a aktuálního SHA-256 souboru na disku
+        disk_bytes, disk_sha256 = self._verify_label_disk_file(job)
+
+        # (3) Neprázdné skutečné potvrzení tiskárny (odmítnutí prázdných a simulovaných placeholderů)
+        clean_printer_job_id = _validate_printer_job_id(printer_job_id)
+
+        if str(print_file_sha256 or "").strip().lower() != disk_sha256:
             raise TerminalProblem(
                 422,
-                "Potvrzení fyzického tisku vyžaduje identifikátor tiskové úlohy / stroje (printer_job_id).",
-                error_code="CHYBI_POTVRZENI_TISKU",
-            )
-        if str(print_file_sha256 or "").strip().lower() != str(job["artwork_sha256"]).lower():
-            raise TerminalProblem(
-                422,
-                "SHA-256 otisk tisknutého souboru nesouhlasí s vygenerovanou grafikou štítku.",
+                "SHA-256 otisk tisknutého souboru nesouhlasí s ověřenou grafikou štítku na disku.",
                 error_code="NESOULAD_OTISKU_GRAFIKY",
             )
-        if not self._has_valid_label_prerequisites(unit):
-            job["status"] = "BLOCKED"
+
+        # (4) Kontrola explicitně předané výstupní kontroly ještě před mutací stavu
+        if vystupni_kontrola_ok is False:
             raise TerminalProblem(
                 422,
-                "Podklady k rozváděči byly před dokončením tisku zneplatněny — tisk byl zablokován.",
-                error_code="TISK_ZABLOKOVAN",
+                "Výstupní kontrola kusu nevyhověla (vystupni_kontrola_ok=False) — štítek nesmí být vydán.",
+                error_code="CHYBI_VYSTUPNI_KONTROLA",
+            )
+        if vystupni_kontrola_ok is not None and not isinstance(vystupni_kontrola_ok, bool):
+            raise TerminalProblem(400, "Pole vystupni_kontrola_ok musí být bool nebo None.", error_code="NEPLATNY_VSTUP")
+        if vystupni_kontrola_ok is True and kontrolor_person_no is None:
+            raise TerminalProblem(
+                422,
+                "Kladná výstupní kontrola kusu vyžaduje výslovné osobní číslo kontrolora (kontrolor_person_no).",
+                error_code="CHYBI_KONTROLOR_QC",
+            )
+        if vystupni_kontrola_ok is True and kontrolor_person_no is not None:
+            self._assert_person_competent(kontrolor_person_no)
+
+        if not self._has_valid_label_prerequisites(unit):
+            job["status"] = "BLOCKED"
+            self._assert_valid_label_prerequisites(unit)
+
+        now_ts = _now_iso()
+        candidate_job = deepcopy(job)
+        candidate_job.pop("last_confirm_error", None)
+        candidate_job["status"] = "AWAITING_QC"
+        candidate_job["printed_by_person_no"] = person
+        candidate_job["printed_at"] = now_ts
+        candidate_job["printer_job_id"] = clean_printer_job_id
+        candidate_job["station_code"] = station_code
+        candidate_job["disk_sha256_verified"] = disk_sha256
+        candidate_job["disk_size_bytes_verified"] = len(disk_bytes)
+        candidate_job["vystupni_kontrola_ok"] = False
+        candidate_job["vystupni_kontrola"] = {
+            "ok": False,
+            "status": "PENDING",
+            "kontrolor_person_no": None,
+            "overeno_v": None,
+            "disk_file_verified": True,
+            "disk_sha256": disk_sha256,
+            "disk_size_bytes": len(disk_bytes),
+            "poznamka": "",
+        }
+        if photo_ref:
+            candidate_job["label_photo_ref"] = str(photo_ref).strip()
+
+        # PERSIST-FIRST: selhání registru nesmí změnit lokální stav (fail-closed)
+        self._sync_label_to_store(unit, candidate_job)
+        job.clear()
+        job.update(candidate_job)
+
+        if vystupni_kontrola_ok is True:
+            assert kontrolor_person_no is not None
+            return self.record_label_output_qc(
+                unit_id=unit_id,
+                label_type=label_type,
+                kontrolor_person_no=kontrolor_person_no,
+                vystupni_kontrola_ok=True,
+                poznamka=vystupni_kontrola_poznamka,
+                photo_ref=photo_ref,
+            )
+        return job
+
+    def record_label_output_qc(
+        self,
+        *,
+        unit_id: str,
+        label_type: str,
+        kontrolor_person_no: int,
+        vystupni_kontrola_ok: bool,
+        poznamka: str = "",
+        photo_ref: str = "",
+        naprava_poznamka: str = "",
+    ) -> dict[str, Any]:
+        """Zaeviduje výslovnou výstupní kontrolu fyzicky vytištěného kusu (vč. perzistence zamítnutí QC_FAILED a qc_history)."""
+        unit = self.units.get(unit_id)
+        if unit is None:
+            raise TerminalProblem(404, f"Rozváděč '{unit_id}' nenalezen.", error_code="ROZVADEC_NENALEZEN")
+        kontrolor = self._assert_person_competent(kontrolor_person_no)
+        job = unit.label_jobs.get(label_type)
+        if job is None:
+            raise TerminalProblem(400, f"Neznámý typ štítku '{label_type}'.", error_code="NEPLATNY_STITEK")
+        cur_status = job.get("status")
+        if cur_status not in {"AWAITING_QC", "QC_FAILED"}:
+            raise TerminalProblem(
+                409,
+                "Výstupní kontrolu lze zapsat pouze pro vytištěný štítek ve stavu AWAITING_QC nebo QC_FAILED.",
+                error_code="NEPLATNY_STAV",
             )
 
-        job["status"] = "PRINTED"
-        job["printed_by_person_no"] = person
-        job["printed_at"] = _now_iso()
-        job["printer_job_id"] = str(printer_job_id).strip()
-        job["station_code"] = station_code
-        if photo_ref:
-            job["label_photo_ref"] = str(photo_ref).strip()
+        disk_bytes, disk_sha256 = self._verify_label_disk_file(job)
+        if not self._has_valid_label_prerequisites(unit):
+            job["status"] = "BLOCKED"
+            self._assert_valid_label_prerequisites(unit)
 
-        replaces_id = str(job.get("nahrazuje_stitek_id") or "")
+        if not isinstance(vystupni_kontrola_ok, bool):
+            raise TerminalProblem(
+                422,
+                "Výstupní kontrola kusu vyžaduje výslovnou hodnotu bool (vystupni_kontrola_ok).",
+                error_code="CHYBI_VYSTUPNI_KONTROLA",
+            )
+
+        now_ts = _now_iso()
+        clean_note = str(poznamka or "").strip()
+        clean_remediation = str(naprava_poznamka or "").strip()
+        prev_history = list(job.get("qc_history") or [])
+
+        if vystupni_kontrola_ok is False:
+            if len(clean_note) < 3:
+                raise TerminalProblem(
+                    422,
+                    "Zamítnutí výstupní kontroly (vystupni_kontrola_ok=False) vyžaduje důvod/poznámku (min. 3 znaky).",
+                    error_code="CHYBI_DUVOD_ZAMITNUTI_QC",
+                )
+            candidate_job = deepcopy(job)
+            candidate_job["status"] = "QC_FAILED"
+            candidate_job["vystupni_kontrola_ok"] = False
+            qc_entry = {
+                "kontrolor_person_no": kontrolor,
+                "ts": now_ts,
+                "passed": False,
+                "note": clean_note,
+            }
+            candidate_job["qc_history"] = prev_history + [qc_entry]
+            candidate_job["vystupni_kontrola"] = {
+                "ok": False,
+                "status": "FAILED",
+                "kontrolor_person_no": kontrolor,
+                "overeno_v": now_ts,
+                "disk_file_verified": True,
+                "disk_sha256": disk_sha256,
+                "disk_size_bytes": len(disk_bytes),
+                "poznamka": clean_note,
+            }
+            if photo_ref:
+                candidate_job["label_photo_ref"] = str(photo_ref).strip()
+            # PERSIST-FIRST: zapíšeme QC_FAILED trvale do registru (nikdy PLATNY), zachováme stopu kontrolora i poznámky!
+            self._sync_labels_to_store_atomic(unit, [candidate_job])
+            job.clear()
+            job.update(candidate_job)
+            return job
+
+        if cur_status == "QC_FAILED" and len(clean_remediation) < 5:
+            raise TerminalProblem(
+                409,
+                "Štítek byl při výstupní kontrole zamítnut (QC_FAILED) — prosté schválení bez doložené nápravy (naprava_poznamka) nebo nového řízeného tisku je zakázáno.",
+                error_code="STITEK_ZAMITNUT_QC",
+            )
+
+        candidate_job = deepcopy(job)
+        candidate_job["status"] = "PRINTED"
+        candidate_job["vystupni_kontrola_ok"] = True
+        qc_pass_entry: dict[str, Any] = {
+            "kontrolor_person_no": kontrolor,
+            "ts": now_ts,
+            "passed": True,
+            "note": clean_note,
+        }
+        if clean_remediation:
+            qc_pass_entry["naprava_poznamka"] = clean_remediation
+        candidate_job["qc_history"] = prev_history + [qc_pass_entry]
+        candidate_job["vystupni_kontrola"] = {
+            "ok": True,
+            "status": "PASSED",
+            "kontrolor_person_no": kontrolor,
+            "overeno_v": now_ts,
+            "disk_file_verified": True,
+            "disk_sha256": disk_sha256,
+            "disk_size_bytes": len(disk_bytes),
+            "poznamka": clean_note,
+            "naprava_poznamka": clean_remediation,
+        }
+        if photo_ref:
+            candidate_job["label_photo_ref"] = str(photo_ref).strip()
+
+        replaces_id = str(candidate_job.get("nahrazuje_stitek_id") or "")
+        replaced_hist_candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
         if replaces_id:
             for hist in unit.label_history:
                 if hist.get("label_id") == replaces_id and isinstance(hist.get("recall"), dict):
-                    hist["recall"]["replaced_by_label_id"] = job["label_id"]
-                    hist["recall"]["status"] = "REPLACED"
+                    hc = deepcopy(hist)
+                    hc["recall"]["replaced_by_label_id"] = candidate_job["label_id"]
+                    hc["recall"]["status"] = "REPLACED"
+                    replaced_hist_candidates.append((hist, hc))
+
+        # PERSIST-FIRST: atomicky zapíšeme PRINTED + vazbu nahrazeného štítku v JEDNÉ SQL transakci;
+        # při výpadku DB nebo konfliktu zůstává jak PG, tak lokální stav AWAITING_QC zcela nedotčen!
+        jobs_to_sync = [candidate_job] + [hc for _orig_hist, hc in replaced_hist_candidates]
+        self._sync_labels_to_store_atomic(unit, jobs_to_sync)
+
+        # Commit lokální paměti až po potvrzeném uložení v registru
+        job.clear()
+        job.update(candidate_job)
+        for orig_hist, hc in replaced_hist_candidates:
+            orig_hist["recall"]["replaced_by_label_id"] = hc["recall"]["replaced_by_label_id"]
+            orig_hist["recall"]["status"] = hc["recall"]["status"]
+        if replaces_id:
             for rev in self.revoked_labels:
                 if rev.get("label_id") == replaces_id and isinstance(rev.get("recall"), dict):
                     rev["recall"]["replaced_by_label_id"] = job["label_id"]
@@ -1095,6 +2846,112 @@ class WorkshopTerminalService:
         if label_type == "CE_NAMEPLATE":
             unit.status = "LABELLED"
         return job
+
+    def verify_label_public(
+        self,
+        *,
+        label_id: str,
+        version: int | None = None,
+        serial_number: str | None = None,
+        artwork_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Veřejné ověření konkrétní verze štítku bez case_id a bez interního důvodu stažení."""
+        wanted_id = str(label_id or "").strip()
+        if not wanted_id:
+            raise TerminalProblem(400, "Chybí identifikátor štítku (id).", error_code="CHYBI_ID_STITKU")
+
+        matched_unit: SwitchboardUnit | None = None
+        matched_job: dict[str, Any] | None = None
+        for unit in self.units.values():
+            candidates = list(unit.label_jobs.values()) + list(reversed(unit.label_history))
+            for cand in candidates:
+                if str(cand.get("label_id") or "") != wanted_id:
+                    continue
+                if version is not None and int(cand.get("version") or 0) != int(version):
+                    continue
+                matched_unit = unit
+                matched_job = cand
+                break
+            if matched_job is not None:
+                break
+
+        if matched_job is None or matched_unit is None:
+            if self.label_store is not None:
+                st, data = verify_label_from_store(
+                    self.label_store,
+                    label_id=wanted_id,
+                    version=version,
+                    serial_number=serial_number,
+                    artwork_sha256=artwork_sha256,
+                )
+                if st == 200:
+                    return data
+                raise TerminalProblem(st, str(data.get("verejna_zprava") or "Štítek nebyl nalezen."), error_code=str(data.get("error_code") or "STITEK_NENALEZEN"))
+            raise TerminalProblem(404, f"Štítek '{wanted_id}' nebyl nalezen.", error_code="STITEK_NENALEZEN")
+
+        if serial_number is not None and str(serial_number) != matched_unit.serial_number:
+            raise TerminalProblem(
+                409,
+                "Sériové číslo v ověřovacím odkazu nesouhlasí se štítkem.",
+                error_code="STITEK_SN_NESOUHLASI",
+            )
+        if artwork_sha256 is not None and str(artwork_sha256).strip().lower() != str(matched_job.get("artwork_sha256") or "").lower():
+            raise TerminalProblem(
+                409,
+                "Otisk grafiky SHA-256 nesouhlasí s vydanou verzí štítku.",
+                error_code="NESOULAD_OTISKU_GRAFIKY",
+            )
+
+        recall = matched_job.get("recall") if isinstance(matched_job.get("recall"), dict) else {}
+        return format_public_label_response(
+            {
+                "label_id": matched_job["label_id"],
+                "label_version": int(matched_job.get("version") or 1),
+                "label_type": matched_job.get("label_type", ""),
+                "serial_number": matched_unit.serial_number,
+                "type_designation": matched_unit.type_designation,
+                "manufacturer_name": matched_job.get("manufacturer_name", ""),
+                "datum_vyroby": matched_job.get("datum_vyroby", ""),
+                "product_standard": matched_job.get("product_standard", ""),
+                "template_version": matched_job.get("template_version", ""),
+                "artwork_sha256": matched_job.get("artwork_sha256", ""),
+                "status": matched_job.get("status", ""),
+                "vystupni_kontrola_ok": bool(matched_job.get("vystupni_kontrola_ok", False)),
+                "printed_at": matched_job.get("printed_at"),
+                "revoked_at": matched_job.get("revoked_at"),
+                "replaced_by_label_id": recall.get("replaced_by_label_id"),
+                "nahrazuje_stitek_id": matched_job.get("nahrazuje_stitek_id") or None,
+                "is_sample": self.is_sample_mode,
+            },
+            prerequisites_valid=self._has_valid_label_prerequisites(matched_unit),
+        )
+
+    def handle_label_verify_request(self, target_url: str) -> tuple[int, dict[str, Any]]:
+        """Obsluha veřejné ověřovací cesty `/dilna/stitek/overit?id=...&verze=...&sn=...`."""
+        parsed = urlsplit(str(target_url or ""))
+        if parsed.path != "/dilna/stitek/overit":
+            return 404, {"error": "Neznámá ověřovací cesta.", "error_code": "NEZNAMA_CESTA"}
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        label_id = (params.get("id") or [""])[0]
+        ver_raw = (params.get("verze") or [None])[0]
+        sn_raw = (params.get("sn") or [None])[0]
+        sha_raw = (params.get("sha256") or [None])[0]
+        version: int | None = None
+        if ver_raw not in (None, ""):
+            try:
+                version = int(ver_raw)
+            except ValueError:
+                return 400, {"error": "Neplatný parametr verze.", "error_code": "NEPLATNA_VERZE"}
+        try:
+            data = self.verify_label_public(
+                label_id=label_id,
+                version=version,
+                serial_number=sn_raw,
+                artwork_sha256=sha_raw,
+            )
+            return 200, data
+        except TerminalProblem as exc:
+            return exc.status, exc.to_dict()
 
     def record_label_recall(
         self,
@@ -1156,8 +3013,8 @@ class WorkshopTerminalService:
         job = unit.label_jobs.get(label_type)
         if job is None:
             raise TerminalProblem(400, f"Neznámý typ štítku '{label_type}'.", error_code="NEPLATNY_STITEK")
-        if job.get("status") != "REVOKED":
-            raise TerminalProblem(409, "Řízený dotisk lze založit pouze pro zneplatněný štítek (REVOKED).", error_code="NEPLATNY_STAV")
+        if job.get("status") not in {"REVOKED", "QC_FAILED"}:
+            raise TerminalProblem(409, "Řízený dotisk lze založit pouze pro zneplatněný nebo QC zamítnutý štítek (REVOKED / QC_FAILED).", error_code="NEPLATNY_STAV")
 
         expected_old_id = str(job.get("label_id") or "")
         if not expected_old_id or str(nahrazuje_stitek_id or "").strip() != expected_old_id:
@@ -1166,12 +3023,52 @@ class WorkshopTerminalService:
                 f"Dotisk musí mít přesnou vazbu nahrazuje_stitek_id='{expected_old_id}'.",
                 error_code="NEPLATNA_VAZBA_NA_STARY_STITEK",
             )
-        if not self._has_valid_label_prerequisites(unit):
-            raise TerminalProblem(
-                422,
-                "Řízený dotisk nelze uvolnit před novým platným kusovým ověřením, pasem a podepsaným prohlášením 1001.",
-                error_code="TISK_ZABLOKOVAN",
-            )
+        self._assert_valid_label_prerequisites(unit)
+
+        old_sync_job = deepcopy(job)
+        was_qc_failed = old_sync_job.get("status") == "QC_FAILED"
+        if was_qc_failed:
+            now_rev = _now_iso()
+            old_sync_job["status"] = "REVOKED"
+            old_sync_job["stav_cz"] = "ZNEPLATNENO"
+            old_sync_job["revoked_at"] = now_rev
+            old_sync_job["revoked_by_person_no"] = authorized_by_person_no
+            old_sync_job["revoke_reason"] = str(duvod).strip()
+            old_sync_job["recall"] = {
+                "required": True,
+                "status": "PENDING_REMOVAL",
+                "old_label_id": expected_old_id,
+                "old_artwork_sha256": old_sync_job.get("artwork_sha256", ""),
+                "reason": str(duvod).strip(),
+                "removed_at": None,
+                "removed_by_person_no": None,
+                "disposal_note": "",
+                "photo_ref": "",
+                "replaced_by_label_id": None,
+            }
+
+        if self.label_store is not None:
+            stored_old = self.label_store.get_label(expected_old_id, version=int(job.get("version") or 1))
+            if was_qc_failed:
+                if stored_old is None or stored_old.get("status") not in {"QC_FAILED", "REVOKED"}:
+                    raise TerminalProblem(
+                        409,
+                        f"Řízený dotisk po zamítnutí QC vyžaduje potvrzený záznam '{expected_old_id}' v registru.",
+                        error_code="STARY_STITEK_NENI_ZNEPLATNEN_V_REGISTRU",
+                    )
+            else:
+                if stored_old is None or stored_old.get("status") != "REVOKED":
+                    raise TerminalProblem(
+                        409,
+                        f"Řízený dotisk vyžaduje potvrzené zneplatnění starého štítku '{expected_old_id}' v registru.",
+                        error_code="STARY_STITEK_NENI_ZNEPLATNEN_V_REGISTRU",
+                    )
+            # Fail-closed potvrzení zápisové dostupnosti (a příp. REVOKED starého QC_FAILED štítku) v atomické transakci
+            self._sync_labels_to_store_atomic(unit, [old_sync_job])
+
+        if was_qc_failed:
+            unit.label_history.append(deepcopy(old_sync_job))
+            self.revoked_labels.append(deepcopy(old_sync_job))
 
         next_version = int(job.get("version") or 1) + 1
         unit.label_jobs[label_type] = {

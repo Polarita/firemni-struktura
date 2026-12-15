@@ -281,7 +281,7 @@ class TestDeepMonthlyTicrMonitor52(unittest.TestCase):
             self.assertEqual(rec_recovered["predchozi_otisk_sad_sha256"], baseline_sha)
 
     def test_90_and_7_question_archives_under_changed_url_preserve_650_approved_set(self) -> None:
-        """Regrese P1-09 (Polarita-5.3): 90 (1 část) ani 7 (7×1 otázka) nesmí přepsat schválených 650 ani při změně URL téže edice."""
+        """Regrese P1-09 (Polarita-5.4): 90 (1 část) ani 7 (7×1 otázka) nesmí přepsat schválených 650 ani při změně URL téže edice."""
         counts = {"EZ1": 90, "EZ2": 100, "EZ3": 140, "EZ4": 100, "EZ5": 100, "EZ6": 40, "EZ7": 80}
         zip_650 = _make_zip_bytes(
             {

@@ -62,7 +62,14 @@
 #let cislo-protokolu = val-or("cislo_protokolu", val-or("cislo_osvedceni", "—"))
 #let cislo-osvedceni = val-or("cislo_osvedceni", "—")
 #let spis = val-or("spis", "—")
-#let provedeno = fmt-date(d.at("provedeno", default: none))
+#let provedeno-raw = d.at("provedeno", default: none)
+#let provedeno = fmt-date(provedeno-raw)
+#let explicit-vydani-raw = d.at("datum_prvniho_vydani", default: d.at("datum_vydani", default: none))
+#let has-explicit-vydani = explicit-vydani-raw != none and str(explicit-vydani-raw).trim() != ""
+#let datum-vydani-raw = if has-explicit-vydani { explicit-vydani-raw } else { provedeno-raw }
+#let datum-dotisku-raw = d.at("datum_dotisku", default: none)
+#let je-dotisk-flag = d.at("je_dotisk", default: false) == true
+#let je-dotisk = je-dotisk-flag or (datum-dotisku-raw != none and str(datum-dotisku-raw).trim() != "")
 #let platnost-raw = d.at("platnost_do", default: none)
 #let platnost-do = fmt-date(platnost-raw)
 #let misto-zkousky = val-or("misto_zkousky", "Praha · Elektro Akademie Polarita")
@@ -106,6 +113,29 @@
 }
 #let _ = if _expected-term-date != "" and provedeno-iso != _expected-term-date {
   panic("Datum konání zkoušky 'provedeno' neodpovídá datu zkušebního termínu (bez schváleného posunu).")
+}
+#let _ = if je-dotisk and not has-explicit-vydani {
+  panic("Dotisk protokolu vyžaduje explicitně doložené datum prvního vydání (datum_prvniho_vydani / datum_vydani).")
+}
+#let _ = if je-dotisk-flag and (datum-dotisku-raw == none or str(datum-dotisku-raw).trim() == "") {
+  panic("Při příznaku je_dotisk=true musí být vyplněno datum_dotisku.")
+}
+#let _add-three-years-iso(raw) = {
+  if raw == none { return none }
+  let s = str(raw).trim().split("T").at(0)
+  let parts = s.split("-")
+  if parts.len() != 3 or parts.at(0).len() != 4 { return none }
+  let y = int(parts.at(0)) + 3
+  let m = parts.at(1)
+  let day = parts.at(2)
+  let is-leap = (calc.rem(y, 4) == 0 and calc.rem(y, 100) != 0) or calc.rem(y, 400) == 0
+  let adj-day = if m == "02" and day == "29" and not is-leap { "28" } else { day }
+  str(y) + "-" + m + "-" + adj-day
+}
+#let _expected-platnost-iso = _add-three-years-iso(datum-vydani-raw)
+#let _platnost-iso = if platnost-raw != none { str(platnost-raw).trim().split("T").at(0) } else { "" }
+#let _ = if _expected-platnost-iso != none and _platnost-iso != "" and _platnost-iso != _expected-platnost-iso {
+  panic("Neplatné datum platnost_do v protokolu: musí být přesně +3 roky od data prvního vydání (" + _expected-platnost-iso + ").")
 }
 
 #let kurz = val-or("kurz", "Elektro Akademie Polarita — Zkouška odborné způsobilosti")
@@ -236,38 +266,47 @@
 ).filter(p => p != "")
 #let arch-info-str = arch-info-parts.join(" · ")
 
+#let _spravne-pct = if spravne-odpovedi != none and celkem-otazek != none and int(celkem-otazek) > 0 {
+  (float(int(spravne-odpovedi)) / float(int(celkem-otazek))) * 100.0
+} else {
+  none
+}
+#let _written-passed = _computed-pct >= 80.0 and (_spravne-pct == none or _spravne-pct >= 80.0)
 #let ustni-okruhy = d.at("ustni_okruhy", default: none)
-#let _ = if type(ustni-okruhy) != array or ustni-okruhy.len() == 0 {
+#let ustni-konana = d.at("ustni_konana", default: _written-passed)
+#let _ = if ustni-konana and (type(ustni-okruhy) != array or ustni-okruhy.len() == 0) {
   panic("Protokol komise vyžaduje neprázdný seznam ústních okruhů (ustni_okruhy).")
 }
 #let _oral-passed = 0
 #let _oral-rated = 0
-#for _item in ustni-okruhy {
-  if type(_item) == str {
-    let _s = _item.trim()
-    if lower(_s) in _invalid-members {
-      panic("Ústní okruh v 'ustni_okruhy' nesmí být prázdný.")
-    }
-  } else if type(_item) == dictionary {
-    let _topic = str(_item.at("okruh", default: _item.at("otazka", default: _item.at("tema", default: "")))).trim()
-    if lower(_topic) in _invalid-members {
-      panic("Položka v 'ustni_okruhy' musí obsahovat neprázdný název okruhu/otázky.")
-    }
-    let _ev-flag = _item.at("vyhovel", default: _item.at("prospel", default: _item.at("spravne", default: none)))
-    let _ev-txt = lower(str(_item.at("hodnoceni", default: _item.at("vysledek", default: ""))).trim())
-    if _ev-flag != none {
-      _oral-rated += 1
-      if _ev-flag == true { _oral-passed += 1 }
-    } else if _ev-txt != "" {
-      _oral-rated += 1
-      if not (_ev-txt.contains("nevyhov") or _ev-txt.contains("neprosp") or _ev-txt.contains("nespln") or _ev-txt == "ne" or _ev-txt.contains("fail")) {
-        _oral-passed += 1
+#if type(ustni-okruhy) == array {
+  for _item in ustni-okruhy {
+    if type(_item) == str {
+      let _s = _item.trim()
+      if lower(_s) in _invalid-members {
+        panic("Ústní okruh v 'ustni_okruhy' nesmí být prázdný.")
+      }
+    } else if type(_item) == dictionary {
+      let _topic = str(_item.at("okruh", default: _item.at("otazka", default: _item.at("tema", default: "")))).trim()
+      if lower(_topic) in _invalid-members {
+        panic("Položka v 'ustni_okruhy' musí obsahovat neprázdný název okruhu/otázky.")
+      }
+      let _ev-flag = _item.at("vyhovel", default: _item.at("prospel", default: _item.at("spravne", default: none)))
+      let _ev-txt = lower(str(_item.at("hodnoceni", default: _item.at("vysledek", default: ""))).trim())
+      if _ev-flag != none {
+        _oral-rated += 1
+        if _ev-flag == true { _oral-passed += 1 }
+      } else if _ev-txt != "" {
+        _oral-rated += 1
+        if not (_ev-txt.contains("nevyhov") or _ev-txt.contains("neprosp") or _ev-txt.contains("nespln") or _ev-txt == "ne" or _ev-txt.contains("fail")) {
+          _oral-passed += 1
+        }
+      } else {
+        panic("Položka v 'ustni_okruhy' postrádá jednoznačné hodnocení (vyhověl / nevyhověl).")
       }
     } else {
-      panic("Položka v 'ustni_okruhy' postrádá jednoznačné hodnocení (vyhověl / nevyhověl).")
+      panic("Neplatná položka v 'ustni_okruhy'.")
     }
-  } else {
-    panic("Neplatná položka v 'ustni_okruhy'.")
   }
 }
 #let _ustni-vyh-raw = d.at("ustni_vyhovujici", default: d.at("ustni_spravne", default: none))
@@ -282,13 +321,20 @@
 } else {
   none
 }
+#let _ = if not _written-passed and _oral-pct != none {
+  panic("K ústní části zkoušky lze přistoupit až po úspěšné písemné části (>= 80 % správných odpovědí i bodů).")
+}
+#let _retest-gap = d.at("odstup_opakovani_dnu", default: none)
+#let _ = if _retest-gap != none and int(_retest-gap) < 15 {
+  panic("Opakovanou zkoušku lze vykonat nejdříve po 15 dnech od neúspěšného pokusu.")
+}
 
 #let ustni-hodnoceni = val-or("ustni_hodnoceni", val-or("ustni_vysledek", "Prokázal požadované znalosti a bezpečné pracovní postupy."))
 #let ustni-vysledek-raw = val-or("ustni_vysledek", "")
 #let celkovy-vyrok = upper(val-or("celkovy_vyrok", "PROSPĚL"))
 #let uspel = celkovy-vyrok == "PROSPĚL"
-#let _ = if uspel and _computed-pct < 80.0 {
-  panic("Nelze vystavit kladný protokol komise (PROSPĚL) při písemném výsledku pod 80 %.")
+#let _ = if uspel and not _written-passed {
+  panic("Nelze vystavit kladný protokol komise (PROSPĚL) při písemném výsledku pod 80 % správných odpovědí nebo bodů.")
 }
 #let _ = if uspel and _oral-pct != none and _oral-pct < 80.0 {
   panic("Nelze vystavit kladný protokol komise (PROSPĚL) při ústním výsledku pod 80 %.")
@@ -464,20 +510,24 @@
   inset: 3mm,
   fill: white,
 )[
-  *Prozkoušené tematické okruhy:*
-  #v(1mm)
-  #for item in ustni-okruhy [
-    #if type(item) == dictionary [
-      - *#item.at("okruh", default: "")*: #item.at("hodnoceni", default: "Vyhověl")
-    ] else [
-      - #str(item)
+  #if not ustni-konana or _computed-pct < 80.0 [
+    *Ústní část zkoušky:* Nekonána — uchazeč nesplnil povinnou hranici 80 % v písemné části.
+  ] else [
+    *Prozkoušené tematické okruhy:*
+    #v(1mm)
+    #for item in ustni-okruhy [
+      #if type(item) == dictionary [
+        - *#item.at("okruh", default: "")*: #item.at("hodnoceni", default: "Vyhověl")
+      ] else [
+        - #str(item)
+      ]
     ]
+    #v(1.5mm)
+    #if _oral-pct != none [
+      *Výsledek ústní části:* #_oral-final-passed / #_oral-final-total (#calc.round(_oral-pct, digits: 2) %) \
+    ]
+    *Hodnocení ústní části komisí:* #ustni-hodnoceni
   ]
-  #v(1.5mm)
-  #if _oral-pct != none [
-    *Výsledek ústní části:* #_oral-final-passed / #_oral-final-total (#calc.round(_oral-pct, digits: 2) %) \
-  ]
-  *Hodnocení ústní části komisí:* #ustni-hodnoceni
 ]
 
 #v(3mm)

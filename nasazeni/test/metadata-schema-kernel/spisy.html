@@ -213,13 +213,18 @@ details form{display:grid;gap:.55rem;margin-top:.7rem}
   <section id="rozpocet" hidden><h3>Nabídkový rozpočet</h3><a id="xc4" download="nabidka.xc4">Stáhnout XC4</a> · <a id="xlsx" download="nabidka.xlsx">Stáhnout Excel</a></section>
   <section id="vykopy" hidden><h3>Kontrola výkopů</h3><ul id="trasy"></ul></section>
   <h3 id="kniha-objektu">Digitální kniha objektu</h3>
-  <ul id="terminy"></ul><details id="zapis-revize" hidden><summary>Zapsat termín podle revizní zprávy</summary>
-  <form id="kniha"><label for="doklad">Archivovaný doklad</label><select id="doklad" name="priloha" required></select>
+  <ul id="terminy"></ul>
+  <details id="historie-revizi" hidden><summary>Historie verzí revizí</summary><ul id="seznam-historie-revizi"></ul></details>
+  <details id="zapis-revize" hidden><summary>Zapsat termín nebo opravu téhož dne podle revizní zprávy</summary>
+  <form id="kniha"><label for="doklad">Potvrzená revizní zpráva</label><select id="doklad" name="priloha" required></select>
   <label for="objekt">Označení objektu</label><input id="objekt" name="objekt" pattern="[A-Z0-9][A-Z0-9_\-]{0,47}" required>
   <label for="zarizeni">Označení zařízení</label><input id="zarizeni" name="zarizeni" pattern="[A-Z0-9][A-Z0-9_\-]{0,47}" required>
   <label for="revize">Revize provedena</label><input type="date" id="revize" name="revize" required>
   <label for="upozornit">Připomenout od</label><input type="date" id="upozornit" name="upozornit" required>
   <label for="platnost">Platnost do včetně</label><input type="date" id="platnost" name="platnost" required>
+  <label class="row"><input type="checkbox" id="kniha-oprava" name="oprava" value="true"> Řízená oprava revizní zprávy téhož dne (nová verze se zachováním původní)</label>
+  <label for="duvod-opravy">Důvod opravy téhož dne</label><input id="duvod-opravy" name="duvod_opravy" placeholder="Povinné při opravě téhož dne (min. 3 znaky)">
+  <input type="hidden" id="ocekavana-verze" name="ocekavana_verze" value="">
   <button>Zapsat zkontrolované údaje</button></form></details><p id="stav-knihy" role="status"></p>
 </section>
 </main>

@@ -561,24 +561,27 @@ class TestAkademieProtocolDraftN32(unittest.TestCase):
                 akademie_bridge.handle_propose_certificate(args)
 
     def test_complete_examiner_verified_exam_succeeds_in_dry_run(self) -> None:
-        args = akademie_bridge.build_parser().parse_args(
-            self._base_cli_args(
-                "--spravne-odpovedi", "23",
-                "--celkem-otazek", "25",
-                "--predpoklad-vzdelani", "ANO",
-                "--predpoklad-praxe", "ANO",
-                "--predpoklad-zdravotni", "ANO",
-                "--doklad-vzdelani", "Výuční list elektro č. 2018/44",
-                "--delka-praxe", "Potvrzení zaměstnavatele: 3 roky",
-                "--lekar-posudek", "Posudek pracovnělékařské služby ze dne 2026-05-10",
-                "--ustni-vysledek", "Prospěl",
-                "--ustni-hodnoceni", "Prospěl — prokázal znalost předpisů a měření.",
-                "--celkovy-vyrok", "PROSPĚL",
-                "--overil-komisar", "Martin Pokorný (3404)",
-                "--dry-run",
+        with tempfile.TemporaryDirectory() as tmpdir:
+            attempts_file = str(Path(tmpdir) / "attempts.json")
+            args = akademie_bridge.build_parser().parse_args(
+                self._base_cli_args(
+                    "--spravne-odpovedi", "23",
+                    "--celkem-otazek", "25",
+                    "--predpoklad-vzdelani", "ANO",
+                    "--predpoklad-praxe", "ANO",
+                    "--predpoklad-zdravotni", "ANO",
+                    "--doklad-vzdelani", "Výuční list elektro č. 2018/44",
+                    "--delka-praxe", "Potvrzení zaměstnavatele: 3 roky",
+                    "--lekar-posudek", "Posudek pracovnělékařské služby ze dne 2026-05-10",
+                    "--ustni-vysledek", "Prospěl",
+                    "--ustni-hodnoceni", "Prospěl — prokázal znalost předpisů a měření.",
+                    "--celkovy-vyrok", "PROSPĚL",
+                    "--overil-komisar", "Martin Pokorný (3404)",
+                    "--attempts-store", attempts_file,
+                    "--dry-run",
+                )
             )
-        )
-        report = akademie_bridge.handle_propose_certificate(args)
+            report = akademie_bridge.handle_propose_certificate(args)
 
         self.assertEqual(report["status"], "ok")
         self.assertEqual(report["platnost_do"], "2029-06-15")
@@ -643,8 +646,10 @@ class TestAkademieProtocolDraftN32(unittest.TestCase):
             "predpoklad_praxe": True,
             "predpoklad_zdravotni": True,
             "ustni_okruhy": ["Ochrana před úrazem elektrickým proudem"],
+            "ustni_vyhovujici": 5,
+            "ustni_celkem": 5,
             "ustni_vysledek": "Prospěl",
-            "ustni_hodnoceni": "Prospěl — prokázal bezpečné postupy.",
+            "ustni_hodnoceni": "Prospěl — prokázal bezpečné postupy (5/5).",
             "celkovy_vyrok": "PROSPĚL",
             "overil_komisar": "Martin Pokorný (3404)",
         }

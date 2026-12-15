@@ -7,7 +7,8 @@ import {
 import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 import {
   allocateAuthoritativeVs,
-  normalizeValidVs,
+  resolveHistoricalVsOrThrow,
+  VsCollisionError,
   type PgRawConnection,
 } from "../lib/vs-evidence"
 
@@ -34,10 +35,11 @@ async function ensureOrderAuthoritativeVsMiddleware(
       )
       if (existingOrder.rows.length > 0) {
         const row = existingOrder.rows[0]
-        const historicalVs =
-          normalizeValidVs(row.meta_vs) ||
-          normalizeValidVs(row.meta_vs_short) ||
-          normalizeValidVs(row.meta_payment_vs)
+        const historicalVs = resolveHistoricalVsOrThrow(orderId, {
+          meta_vs: row.meta_vs,
+          meta_vs_short: row.meta_vs_short,
+          meta_payment_vs: row.meta_payment_vs,
+        })
         await allocateAuthoritativeVs(pg, {
           orderRef: orderId,
           displayId: row.display_id !== undefined && row.display_id !== null ? String(row.display_id) : null,
@@ -45,8 +47,14 @@ async function ensureOrderAuthoritativeVsMiddleware(
         })
       }
     }
-  } catch {
-    // Never block order lookup or overwrite conflicting historical metadata; /store/polarita-vs and accounting handle collisions.
+  } catch (err) {
+    if (err instanceof VsCollisionError) {
+      // Kolize historického VS nebo rozpor dvou VS polí v metadata: nikdy tiše nesjednocuj ani nepřepisuj metadata;
+      // /store/polarita-vs vrátí HTTP 409 (target_agent_id=3601) a klient zablokuje QR.
+      next()
+      return
+    }
+    // Never block order lookup on transient metadata sync issues; /store/polarita-vs enforces fail-closed server confirmation.
   }
   next()
 }

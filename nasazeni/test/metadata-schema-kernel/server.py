@@ -402,13 +402,24 @@ class Handler(BaseHTTPRequestHandler):
                                                self.request_body() if post else None, uvolnit=post))
             return
         if path.startswith("/api/kniha/") and self.command in ("GET", "POST"):
-            kod = path.removeprefix("/api/kniha/")
-            rows = kniha.prehled(data, kod) if self.command == "GET" else kniha.zaznam(data, kod, self.request_body())
+            parts = path.removeprefix("/api/kniha/").split("/")
+            if self.command == "GET" and len(parts) == 2 and parts[1] == "historie":
+                self.reply(200, kniha.historie(data, parts[0]))
+                return
+            if len(parts) != 1:
+                raise Problem(404, "Neznámá cesta knihy objektu.")
+            rows = kniha.prehled(data, parts[0]) if self.command == "GET" else kniha.zaznam(data, parts[0], self.request_body())
             self.reply(200, rows)
             return
-        if self.command == "GET" and path.startswith("/api/sanony/"):
-            self.reply(200, prevzate_sanony(data, path.removeprefix("/api/sanony/")))
-            return
+        if path.startswith("/api/sanony/"):
+            parts = path.removeprefix("/api/sanony/").split("/")
+            if self.command == "GET" and len(parts) == 1:
+                self.reply(200, prevzate_sanony(data, parts[0]))
+                return
+            if self.command in ("POST", "PUT") and len(parts) == 3 and parts[2] == "druh":
+                self.reply(200, kniha.potvrdit_druh(data, parts[0], parts[1], self.request_body()))
+                return
+            raise Problem(404, "Neznámá cesta šanonů.")
         if self.command == "PUT" and path.startswith("/api/spisy/"):
             parts = path.removeprefix("/api/spisy/").split("/")
             if len(parts) == 2 and parts[1] == "vazba":

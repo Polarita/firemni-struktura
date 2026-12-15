@@ -734,12 +734,56 @@ async function ukazPrijem(kod, current) {
             "ocr-hotovo":"uloženo v archivu, OCR dokončeno", "ke-kontrole":"uloženo v archivu, OCR vyžaduje kontrolu"};
         if (states[r.stav]) li.textContent += " · " + states[r.stav];
         list.append(li);
+        const druh = r.druh_dokumentu == null ? "" : String(r.druh_dokumentu).trim().toLowerCase();
+        const potvrzeno = r.druh_potvrzen === true;
         if (r.dokument && ["ocr-hotovo", "ke-kontrole"].includes(r.stav)) {
             li.append(" · ", odkazNaDokument(res, r.dokument));
+            const stavDruhu = potvrzeno
+                ? "potvrzený druh: " + druh
+                : (r.druh_zdroj === "legacy-auto" ? "historický nepotvrzený typ (vyžaduje potvrzení)" : "neklasifikováno");
+            li.append(" · " + stavDruhu + " ");
+            const sel = document.createElement("select");
+            sel.setAttribute("aria-label", "Druh dokumentu");
+            for (const [val, txt] of [
+                ["", "— vyberte druh —"],
+                ["revizni-zprava", "Revizní zpráva"],
+                ["revize", "Revize"],
+                ["faktura", "Faktura"],
+                ["objednavka", "Objednávka"],
+                ["priloha", "Příloha"],
+                ["jiny", "Jiný doklad"],
+            ]) {
+                sel.add(new Option(txt, val, false, val === druh));
+            }
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.textContent = "Potvrdit druh";
+            btn.addEventListener("click", async () => {
+                if (!sel.value) {
+                    byId("prijem").textContent = "Vyberte nejprve druh dokumentu.";
+                    return;
+                }
+                btn.disabled = true;
+                try {
+                    const resp = await fetch("api/sanony/" + encodeURIComponent(kod) + "/" + encodeURIComponent(r.priloha) + "/druh", {
+                        method: "POST",
+                        headers: {"Content-Type": "application/json"},
+                        body: JSON.stringify({druh_dokumentu: sel.value}),
+                    });
+                    const payload = await resp.json();
+                    if (!resp.ok) throw new Error(payload.error || "Potvrzení druhu selhalo.");
+                    byId("prijem").textContent = "Druh dokumentu potvrzen: " + payload.druh_dokumentu + ".";
+                    await Promise.all([ukazPrijem(kod, current), ukazKnihu(kod, current)]);
+                } catch (err) {
+                    byId("prijem").textContent = err.message;
+                } finally {
+                    btn.disabled = false;
+                }
+            });
+            li.append(sel, " ", btn);
         }
-        const druh = String(r.druh_dokumentu || "revizni-zprava").toLowerCase();
-        if (r.dokument && r.stav === "ocr-hotovo" && ["revizni-zprava", "revize"].includes(druh)) {
-            doklad.add(new Option("Dokument " + r.dokument + " · " + when(r.prijato), r.priloha));
+        if (r.dokument && r.stav === "ocr-hotovo" && potvrzeno && ["revizni-zprava", "revize"].includes(druh)) {
+            doklad.add(new Option("Dokument " + r.dokument + " (" + druh + ") · " + when(r.prijato), r.priloha));
         }
     }
     if ([...doklad.options].some(option => option.value === vybrano)) doklad.value = vybrano;
@@ -784,27 +828,68 @@ byId("sanony").addEventListener("submit", async event => {
 });
 
 async function ukazKnihu(kod, current) {
-    const res = await fetch("api/kniha/" + encodeURIComponent(kod));
+    const [res, resHist] = await Promise.all([
+        fetch("api/kniha/" + encodeURIComponent(kod)),
+        fetch("api/kniha/" + encodeURIComponent(kod) + "/historie"),
+    ]);
     if (current !== request) return;
     if (!res.ok) {
         byId("stav-knihy").textContent = "Knihu se nepodařilo načíst.";
         return;
     }
     const rows = await res.json();
+    const histRows = resHist.ok ? await resHist.json() : [];
     if (current !== request) return;
     const list = byId("terminy");
     list.replaceChildren();
     if (!rows.length) list.textContent = "Platnost revizí zatím nedoložena.";
     const stavy = {"ve-lhute":"Ve lhůtě", "blizi-se":"Blíží se termín", "po-lhute":"Po lhůtě"};
+    window._aktualniVerzeKnihy = {};
     for (const row of rows) {
+        window._aktualniVerzeKnihy[row.objekt + "|" + row.zarizeni + "|" + row.revize] = row;
         const li = document.createElement("li");
         const badge = document.createElement("span");
         badge.classList.add("lhuta", row.stav);
         badge.textContent = stavy[row.stav];
         const den = row.platnost.split("-").reverse().join(". ");
+        const verzeTxt = row.verze ? " · verze " + row.verze + (row.je_aktualni_verze === false ? " (historická)" : " (aktuální)") : "";
         li.append(row.objekt + " / " + row.zarizeni + " · ", badge,
-            " · platnost do " + den + " · ", odkazNaDokument(res, row.dokument));
+            " · platnost do " + den + verzeTxt + " · ", odkazNaDokument(res, row.dokument));
         list.append(li);
+    }
+    const histBox = byId("historie-revizi");
+    const histList = byId("seznam-historie-revizi");
+    const aktivniRevizeIds = new Set(rows.map(r => r.revize_id).filter(Boolean));
+    if (histBox && histList) {
+        histList.replaceChildren();
+        histBox.hidden = !histRows.length;
+        for (const h of histRows) {
+            const li = document.createElement("li");
+            const druhH = h.druh_dokumentu == null ? "" : String(h.druh_dokumentu).trim().toLowerCase();
+            const platnyDoklad = h.stav_prilohy === "ocr-hotovo" && h.druh_potvrzen === true && ["revizni-zprava", "revize"].includes(druhH);
+            const jeAktivniVKnize = h.revize_id
+                ? aktivniRevizeIds.has(h.revize_id)
+                : (h.urcuje_aktivni_termin === true);
+            let stavVerze;
+            if (!h.je_aktualni_verze) {
+                stavVerze = "historická verze (překonána)";
+            } else if (!platnyDoklad) {
+                stavVerze = h.druh_potvrzen === true
+                    ? "neplatný druh/OCR — neurčuje další termín"
+                    : "čeká na potvrzení druhu — neurčuje další termín";
+            } else if (jeAktivniVKnize) {
+                stavVerze = "aktuální — určuje další termín";
+            } else {
+                stavVerze = "dřívější platná revize — nahrazena novějším datem";
+            }
+            const duvod = h.duvod_opravy ? " · důvod: " + h.duvod_opravy : "";
+            li.append(
+                h.objekt + " / " + h.zarizeni + " · revize " + h.revize + " · v" + h.verze + " (" + stavVerze + ")"
+                + " · platnost do " + h.platnost + duvod + " · ",
+                odkazNaDokument(res, h.dokument)
+            );
+            histList.append(li);
+        }
     }
 }
 
@@ -816,12 +901,36 @@ byId("kniha").addEventListener("submit", async event => {
     const btn = form.querySelector("button");
     btn.disabled = true;
     try {
+        const raw = Object.fromEntries(new FormData(form));
+        const body = {
+            objekt: raw.objekt,
+            zarizeni: raw.zarizeni,
+            priloha: raw.priloha,
+            revize: raw.revize,
+            upozornit: raw.upozornit,
+            platnost: raw.platnost,
+        };
+        const opravaEl = byId("kniha-oprava");
+        if (opravaEl && opravaEl.checked) {
+            body.oprava = true;
+            body.duvod_opravy = (raw.duvod_opravy || "").trim();
+            const key = body.objekt + "|" + body.zarizeni + "|" + body.revize;
+            const prev = window._aktualniVerzeKnihy && window._aktualniVerzeKnihy[key];
+            if (prev && prev.verze) {
+                body.ocekavana_verze = prev.verze;
+                if (prev.revize_id) body.ocekavana_revize_id = prev.revize_id;
+            } else if (raw.ocekavana_verze) {
+                body.ocekavana_verze = Number(raw.ocekavana_verze);
+            }
+        }
         const res = await fetch("api/kniha/" + encodeURIComponent(kod), {method:"POST",
-            headers:{"Content-Type":"application/json"}, body:JSON.stringify(Object.fromEntries(new FormData(form)))});
+            headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
         const result = await res.json();
         if (current !== request) return;
         if (!res.ok) throw new Error(result.error || "Zápis se nezdařil.");
-        byId("stav-knihy").textContent = "Revize zapsána.";
+        byId("stav-knihy").textContent = result.stav === "opraveno"
+            ? "Řízená oprava revize zapsána jako nová verze."
+            : (result.stav === "jiz-opraveno" ? "Oprava už byla ve stejném znění zapsána." : "Revize zapsána.");
         await Promise.all([ukazKnihu(kod, current), obnovOsu(), nactiStream(kod, current, aktualniStreamZdroj), nactiPrehled()]);
     } catch (err) {
         if (current === request) byId("stav-knihy").textContent = err.message;

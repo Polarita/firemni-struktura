@@ -385,7 +385,7 @@ class TestR4KnihaObjektu(unittest.TestCase):
             self.assertFalse(ok, msg=f"Příloha neměla projít: {case}")
 
         ok_valid, _ = kniha_mod.over_zpusobilost_prilohy(
-            {"dokument": 20, "stav": "ocr-hotovo", "druh_dokumentu": "revizni-zprava"}
+            {"dokument": 20, "stav": "ocr-hotovo", "druh_dokumentu": "revizni-zprava", "druh_potvrzen": True}
         )
         self.assertTrue(ok_valid)
 
@@ -547,7 +547,7 @@ class TestS1S2VyrobaStitku(unittest.TestCase):
                 )
             self.assertEqual(no_prn.exception.status, 422)
 
-            # Správné potvrzení fyzického tisku -> PRINTED + LABELLED
+            # Správné potvrzení fyzického tisku + výslovná výstupní kontrola -> PRINTED + LABELLED
             printed = ws.confirm_label_printed(
                 unit_id="U-H5-01",
                 label_type="CE_NAMEPLATE",
@@ -555,6 +555,8 @@ class TestS1S2VyrobaStitku(unittest.TestCase):
                 print_file_sha256=rendered["artwork_sha256"],
                 printer_job_id="PRN-MAIN101-42",
                 photo_ref="garage://s4/h5/vytisteny-stitek.jpg",
+                vystupni_kontrola_ok=True,
+                kontrolor_person_no=1001,
             )
             self.assertEqual(printed["status"], "PRINTED")
             self.assertEqual(ws.units["U-H5-01"].status, "LABELLED")
@@ -596,6 +598,8 @@ class TestS1S2VyrobaStitku(unittest.TestCase):
             person_no=1002,
             confirm_physical_print=True,
             printer_job_id="PRN-MAIN101-77",
+            vystupni_kontrola_ok=True,
+            kontrolor_person_no=1001,
         )
         old_label_id = rendered["label_id"]
         self.assertEqual(rendered["status"], "PRINTED")
@@ -699,6 +703,8 @@ class TestS1S2VyrobaStitku(unittest.TestCase):
             person_no=1002,
             confirm_physical_print=True,
             printer_job_id="PRN-MAIN101-88",
+            vystupni_kontrola_ok=True,
+            kontrolor_person_no=1001,
         )
         self.assertEqual(new_printed["status"], "PRINTED")
         self.assertIn(old_label_id, new_printed["print_file_svg"])

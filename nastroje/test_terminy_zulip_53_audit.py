@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regresní ověřovací sada vlny H-3 pro vydání Polarita-5.3.
+"""Regresní ověřovací sada vlny H-3 pro vydání Polarita-5.4.
 
 Pokrývá všechny 3 nálezy z auditu Polarita-audit-5.2:
   1. P1-05: Termíny zkoušek — stabilní `term_id` + `term_version`, ochrana proti posunu

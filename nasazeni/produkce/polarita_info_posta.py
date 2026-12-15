@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Čtení a schvalované odesílání e-mailů pro ostrou schránku `info@polarita.cz` (Polarita-5.3).
+"""Čtení a schvalované odesílání e-mailů pro ostrou schránku `info@polarita.cz` (Polarita-5.4).
 
 Čistý Python 3.10+ stdlib (bez externích závislostí):
 - Přísně read-only IMAP synchronizace proti Forpsi (`imap.forpsi.com:993`, TLS):
@@ -51,7 +51,7 @@ if str(_HERE) not in sys.path:
 
 import polarita_ocr_faktur as m19  # noqa: E402
 
-RELEASE_TAG = "Polarita-5.3"
+RELEASE_TAG = "Polarita-5.4"
 DEFAULT_ENV_FILE = Path("/etc/polarita-mail-ocr/forpsi-info.env")
 DEFAULT_OCR_STATE_FILE = Path("/var/lib/polarita-mail-ocr/info-posta-ocr-state.json")
 DEFAULT_PG_VM = "postgres-test"
@@ -2019,14 +2019,11 @@ class PgInfoPostaBackend:
 
     def _query_json(self, inner_sql: str) -> list[dict[str, Any]]:
         wrapped = (
-            "SELECT coalesce(json_agg(t), '[]'::json)::text "
+            "SELECT coalesce(jsonb_agg(to_jsonb(t)), '[]'::jsonb)::text "
             "FROM (" + inner_sql + ") t;"
         )
         raw = self._run_psql(wrapped)
-        if not raw:
-            return []
-        data = json.loads(raw)
-        return data if isinstance(data, list) else []
+        return _parse_psql_json_list(raw)
 
     def get_existing_uids(self, mailbox: str = DEFAULT_MAILBOX) -> set[int]:
         raw = self._run_psql(
@@ -2366,12 +2363,43 @@ _CS_CREDIT_HINT_RE = re.compile(
 _CS_DEBIT_HINT_RE = re.compile(
     r"(?i)(?:odchozí|odchozi|odepsán|odepsan|debet|výdaj|vydaj|platba\s+kartou|inkaso\s+z\s+účtu|úhrada\s+z\s+účtu)"
 )
+_CS_CURRENCY_PAT = r"(?:CZK|Kč|Kc|EUR|USD|GBP|CHF|PLN|HUF|SEK|NOK|DKK|CAD|AUD|JPY|€|£|\$)"
+_CS_IGNORED_LINE_PREFIX_RE = re.compile(
+    r"(?i)^\s*(?:[-*•]\s*)?"
+    r"(?:(?:aktu[áa]ln[íi]|disponibiln[íi]|kone[čc]n[ýy]|po[čc][áa]te[čc]n[íi]|nov[ýy]|celkov[ýy]|"
+    r"available|current|account|bank(?:ovn[íi])?)\s+)*"
+    r"(?:z[ůu]statek|disponibiln[íi]|poplatek|poplatky|sr[áa][žz]k[ay]?|balance|fee|charge)\b"
+)
+_CS_IGNORED_INLINE_SEGMENT_RE = re.compile(
+    r"(?i)(?:(?:aktu[áa]ln[íi]|disponibiln[íi]|kone[čc]n[ýy]|po[čc][áa]te[čc]n[íi]|nov[ýy]|celkov[ýy]|"
+    r"available|current|account|bank(?:ovn[íi])?)\s+)*"
+    r"(?:z[ůu]statek|poplatek|poplatky|sr[áa][žz]k[ay]?|balance|fee|charge)"
+    r"\s*[:=\-]?\s*[+\-−]?\s*(?:[0-9][0-9 \u00a0\u202f.,]*\s*" + _CS_CURRENCY_PAT + r"?|"
+    + _CS_CURRENCY_PAT + r"\s*[0-9][0-9 \u00a0\u202f.,]*)(?!\w)"
+)
+_CS_AMOUNT_LABEL_HEAD_RE = re.compile(
+    r"(?i)(?:připsan[áa]\s+částka|pripsana\s+castka|přijat[áa]\s+částka|prijata\s+castka|"
+    r"částka(?:\s+(?:transakce|platby|úhrady|uhrady|pohybu|kreditu))?|"
+    r"castka(?:\s+(?:transakce|platby|úhrady|uhrady|pohybu|kreditu))?|"
+    r"připsáno|pripsano|kredit|příjem|prijem|suma|obrat|amount)"
+    r"\s*[:\-]?\s*(?=[+\-−]?\s*(?:[0-9]|" + _CS_CURRENCY_PAT + r"\s*[0-9]))"
+)
 _CS_AMOUNT_LABELED_RE = re.compile(
-    r"(?i)(?:částka|castka|připsaná\s+částka|pripsana\s+castka|suma|obrat|amount)\s*[:\-]?\s*"
-    r"([+\-−]?)\s*([0-9][0-9 \u00a0\u202f.,]*)\s*(CZK|Kč|Kc)(?!\w)"
+    r"(?i)(?:připsan[áa]\s+částka|pripsana\s+castka|přijat[áa]\s+částka|prijata\s+castka|"
+    r"částka(?:\s+(?:transakce|platby|úhrady|uhrady|pohybu|kreditu))?|"
+    r"castka(?:\s+(?:transakce|platby|úhrady|uhrady|pohybu|kreditu))?|"
+    r"připsáno|pripsano|kredit|příjem|prijem|suma|obrat|amount)\s*[:\-]?\s*"
+    r"([+\-−]?)\s*([0-9][0-9 \u00a0\u202f.,]*)\s*(" + _CS_CURRENCY_PAT + r")(?!\w)"
+)
+_CS_AMOUNT_LABELED_PRECUR_RE = re.compile(
+    r"(?i)(?:připsan[áa]\s+částka|pripsana\s+castka|přijat[áa]\s+částka|prijata\s+castka|"
+    r"částka(?:\s+(?:transakce|platby|úhrady|uhrady|pohybu|kreditu))?|"
+    r"castka(?:\s+(?:transakce|platby|úhrady|uhrady|pohybu|kreditu))?|"
+    r"připsáno|pripsano|kredit|příjem|prijem|suma|obrat|amount)\s*[:\-]?\s*"
+    r"([+\-−]?)\s*(" + _CS_CURRENCY_PAT + r")\s*([0-9][0-9 \u00a0\u202f.,]*)(?!\w)"
 )
 _CS_AMOUNT_GENERIC_RE = re.compile(
-    r"(?i)(?<![0-9.,])([+\-−]?)\s*([0-9][0-9 \u00a0\u202f.,]*)\s*(CZK|Kč|Kc)(?!\w)"
+    r"(?i)(?<![0-9.,])([+\-−]?)\s*([0-9][0-9 \u00a0\u202f.,]*)\s*(" + _CS_CURRENCY_PAT + r")(?!\w)"
 )
 _CS_VS_RE = re.compile(
     r"(?i)(?:variabiln[íi]\s+symbol|var\.?\s*symbol|\bVS)\s*[:=\-]?\s*([0-9][0-9 \u00a0]{0,13})"
@@ -2518,14 +2546,169 @@ def _sanitize_sensitive_payload(obj: Any, *, redact_values: Sequence[str] = ()) 
     return obj
 
 
-def _extract_order_course_skus(order: Mapping[str, Any]) -> list[str]:
-    """Vrátí seznam kurzových SKU Akademie Polarita z položek / metadat objednávky."""
+def _parse_psql_json_list(raw: str) -> list[dict[str, Any]]:
+    """Bezpečně naparsuje i víceřádkový JSON výstup pole z `psql` (`json_agg` / `jsonb_agg`)."""
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, list) else []
+    except json.JSONDecodeError:
+        pass
+    start = text.find("[")
+    end = text.rfind("]")
+    if start != -1 and end > start:
+        parsed = json.loads(text[start : end + 1])
+        return parsed if isinstance(parsed, list) else []
+    raise json.JSONDecodeError("Výstup PostgreSQL neobsahuje platné JSON pole.", text, 0)
+
+
+def _parse_psql_json_obj(raw: str) -> dict[str, Any]:
+    """Bezpečně naparsuje i víceřádkový JSON objekt z `psql`."""
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        parsed = json.loads(text[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
+    raise json.JSONDecodeError("Výstup PostgreSQL neobsahuje platný JSON objekt.", text, 0)
+
+
+def _collect_order_vs_conflict(
+    order: Mapping[str, Any],
+    incoming_vs: str,
+    *,
+    evidence_vs: str | None = None,
+    vs_owner_order_ref: str | None = None,
+) -> tuple[bool, str, list[str]]:
+    """Fail-closed kontrola rozporných historických VS polí v objednávce a proti `polarita_vs_evidence`."""
+    clean_vs = str(incoming_vs or "").strip()
+    order_id = str(order.get("id") or "").strip()
     meta = order.get("metadata") if isinstance(order.get("metadata"), Mapping) else {}
+
+    meta_vs_values: list[str] = []
+    for key in ("variable_symbol", "vs", "payment_vs"):
+        raw = str(meta.get(key) or "").strip()
+        if re.fullmatch(r"[0-9]{1,10}", raw) and int(raw) > 0 and raw not in meta_vs_values:
+            meta_vs_values.append(raw)
+
+    top_vs_values: list[str] = []
+    for key in ("variable_symbol", "vs", "payment_vs"):
+        raw = str(order.get(key) or "").strip()
+        if re.fullmatch(r"[0-9]{1,10}", raw) and int(raw) > 0 and raw not in top_vs_values:
+            top_vs_values.append(raw)
+
+    all_order_vs: list[str] = []
+    for val in (*meta_vs_values, *top_vs_values):
+        if val not in all_order_vs:
+            all_order_vs.append(val)
+
+    ev_vs_raw = str(evidence_vs if evidence_vs is not None else order.get("evidence_vs") or "").strip()
+    ev_vs = ev_vs_raw if (re.fullmatch(r"[0-9]{1,10}", ev_vs_raw) and int(ev_vs_raw) > 0) else ""
+    owner_ref = str(
+        vs_owner_order_ref if vs_owner_order_ref is not None else order.get("vs_owner_order_ref") or ""
+    ).strip()
+
+    if len(meta_vs_values) > 1 or len(all_order_vs) > 1:
+        conflict_vals = all_order_vs if len(all_order_vs) > 1 else meta_vs_values
+        return (
+            True,
+            (
+                f"Objednávka {order_id} má rozporná historická VS pole ({', '.join(conflict_vals)}) "
+                f"— příchozí platba VS {clean_vs} nepřipsána, předáno účetní (3601)."
+            ),
+            conflict_vals,
+        )
+
+    if owner_ref and order_id and owner_ref != order_id:
+        conflict_vals = [v for v in (clean_vs, ev_vs) if v]
+        return (
+            True,
+            (
+                f"VS {clean_vs} je v polarita_vs_evidence přiřazen jiné objednávce ({owner_ref} != {order_id}) "
+                "— nepřipsáno automaticky, předáno účetní (3601)."
+            ),
+            conflict_vals,
+        )
+
+    if ev_vs:
+        if clean_vs and ev_vs != clean_vs:
+            return (
+                True,
+                (
+                    f"Příchozí VS {clean_vs} nesouhlasí s autoritativním VS {ev_vs} v polarita_vs_evidence "
+                    f"pro objednávku {order_id} — nepřipsáno automaticky, předáno účetní (3601)."
+                ),
+                [ev_vs, clean_vs],
+            )
+        mismatched_meta = [v for v in meta_vs_values if v != ev_vs]
+        if mismatched_meta:
+            vals = [ev_vs, *mismatched_meta]
+            return (
+                True,
+                (
+                    f"Objednávka {order_id} má rozpor mezi polarita_vs_evidence ({ev_vs}) a metadata VS "
+                    f"({', '.join(mismatched_meta)}) — nepřipsáno automaticky, předáno účetní (3601)."
+                ),
+                vals,
+            )
+
+    return False, "", []
+
+
+def _is_order_item_active(item: Mapping[str, Any], *, order_version: int | None = None) -> bool:
+    """Vrátí True pouze pro aktivní (nesmazanou) položku aktuální verze objednávky s kladným množstvím."""
+    if item.get("deleted_at") not in (None, "", False):
+        return False
+    if item.get("deleted") is True or item.get("is_deleted") is True:
+        return False
+    raw_status = str(item.get("status") or "").strip().lower()
+    if raw_status in {"deleted", "removed", "canceled", "cancelled"}:
+        return False
+    if order_version is not None and item.get("version") is not None:
+        try:
+            if int(item.get("version")) != int(order_version):
+                return False
+        except (ValueError, TypeError):
+            return False
+    if "quantity" in item and item.get("quantity") is not None:
+        try:
+            if Decimal(str(item.get("quantity"))) <= 0:
+                return False
+        except (InvalidOperation, ValueError, TypeError):
+            return False
+    return True
+
+
+def _extract_order_course_skus(order: Mapping[str, Any]) -> list[str]:
+    """Vrátí seznam kurzových SKU Akademie Polarita výhradně z aktivních položek aktuální verze / metadat objednávky."""
+    meta = order.get("metadata") if isinstance(order.get("metadata"), Mapping) else {}
+    raw_order_version = order.get("version")
+    order_version: int | None = None
+    if raw_order_version is not None:
+        try:
+            order_version = int(raw_order_version)
+        except (ValueError, TypeError):
+            order_version = None
+
     skus: list[str] = []
     raw_items = order.get("items")
+    has_recorded_items = bool(order.get("has_order_items"))
     if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)):
         for item in raw_items:
             if not isinstance(item, Mapping):
+                continue
+            if not _is_order_item_active(item, order_version=order_version):
                 continue
             cand_sku = str(
                 item.get("variant_sku")
@@ -2536,6 +2719,12 @@ def _extract_order_course_skus(order: Mapping[str, Any]) -> list[str]:
             ).strip().upper()
             if cand_sku in _ACADEMY_COURSE_SKUS and cand_sku not in skus:
                 skus.append(cand_sku)
+        # Pokud má objednávka evidované řádky položek (byť jsou všechny smazané, z minulé verze nebo jen zboží),
+        # NIKDY neprováděj fallback na staré metadata.course!
+        if has_recorded_items or raw_items:
+            return skus
+    if has_recorded_items:
+        return skus
     for fallback_key in ("course_shortname", "course", "sku"):
         cand_sku = str(order.get(fallback_key) or meta.get(fallback_key) or "").strip().upper()
         if cand_sku in _ACADEMY_COURSE_SKUS and cand_sku not in skus:
@@ -2568,6 +2757,8 @@ class ParsedCsPaymentAvizo:
     bank_settlement_confirmed: bool = False
     settlement_source: str = "unverified_email"
     trust_reason: str = ""
+    amount_conflict: bool = False
+    amount_conflict_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2592,6 +2783,8 @@ class ParsedCsPaymentAvizo:
             "bank_settlement_confirmed": self.bank_settlement_confirmed,
             "settlement_source": self.settlement_source,
             "trust_reason": self.trust_reason,
+            "amount_conflict": self.amount_conflict,
+            "amount_conflict_reason": self.amount_conflict_reason,
         }
 
     @classmethod
@@ -2618,6 +2811,8 @@ class ParsedCsPaymentAvizo:
             bank_settlement_confirmed=bool(data.get("bank_settlement_confirmed", False)),
             settlement_source=str(data.get("settlement_source") or "unverified_email"),
             trust_reason=str(data.get("trust_reason") or ""),
+            amount_conflict=bool(data.get("amount_conflict", False)),
+            amount_conflict_reason=str(data.get("amount_conflict_reason") or ""),
         )
 
 
@@ -2729,11 +2924,90 @@ def _parse_cs_amount_token(raw_num: str) -> Decimal | None:
     return dec if dec > 0 else None
 
 
+def _normalize_cs_currency_token(raw_curr: str) -> str:
+    tok = str(raw_curr or "").strip()
+    low = tok.lower()
+    if low in {"czk", "kč", "kc"}:
+        return "CZK"
+    if low in {"eur", "€"}:
+        return "EUR"
+    if low in {"usd", "$"}:
+        return "USD"
+    if low in {"gbp", "£"}:
+        return "GBP"
+    return tok.upper()
+
+
+def _extract_cs_transaction_amounts(text: str) -> tuple[list[tuple[int, str]], bool, bool]:
+    """Extrahuje dvojice `(amount_hellers, currency)` společně z řádků příchozí transakce.
+
+    Explicitně ignoruje řádky/segmenty zůstatků a poplatků (`Zůstatek`, `Poplatek`, `Disponibilní`,
+    `Aktuální zůstatek`). Vrací `(pairs, has_plus_sign, saw_negative_or_malformed)`.
+    """
+    cleaned_lines: list[str] = []
+    for raw_line in re.split(r"\r\n|\r|\n", text):
+        if _CS_IGNORED_LINE_PREFIX_RE.match(raw_line):
+            continue
+        stripped = _CS_IGNORED_INLINE_SEGMENT_RE.sub(" ", raw_line)
+        if stripped.strip():
+            cleaned_lines.append(stripped)
+
+    labeled_pairs: list[tuple[int, str]] = []
+    saw_labeled_head = False
+    has_plus = False
+    for line in cleaned_lines:
+        if not _CS_AMOUNT_LABEL_HEAD_RE.search(line):
+            continue
+        saw_labeled_head = True
+        line_matches: list[tuple[str, str, str]] = []
+        for m in _CS_AMOUNT_LABELED_RE.finditer(line):
+            line_matches.append((m.group(1), m.group(2), m.group(3)))
+        if not line_matches:
+            for m in _CS_AMOUNT_LABELED_PRECUR_RE.finditer(line):
+                line_matches.append((m.group(1), m.group(3), m.group(2)))
+        if not line_matches:
+            return [], False, True
+        for sign_tok, raw_num, raw_curr in line_matches:
+            if sign_tok in {"-", "−"}:
+                return [], False, True
+            if sign_tok == "+":
+                has_plus = True
+            dec = _parse_cs_amount_token(raw_num)
+            if dec is None or dec <= 0:
+                return [], False, True
+            hellers = _decimal_to_hellers(dec)
+            if hellers <= 0:
+                return [], False, True
+            labeled_pairs.append((hellers, _normalize_cs_currency_token(raw_curr)))
+
+    if saw_labeled_head:
+        return labeled_pairs, has_plus, False
+
+    generic_pairs: list[tuple[int, str]] = []
+    for line in cleaned_lines:
+        for m in _CS_AMOUNT_GENERIC_RE.finditer(line):
+            sign_tok, raw_num, raw_curr = m.group(1), m.group(2), m.group(3)
+            if sign_tok in {"-", "−"}:
+                return [], False, True
+            if sign_tok == "+":
+                has_plus = True
+            dec = _parse_cs_amount_token(raw_num)
+            if dec is None or dec <= 0:
+                return [], False, True
+            hellers = _decimal_to_hellers(dec)
+            if hellers <= 0:
+                return [], False, True
+            generic_pairs.append((hellers, _normalize_cs_currency_token(raw_curr)))
+    return generic_pairs, has_plus, False
+
+
 def parse_cs_payment_avizo(parsed: ParsedEmailMessage | Mapping[str, Any]) -> ParsedCsPaymentAvizo | None:
     """Naparsuje příchozí (kreditní) platební avízo České spořitelny pro účet `6359094389/0800`.
 
-    Odchozí platby (debet / záporná částka), nejednoznačné/poškozené částky, zprávy bez našeho účtu
-    nebo s CaMeL injekcí vrací `None`.
+    Částku i měnu vždy čte společně z položky příchozí transakce a ignoruje řádky zůstatku či poplatků.
+    Odchozí platby (debet / záporná částka), nejednoznačné/poškozené formáty částek, zprávy bez našeho účtu
+    nebo s CaMeL injekcí vrací `None`. Rozpor více platných částek/měn v těle označí `amount_conflict=True`
+    pro fail-closed předání účetní (`3601`).
     """
     from_addr, subject, body_text, message_id, imap_uid, received_at = _extract_email_fields_for_cs(parsed)
     if not is_cs_payment_avizo_email(parsed):
@@ -2743,25 +3017,25 @@ def parse_cs_payment_avizo(parsed: ParsedEmailMessage | Mapping[str, Any]) -> Pa
         return None
 
     combined = f"{subject}\n{body_text[:12000]}"
-    labeled_match = _CS_AMOUNT_LABELED_RE.search(combined)
-    amount_match = labeled_match if labeled_match is not None else _CS_AMOUNT_GENERIC_RE.search(combined)
-    if not amount_match:
-        return None
-    sign_tok, raw_num, _curr = amount_match.group(1), amount_match.group(2), amount_match.group(3)
-    if sign_tok in {"-", "−"}:
+    extracted_pairs, has_plus_sign, saw_invalid = _extract_cs_transaction_amounts(combined)
+    if saw_invalid or not extracted_pairs:
         return None
 
     has_debit = bool(_CS_DEBIT_HINT_RE.search(combined))
-    has_credit = bool(_CS_CREDIT_HINT_RE.search(combined)) or sign_tok == "+"
+    has_credit = bool(_CS_CREDIT_HINT_RE.search(combined)) or has_plus_sign
     if has_debit and not has_credit:
         return None
 
-    dec_amount = _parse_cs_amount_token(raw_num)
-    if dec_amount is None or dec_amount <= 0:
-        return None
-    amount_hellers = _decimal_to_hellers(dec_amount)
-    if amount_hellers <= 0:
-        return None
+    unique_pairs = list(dict.fromkeys(extracted_pairs))
+    amount_hellers, parsed_currency = unique_pairs[0]
+    amount_conflict = len(unique_pairs) > 1
+    amount_conflict_reason = ""
+    if amount_conflict:
+        formatted_pairs = ", ".join(f"{_hellers_to_czk(h):.2f} {c}" for h, c in unique_pairs)
+        amount_conflict_reason = (
+            f"Rozporná částka nebo měna v těle bankovního avíza ({formatted_pairs}) "
+            "— nepřipsáno automaticky, předáno účetní (3601) k ruční kontrole."
+        )
 
     vs_clean = ""
     vs_match = _CS_VS_RE.search(combined)
@@ -2816,7 +3090,7 @@ def parse_cs_payment_avizo(parsed: ParsedEmailMessage | Mapping[str, Any]) -> Pa
         direction="credit",
         amount_hellers=amount_hellers,
         amount_czk=_hellers_to_czk(amount_hellers),
-        currency="CZK",
+        currency=parsed_currency,
         vs=vs_clean,
         ks=ks,
         ss=ss,
@@ -2830,6 +3104,8 @@ def parse_cs_payment_avizo(parsed: ParsedEmailMessage | Mapping[str, Any]) -> Pa
         bank_settlement_confirmed=bank_settlement_confirmed,
         settlement_source=settlement_source,
         trust_reason=trust_reason,
+        amount_conflict=amount_conflict,
+        amount_conflict_reason=amount_conflict_reason,
     )
 
 
@@ -2849,6 +3125,257 @@ def _is_order_canceled_status(order: Mapping[str, Any]) -> bool:
     return False
 
 
+def _is_sku_enrolment_handled(sku_state: Mapping[str, Any] | None) -> bool:
+    """Vrátí True, pokud je daný kurz zapsán v Moodle a e-mail byl přijat přenašečem nebo doručen."""
+    if not isinstance(sku_state, Mapping):
+        return False
+    if sku_state.get("enrolled") is not True:
+        return False
+    return bool(
+        sku_state.get("relay_accepted") is True
+        or sku_state.get("mailbox_delivered") is True
+        or sku_state.get("delivered") is True
+        or sku_state.get("email_delivered") is True
+    )
+
+
+def _is_sku_mailbox_delivered(sku_state: Mapping[str, Any] | None) -> bool:
+    """Vrátí True výhradně při potvrzeném doručení do cílové schránky (DSN/IMAP proof)."""
+    if not isinstance(sku_state, Mapping):
+        return False
+    return bool(
+        sku_state.get("mailbox_delivered") is True
+        or sku_state.get("delivered") is True
+        or (
+            sku_state.get("email_delivered") is True
+            and sku_state.get("mailbox_delivered") is not False
+            and sku_state.get("delivered") is not False
+        )
+    )
+
+
+def _extract_legacy_enrolled_skus(order: Mapping[str, Any]) -> list[str]:
+    """Určí výhradně explicitně doložené dříve zapsané kurzy u migrované 5.3 objednávky bez `cs_enrolment_by_sku`.
+
+    Pouhou historickou existenci řádku v `order_item` NIKDY nepovažuje za důkaz zápisu do Moodle.
+    """
+    meta = order.get("metadata") if isinstance(order.get("metadata"), Mapping) else {}
+    if not (bool(order.get("enrolled") or meta.get("cs_enrolled"))):
+        return []
+    legacy_email_failed = bool(
+        meta.get("cs_access_email_delivered") is False
+        or meta.get("cs_access_email_relay_accepted") is False
+        or str(meta.get("cs_access_email_delivery_stage") or "").strip().lower() == "failed"
+    )
+    if legacy_email_failed:
+        return []
+    found: list[str] = []
+    for source in (order.get("legacy_enrolled_skus"), meta.get("enrolled_courses"), meta.get("cs_enrolled_courses")):
+        if isinstance(source, Sequence) and not isinstance(source, (str, bytes)):
+            for raw in source:
+                clean = str(raw or "").strip().upper()
+                if clean in _ACADEMY_COURSE_SKUS and clean not in found:
+                    found.append(clean)
+    return found
+
+
+def _resolve_order_total_decimal(order: Mapping[str, Any]) -> Decimal | None:
+    """Vrátí doloženou celkovou cenu objednávky (včetně doložené 0 Kč), nebo None pokud cena není známa.
+
+    Pokud chybí aktivní `order_summary` aktuální verze a některá aktivní položka má `unit_price IS NULL`,
+    NIKDY nepadá na zastaralé `metadata.order_total` / `metadata.total`.
+    """
+    raw_total = order.get("total")
+    if raw_total is not None and str(raw_total).strip() != "":
+        try:
+            val = Decimal(str(raw_total))
+            return val if val >= 0 else None
+        except (InvalidOperation, ValueError, TypeError):
+            return None
+    if order.get("has_null_item_price") is True:
+        return None
+    raw_items = order.get("items")
+    if isinstance(raw_items, Sequence) and not isinstance(raw_items, (str, bytes)):
+        active_prices: list[Decimal] = []
+        any_price_key = False
+        any_missing_price = False
+        raw_ver = order.get("version")
+        order_ver: int | None = None
+        if raw_ver is not None:
+            try:
+                order_ver = int(raw_ver)
+            except (ValueError, TypeError):
+                order_ver = None
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("deleted_at") not in (None, "", False):
+                continue
+            if order_ver is not None and item.get("version") is not None:
+                try:
+                    if int(item.get("version")) != order_ver:
+                        continue
+                except (ValueError, TypeError):
+                    pass
+            try:
+                qty = Decimal(str(item.get("quantity", 1)))
+            except (InvalidOperation, ValueError, TypeError):
+                continue
+            if qty <= 0:
+                continue
+            if "unit_price" in item:
+                any_price_key = True
+                if item.get("unit_price") is None or str(item.get("unit_price")).strip() == "":
+                    return None
+                try:
+                    active_prices.append(Decimal(str(item["unit_price"])) * qty)
+                except (InvalidOperation, ValueError, TypeError):
+                    return None
+            else:
+                any_missing_price = True
+        if any_price_key:
+            if any_missing_price:
+                return None
+            if active_prices:
+                total_sum = sum(active_prices, Decimal("0"))
+                return total_sum if total_sum >= 0 else None
+    meta = order.get("metadata") if isinstance(order.get("metadata"), Mapping) else {}
+    for key in ("order_total", "total"):
+        cand = meta.get(key)
+        if cand is not None and str(cand).strip() != "":
+            try:
+                val = Decimal(str(cand))
+                return val if val >= 0 else None
+            except (InvalidOperation, ValueError, TypeError):
+                return None
+    return None
+
+
+def _existing_tx_has_conflict(
+    existing_tx: Mapping[str, Any],
+    *,
+    order_id: str,
+    vs: str,
+    tx_id: str,
+    amount_hellers: int,
+) -> tuple[bool, str]:
+    """Ověří, zda již zaevidovaná transakce (`tx_id` nebo `message_id`) koliduje s příchozím avízem."""
+    clean_vs = str(vs or "").strip()
+    clean_tx = str(tx_id or "").strip()
+    ex_oid = str(existing_tx.get("order_id") or "").strip()
+    ex_vs = str(existing_tx.get("vs") or "").strip()
+    ex_tx = str(existing_tx.get("tx_id") or "").strip()
+    ex_amt = existing_tx.get("amount_hellers")
+    if ex_oid != order_id or ex_vs != clean_vs:
+        return (
+            True,
+            f"Kolize bankovní transakce / Message-ID ({clean_tx}): již je zapsána u objednávky "
+            f"{ex_oid} (VS {ex_vs}), ale přišla pro objednávku {order_id} (VS {clean_vs}) "
+            "— nepřipsáno, předáno účetní (3601).",
+        )
+    if ex_tx and clean_tx and ex_tx != clean_tx:
+        return (
+            True,
+            f"Kolize Message-ID u objednávky {order_id} (VS {clean_vs}): e-mail je již svázán s jiným "
+            f"bankovním tx_id ({ex_tx} vs {clean_tx}) — nepřipsáno, předáno účetní (3601).",
+        )
+    if ex_amt is not None and int(ex_amt) != int(amount_hellers):
+        return (
+            True,
+            f"Kolize částky u shodného bankovního tx_id {clean_tx} pro objednávku {order_id} (VS {clean_vs}): "
+            f"evidováno {_hellers_to_czk(int(ex_amt)):.2f} Kč vs příchozí {_hellers_to_czk(int(amount_hellers)):.2f} Kč "
+            "— nepřipsáno, předáno účetní (3601).",
+        )
+    return False, ""
+
+
+def _existing_txs_have_conflict(
+    existing_txs: Sequence[Mapping[str, Any]],
+    *,
+    order_id: str,
+    vs: str,
+    tx_id: str,
+    amount_hellers: int,
+) -> tuple[bool, str, Mapping[str, Any] | None]:
+    """Ověří VŠECHNY řádky nalezené podle `tx_id` a/nebo `message_id` (včetně zkřížené identity TX-A + MSG-B)."""
+    if not existing_txs:
+        return False, "", None
+    for row in existing_txs:
+        conf, reason = _existing_tx_has_conflict(
+            row,
+            order_id=order_id,
+            vs=vs,
+            tx_id=tx_id,
+            amount_hellers=amount_hellers,
+        )
+        if conf:
+            return True, reason, row
+    if len(existing_txs) > 1:
+        row = existing_txs[-1]
+        return (
+            True,
+            f"Zkřížená kolize bankovní transakce / Message-ID ({tx_id}): nalezeno {len(existing_txs)} "
+            f"odlišných záznamů pro objednávku {order_id} (VS {vs}) — nepřipsáno, předáno účetní (3601).",
+            row,
+        )
+    return False, "", None
+
+
+def _lookup_existing_payment_txs(
+    order_store: Any,
+    *,
+    tx_id: str,
+    message_id: str = "",
+) -> list[dict[str, Any]] | None:
+    """Načte všechny odpovídající záznamy podle `tx_id` i `message_id` bez `LIMIT 1`."""
+    if hasattr(order_store, "find_existing_payment_txs") and callable(order_store.find_existing_payment_txs):
+        return list(order_store.find_existing_payment_txs(tx_id=tx_id, message_id=message_id) or [])
+    if hasattr(order_store, "find_existing_payment_tx") and callable(order_store.find_existing_payment_tx):
+        one = order_store.find_existing_payment_tx(tx_id=tx_id, message_id=message_id)
+        return [one] if one is not None else []
+    return None
+
+
+def _missing_course_skus(order: Mapping[str, Any]) -> list[str]:
+    """Porovná kurzová SKU aktuální verze objednávky proti již zapsaným položkám v `metadata.cs_enrolment_by_sku`."""
+    current_skus = _extract_order_course_skus(order)
+    if not current_skus:
+        return []
+    meta = order.get("metadata") if isinstance(order.get("metadata"), Mapping) else {}
+    raw_by_sku = meta.get("cs_enrolment_by_sku")
+    by_sku: dict[str, Mapping[str, Any]] = {}
+    if isinstance(raw_by_sku, Mapping):
+        for k_sku, v_state in raw_by_sku.items():
+            clean = str(k_sku or "").strip().upper()
+            if clean and isinstance(v_state, Mapping):
+                by_sku[clean] = v_state
+    if by_sku:
+        return [sku for sku in current_skus if not _is_sku_enrolment_handled(by_sku.get(sku))]
+    legacy_skus = _extract_legacy_enrolled_skus(order)
+    if legacy_skus:
+        return [sku for sku in current_skus if sku not in legacy_skus]
+    legacy_enrolled = bool(order.get("enrolled") or meta.get("cs_enrolled"))
+    legacy_email_ok = (
+        meta.get("cs_access_email_relay_accepted") is True
+        or meta.get("cs_access_email_delivered") is True
+        or (
+            meta.get("cs_access_email_relay_accepted") is None
+            and meta.get("cs_access_email_delivered") is not False
+        )
+    )
+    if legacy_enrolled and legacy_email_ok:
+        # Starší 5.3 objednávka bez mapy `cs_enrolment_by_sku`: při více kurzech nebo novější verzi nelze tiše předpokládat, že všechny byly aktivovány.
+        raw_ver = order.get("version")
+        try:
+            ver_int = int(raw_ver) if raw_ver is not None else 1
+        except (ValueError, TypeError):
+            ver_int = 1
+        if len(current_skus) > 1 or ver_int > 1:
+            return list(current_skus)
+        return []
+    return list(current_skus)
+
+
 def _is_enrolment_result_confirmed(enrol_res: Any) -> tuple[bool, str]:
     """Fail-closed ověření odpovědi z `enrol_callback` — záporná či neúplná odpověď není nikdy úspěch."""
     if enrol_res is None:
@@ -2863,6 +3390,12 @@ def _is_enrolment_result_confirmed(enrol_res: Any) -> tuple[bool, str]:
         for key in ("ok", "enrolled", "success"):
             if key in enrol_res and enrol_res[key] is not True:
                 return False, f"Zápis do kurzu vrátil záporný příznak {key}={enrol_res[key]!r}."
+        relay_ok = enrol_res.get("access_email_relay_accepted") is True
+        for mail_key in ("access_email_relay_accepted", "access_email_verified", "access_email_sent"):
+            if mail_key in enrol_res and enrol_res[mail_key] is not True:
+                return False, f"Přístupový e-mail nebyl ověřeně přijat přenašečem ({mail_key}={enrol_res[mail_key]!r})."
+        if "access_email_delivered" in enrol_res and enrol_res["access_email_delivered"] is not True and not relay_ok:
+            return False, f"Přístupový e-mail nebyl ověřeně odeslán (access_email_delivered={enrol_res['access_email_delivered']!r})."
         raw_status = str(enrol_res.get("status") or "").strip().lower()
         if raw_status in {"error", "failed", "failure", "rejected", "denied", "canceled", "cancelled", "false"}:
             return False, f"Zápis do kurzu vrátil neúspěšný stav {raw_status!r}."
@@ -2953,10 +3486,100 @@ def enrol_paid_order_in_moodle(
 
     results: list[dict[str, Any]] = []
     secrets_to_redact: list[str] = []
+    prev_account_created = bool(meta.get("cs_account_created") or meta.get("account_created"))
+    prev_enrolment_done = bool(meta.get("cs_enrolment_done") or meta.get("enrolment_done"))
+    prev_access_email_failed = bool(
+        meta.get("cs_access_email_delivered") is False
+        or meta.get("cs_access_email_relay_accepted") is False
+        or str(meta.get("cs_access_email_delivery_stage") or "").strip().lower() == "failed"
+    )
+    prev_access_email_handled = bool(
+        meta.get("cs_access_email_relay_accepted") is True
+        or meta.get("cs_access_email_delivered") is True
+        or meta.get("access_email_delivered") is True
+    )
+    raw_prev_by_sku = meta.get("cs_enrolment_by_sku")
+    enrolment_by_sku: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_prev_by_sku, Mapping):
+        for k_sku, v_state in raw_prev_by_sku.items():
+            clean_sku = str(k_sku or "").strip().upper()
+            if clean_sku and isinstance(v_state, Mapping):
+                enrolment_by_sku[clean_sku] = dict(v_state)
+
+    is_legacy_without_sku_map = bool(
+        not enrolment_by_sku
+        and (order.get("enrolled") or meta.get("cs_enrolled"))
+        and not prev_access_email_failed
+    )
+    raw_legacy_stage = str(meta.get("cs_access_email_delivery_stage") or "").strip()
+    has_legacy_mailbox_proof = bool(
+        raw_legacy_stage == "mailbox_delivery_confirmed"
+        and meta.get("cs_access_email_delivered") is True
+    )
+    legacy_mb_delivered = has_legacy_mailbox_proof
+    if has_legacy_mailbox_proof:
+        legacy_stage = "mailbox_delivery_confirmed"
+    elif raw_legacy_stage:
+        legacy_stage = raw_legacy_stage
+    elif not prev_access_email_handled:
+        legacy_stage = "legacy_53_already_enrolled"
+    else:
+        legacy_stage = "legacy_migrated_unverified"
+    if is_legacy_without_sku_map:
+        for leg_sku in _extract_legacy_enrolled_skus(order):
+            enrolment_by_sku[leg_sku] = {
+                "enrolled": True,
+                "relay_accepted": True,
+                "mailbox_delivered": legacy_mb_delivered,
+                "delivered": legacy_mb_delivered,
+                "email_delivered": legacy_mb_delivered,
+                "delivery_stage": legacy_stage,
+                "legacy_migrated": True,
+            }
+
     any_temp_password = False
-    access_emails_verified = True
+    any_account_created = prev_account_created
+    any_enrolment_done = prev_enrolment_done or any(
+        bool(st.get("enrolled")) for st in enrolment_by_sku.values()
+    )
+    any_email_ever_handled = prev_access_email_handled or any(
+        _is_sku_enrolment_handled(st) for st in enrolment_by_sku.values()
+    )
+    any_requires_password_reset = False
+    access_email_sent_count = 0
 
     for sku in skus:
+        prev_sku_state = enrolment_by_sku.get(sku) or {}
+        if _is_sku_enrolment_handled(prev_sku_state):
+            # Tento konkrétní kurz byl již dříve úspěšně zapsán a přijat SMTP přenašečem (nebo doručen) —
+            # při opakování po výpadku jiného kurzu či editaci v2 neposílej duplicitní e-mail!
+            any_enrolment_done = True
+            any_email_ever_handled = True
+            prev_mb_delivered = _is_sku_mailbox_delivered(prev_sku_state)
+            prev_stage = str(
+                prev_sku_state.get("delivery_stage")
+                or ("mailbox_delivery_confirmed" if prev_mb_delivered else "relay_accepted_data_250")
+            )
+            skipped_item: dict[str, Any] = {
+                "ok": True,
+                "enrolled": True,
+                "course": sku,
+                "already_delivered": prev_mb_delivered,
+                "already_handled": True,
+                "account_created": bool(prev_sku_state.get("account_created") or any_account_created),
+                "enrolment_done": True,
+                "access_email_sent": True,
+                "access_email_relay_accepted": True,
+                "access_email_delivered": prev_mb_delivered,
+                "mailbox_delivered": prev_mb_delivered,
+                "access_email_delivery_stage": prev_stage,
+                "access_email_verified": True,
+            }
+            if prev_sku_state.get("message_id"):
+                skipped_item["access_email_message_id"] = str(prev_sku_state["message_id"])
+            results.append(skipped_item)
+            continue
+
         res = akademie_zapis.enroll_participant_idempotent(
             email=email,
             firstname=firstname,
@@ -2972,13 +3595,36 @@ def enrol_paid_order_in_moodle(
             secrets_to_redact.append(raw_temp_pwd)
             any_temp_password = True
         created_user = bool(res.get("created_user"))
+        if created_user:
+            any_account_created = True
 
         ok_one, err_one = _is_enrolment_result_confirmed(res)
         if not ok_one:
+            enrolment_by_sku[sku] = {
+                "enrolled": bool(prev_sku_state.get("enrolled")),
+                "relay_accepted": False,
+                "mailbox_delivered": False,
+                "delivered": False,
+                "email_delivered": False,
+                "delivery_stage": "failed",
+                "account_created": bool(created_user or prev_sku_state.get("account_created")),
+            }
             return _sanitize_sensitive_payload(
                 {
                     "ok": False,
                     "enrolled": False,
+                    "account_created": any_account_created,
+                    "enrolment_done": any_enrolment_done,
+                    "enrolment_failure_stage": "moodle_enrolment",
+                    "all_skus_enrolled": False,
+                    "access_email_relay_accepted": False,
+                    "access_email_delivered": False,
+                    "mailbox_delivered": False,
+                    "access_email_delivery_stage": "failed",
+                    "access_email_sent": False,
+                    "access_email_verified": False,
+                    "access_email_sent_count": access_email_sent_count,
+                    "enrolment_by_sku": enrolment_by_sku,
                     "course": sku,
                     "error": err_one,
                     "results": results,
@@ -2986,80 +3632,201 @@ def enrol_paid_order_in_moodle(
                 redact_values=secrets_to_redact,
             )
 
+        any_enrolment_done = True
+        if is_legacy_without_sku_map and res.get("already_enrolled") is True and res.get("created_enrolment") is not True:
+            # Migrovaná 5.3 objednávka bez `cs_enrolment_by_sku`: tento kurz už je v Moodle zapsán
+            # a přístupový e-mail byl odeslán dříve -> zapiš do mapy a NEPOSÍLEJ duplicitní e-mail!
+            any_email_ever_handled = True
+            enrolment_by_sku[sku] = {
+                "enrolled": True,
+                "relay_accepted": True,
+                "mailbox_delivered": legacy_mb_delivered,
+                "delivered": legacy_mb_delivered,
+                "email_delivered": legacy_mb_delivered,
+                "delivery_stage": legacy_stage,
+                "legacy_migrated": True,
+            }
+            migrated_item = _sanitize_sensitive_payload(dict(res), redact_values=secrets_to_redact)
+            migrated_item["ok"] = True
+            migrated_item["enrolled"] = True
+            migrated_item["course"] = sku
+            migrated_item["already_handled"] = True
+            migrated_item["legacy_migrated"] = True
+            migrated_item["access_email_sent"] = True
+            migrated_item["access_email_relay_accepted"] = True
+            migrated_item["access_email_delivered"] = legacy_mb_delivered
+            migrated_item["mailbox_delivered"] = legacy_mb_delivered
+            migrated_item["access_email_delivery_stage"] = legacy_stage
+            migrated_item["access_email_verified"] = True
+            results.append(migrated_item)
+            continue
+
+        enrolment_by_sku[sku] = {
+            "enrolled": True,
+            "relay_accepted": False,
+            "mailbox_delivered": False,
+            "delivered": False,
+            "email_delivered": False,
+            "delivery_stage": "failed",
+            "account_created": bool(created_user or prev_sku_state.get("account_created")),
+        }
         sanitized_item = _sanitize_sensitive_payload(dict(res), redact_values=secrets_to_redact)
         if raw_temp_pwd:
             sanitized_item["temp_password_generated"] = True
+        sanitized_item["account_created"] = bool(created_user or any_account_created)
+        sanitized_item["enrolment_done"] = True
 
-        # Pro nový účet (i při dostupném přepravci) odešli a přísně ověř první přístupový e-mail!
-        should_send_access_email = created_user or (resolved_sender is not None)
-        if should_send_access_email:
-            if resolved_sender is None:
-                return _sanitize_sensitive_payload(
-                    {
-                        "ok": False,
-                        "enrolled": False,
-                        "access_email_sent": False,
-                        "access_email_verified": False,
-                        "temp_password_generated": any_temp_password,
-                        "course": sku,
-                        "error": (
-                            "Nový účet byl založen v Moodle, ale není dostupný SMTP přepravce pro odeslání "
-                            f"prvního přístupového e-mailu ({sender_init_error or 'chybí konfigurace SMTP'})."
-                        ),
-                        "results": results,
-                    },
-                    redact_values=secrets_to_redact,
-                )
-            mail_payload = akademie_zapis.build_access_email_payload(
-                order_ref=order_ref,
-                email=email,
-                course_shortname=sku,
-                course_url=str(res.get("course_url") or ""),
-                username=str(res.get("username") or email),
-                course_fullname=str(res.get("course_fullname") or sku),
-                existing_account=not created_user,
-                temp_password=raw_temp_pwd if created_user else None,
+        # Oddělená evidence: zápis do kurzu bez prokázaného přijetí SMTP přenašečem NIKDY nehlásí úspěch!
+        # Pokud účet vznikl při předchozím běhu během výpadku pošty (any_account_created=True, žádný e-mail zatím neodešel),
+        # musí opakovaný běh vyvolat odeslání přístupového / resetovacího e-mailu (existing_account=False -> odkaz pro nastavení hesla).
+        needs_first_access_or_reset = bool(created_user or (any_account_created and not any_email_ever_handled))
+        if needs_first_access_or_reset and not raw_temp_pwd:
+            any_requires_password_reset = True
+
+        if resolved_sender is None:
+            return _sanitize_sensitive_payload(
+                {
+                    "ok": False,
+                    "enrolled": False,
+                    "account_created": any_account_created,
+                    "enrolment_done": True,
+                    "enrolment_failure_stage": "smtp_delivery",
+                    "all_skus_enrolled": all(
+                        bool((enrolment_by_sku.get(s) or {}).get("enrolled")) for s in skus
+                    ),
+                    "access_email_relay_accepted": False,
+                    "access_email_delivered": False,
+                    "mailbox_delivered": False,
+                    "access_email_delivery_stage": "failed",
+                    "access_email_sent": False,
+                    "access_email_verified": False,
+                    "access_email_sent_count": access_email_sent_count,
+                    "enrolment_by_sku": enrolment_by_sku,
+                    "requires_password_reset": any_requires_password_reset,
+                    "temp_password_generated": any_temp_password,
+                    "course": sku,
+                    "error": (
+                        "Zápis v Moodle proběhl, ale není dostupný SMTP přepravce pro odeslání "
+                        f"přístupového e-mailu ({sender_init_error or 'chybí konfigurace SMTP'})."
+                    ),
+                    "results": results,
+                },
+                redact_values=secrets_to_redact,
             )
-            try:
-                raw_send = resolved_sender(mail_payload)
-                delivery = akademie_zapis.classify_mail_delivery_result(raw_send, expected_recipient=email)
-            except Exception as exc:
-                delivery = {"ok": False, "sent": False, "error": str(exc)}
-            if not (delivery.get("ok") is True and delivery.get("sent") is True):
-                access_emails_verified = False
-                return _sanitize_sensitive_payload(
-                    {
-                        "ok": False,
-                        "enrolled": False,
-                        "access_email_sent": False,
-                        "access_email_verified": False,
-                        "temp_password_generated": any_temp_password,
-                        "course": sku,
-                        "error": (
-                            f"Nepodařilo se ověřit doručení přístupového e-mailu pro {sku}: "
-                            f"{delivery.get('error') or 'přepravce nepotvrdil doručení'}"
-                        ),
-                        "results": results,
-                    },
-                    redact_values=secrets_to_redact,
-                )
-            sanitized_item["access_email_sent"] = True
-            sanitized_item["access_email_verified"] = True
-            if delivery.get("message_id"):
-                sanitized_item["access_email_message_id"] = str(delivery["message_id"])
+
+        mail_payload = akademie_zapis.build_access_email_payload(
+            order_ref=order_ref,
+            email=email,
+            course_shortname=sku,
+            course_url=str(res.get("course_url") or ""),
+            username=str(res.get("username") or email),
+            course_fullname=str(res.get("course_fullname") or sku),
+            existing_account=not needs_first_access_or_reset,
+            temp_password=raw_temp_pwd if created_user else None,
+        )
+        try:
+            raw_send = resolved_sender(mail_payload)
+            delivery = akademie_zapis.classify_mail_delivery_result(raw_send, expected_recipient=email)
+        except Exception as exc:
+            delivery = {"ok": False, "sent": False, "relay_accepted": False, "mailbox_delivered": False, "delivery_stage": "failed", "error": str(exc)}
+        relay_ok = bool(delivery.get("ok") is True and delivery.get("sent") is True and delivery.get("relay_accepted", True) is True)
+        if not relay_ok:
+            return _sanitize_sensitive_payload(
+                {
+                    "ok": False,
+                    "enrolled": False,
+                    "account_created": any_account_created,
+                    "enrolment_done": True,
+                    "enrolment_failure_stage": "smtp_delivery",
+                    "all_skus_enrolled": all(
+                        bool((enrolment_by_sku.get(s) or {}).get("enrolled")) for s in skus
+                    ),
+                    "access_email_relay_accepted": False,
+                    "access_email_delivered": False,
+                    "mailbox_delivered": False,
+                    "access_email_delivery_stage": "failed",
+                    "access_email_sent": False,
+                    "access_email_verified": False,
+                    "access_email_sent_count": access_email_sent_count,
+                    "enrolment_by_sku": enrolment_by_sku,
+                    "requires_password_reset": any_requires_password_reset,
+                    "temp_password_generated": any_temp_password,
+                    "course": sku,
+                    "error": (
+                        f"Nepodařilo se ověřit odeslání přístupového e-mailu pro {sku}: "
+                        f"{delivery.get('error') or 'přepravce nepotvrdil přijetí'}"
+                    ),
+                    "results": results,
+                },
+                redact_values=secrets_to_redact,
+            )
+        mailbox_ok = bool(delivery.get("mailbox_delivered") is True)
+        stage_one = str(
+            delivery.get("delivery_stage")
+            or ("mailbox_delivery_confirmed" if mailbox_ok else "relay_accepted_data_250")
+        )
+        access_email_sent_count += 1
+        any_email_ever_handled = True
+        sku_record: dict[str, Any] = {
+            "enrolled": True,
+            "relay_accepted": True,
+            "mailbox_delivered": mailbox_ok,
+            "delivered": mailbox_ok,
+            "email_delivered": mailbox_ok,
+            "delivery_stage": stage_one,
+            "account_created": bool(created_user or prev_sku_state.get("account_created")),
+        }
+        if delivery.get("message_id"):
+            sku_record["message_id"] = str(delivery["message_id"])
+            sanitized_item["access_email_message_id"] = str(delivery["message_id"])
+        enrolment_by_sku[sku] = sku_record
+        sanitized_item["access_email_sent"] = True
+        sanitized_item["access_email_relay_accepted"] = True
+        sanitized_item["access_email_delivered"] = mailbox_ok
+        sanitized_item["mailbox_delivered"] = mailbox_ok
+        sanitized_item["access_email_delivery_stage"] = stage_one
+        sanitized_item["access_email_verified"] = True
+        if needs_first_access_or_reset and not raw_temp_pwd:
+            sanitized_item["requires_password_reset"] = True
 
         results.append(sanitized_item)
 
+    handled_skus_count = sum(
+        1 for sku in skus if _is_sku_enrolment_handled(enrolment_by_sku.get(sku))
+    )
+    mailbox_delivered_skus_count = sum(
+        1
+        for sku in skus
+        if enrolment_by_sku.get(sku, {}).get("enrolled") is True
+        and _is_sku_mailbox_delivered(enrolment_by_sku.get(sku))
+    )
+    all_relay_accepted = handled_skus_count >= len(skus) and len(skus) > 0
+    all_mailbox_delivered = mailbox_delivered_skus_count >= len(skus) and len(skus) > 0
+    overall_stage = (
+        "mailbox_delivery_confirmed"
+        if all_mailbox_delivered
+        else ("relay_accepted_data_250" if all_relay_accepted else "failed")
+    )
     return _sanitize_sensitive_payload(
         {
-            "ok": True,
-            "enrolled": True,
-            "enrolment_status": "enrolled",
+            "ok": all_relay_accepted,
+            "enrolled": all_relay_accepted,
+            "enrolment_status": "enrolled" if all_relay_accepted else "failed",
             "order_id": str(order.get("id") or ""),
             "email": email,
             "courses": skus,
+            "account_created": any_account_created,
+            "enrolment_done": True,
+            "access_email_relay_accepted": all_relay_accepted,
+            "access_email_delivered": all_mailbox_delivered,
+            "mailbox_delivered": all_mailbox_delivered,
+            "access_email_delivery_stage": overall_stage,
+            "access_email_sent": all_relay_accepted,
+            "access_email_verified": all_relay_accepted,
+            "access_email_sent_count": access_email_sent_count,
+            "enrolment_by_sku": enrolment_by_sku,
+            "requires_password_reset": any_requires_password_reset,
             "temp_password_generated": any_temp_password,
-            "access_email_verified": access_emails_verified,
             "results": results,
         },
         redact_values=secrets_to_redact,
@@ -3075,11 +3842,25 @@ class InMemoryOrderPaymentStore:
         self._lock = threading.RLock()
         self.orders: dict[str, dict[str, Any]] = {}
         self.vs_index: dict[str, list[str]] = {}
+        self.vs_evidence: dict[str, str] = {}
+        self.vs_evidence_owners: dict[str, str] = {}
         self.recorded_txs: dict[str, dict[str, Any]] = {}
         self.recorded_message_ids: set[str] = set()
         self.pending_unmatched: dict[str, dict[str, Any]] = {}
         for order in orders:
             self.add_order(order)
+
+    def register_vs_evidence(self, order_id: str, vs: str) -> None:
+        clean_oid = str(order_id or "").strip()
+        clean_vs = str(vs or "").strip()
+        if not clean_oid or not re.fullmatch(r"[0-9]{1,10}", clean_vs) or int(clean_vs) <= 0:
+            raise ValueError(f"Neplatný záznam polarita_vs_evidence: order_id={order_id!r}, vs={vs!r}")
+        with self._lock:
+            self.vs_evidence[clean_oid] = clean_vs
+            self.vs_evidence_owners[clean_vs] = clean_oid
+            bucket = self.vs_index.setdefault(clean_vs, [])
+            if clean_oid not in bucket:
+                bucket.append(clean_oid)
 
     def add_order(self, order: Mapping[str, Any]) -> None:
         with self._lock:
@@ -3093,9 +3874,14 @@ class InMemoryOrderPaymentStore:
             rec.setdefault("cs_payments", [])
             rec["_initial_paid_hellers"] = _decimal_to_hellers(Decimal(str(rec.get("paid_total") or 0)))
             self.orders[order_id] = rec
+            ev_vs = str(rec.get("evidence_vs") or "").strip()
+            if re.fullmatch(r"[0-9]{1,10}", ev_vs) and int(ev_vs) > 0:
+                self.vs_evidence[order_id] = ev_vs
+                self.vs_evidence_owners[ev_vs] = order_id
             meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
             explicit_vs: list[str] = []
             for cand_vs in (
+                ev_vs,
                 rec.get("variable_symbol"),
                 rec.get("vs"),
                 rec.get("payment_vs"),
@@ -3116,11 +3902,51 @@ class InMemoryOrderPaymentStore:
                 if order_id not in bucket:
                     bucket.append(order_id)
 
+    def _order_matches_vs_locked(self, order_id: str, rec: Mapping[str, Any], clean_vs: str) -> bool:
+        ev_vs = self.vs_evidence.get(order_id, "")
+        if ev_vs == clean_vs:
+            return True
+        meta = rec.get("metadata") if isinstance(rec.get("metadata"), Mapping) else {}
+        explicit_vals: list[str] = []
+        for cand in (
+            ev_vs,
+            rec.get("variable_symbol"),
+            rec.get("vs"),
+            rec.get("payment_vs"),
+            meta.get("variable_symbol"),
+            meta.get("vs"),
+            meta.get("payment_vs"),
+        ):
+            s = str(cand or "").strip()
+            if re.fullmatch(r"[0-9]{1,10}", s) and int(s) > 0 and s not in explicit_vals:
+                explicit_vals.append(s)
+        if clean_vs in explicit_vals:
+            return True
+        if not explicit_vals:
+            disp = str(rec.get("display_id") or "").strip()
+            if disp == clean_vs:
+                return True
+        return False
+
     def find_orders_by_vs(self, vs: str) -> list[dict[str, Any]]:
         clean = str(vs or "").strip()
+        if not re.fullmatch(r"[0-9]{1,10}", clean):
+            return []
         with self._lock:
-            oids = list(self.vs_index.get(clean, ()))
-            return [deepcopy(self.orders[oid]) for oid in oids if oid in self.orders]
+            owner = self.vs_evidence_owners.get(clean)
+            out: list[dict[str, Any]] = []
+            for oid, rec in self.orders.items():
+                if rec.get("deleted_at") not in (None, "", False):
+                    continue
+                if not self._order_matches_vs_locked(oid, rec, clean):
+                    continue
+                item = deepcopy(rec)
+                if oid in self.vs_evidence:
+                    item["evidence_vs"] = self.vs_evidence[oid]
+                if owner:
+                    item["vs_owner_order_ref"] = owner
+                out.append(item)
+            return out
 
     def find_order_by_vs(self, vs: str) -> dict[str, Any] | None:
         matches = self.find_orders_by_vs(vs)
@@ -3128,13 +3954,29 @@ class InMemoryOrderPaymentStore:
             return None
         return matches[0]
 
-    def has_payment_tx(self, *, tx_id: str, message_id: str = "") -> bool:
+    def find_existing_payment_txs(self, *, tx_id: str, message_id: str = "") -> list[dict[str, Any]]:
         with self._lock:
+            out: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
             if tx_id and tx_id in self.recorded_txs:
-                return True
-            if message_id and message_id in self.recorded_message_ids:
-                return True
-            return False
+                row = deepcopy(self.recorded_txs[tx_id])
+                out.append(row)
+                seen_ids.add(str(row.get("tx_id") or tx_id))
+            if message_id:
+                for tx in self.recorded_txs.values():
+                    if str(tx.get("message_id") or "") == message_id:
+                        k = str(tx.get("tx_id") or "")
+                        if k not in seen_ids:
+                            out.append(deepcopy(tx))
+                            seen_ids.add(k)
+            return out
+
+    def find_existing_payment_tx(self, *, tx_id: str, message_id: str = "") -> dict[str, Any] | None:
+        rows = self.find_existing_payment_txs(tx_id=tx_id, message_id=message_id)
+        return rows[0] if rows else None
+
+    def has_payment_tx(self, *, tx_id: str, message_id: str = "") -> bool:
+        return self.find_existing_payment_tx(tx_id=tx_id, message_id=message_id) is not None
 
     def record_cs_payment_atomic(
         self,
@@ -3143,11 +3985,63 @@ class InMemoryOrderPaymentStore:
         avizo: ParsedCsPaymentAvizo,
         claim_enrolment: bool = False,
     ) -> dict[str, Any]:
-        """V jednom zamčeném kroku idempotentně zapíše splátku a přepočte celkové úhrady i zůstatek z evidence."""
+        """V jednom zamčeném kroku znovu ověří VS kandidáty, idempotentně zapíše splátku a přepočte dluh."""
         with self._lock:
             rec = self.orders.get(order_id)
-            if rec is None:
+            if rec is None or rec.get("deleted_at") not in (None, "", False):
                 return {"order_found": False}
+
+            clean_vs = str(avizo.vs or "").strip()
+            matching_ids = [
+                oid
+                for oid, cand in self.orders.items()
+                if cand.get("deleted_at") in (None, "", False) and self._order_matches_vs_locked(oid, cand, clean_vs)
+            ]
+            if len(matching_ids) >= 2:
+                order_copy = deepcopy(rec)
+                order_copy.pop("_initial_paid_hellers", None)
+                return {
+                    "order_found": True,
+                    "order": order_copy,
+                    "ambiguous_vs": True,
+                    "candidate_order_ids": matching_ids,
+                    "vs_conflict": False,
+                    "currency_mismatch": False,
+                    "inserted_new_tx": False,
+                    "duplicate_tx": False,
+                    "potential_duplicate_no_tx_id": False,
+                    "is_canceled": _is_order_canceled_status(rec),
+                }
+            if not matching_ids or order_id not in matching_ids:
+                return {
+                    "order_found": False,
+                    "vs_not_found_or_changed": True,
+                    "candidate_order_ids": matching_ids,
+                    "inserted_new_tx": False,
+                    "duplicate_tx": False,
+                }
+
+            vs_conflict, vs_conflict_reason, conflicting_vs = _collect_order_vs_conflict(
+                rec,
+                avizo.vs,
+                evidence_vs=self.vs_evidence.get(order_id),
+                vs_owner_order_ref=self.vs_evidence_owners.get(clean_vs),
+            )
+            if vs_conflict:
+                order_copy = deepcopy(rec)
+                order_copy.pop("_initial_paid_hellers", None)
+                return {
+                    "order_found": True,
+                    "order": order_copy,
+                    "vs_conflict": True,
+                    "vs_conflict_reason": vs_conflict_reason,
+                    "conflicting_vs": conflicting_vs,
+                    "currency_mismatch": False,
+                    "inserted_new_tx": False,
+                    "duplicate_tx": False,
+                    "potential_duplicate_no_tx_id": False,
+                    "is_canceled": _is_order_canceled_status(rec),
+                }
 
             is_canceled = _is_order_canceled_status(rec)
             order_currency = str(rec.get("currency_code") or "").strip().upper() or "CZK"
@@ -3167,10 +4061,52 @@ class InMemoryOrderPaymentStore:
                     "is_canceled": is_canceled,
                 }
 
-            dup_exists = bool(
-                (avizo.tx_id and avizo.tx_id in self.recorded_txs)
-                or (avizo.message_id and avizo.message_id in self.recorded_message_ids)
-            )
+            resolved_total = _resolve_order_total_decimal(rec)
+            if not is_canceled and resolved_total is None:
+                order_copy = deepcopy(rec)
+                order_copy.pop("_initial_paid_hellers", None)
+                return {
+                    "order_found": True,
+                    "order": order_copy,
+                    "unknown_order_total": True,
+                    "currency_mismatch": False,
+                    "duplicate_tx_order_conflict": False,
+                    "potential_duplicate_no_tx_id": False,
+                    "inserted_new_tx": False,
+                    "duplicate_tx": False,
+                    "is_canceled": is_canceled,
+                }
+
+            existing_txs = self.find_existing_payment_txs(tx_id=avizo.tx_id, message_id=avizo.message_id)
+            if existing_txs:
+                tx_conflict, tx_conflict_reason, conflict_row = _existing_txs_have_conflict(
+                    existing_txs,
+                    order_id=order_id,
+                    vs=clean_vs,
+                    tx_id=avizo.tx_id,
+                    amount_hellers=avizo.amount_hellers,
+                )
+                if tx_conflict:
+                    bad_row = conflict_row or existing_txs[0]
+                    order_copy = deepcopy(rec)
+                    order_copy.pop("_initial_paid_hellers", None)
+                    return {
+                        "order_found": True,
+                        "order": order_copy,
+                        "unknown_order_total": False,
+                        "duplicate_tx_order_conflict": True,
+                        "duplicate_tx_conflict_reason": tx_conflict_reason,
+                        "existing_order_id": str(bad_row.get("order_id") or ""),
+                        "existing_vs": str(bad_row.get("vs") or ""),
+                        "existing_tx_id": str(bad_row.get("tx_id") or ""),
+                        "existing_amount_hellers": bad_row.get("amount_hellers"),
+                        "currency_mismatch": False,
+                        "potential_duplicate_no_tx_id": False,
+                        "inserted_new_tx": False,
+                        "duplicate_tx": False,
+                        "is_canceled": is_canceled,
+                    }
+            dup_exists = bool(existing_txs)
             has_real_bank_tx_id = bool(
                 getattr(avizo, "has_bank_tx_id", True)
                 and avizo.tx_id
@@ -3190,6 +4126,7 @@ class InMemoryOrderPaymentStore:
                     return {
                         "order_found": True,
                         "order": order_copy,
+                        "unknown_order_total": False,
                         "currency_mismatch": False,
                         "potential_duplicate_no_tx_id": True,
                         "inserted_new_tx": False,
@@ -3213,7 +4150,7 @@ class InMemoryOrderPaymentStore:
                 rec.setdefault("cs_payments", []).append(avizo.to_dict())
                 inserted_new_tx = True
 
-            order_total_hellers = _decimal_to_hellers(Decimal(str(rec.get("total") or 0)))
+            order_total_hellers = _decimal_to_hellers(resolved_total if resolved_total is not None else Decimal("0"))
             evidence_sum_hellers = sum(
                 int(tx["amount_hellers"])
                 for tx in self.recorded_txs.values()
@@ -3222,7 +4159,7 @@ class InMemoryOrderPaymentStore:
             paid_hellers = int(rec.get("_initial_paid_hellers") or 0) + evidence_sum_hellers
             remaining_hellers = max(0, order_total_hellers - paid_hellers)
             overpaid_hellers = max(0, paid_hellers - order_total_hellers)
-            is_fully_paid = order_total_hellers > 0 and paid_hellers >= order_total_hellers
+            is_fully_paid = paid_hellers >= order_total_hellers and (order_total_hellers > 0 or paid_hellers > 0)
 
             if is_canceled:
                 new_payment_status = "canceled"
@@ -3246,11 +4183,32 @@ class InMemoryOrderPaymentStore:
             meta["remaining_due"] = rem_czk
             meta["overpaid_total"] = over_czk
             meta["payment_status"] = new_payment_status
-            meta["cs_last_tx_id"] = avizo.tx_id
-            meta["cs_last_payment_date"] = avizo.payment_date
+            if inserted_new_tx:
+                meta["cs_last_tx_id"] = avizo.tx_id
+                meta["cs_last_payment_date"] = avizo.payment_date
+            rec["metadata"] = meta
 
-            already_enrolled = bool(rec.get("enrolled") or meta.get("cs_enrolled"))
-            enrolment_not_applicable = str(meta.get("cs_enrolment_status") or "") == "not_applicable"
+            current_skus = _extract_order_course_skus(rec)
+            missing_skus = _missing_course_skus(rec)
+            legacy_enrolled = bool(rec.get("enrolled") or meta.get("cs_enrolled")) and (
+                meta.get("cs_access_email_relay_accepted") is True
+                or meta.get("cs_access_email_delivered") is True
+                or (
+                    meta.get("cs_access_email_relay_accepted") is None
+                    and meta.get("cs_access_email_delivered") is not False
+                )
+            )
+            if not current_skus:
+                enrolment_not_applicable = bool(
+                    rec.get("has_order_items")
+                    or ("items" in rec and isinstance(rec.get("items"), Sequence) and not isinstance(rec.get("items"), (str, bytes)))
+                    or str(meta.get("cs_enrolment_status") or "") == "not_applicable"
+                )
+                already_enrolled = False if enrolment_not_applicable else legacy_enrolled
+            else:
+                enrolment_not_applicable = False
+                already_enrolled = len(missing_skus) == 0
+
             enrolment_claimed = False
             if is_canceled:
                 meta["cs_refund_review_required"] = True
@@ -3270,6 +4228,9 @@ class InMemoryOrderPaymentStore:
             return {
                 "order_found": True,
                 "order": order_copy,
+                "ambiguous_vs": False,
+                "vs_not_found_or_changed": False,
+                "vs_conflict": False,
                 "currency_mismatch": False,
                 "potential_duplicate_no_tx_id": False,
                 "order_currency": order_currency,
@@ -3285,6 +4246,7 @@ class InMemoryOrderPaymentStore:
                 "payment_status": new_payment_status,
                 "enrolled": already_enrolled,
                 "enrolment_not_applicable": enrolment_not_applicable,
+                "missing_course_skus": missing_skus,
                 "enrolment_claimed": enrolment_claimed,
             }
 
@@ -3301,13 +4263,76 @@ class InMemoryOrderPaymentStore:
         snap = self.record_cs_payment_atomic(order_id=order_id, avizo=avizo, claim_enrolment=False)
         return snap.get("order") or {}
 
-    def mark_order_enrolled(self, order_id: str) -> None:
+    def update_enrolment_progress(
+        self,
+        order_id: str,
+        *,
+        account_created: bool | None = None,
+        enrolment_done: bool | None = None,
+        access_email_delivered: bool | None = None,
+        access_email_relay_accepted: bool | None = None,
+        access_email_delivery_stage: str | None = None,
+        enrolment_by_sku: Mapping[str, Any] | None = None,
+    ) -> None:
+        with self._lock:
+            if order_id in self.orders:
+                meta = dict(self.orders[order_id].get("metadata") or {})
+                if account_created is True:
+                    meta["cs_account_created"] = True
+                elif account_created is False and "cs_account_created" not in meta:
+                    meta["cs_account_created"] = False
+                if enrolment_done is True:
+                    meta["cs_enrolment_done"] = True
+                elif enrolment_done is False and "cs_enrolment_done" not in meta:
+                    meta["cs_enrolment_done"] = False
+                if access_email_relay_accepted is not None:
+                    meta["cs_access_email_relay_accepted"] = bool(access_email_relay_accepted)
+                if access_email_delivered is not None:
+                    meta["cs_access_email_delivered"] = bool(access_email_delivered)
+                if access_email_delivery_stage:
+                    meta["cs_access_email_delivery_stage"] = str(access_email_delivery_stage)
+                if isinstance(enrolment_by_sku, Mapping) and enrolment_by_sku:
+                    merged_sku = dict(meta.get("cs_enrolment_by_sku") or {}) if isinstance(meta.get("cs_enrolment_by_sku"), Mapping) else {}
+                    for k_sku, v_state in enrolment_by_sku.items():
+                        if isinstance(v_state, Mapping):
+                            merged_sku[str(k_sku).strip().upper()] = dict(v_state)
+                    meta["cs_enrolment_by_sku"] = merged_sku
+                self.orders[order_id]["metadata"] = meta
+
+    def mark_order_enrolled(
+        self,
+        order_id: str,
+        *,
+        account_created: bool | None = None,
+        access_email_delivered: bool | None = None,
+        access_email_relay_accepted: bool | None = None,
+        access_email_delivery_stage: str | None = None,
+        enrolment_by_sku: Mapping[str, Any] | None = None,
+    ) -> None:
         with self._lock:
             if order_id in self.orders:
                 self.orders[order_id]["enrolled"] = True
                 meta = dict(self.orders[order_id].get("metadata") or {})
                 meta["cs_enrolled"] = True
+                meta["cs_enrolment_done"] = True
+                meta["cs_enrolment_status"] = "enrolled"
                 meta["cs_enrolment_in_progress"] = False
+                if account_created is True:
+                    meta["cs_account_created"] = True
+                elif account_created is False and "cs_account_created" not in meta:
+                    meta["cs_account_created"] = False
+                if access_email_relay_accepted is not None:
+                    meta["cs_access_email_relay_accepted"] = bool(access_email_relay_accepted)
+                if access_email_delivered is not None:
+                    meta["cs_access_email_delivered"] = bool(access_email_delivered)
+                if access_email_delivery_stage:
+                    meta["cs_access_email_delivery_stage"] = str(access_email_delivery_stage)
+                if isinstance(enrolment_by_sku, Mapping) and enrolment_by_sku:
+                    merged_sku = dict(meta.get("cs_enrolment_by_sku") or {}) if isinstance(meta.get("cs_enrolment_by_sku"), Mapping) else {}
+                    for k_sku, v_state in enrolment_by_sku.items():
+                        if isinstance(v_state, Mapping):
+                            merged_sku[str(k_sku).strip().upper()] = dict(v_state)
+                    meta["cs_enrolment_by_sku"] = merged_sku
                 self.orders[order_id]["metadata"] = meta
 
     def release_enrolment_claim(self, order_id: str) -> None:
@@ -3325,22 +4350,70 @@ class InMemoryOrderPaymentStore:
                 meta["cs_enrolment_in_progress"] = False
                 self.orders[order_id]["metadata"] = meta
 
-    def save_unmatched_avizo(self, avizo: ParsedCsPaymentAvizo) -> None:
+    def save_unmatched_avizo(self, avizo: ParsedCsPaymentAvizo, *, status: str = "pending") -> None:
+        clean_status = str(status or "pending").strip() or "pending"
         with self._lock:
             if avizo.tx_id not in self.pending_unmatched:
                 self.pending_unmatched[avizo.tx_id] = {
                     "tx_id": avizo.tx_id,
-                    "status": "pending",
+                    "status": clean_status,
                     "avizo": avizo.to_dict(),
                 }
 
-    def list_pending_unmatched_aviza(self) -> list[ParsedCsPaymentAvizo]:
+    def count_pending_unmatched_aviza(self, *, statuses: Sequence[str] = ("pending",)) -> int:
+        allowed = {str(s).strip() for s in statuses if str(s).strip()}
+        with self._lock:
+            return sum(1 for rec in self.pending_unmatched.values() if rec.get("status") in allowed)
+
+    def list_pending_unmatched_aviza(self, *, statuses: Sequence[str] = ("pending",)) -> list[ParsedCsPaymentAvizo]:
+        allowed = {str(s).strip() for s in statuses if str(s).strip()}
         with self._lock:
             return [
                 ParsedCsPaymentAvizo.from_dict(rec["avizo"])
                 for rec in self.pending_unmatched.values()
-                if rec.get("status") == "pending"
+                if rec.get("status") in allowed
             ]
+
+    def list_awaiting_bank_settlement_aviza(self) -> list[ParsedCsPaymentAvizo]:
+        return self.list_pending_unmatched_aviza(statuses=("awaiting_bank_settlement",))
+
+    def get_unmatched_avizo(
+        self,
+        tx_id: str,
+        *,
+        statuses: Sequence[str] = ("awaiting_bank_settlement", "pending"),
+    ) -> tuple[ParsedCsPaymentAvizo, str] | None:
+        clean_tx = str(tx_id or "").strip()
+        if not clean_tx:
+            return None
+        allowed = {str(s).strip() for s in statuses if str(s).strip()}
+        with self._lock:
+            rec = self.pending_unmatched.get(clean_tx)
+            if not rec or rec.get("status") not in allowed:
+                return None
+            return ParsedCsPaymentAvizo.from_dict(rec["avizo"]), str(rec.get("status") or "")
+
+    def confirm_bank_settlement(
+        self,
+        tx_id: str,
+        *,
+        settlement_source: str = "bank_api_confirmed",
+        trust_reason: str = "bank_settlement_confirmed",
+    ) -> ParsedCsPaymentAvizo | None:
+        clean_tx = str(tx_id or "").strip()
+        if not clean_tx:
+            return None
+        with self._lock:
+            rec = self.pending_unmatched.get(clean_tx)
+            if not rec or rec.get("status") not in {"awaiting_bank_settlement", "pending"}:
+                return None
+            updated_payload = dict(rec["avizo"])
+            updated_payload["bank_settlement_confirmed"] = True
+            updated_payload["settlement_source"] = str(settlement_source or "bank_api_confirmed").strip()
+            updated_payload["trust_reason"] = str(trust_reason or "bank_settlement_confirmed").strip()
+            rec["avizo"] = updated_payload
+            rec["status"] = "pending"
+            return ParsedCsPaymentAvizo.from_dict(updated_payload)
 
     def mark_unmatched_avizo_resolved(self, tx_id: str, *, order_id: str = "", status: str = "paired") -> None:
         with self._lock:
@@ -3359,11 +4432,16 @@ class PgMedusaOrderPaymentStore:
         eshop_database: str = DEFAULT_ESHOP_PG_DATABASE,
         timeout: int = 45,
         psql_runner: Callable[[str], str] | None = None,
+        schema: str = "public",
     ) -> None:
+        clean_schema = str(schema or "public").strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", clean_schema):
+            raise ValueError(f"Neplatný název schématu PostgreSQL: {schema!r}")
         self.vm = vm
         self.eshop_database = eshop_database
         self.timeout = timeout
         self._psql_runner = psql_runner
+        self.schema = clean_schema
         self._schema_ensured = False
 
     def _run_psql(self, sql: str) -> str:
@@ -3395,14 +4473,15 @@ class PgMedusaOrderPaymentStore:
     def _ensure_tables(self) -> None:
         if self._schema_ensured:
             return
+        sc = self.schema
         self._run_psql(
-            "CREATE TABLE IF NOT EXISTS public.polarita_vs_evidence (\n"
+            f"CREATE TABLE IF NOT EXISTS {sc}.polarita_vs_evidence (\n"
             "  order_ref TEXT PRIMARY KEY,\n"
             "  vs TEXT NOT NULL UNIQUE CHECK (vs ~ '^[0-9]{1,10}$' AND vs ~ '[1-9]'),\n"
             "  display_id TEXT,\n"
             "  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n"
             ");\n"
-            "CREATE TABLE IF NOT EXISTS public.polarita_cs_platby (\n"
+            f"CREATE TABLE IF NOT EXISTS {sc}.polarita_cs_platby (\n"
             "  tx_id TEXT PRIMARY KEY,\n"
             "  message_id TEXT,\n"
             "  order_id TEXT NOT NULL,\n"
@@ -3414,10 +4493,10 @@ class PgMedusaOrderPaymentStore:
             "  raw_subject TEXT,\n"
             "  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n"
             ");\n"
-            "CREATE INDEX IF NOT EXISTS polarita_cs_platby_order_idx ON public.polarita_cs_platby(order_id);\n"
+            f"CREATE INDEX IF NOT EXISTS polarita_cs_platby_order_idx ON {sc}.polarita_cs_platby(order_id);\n"
             "CREATE UNIQUE INDEX IF NOT EXISTS polarita_cs_platby_msgid_uniq "
-            "ON public.polarita_cs_platby(message_id) WHERE message_id IS NOT NULL AND message_id <> '';\n"
-            "CREATE TABLE IF NOT EXISTS public.polarita_cs_unmatched_aviza (\n"
+            f"ON {sc}.polarita_cs_platby(message_id) WHERE message_id IS NOT NULL AND message_id <> '';\n"
+            f"CREATE TABLE IF NOT EXISTS {sc}.polarita_cs_unmatched_aviza (\n"
             "  tx_id TEXT PRIMARY KEY,\n"
             "  message_id TEXT,\n"
             "  vs TEXT NOT NULL,\n"
@@ -3428,95 +4507,191 @@ class PgMedusaOrderPaymentStore:
             "  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n"
             ");\n"
             "CREATE INDEX IF NOT EXISTS polarita_cs_unmatched_aviza_status_idx "
-            "ON public.polarita_cs_unmatched_aviza(status, created_at);"
+            f"ON {sc}.polarita_cs_unmatched_aviza(status, created_at);"
         )
         self._schema_ensured = True
 
+    def _table_exists(self, table_name: str) -> bool:
+        """Čistě read-only kontrola existence tabulky přes `to_regclass` bez jakéhokoli DDL."""
+        if self._schema_ensured and table_name in {
+            "polarita_vs_evidence",
+            "polarita_cs_platby",
+            "polarita_cs_unmatched_aviza",
+        }:
+            return True
+        if not hasattr(self, "_known_existing_tables"):
+            self._known_existing_tables: set[str] = set()
+        if table_name in self._known_existing_tables:
+            return True
+        sc = self.schema
+        quoted = f'{sc}."{table_name}"' if table_name == "order" else f"{sc}.{table_name}"
+        raw = self._run_psql(f"SELECT (to_regclass({_sql_lit(quoted)}) IS NOT NULL)::text;")
+        if not raw:
+            return False
+        for line in reversed(raw.splitlines()):
+            v = line.strip().lower()
+            if v in {"t", "true"}:
+                self._known_existing_tables.add(table_name)
+                return True
+            if v in {"f", "false"}:
+                return False
+        return False
+
     def _query_json(self, inner_sql: str) -> list[dict[str, Any]]:
         raw = self._run_psql(
-            "SELECT coalesce(json_agg(t), '[]'::json)::text FROM (" + inner_sql + ") t;"
+            "SELECT coalesce(jsonb_agg(to_jsonb(t)), '[]'::jsonb)::text FROM (" + inner_sql + ") t;"
         )
-        if not raw:
-            return []
-        for line in reversed(raw.splitlines()):
-            s = line.strip()
-            if s.startswith("["):
-                parsed = json.loads(s)
-                return parsed if isinstance(parsed, list) else []
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, list) else []
+        return _parse_psql_json_list(raw)
+
+    def _detect_schema_capabilities(self) -> dict[str, bool]:
+        if hasattr(self, "_schema_caps") and self._schema_caps is not None:
+            return self._schema_caps
+        sc = self.schema
+        rows = self._query_json(
+            "SELECT table_name, column_name FROM information_schema.columns "
+            f"WHERE table_schema = {_sql_lit(sc)} "
+            "AND table_name IN ('order', 'order_item', 'order_line_item', 'order_summary')"
+        )
+        cols = {(str(r.get("table_name") or ""), str(r.get("column_name") or "")) for r in rows}
+        tables = {t for t, _ in cols}
+        self._schema_caps = {
+            "has_order_table": "order" in tables,
+            "has_order_version": ("order", "version") in cols,
+            "has_summary": "order_summary" in tables,
+            "has_summary_deleted_at": ("order_summary", "deleted_at") in cols,
+            "has_summary_updated_at": ("order_summary", "updated_at") in cols,
+            "has_summary_version": ("order_summary", "version") in cols,
+            "has_items": ("order_item" in tables and "order_line_item" in tables),
+            "has_item_version": ("order_item", "version") in cols,
+            "has_item_deleted_at": ("order_item", "deleted_at") in cols,
+            "has_line_item_deleted_at": ("order_line_item", "deleted_at") in cols,
+        }
+        return self._schema_caps
 
     def _detect_optional_tables(self) -> tuple[bool, bool]:
-        if hasattr(self, "_has_optional_tables") and self._has_optional_tables is not None:
-            return self._has_optional_tables
-        raw = self._run_psql(
-            "SELECT (to_regclass('public.order_summary') IS NOT NULL)::text || ',' || "
-            "(to_regclass('public.order_item') IS NOT NULL AND to_regclass('public.order_line_item') IS NOT NULL)::text;"
-        )
-        has_summary, has_items = False, False
-        for line in reversed(raw.splitlines()):
-            parts = [p.strip().lower() for p in line.strip().split(",")]
-            if len(parts) == 2 and parts[0] in {"t", "f", "true", "false"}:
-                has_summary = parts[0] in {"t", "true"}
-                has_items = parts[1] in {"t", "true"}
-                break
-        self._has_optional_tables = (has_summary, has_items)
-        return self._has_optional_tables
+        caps = self._detect_schema_capabilities()
+        return caps["has_summary"], caps["has_items"]
 
     def find_orders_by_vs(self, vs: str) -> list[dict[str, Any]]:
-        """Vyhledá VŠECHNY nesmazané objednávky odpovídající VS (včetně obou historických tvarů) pro detekci kolizí."""
+        """Read-only vyhledání VŠECH nesmazaných objednávek odpovídajících VS (nikdy nespouští DDL)."""
         clean_vs = str(vs or "").strip()
         if not re.fullmatch(r"[0-9]{1,10}", clean_vs):
             return []
-        self._ensure_tables()
-        has_summary, has_items = self._detect_optional_tables()
+        if not self._table_exists("order"):
+            return []
+        caps = self._detect_schema_capabilities()
+        has_summary = caps["has_summary"]
+        has_items = caps["has_items"]
+        has_vs_ev = self._table_exists("polarita_vs_evidence")
+        has_platby = self._table_exists("polarita_cs_platby")
+        sc = self.schema
         vs_lit = _sql_lit(clean_vs)
-        total_sources: list[str] = []
-        if has_summary:
-            total_sources.append(
-                "(SELECT (os.totals->>'current_order_total')::numeric FROM public.order_summary os "
-                " WHERE os.order_id = o.id ORDER BY os.version DESC LIMIT 1)"
-            )
-        if has_items:
-            total_sources.append(
-                "(SELECT SUM(oli.unit_price * oi.quantity) FROM public.order_item oi "
-                " JOIN public.order_line_item oli ON oli.id = oi.item_id WHERE oi.order_id = o.id)"
-            )
-        total_sources.append("COALESCE((o.metadata->>'order_total')::numeric, (o.metadata->>'total')::numeric, 0)")
-        items_sql = (
-            "COALESCE((SELECT json_agg(json_build_object("
-            " 'title', oli.title, 'variant_sku', oli.variant_sku, 'quantity', oi.quantity, 'unit_price', oli.unit_price"
-            ")) FROM public.order_item oi JOIN public.order_line_item oli ON oli.id = oi.item_id WHERE oi.order_id = o.id), '[]'::json)"
-            if has_items
-            else "'[]'::json"
+        order_ver_expr = "COALESCE(o.version, 1)" if caps["has_order_version"] else "1"
+
+        summary_where_parts = ["os.order_id = o.id"]
+        if caps["has_summary_deleted_at"]:
+            summary_where_parts.append("os.deleted_at IS NULL")
+        if caps["has_order_version"] and caps["has_summary_version"]:
+            summary_where_parts.append("os.version = COALESCE(o.version, 1)")
+        summary_order_by = (
+            "os.version DESC NULLS LAST, os.updated_at DESC NULLS LAST"
+            if caps["has_summary_updated_at"]
+            else ("os.version DESC NULLS LAST" if caps["has_summary_version"] else "1")
         )
+
+        item_where_parts = ["oi.order_id = o.id", "COALESCE(oi.quantity, 0) > 0"]
+        if caps["has_item_deleted_at"]:
+            item_where_parts.append("oi.deleted_at IS NULL")
+        if caps["has_line_item_deleted_at"]:
+            item_where_parts.append("oli.deleted_at IS NULL")
+        if caps["has_order_version"] and caps["has_item_version"]:
+            item_where_parts.append("oi.version = COALESCE(o.version, 1)")
+        item_where_sql = " AND ".join(item_where_parts)
+
+        summary_total_expr = (
+            f"(SELECT (os.totals->>'current_order_total')::numeric FROM {sc}.order_summary os "
+            f" WHERE {' AND '.join(summary_where_parts)} ORDER BY {summary_order_by} LIMIT 1)"
+            if has_summary
+            else "NULL::numeric"
+        )
+        has_null_item_price_expr = (
+            f"COALESCE((SELECT BOOL_OR(oli.unit_price IS NULL) FROM {sc}.order_item oi "
+            f" JOIN {sc}.order_line_item oli ON oli.id = oi.item_id WHERE {item_where_sql}), FALSE)"
+            if has_items
+            else "FALSE"
+        )
+        items_total_expr = (
+            f"(SELECT CASE WHEN BOOL_OR(oli.unit_price IS NULL) THEN NULL ELSE SUM(oli.unit_price * oi.quantity) END FROM {sc}.order_item oi "
+            f" JOIN {sc}.order_line_item oli ON oli.id = oi.item_id WHERE {item_where_sql})"
+            if has_items
+            else "NULL::numeric"
+        )
+        meta_total_expr = "COALESCE((o.metadata->>'order_total')::numeric, (o.metadata->>'total')::numeric)"
+        total_sql_expr = (
+            f"CASE WHEN {summary_total_expr} IS NOT NULL THEN {summary_total_expr} "
+            f"WHEN {has_null_item_price_expr} THEN NULL::numeric "
+            f"ELSE COALESCE({items_total_expr}, {meta_total_expr}) END"
+        )
+        items_sql = (
+            "COALESCE((SELECT jsonb_agg(jsonb_build_object("
+            " 'title', oli.title, 'variant_sku', oli.variant_sku, 'quantity', oi.quantity, 'unit_price', oli.unit_price"
+            f")) FROM {sc}.order_item oi JOIN {sc}.order_line_item oli ON oli.id = oi.item_id "
+            f" WHERE {item_where_sql}), '[]'::jsonb)"
+            if has_items
+            else "'[]'::jsonb"
+        )
+        has_order_items_sql = (
+            f"EXISTS (SELECT 1 FROM {sc}.order_item oi_any WHERE oi_any.order_id = o.id)"
+            if has_items
+            else "FALSE"
+        )
+        paid_total_sql = (
+            f"COALESCE((SELECT SUM(cp.amount_hellers) / 100.0 FROM {sc}.polarita_cs_platby cp WHERE cp.order_id = o.id), 0)"
+            if has_platby
+            else "0::numeric"
+        )
+        ve_vs_expr = "NULLIF(BTRIM(COALESCE(ve.vs, '')), '')" if has_vs_ev else "NULL::text"
+        ve_owner_expr = "NULLIF(BTRIM(COALESCE(ve_by_vs.order_ref, '')), '')" if has_vs_ev else "NULL::text"
+        ve_joins = (
+            f"LEFT JOIN {sc}.polarita_vs_evidence ve ON ve.order_ref = o.id "
+            f"LEFT JOIN {sc}.polarita_vs_evidence ve_by_vs ON ve_by_vs.vs = {vs_lit} "
+            if has_vs_ev
+            else ""
+        )
+        ve_where_clause = f"ve.vs = {vs_lit} OR " if has_vs_ev else ""
+        ve_order_clause = f"(ve.vs = {vs_lit}) DESC NULLS LAST, " if has_vs_ev else ""
+
         rows = self._query_json(
-            "SELECT o.id, o.display_id, o.email, o.currency_code, o.status, o.metadata, "
-            "  COALESCE(" + ", ".join(total_sources) + ") AS total, "
+            f"SELECT o.id, o.display_id, o.email, o.currency_code::text AS currency_code, o.status::text AS status, "
+            f"  {order_ver_expr} AS version, o.metadata, "
+            f"  {total_sql_expr} AS total, "
+            f"  ({summary_total_expr} IS NOT NULL) AS has_order_summary, "
+            f"  {has_null_item_price_expr} AS has_null_item_price, "
+            f"  {paid_total_sql} AS paid_total, "
+            "  (COALESCE((o.metadata->>'cs_enrolled')::boolean, FALSE) "
+            "   AND COALESCE((o.metadata->>'cs_access_email_relay_accepted')::boolean, (o.metadata->>'cs_access_email_delivered')::boolean, TRUE)) AS enrolled, "
+            f"  {ve_vs_expr} AS evidence_vs, "
+            f"  {ve_owner_expr} AS vs_owner_order_ref, "
             "  COALESCE("
-            "    (SELECT SUM(cp.amount_hellers) / 100.0 FROM public.polarita_cs_platby cp WHERE cp.order_id = o.id), "
-            "    0"
-            "  ) AS paid_total, "
-            "  COALESCE((o.metadata->>'cs_enrolled')::boolean, FALSE) AS enrolled, "
-            "  COALESCE("
-            "    NULLIF(BTRIM(COALESCE(ve.vs, '')), ''), "
+            f"    {ve_vs_expr}, "
             "    NULLIF(BTRIM(COALESCE(o.metadata->>'variable_symbol', '')), ''), "
             "    NULLIF(BTRIM(COALESCE(o.metadata->>'vs', '')), ''), "
             "    NULLIF(BTRIM(COALESCE(o.metadata->>'payment_vs', '')), ''), "
             "    o.display_id::text"
             "  ) AS variable_symbol, "
+            "  " + has_order_items_sql + " AS has_order_items, "
             "  " + items_sql + " AS items "
-            "FROM public.\"order\" o "
-            "LEFT JOIN public.polarita_vs_evidence ve ON ve.order_ref = o.id "
+            f"FROM {sc}.\"order\" o "
+            f"{ve_joins}"
             "WHERE o.deleted_at IS NULL AND ("
-            "  ve.vs = " + vs_lit + " "
-            "  OR NULLIF(BTRIM(COALESCE(o.metadata->>'variable_symbol', '')), '') = " + vs_lit + " "
+            f"  {ve_where_clause}"
+            "  NULLIF(BTRIM(COALESCE(o.metadata->>'variable_symbol', '')), '') = " + vs_lit + " "
             "  OR NULLIF(BTRIM(COALESCE(o.metadata->>'vs', '')), '') = " + vs_lit + " "
             "  OR NULLIF(BTRIM(COALESCE(o.metadata->>'payment_vs', '')), '') = " + vs_lit + " "
             "  OR ("
             "    o.display_id::text = " + vs_lit + " "
             "    AND COALESCE("
-            "      NULLIF(BTRIM(COALESCE(ve.vs, '')), ''), "
+            f"      {ve_vs_expr}, "
             "      NULLIF(BTRIM(COALESCE(o.metadata->>'variable_symbol', '')), ''), "
             "      NULLIF(BTRIM(COALESCE(o.metadata->>'vs', '')), ''), "
             "      NULLIF(BTRIM(COALESCE(o.metadata->>'payment_vs', '')), ''), "
@@ -3524,7 +4699,7 @@ class PgMedusaOrderPaymentStore:
             "    ) = " + vs_lit + " "
             "  )"
             ") "
-            "ORDER BY (ve.vs = " + vs_lit + ") DESC NULLS LAST, o.created_at DESC "
+            f"ORDER BY {ve_order_clause}o.created_at DESC "
             "LIMIT 10"
         )
         return rows
@@ -3535,15 +4710,25 @@ class PgMedusaOrderPaymentStore:
             return None
         return matches[0]
 
-    def has_payment_tx(self, *, tx_id: str, message_id: str = "") -> bool:
-        self._ensure_tables()
+    def find_existing_payment_txs(self, *, tx_id: str, message_id: str = "") -> list[dict[str, Any]]:
+        if not self._table_exists("polarita_cs_platby"):
+            return []
+        sc = self.schema
         clauses = ["tx_id = " + _sql_lit(tx_id)]
         if message_id:
             clauses.append("(message_id IS NOT NULL AND message_id <> '' AND message_id = " + _sql_lit(message_id) + ")")
-        out = self._run_psql(
-            "SELECT count(*) FROM public.polarita_cs_platby WHERE " + " OR ".join(clauses) + ";"
+        rows = self._query_json(
+            f"SELECT tx_id, message_id, order_id, vs, amount_hellers FROM {sc}.polarita_cs_platby "
+            "WHERE " + " OR ".join(clauses)
         )
-        return out.strip().isdigit() and int(out.strip()) > 0
+        return list(rows or [])
+
+    def find_existing_payment_tx(self, *, tx_id: str, message_id: str = "") -> dict[str, Any] | None:
+        rows = self.find_existing_payment_txs(tx_id=tx_id, message_id=message_id)
+        return rows[0] if rows else None
+
+    def has_payment_tx(self, *, tx_id: str, message_id: str = "") -> bool:
+        return self.find_existing_payment_tx(tx_id=tx_id, message_id=message_id) is not None
 
     def record_cs_payment_atomic(
         self,
@@ -3552,8 +4737,10 @@ class PgMedusaOrderPaymentStore:
         avizo: ParsedCsPaymentAvizo,
         claim_enrolment: bool = False,
     ) -> dict[str, Any]:
-        """V jedné DB transakci uzamkne objednávku (`FOR UPDATE`), idempotentně zapíše splátku a přepočte dluh z evidence."""
+        """V jedné DB transakci pod advisory zámkem VS a `FOR UPDATE` znovu ověří kandidáty, zapíše splátku a přepočte dluh."""
         self._ensure_tables()
+        caps = self._detect_schema_capabilities()
+        sc = self.schema
         oid_lit = _sql_lit(order_id)
         tx_lit = _sql_lit(avizo.tx_id)
         msg_lit = _sql_lit(avizo.message_id)
@@ -3569,6 +4756,57 @@ class PgMedusaOrderPaymentStore:
             and not str(avizo.tx_id).startswith(("cs-msg-", "cs-fp-"))
         ) else "FALSE"
         claim_bool = "TRUE" if claim_enrolment else "FALSE"
+        course_skus_sql_in = ", ".join(_sql_lit(s) for s in sorted(_ACADEMY_COURSE_SKUS))
+
+        order_ver_select = "COALESCE(o.version, 1) AS order_version" if caps["has_order_version"] else "1 AS order_version"
+
+        summary_where_parts = ["os.order_id = $1"]
+        summary_uses_ver = False
+        if caps["has_summary_deleted_at"]:
+            summary_where_parts.append("os.deleted_at IS NULL")
+        if caps["has_order_version"] and caps["has_summary_version"]:
+            summary_where_parts.append("os.version = $2")
+            summary_uses_ver = True
+        summary_order_by = (
+            "os.version DESC NULLS LAST, os.updated_at DESC NULLS LAST"
+            if caps["has_summary_updated_at"]
+            else ("os.version DESC NULLS LAST" if caps["has_summary_version"] else "1")
+        )
+        summary_using = "v_order.id, v_order.order_version" if summary_uses_ver else "v_order.id"
+
+        item_where_parts = ["oi.order_id = $1", "COALESCE(oi.quantity, 0) > 0"]
+        item_uses_ver = False
+        if caps["has_item_deleted_at"]:
+            item_where_parts.append("oi.deleted_at IS NULL")
+        if caps["has_line_item_deleted_at"]:
+            item_where_parts.append("oli.deleted_at IS NULL")
+        if caps["has_order_version"] and caps["has_item_version"]:
+            item_where_parts.append("oi.version = $2")
+            item_uses_ver = True
+        item_where_sql = " AND ".join(item_where_parts)
+        item_using = "v_order.id, v_order.order_version" if item_uses_ver else "v_order.id"
+
+        summary_block = ""
+        if caps["has_summary"]:
+            summary_block = (
+                f"  EXECUTE 'SELECT (os.totals->>''current_order_total'')::numeric FROM {sc}.order_summary os "
+                f"WHERE {' AND '.join(summary_where_parts)} ORDER BY {summary_order_by} LIMIT 1'\n"
+                f"    INTO v_total_num USING {summary_using};\n"
+            )
+        items_block = ""
+        if caps["has_items"]:
+            items_block = (
+                f"  EXECUTE 'SELECT EXISTS (SELECT 1 FROM {sc}.order_item oi_any WHERE oi_any.order_id = $1)'\n"
+                "    INTO v_has_order_items USING v_order.id;\n"
+                "  IF v_total_num IS NULL THEN\n"
+                f"    EXECUTE 'SELECT COALESCE(BOOL_OR(oli.unit_price IS NULL), FALSE), CASE WHEN BOOL_OR(oli.unit_price IS NULL) THEN NULL ELSE SUM(oli.unit_price * oi.quantity) END FROM {sc}.order_item oi "
+                f"JOIN {sc}.order_line_item oli ON oli.id = oi.item_id WHERE {item_where_sql}'\n"
+                f"      INTO v_has_null_item_price, v_total_num USING {item_using};\n"
+                "  END IF;\n"
+                f"  EXECUTE 'SELECT COALESCE(jsonb_agg(jsonb_build_object(''title'', oli.title, ''variant_sku'', oli.variant_sku, ''quantity'', oi.quantity, ''unit_price'', oli.unit_price)), ''[]''::jsonb) "
+                f"FROM {sc}.order_item oi JOIN {sc}.order_line_item oli ON oli.id = oi.item_id WHERE {item_where_sql}'\n"
+                f"    INTO v_items USING {item_using};\n"
+            )
 
         sql = (
             "BEGIN;\n"
@@ -3576,14 +4814,23 @@ class PgMedusaOrderPaymentStore:
             "DO $polarita_tx$\n"
             "DECLARE\n"
             "  v_order RECORD;\n"
+            "  v_existing_tx RECORD;\n"
             "  v_order_currency TEXT := 'CZK';\n"
             f"  v_avizo_currency TEXT := {curr_lit};\n"
-            "  v_total_num NUMERIC := 0;\n"
+            "  v_matching_order_ids TEXT[] := ARRAY[]::TEXT[];\n"
+            "  v_evidence_vs TEXT := NULL;\n"
+            "  v_evidence_owner TEXT := NULL;\n"
+            "  v_meta_vs_vals TEXT[] := ARRAY[]::TEXT[];\n"
+            "  v_vs_conflict BOOLEAN := FALSE;\n"
+            "  v_vs_conflict_reason TEXT := '';\n"
+            "  v_total_num NUMERIC := NULL;\n"
+            "  v_has_null_item_price BOOLEAN := FALSE;\n"
             "  v_total_hellers BIGINT := 0;\n"
             "  v_paid_hellers BIGINT := 0;\n"
             "  v_remaining_hellers BIGINT := 0;\n"
             "  v_overpaid_hellers BIGINT := 0;\n"
             "  v_dup_exists BOOLEAN := FALSE;\n"
+            "  v_matched_tx_count INTEGER := 0;\n"
             "  v_potential_dup BOOLEAN := FALSE;\n"
             "  v_inserted_tx TEXT := NULL;\n"
             "  v_is_canceled BOOLEAN := FALSE;\n"
@@ -3596,26 +4843,129 @@ class PgMedusaOrderPaymentStore:
             "  v_now_epoch DOUBLE PRECISION := EXTRACT(EPOCH FROM NOW());\n"
             "  v_new_meta JSONB;\n"
             "  v_items JSONB := '[]'::jsonb;\n"
+            "  v_has_order_items BOOLEAN := FALSE;\n"
+            "  v_current_course_skus TEXT[] := ARRAY[]::TEXT[];\n"
+            "  v_legacy_enrolled_skus TEXT[] := ARRAY[]::TEXT[];\n"
+            "  v_missing_course_skus TEXT[] := ARRAY[]::TEXT[];\n"
+            "  v_legacy_email_ok BOOLEAN := FALSE;\n"
             "BEGIN\n"
-            "  SELECT o.id, o.display_id, o.email, o.currency_code, o.status, COALESCE(o.metadata, '{}'::jsonb) AS metadata\n"
+            f"  PERFORM pg_advisory_xact_lock(hashtext('polarita_vs:' || {vs_lit}));\n"
+            "\n"
+            f"  SELECT o.id, o.display_id, o.email, o.currency_code::text AS currency_code, o.status::text AS status, {order_ver_select}, COALESCE(o.metadata, '{{}}'::jsonb) AS metadata\n"
             "    INTO v_order\n"
-            "    FROM public.\"order\" o\n"
+            f"    FROM {sc}.\"order\" o\n"
             f"   WHERE o.id = {oid_lit} AND o.deleted_at IS NULL\n"
             "     FOR UPDATE;\n"
             "\n"
             "  IF NOT FOUND THEN\n"
-            "    INSERT INTO _polarita_cs_pair_res VALUES (jsonb_build_object('order_found', false));\n"
+            "    INSERT INTO _polarita_cs_pair_res VALUES (jsonb_build_object('order_found', false, 'vs_not_found_or_changed', true));\n"
             "    RETURN;\n"
             "  END IF;\n"
             "\n"
-            "  v_order_currency := COALESCE(NULLIF(UPPER(BTRIM(COALESCE(v_order.currency_code, ''))), ''), 'CZK');\n"
-            "  v_is_canceled := LOWER(COALESCE(v_order.status, '')) IN ('canceled', 'cancelled')\n"
+            "  SELECT ARRAY(\n"
+            "    SELECT cand.id\n"
+            f"      FROM {sc}.\"order\" cand\n"
+            f"      LEFT JOIN {sc}.polarita_vs_evidence ve_c ON ve_c.order_ref = cand.id\n"
+            "     WHERE cand.deleted_at IS NULL AND (\n"
+            f"       ve_c.vs = {vs_lit}\n"
+            f"       OR NULLIF(BTRIM(COALESCE(cand.metadata->>'variable_symbol', '')), '') = {vs_lit}\n"
+            f"       OR NULLIF(BTRIM(COALESCE(cand.metadata->>'vs', '')), '') = {vs_lit}\n"
+            f"       OR NULLIF(BTRIM(COALESCE(cand.metadata->>'payment_vs', '')), '') = {vs_lit}\n"
+            "       OR (\n"
+            f"         cand.display_id::text = {vs_lit}\n"
+            "         AND COALESCE(\n"
+            "           NULLIF(BTRIM(COALESCE(ve_c.vs, '')), ''),\n"
+            "           NULLIF(BTRIM(COALESCE(cand.metadata->>'variable_symbol', '')), ''),\n"
+            "           NULLIF(BTRIM(COALESCE(cand.metadata->>'vs', '')), ''),\n"
+            "           NULLIF(BTRIM(COALESCE(cand.metadata->>'payment_vs', '')), ''),\n"
+            "           cand.display_id::text\n"
+            f"         ) = {vs_lit}\n"
+            "       )\n"
+            "     )\n"
+            "     ORDER BY cand.created_at DESC\n"
+            "     LIMIT 10\n"
+            "  ) INTO v_matching_order_ids;\n"
+            "\n"
+            "  IF COALESCE(array_length(v_matching_order_ids, 1), 0) >= 2 THEN\n"
+            "    INSERT INTO _polarita_cs_pair_res VALUES (jsonb_build_object(\n"
+            "      'order_found', true,\n"
+            "      'ambiguous_vs', true,\n"
+            "      'candidate_order_ids', to_jsonb(v_matching_order_ids),\n"
+            "      'vs_conflict', false,\n"
+            "      'currency_mismatch', false,\n"
+            "      'potential_duplicate_no_tx_id', false,\n"
+            "      'inserted_new_tx', false,\n"
+            "      'duplicate_tx', false\n"
+            "    ));\n"
+            "    RETURN;\n"
+            "  END IF;\n"
+            "\n"
+            "  IF COALESCE(array_length(v_matching_order_ids, 1), 0) = 0 OR NOT (v_order.id = ANY(v_matching_order_ids)) THEN\n"
+            "    INSERT INTO _polarita_cs_pair_res VALUES (jsonb_build_object(\n"
+            "      'order_found', false,\n"
+            "      'vs_not_found_or_changed', true,\n"
+            "      'candidate_order_ids', to_jsonb(v_matching_order_ids),\n"
+            "      'inserted_new_tx', false,\n"
+            "      'duplicate_tx', false\n"
+            "    ));\n"
+            "    RETURN;\n"
+            "  END IF;\n"
+            "\n"
+            "  v_order_currency := COALESCE(NULLIF(UPPER(BTRIM(COALESCE(v_order.currency_code::text, ''))), ''), 'CZK');\n"
+            "  v_is_canceled := LOWER(COALESCE(v_order.status::text, '')) IN ('canceled', 'cancelled')\n"
             "                OR LOWER(COALESCE(v_order.metadata->>'status', '')) IN ('canceled', 'cancelled')\n"
             "                OR LOWER(COALESCE(v_order.metadata->>'payment_status', '')) IN ('canceled', 'cancelled');\n"
+            "\n"
+            f"  SELECT NULLIF(BTRIM(COALESCE(ve.vs, '')), '') INTO v_evidence_vs FROM {sc}.polarita_vs_evidence ve WHERE ve.order_ref = v_order.id LIMIT 1;\n"
+            f"  SELECT NULLIF(BTRIM(COALESCE(ve.order_ref, '')), '') INTO v_evidence_owner FROM {sc}.polarita_vs_evidence ve WHERE ve.vs = {vs_lit} LIMIT 1;\n"
+            "  SELECT COALESCE(array_agg(DISTINCT val), ARRAY[]::TEXT[])\n"
+            "    INTO v_meta_vs_vals\n"
+            "    FROM (\n"
+            "      SELECT NULLIF(BTRIM(COALESCE(v_order.metadata->>'variable_symbol', '')), '') AS val\n"
+            "      UNION ALL\n"
+            "      SELECT NULLIF(BTRIM(COALESCE(v_order.metadata->>'vs', '')), '') AS val\n"
+            "      UNION ALL\n"
+            "      SELECT NULLIF(BTRIM(COALESCE(v_order.metadata->>'payment_vs', '')), '') AS val\n"
+            "    ) s\n"
+            "   WHERE val IS NOT NULL AND val ~ '^[0-9]{1,10}$' AND val ~ '[1-9]';\n"
+            "\n"
+            "  IF COALESCE(array_length(v_meta_vs_vals, 1), 0) > 1 THEN\n"
+            "    v_vs_conflict := TRUE;\n"
+            "    v_vs_conflict_reason := 'Objednávka ' || v_order.id || ' má rozporná historická VS pole (' || array_to_string(v_meta_vs_vals, ', ') || ') — nepřipsáno automaticky, předáno účetní (3601).';\n"
+            "  ELSIF v_evidence_owner IS NOT NULL AND v_evidence_owner <> v_order.id THEN\n"
+            "    v_vs_conflict := TRUE;\n"
+            f"    v_vs_conflict_reason := 'VS ' || {vs_lit} || ' je v polarita_vs_evidence přiřazen jiné objednávce (' || v_evidence_owner || ') — nepřipsáno automaticky, předáno účetní (3601).';\n"
+            f"  ELSIF v_evidence_vs IS NOT NULL AND v_evidence_vs <> {vs_lit} THEN\n"
+            "    v_vs_conflict := TRUE;\n"
+            f"    v_vs_conflict_reason := 'Příchozí VS ' || {vs_lit} || ' nesouhlasí s polarita_vs_evidence (' || v_evidence_vs || ') pro objednávku ' || v_order.id || ' — nepřipsáno automaticky, předáno účetní (3601).';\n"
+            "  ELSIF v_evidence_vs IS NOT NULL AND EXISTS (SELECT 1 FROM unnest(v_meta_vs_vals) AS mv WHERE mv <> v_evidence_vs) THEN\n"
+            "    v_vs_conflict := TRUE;\n"
+            "    v_vs_conflict_reason := 'Objednávka ' || v_order.id || ' má rozpor mezi polarita_vs_evidence (' || v_evidence_vs || ') a metadata VS (' || array_to_string(v_meta_vs_vals, ', ') || ') — nepřipsáno automaticky, předáno účetní (3601).';\n"
+            "  END IF;\n"
+            "\n"
+            "  IF v_vs_conflict THEN\n"
+            "    INSERT INTO _polarita_cs_pair_res VALUES (jsonb_build_object(\n"
+            "      'order_found', true,\n"
+            "      'ambiguous_vs', false,\n"
+            "      'vs_conflict', true,\n"
+            "      'vs_conflict_reason', v_vs_conflict_reason,\n"
+            "      'conflicting_vs', to_jsonb(v_meta_vs_vals),\n"
+            "      'evidence_vs', v_evidence_vs,\n"
+            "      'currency_mismatch', false,\n"
+            "      'potential_duplicate_no_tx_id', false,\n"
+            "      'inserted_new_tx', false,\n"
+            "      'duplicate_tx', false,\n"
+            "      'is_canceled', v_is_canceled,\n"
+            "      'order', jsonb_build_object('id', v_order.id, 'display_id', v_order.display_id, 'currency_code', v_order.currency_code::text, 'status', v_order.status::text, 'metadata', v_order.metadata)\n"
+            "    ));\n"
+            "    RETURN;\n"
+            "  END IF;\n"
             "\n"
             "  IF v_avizo_currency <> v_order_currency THEN\n"
             "    INSERT INTO _polarita_cs_pair_res VALUES (jsonb_build_object(\n"
             "      'order_found', true,\n"
+            "      'ambiguous_vs', false,\n"
+            "      'vs_conflict', false,\n"
             "      'currency_mismatch', true,\n"
             "      'order_currency', v_order_currency,\n"
             "      'avizo_currency', v_avizo_currency,\n"
@@ -3623,20 +4973,71 @@ class PgMedusaOrderPaymentStore:
             "      'inserted_new_tx', false,\n"
             "      'duplicate_tx', false,\n"
             "      'is_canceled', v_is_canceled,\n"
-            "      'order', jsonb_build_object('id', v_order.id, 'display_id', v_order.display_id, 'currency_code', v_order.currency_code, 'status', v_order.status)\n"
+            "      'order', jsonb_build_object('id', v_order.id, 'display_id', v_order.display_id, 'currency_code', v_order.currency_code::text, 'status', v_order.status::text)\n"
             "    ));\n"
             "    RETURN;\n"
             "  END IF;\n"
             "\n"
-            "  SELECT EXISTS(\n"
-            "    SELECT 1 FROM public.polarita_cs_platby\n"
-            f"     WHERE tx_id = {tx_lit}\n"
-            f"        OR ({msg_lit} <> '' AND message_id = {msg_lit})\n"
-            "  ) INTO v_dup_exists;\n"
+            "  v_total_num := NULL;\n"
+            + summary_block
+            + items_block
+            + "  IF v_total_num IS NULL AND NOT v_has_null_item_price THEN\n"
+            "    BEGIN\n"
+            "      v_total_num := COALESCE((v_order.metadata->>'order_total')::numeric, (v_order.metadata->>'total')::numeric);\n"
+            "    EXCEPTION WHEN OTHERS THEN\n"
+            "      v_total_num := NULL;\n"
+            "    END;\n"
+            "  END IF;\n"
+            "  IF NOT v_is_canceled AND (v_total_num IS NULL OR v_total_num < 0) THEN\n"
+            "    INSERT INTO _polarita_cs_pair_res VALUES (jsonb_build_object(\n"
+            "      'order_found', true,\n"
+            "      'ambiguous_vs', false,\n"
+            "      'vs_conflict', false,\n"
+            "      'currency_mismatch', false,\n"
+            "      'unknown_order_total', true,\n"
+            "      'duplicate_tx_order_conflict', false,\n"
+            "      'potential_duplicate_no_tx_id', false,\n"
+            "      'inserted_new_tx', false,\n"
+            "      'duplicate_tx', false,\n"
+            "      'is_canceled', v_is_canceled,\n"
+            "      'order', jsonb_build_object('id', v_order.id, 'display_id', v_order.display_id, 'currency_code', v_order.currency_code::text, 'status', v_order.status::text, 'metadata', v_order.metadata)\n"
+            "    ));\n"
+            "    RETURN;\n"
+            "  END IF;\n"
+            "\n"
+            "  v_matched_tx_count := 0;\n"
+            "  FOR v_existing_tx IN\n"
+            "    SELECT cp.tx_id, cp.message_id, cp.order_id, cp.vs, cp.amount_hellers\n"
+            f"      FROM {sc}.polarita_cs_platby cp\n"
+            f"     WHERE cp.tx_id = {tx_lit}\n"
+            f"        OR ({msg_lit} <> '' AND cp.message_id = {msg_lit})\n"
+            "  LOOP\n"
+            "    v_matched_tx_count := v_matched_tx_count + 1;\n"
+            f"    IF v_matched_tx_count > 1 OR v_existing_tx.order_id <> v_order.id OR v_existing_tx.vs <> {vs_lit} OR v_existing_tx.tx_id <> {tx_lit} OR v_existing_tx.amount_hellers <> {_sql_int(avizo.amount_hellers)} THEN\n"
+            "      INSERT INTO _polarita_cs_pair_res VALUES (jsonb_build_object(\n"
+            "        'order_found', true,\n"
+            "        'ambiguous_vs', false,\n"
+            "        'vs_conflict', false,\n"
+            "        'currency_mismatch', false,\n"
+            "        'unknown_order_total', false,\n"
+            "        'duplicate_tx_order_conflict', true,\n"
+            "        'existing_order_id', v_existing_tx.order_id,\n"
+            "        'existing_vs', v_existing_tx.vs,\n"
+            "        'existing_tx_id', v_existing_tx.tx_id,\n"
+            "        'existing_amount_hellers', v_existing_tx.amount_hellers,\n"
+            "        'potential_duplicate_no_tx_id', false,\n"
+            "        'inserted_new_tx', false,\n"
+            "        'duplicate_tx', false,\n"
+            "        'is_canceled', v_is_canceled\n"
+            "      ));\n"
+            "      RETURN;\n"
+            "    END IF;\n"
+            "    v_dup_exists := TRUE;\n"
+            "  END LOOP;\n"
             "\n"
             f"  IF NOT v_dup_exists AND NOT {has_bank_tx_bool} THEN\n"
             "    SELECT EXISTS(\n"
-            "      SELECT 1 FROM public.polarita_cs_platby\n"
+            f"      SELECT 1 FROM {sc}.polarita_cs_platby\n"
             f"       WHERE order_id = v_order.id AND amount_hellers = {_sql_int(avizo.amount_hellers)}\n"
             f"         AND COALESCE(payment_date::text, '') = {date_lit}\n"
             f"         AND COALESCE(sender_account, '') = {sacc_lit}\n"
@@ -3644,57 +5045,155 @@ class PgMedusaOrderPaymentStore:
             "    IF v_potential_dup THEN\n"
             "      INSERT INTO _polarita_cs_pair_res VALUES (jsonb_build_object(\n"
             "        'order_found', true,\n"
+            "        'ambiguous_vs', false,\n"
+            "        'vs_conflict', false,\n"
             "        'currency_mismatch', false,\n"
+            "        'unknown_order_total', false,\n"
             "        'potential_duplicate_no_tx_id', true,\n"
             "        'inserted_new_tx', false,\n"
             "        'duplicate_tx', false,\n"
             "        'is_canceled', v_is_canceled,\n"
-            "        'order', jsonb_build_object('id', v_order.id, 'display_id', v_order.display_id, 'currency_code', v_order.currency_code, 'status', v_order.status)\n"
+            "        'order', jsonb_build_object('id', v_order.id, 'display_id', v_order.display_id, 'currency_code', v_order.currency_code::text, 'status', v_order.status::text)\n"
             "      ));\n"
             "      RETURN;\n"
             "    END IF;\n"
             "  END IF;\n"
             "\n"
             "  IF NOT v_dup_exists THEN\n"
-            "    INSERT INTO public.polarita_cs_platby\n"
+            f"    INSERT INTO {sc}.polarita_cs_platby\n"
             "      (tx_id, message_id, order_id, vs, amount_hellers, payment_date, sender_account, sender_name, raw_subject)\n"
             f"    VALUES ({tx_lit}, {msg_lit}, v_order.id, {vs_lit}, {_sql_int(avizo.amount_hellers)}, {date_lit}::date, {sacc_lit}, {sname_lit}, {subj_lit})\n"
             "    ON CONFLICT DO NOTHING\n"
             "    RETURNING tx_id INTO v_inserted_tx;\n"
+            "    IF v_inserted_tx IS NULL THEN\n"
+            "      v_matched_tx_count := 0;\n"
+            "      FOR v_existing_tx IN\n"
+            "        SELECT cp.tx_id, cp.message_id, cp.order_id, cp.vs, cp.amount_hellers\n"
+            f"          FROM {sc}.polarita_cs_platby cp\n"
+            f"         WHERE cp.tx_id = {tx_lit}\n"
+            f"            OR ({msg_lit} <> '' AND cp.message_id = {msg_lit})\n"
+            "      LOOP\n"
+            "        v_matched_tx_count := v_matched_tx_count + 1;\n"
+            f"        IF v_matched_tx_count > 1 OR v_existing_tx.order_id <> v_order.id OR v_existing_tx.vs <> {vs_lit} OR v_existing_tx.tx_id <> {tx_lit} OR v_existing_tx.amount_hellers <> {_sql_int(avizo.amount_hellers)} THEN\n"
+            "          INSERT INTO _polarita_cs_pair_res VALUES (jsonb_build_object(\n"
+            "            'order_found', true,\n"
+            "            'ambiguous_vs', false,\n"
+            "            'vs_conflict', false,\n"
+            "            'currency_mismatch', false,\n"
+            "            'unknown_order_total', false,\n"
+            "            'duplicate_tx_order_conflict', true,\n"
+            "            'existing_order_id', v_existing_tx.order_id,\n"
+            "            'existing_vs', v_existing_tx.vs,\n"
+            "            'existing_tx_id', v_existing_tx.tx_id,\n"
+            "            'existing_amount_hellers', v_existing_tx.amount_hellers,\n"
+            "            'potential_duplicate_no_tx_id', false,\n"
+            "            'inserted_new_tx', false,\n"
+            "            'duplicate_tx', false,\n"
+            "            'is_canceled', v_is_canceled\n"
+            "          ));\n"
+            "          RETURN;\n"
+            "        END IF;\n"
+            "        v_dup_exists := TRUE;\n"
+            "      END LOOP;\n"
+            "    END IF;\n"
             "  END IF;\n"
             "\n"
-            "  v_total_num := NULL;\n"
-            "  IF to_regclass('public.order_summary') IS NOT NULL THEN\n"
-            "    EXECUTE 'SELECT (os.totals->>''current_order_total'')::numeric FROM public.order_summary os WHERE os.order_id = $1 ORDER BY os.version DESC LIMIT 1'\n"
-            "      INTO v_total_num USING v_order.id;\n"
-            "  END IF;\n"
-            "  IF to_regclass('public.order_item') IS NOT NULL AND to_regclass('public.order_line_item') IS NOT NULL THEN\n"
-            "    IF v_total_num IS NULL OR v_total_num <= 0 THEN\n"
-            "      EXECUTE 'SELECT SUM(oli.unit_price * oi.quantity) FROM public.order_item oi JOIN public.order_line_item oli ON oli.id = oi.item_id WHERE oi.order_id = $1'\n"
-            "        INTO v_total_num USING v_order.id;\n"
-            "    END IF;\n"
-            "    EXECUTE 'SELECT COALESCE(jsonb_agg(jsonb_build_object(''title'', oli.title, ''variant_sku'', oli.variant_sku, ''quantity'', oi.quantity, ''unit_price'', oli.unit_price)), ''[]''::jsonb) FROM public.order_item oi JOIN public.order_line_item oli ON oli.id = oi.item_id WHERE oi.order_id = $1'\n"
-            "      INTO v_items USING v_order.id;\n"
-            "  END IF;\n"
-            "  IF v_total_num IS NULL OR v_total_num <= 0 THEN\n"
-            "    BEGIN\n"
-            "      v_total_num := COALESCE((v_order.metadata->>'order_total')::numeric, (v_order.metadata->>'total')::numeric, 0);\n"
-            "    EXCEPTION WHEN OTHERS THEN\n"
-            "      v_total_num := 0;\n"
-            "    END;\n"
-            "  END IF;\n"
             "  v_total_hellers := COALESCE(ROUND(COALESCE(v_total_num, 0) * 100), 0)::bigint;\n"
             "\n"
             "  SELECT COALESCE(SUM(cp.amount_hellers), 0)::bigint\n"
             "    INTO v_paid_hellers\n"
-            "    FROM public.polarita_cs_platby cp\n"
+            f"    FROM {sc}.polarita_cs_platby cp\n"
             "   WHERE cp.order_id = v_order.id;\n"
             "\n"
             "  v_remaining_hellers := GREATEST(0, v_total_hellers - v_paid_hellers);\n"
             "  v_overpaid_hellers := GREATEST(0, v_paid_hellers - v_total_hellers);\n"
-            "  v_is_fully_paid := (v_total_hellers > 0 AND v_paid_hellers >= v_total_hellers);\n"
-            "  v_already_enrolled := COALESCE((v_order.metadata->>'cs_enrolled')::boolean, FALSE);\n"
-            "  v_enrol_na := COALESCE(v_order.metadata->>'cs_enrolment_status', '') = 'not_applicable';\n"
+            "  v_is_fully_paid := (v_paid_hellers >= v_total_hellers AND (v_total_hellers > 0 OR v_paid_hellers > 0));\n"
+            "\n"
+            "  SELECT COALESCE(array_agg(DISTINCT sku), ARRAY[]::TEXT[])\n"
+            "    INTO v_current_course_skus\n"
+            "    FROM (\n"
+            "      SELECT UPPER(BTRIM(COALESCE(elem->>'variant_sku', ''))) AS sku\n"
+            "        FROM jsonb_array_elements(COALESCE(v_items, '[]'::jsonb)) AS elem\n"
+            "    ) s\n"
+            f"   WHERE sku IN ({course_skus_sql_in});\n"
+            "  IF NOT v_has_order_items AND COALESCE(array_length(v_current_course_skus, 1), 0) = 0 THEN\n"
+            "    SELECT COALESCE(array_agg(DISTINCT sku), ARRAY[]::TEXT[])\n"
+            "      INTO v_current_course_skus\n"
+            "      FROM (\n"
+            "        SELECT UPPER(BTRIM(COALESCE(v_order.metadata->>'course_shortname', ''))) AS sku\n"
+            "        UNION ALL\n"
+            "        SELECT UPPER(BTRIM(COALESCE(v_order.metadata->>'course', ''))) AS sku\n"
+            "        UNION ALL\n"
+            "        SELECT UPPER(BTRIM(COALESCE(v_order.metadata->>'sku', ''))) AS sku\n"
+            "      ) s\n"
+            f"     WHERE sku IN ({course_skus_sql_in});\n"
+            "  END IF;\n"
+            "\n"
+            "  v_legacy_email_ok := COALESCE(\n"
+            "    (v_order.metadata->>'cs_access_email_relay_accepted')::boolean,\n"
+            "    (v_order.metadata->>'cs_access_email_delivered')::boolean,\n"
+            "    TRUE\n"
+            "  );\n"
+  "  IF COALESCE((v_order.metadata->>'cs_enrolled')::boolean, FALSE)\n"
+            "     AND v_legacy_email_ok\n"
+            "     AND NOT COALESCE(jsonb_typeof(v_order.metadata->'cs_enrolment_by_sku') = 'object' AND v_order.metadata->'cs_enrolment_by_sku' <> '{}'::jsonb, FALSE) THEN\n"
+            "    SELECT COALESCE(array_agg(DISTINCT sku), ARRAY[]::TEXT[])\n"
+            "      INTO v_legacy_enrolled_skus\n"
+            "      FROM (\n"
+            "        SELECT UPPER(BTRIM(COALESCE(elem, ''))) AS sku\n"
+            "          FROM jsonb_array_elements_text(\n"
+            "            CASE WHEN jsonb_typeof(v_order.metadata->'enrolled_courses') = 'array' THEN v_order.metadata->'enrolled_courses' ELSE '[]'::jsonb END\n"
+            "          ) AS elem\n"
+            "        UNION ALL\n"
+            "        SELECT UPPER(BTRIM(COALESCE(elem, ''))) AS sku\n"
+            "          FROM jsonb_array_elements_text(\n"
+            "            CASE WHEN jsonb_typeof(v_order.metadata->'cs_enrolled_courses') = 'array' THEN v_order.metadata->'cs_enrolled_courses' ELSE '[]'::jsonb END\n"
+            "          ) AS elem\n"
+            "      ) s\n"
+            f"     WHERE sku IN ({course_skus_sql_in});\n"
+            "  END IF;\n"
+            "\n"
+            "  SELECT COALESCE(array_agg(sku), ARRAY[]::TEXT[])\n"
+            "    INTO v_missing_course_skus\n"
+            "    FROM unnest(v_current_course_skus) AS sku\n"
+            "   WHERE NOT (\n"
+            "     sku = ANY(COALESCE(v_legacy_enrolled_skus, ARRAY[]::TEXT[]))\n"
+            "     OR (\n"
+            "       COALESCE((v_order.metadata->'cs_enrolment_by_sku'->sku->>'enrolled')::boolean, FALSE)\n"
+            "       AND COALESCE(\n"
+            "         (v_order.metadata->'cs_enrolment_by_sku'->sku->>'relay_accepted')::boolean,\n"
+            "         (v_order.metadata->'cs_enrolment_by_sku'->sku->>'mailbox_delivered')::boolean,\n"
+            "         (v_order.metadata->'cs_enrolment_by_sku'->sku->>'delivered')::boolean,\n"
+            "         (v_order.metadata->'cs_enrolment_by_sku'->sku->>'email_delivered')::boolean,\n"
+            "         FALSE\n"
+            "       )\n"
+            "     )\n"
+            "   );\n"
+            "\n"
+            "  IF COALESCE(array_length(v_current_course_skus, 1), 0) = 0 THEN\n"
+            "    v_enrol_na := v_has_order_items OR COALESCE(v_order.metadata->>'cs_enrolment_status', '') = 'not_applicable';\n"
+            "    IF v_enrol_na THEN\n"
+            "      v_already_enrolled := FALSE;\n"
+            "    ELSE\n"
+            "      v_already_enrolled := COALESCE((v_order.metadata->>'cs_enrolled')::boolean, FALSE) AND v_legacy_email_ok;\n"
+            "    END IF;\n"
+            "  ELSE\n"
+            "    v_enrol_na := FALSE;\n"
+            "    IF COALESCE(jsonb_typeof(v_order.metadata->'cs_enrolment_by_sku') = 'object' AND v_order.metadata->'cs_enrolment_by_sku' <> '{}'::jsonb, FALSE) THEN\n"
+            "      v_already_enrolled := (COALESCE(array_length(v_missing_course_skus, 1), 0) = 0);\n"
+            "    ELSIF COALESCE((v_order.metadata->>'cs_enrolled')::boolean, FALSE) AND v_legacy_email_ok THEN\n"
+            "      IF COALESCE(array_length(v_legacy_enrolled_skus, 1), 0) > 0 THEN\n"
+            "        v_already_enrolled := (COALESCE(array_length(v_missing_course_skus, 1), 0) = 0);\n"
+            "      ELSIF COALESCE(array_length(v_current_course_skus, 1), 0) > 1 OR COALESCE(v_order.order_version, 1) > 1 THEN\n"
+            "        v_already_enrolled := FALSE;\n"
+            "      ELSE\n"
+            "        v_already_enrolled := TRUE;\n"
+            "        v_missing_course_skus := ARRAY[]::TEXT[];\n"
+            "      END IF;\n"
+            "    ELSE\n"
+            "      v_already_enrolled := FALSE;\n"
+            "    END IF;\n"
+            "  END IF;\n"
             "\n"
             "  IF v_is_canceled THEN\n"
             "    v_new_status := 'canceled';\n"
@@ -3711,10 +5210,14 @@ class PgMedusaOrderPaymentStore:
             "    'cs_paid_total', ROUND(v_paid_hellers::numeric / 100.0, 2),\n"
             "    'remaining_due', ROUND(v_remaining_hellers::numeric / 100.0, 2),\n"
             "    'overpaid_total', ROUND(v_overpaid_hellers::numeric / 100.0, 2),\n"
-            "    'payment_status', v_new_status,\n"
-            f"    'cs_last_tx_id', {tx_lit},\n"
-            f"    'cs_last_payment_date', {date_lit}\n"
+            "    'payment_status', v_new_status\n"
             "  );\n"
+            "  IF v_inserted_tx IS NOT NULL THEN\n"
+            "    v_new_meta := v_new_meta || jsonb_build_object(\n"
+            f"      'cs_last_tx_id', {tx_lit},\n"
+            f"      'cs_last_payment_date', {date_lit}\n"
+            "    );\n"
+            "  END IF;\n"
             "\n"
             "  IF v_is_canceled THEN\n"
             "    v_new_meta := v_new_meta || jsonb_build_object(\n"
@@ -3737,7 +5240,7 @@ class PgMedusaOrderPaymentStore:
             "    END IF;\n"
             "  END IF;\n"
             "\n"
-            "  UPDATE public.\"order\"\n"
+            f"  UPDATE {sc}.\"order\"\n"
             "     SET metadata = v_new_meta\n"
             "   WHERE id = v_order.id;\n"
             "\n"
@@ -3747,17 +5250,25 @@ class PgMedusaOrderPaymentStore:
             "      'id', v_order.id,\n"
             "      'display_id', v_order.display_id,\n"
             "      'email', v_order.email,\n"
-            "      'currency_code', v_order.currency_code,\n"
-            "      'status', v_order.status,\n"
+            "      'currency_code', v_order.currency_code::text,\n"
+            "      'status', v_order.status::text,\n"
+            "      'version', v_order.order_version,\n"
             "      'total', ROUND(v_total_hellers::numeric / 100.0, 2),\n"
             "      'paid_total', ROUND(v_paid_hellers::numeric / 100.0, 2),\n"
             "      'remaining_due', ROUND(v_remaining_hellers::numeric / 100.0, 2),\n"
             "      'payment_status', v_new_status,\n"
             "      'enrolled', v_already_enrolled,\n"
             "      'metadata', v_new_meta,\n"
+            "      'has_order_items', v_has_order_items,\n"
+            "      'legacy_enrolled_skus', to_jsonb(v_legacy_enrolled_skus),\n"
             "      'items', v_items\n"
             "    ),\n"
+            "    'ambiguous_vs', false,\n"
+            "    'vs_not_found_or_changed', false,\n"
+            "    'vs_conflict', false,\n"
             "    'currency_mismatch', false,\n"
+            "    'unknown_order_total', false,\n"
+            "    'duplicate_tx_order_conflict', false,\n"
             "    'potential_duplicate_no_tx_id', false,\n"
             "    'order_currency', v_order_currency,\n"
             "    'avizo_currency', v_avizo_currency,\n"
@@ -3772,6 +5283,7 @@ class PgMedusaOrderPaymentStore:
             "    'payment_status', v_new_status,\n"
             "    'enrolled', v_already_enrolled,\n"
             "    'enrolment_not_applicable', v_enrol_na,\n"
+            "    'missing_course_skus', to_jsonb(v_missing_course_skus),\n"
             "    'enrolment_claimed', v_claim_acquired\n"
             "  ));\n"
             "END $polarita_tx$;\n"
@@ -3779,10 +5291,9 @@ class PgMedusaOrderPaymentStore:
             "COMMIT;"
         )
         raw = self._run_psql(sql)
-        for line in reversed(raw.splitlines()):
-            s = line.strip()
-            if s.startswith("{"):
-                return json.loads(s)
+        parsed = _parse_psql_json_obj(raw)
+        if parsed:
+            return parsed
         raise RuntimeError(f"PostgreSQL transakce párování pro objednávku {order_id} nevrátila výsledek.")
 
     def record_cs_payment(
@@ -3798,62 +5309,294 @@ class PgMedusaOrderPaymentStore:
         snap = self.record_cs_payment_atomic(order_id=order_id, avizo=avizo, claim_enrolment=False)
         return snap.get("order") or {"id": order_id}
 
-    def mark_order_enrolled(self, order_id: str) -> None:
+    def update_enrolment_progress(
+        self,
+        order_id: str,
+        *,
+        account_created: bool | None = None,
+        enrolment_done: bool | None = None,
+        access_email_delivered: bool | None = None,
+        access_email_relay_accepted: bool | None = None,
+        access_email_delivery_stage: str | None = None,
+        enrolment_by_sku: Mapping[str, Any] | None = None,
+    ) -> None:
         self._ensure_tables()
-        self._run_psql(
-            "UPDATE public.\"order\" "
-            "SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('cs_enrolled', true, 'cs_enrolment_in_progress', false) "
-            "WHERE id = " + _sql_lit(order_id) + ";"
-        )
+        sc = self.schema
+        patch: dict[str, Any] = {}
+        if account_created is True:
+            patch["cs_account_created"] = True
+        if enrolment_done is True:
+            patch["cs_enrolment_done"] = True
+        if access_email_relay_accepted is not None:
+            patch["cs_access_email_relay_accepted"] = bool(access_email_relay_accepted)
+        if access_email_delivered is not None:
+            patch["cs_access_email_delivered"] = bool(access_email_delivered)
+        if access_email_delivery_stage:
+            patch["cs_access_email_delivery_stage"] = str(access_email_delivery_stage)
+        sku_patch: dict[str, dict[str, Any]] = {}
+        if isinstance(enrolment_by_sku, Mapping):
+            for k_sku, v_state in enrolment_by_sku.items():
+                clean_sku = str(k_sku or "").strip().upper()
+                if clean_sku and isinstance(v_state, Mapping):
+                    sku_patch[clean_sku] = dict(v_state)
+        if not patch and not sku_patch:
+            return
+        if sku_patch:
+            base_expr = (
+                "COALESCE(metadata, '{}'::jsonb) || " + _sql_json(patch)
+                if patch
+                else "COALESCE(metadata, '{}'::jsonb)"
+            )
+            self._run_psql(
+                f"UPDATE {sc}.\"order\" "
+                f"SET metadata = jsonb_set({base_expr}, '{{cs_enrolment_by_sku}}', "
+                "COALESCE(metadata->'cs_enrolment_by_sku', '{}'::jsonb) || " + _sql_json(sku_patch) + ", true) "
+                "WHERE id = " + _sql_lit(order_id) + ";"
+            )
+        else:
+            self._run_psql(
+                f"UPDATE {sc}.\"order\" "
+                "SET metadata = COALESCE(metadata, '{}'::jsonb) || " + _sql_json(patch) + " "
+                "WHERE id = " + _sql_lit(order_id) + ";"
+            )
+
+    def mark_order_enrolled(
+        self,
+        order_id: str,
+        *,
+        account_created: bool | None = None,
+        access_email_delivered: bool | None = None,
+        access_email_relay_accepted: bool | None = None,
+        access_email_delivery_stage: str | None = None,
+        enrolment_by_sku: Mapping[str, Any] | None = None,
+    ) -> None:
+        self._ensure_tables()
+        sc = self.schema
+        patch: dict[str, Any] = {
+            "cs_enrolled": True,
+            "cs_enrolment_done": True,
+            "cs_enrolment_status": "enrolled",
+            "cs_enrolment_in_progress": False,
+        }
+        if account_created is True:
+            patch["cs_account_created"] = True
+        if access_email_relay_accepted is not None:
+            patch["cs_access_email_relay_accepted"] = bool(access_email_relay_accepted)
+        if access_email_delivered is not None:
+            patch["cs_access_email_delivered"] = bool(access_email_delivered)
+        if access_email_delivery_stage:
+            patch["cs_access_email_delivery_stage"] = str(access_email_delivery_stage)
+        sku_patch: dict[str, dict[str, Any]] = {}
+        if isinstance(enrolment_by_sku, Mapping):
+            for k_sku, v_state in enrolment_by_sku.items():
+                clean_sku = str(k_sku or "").strip().upper()
+                if clean_sku and isinstance(v_state, Mapping):
+                    sku_patch[clean_sku] = dict(v_state)
+        if sku_patch:
+            self._run_psql(
+                f"UPDATE {sc}.\"order\" "
+                "SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb) || " + _sql_json(patch) + ", "
+                "'{cs_enrolment_by_sku}', "
+                "COALESCE(metadata->'cs_enrolment_by_sku', '{}'::jsonb) || " + _sql_json(sku_patch) + ", true) "
+                "WHERE id = " + _sql_lit(order_id) + ";"
+            )
+        else:
+            self._run_psql(
+                f"UPDATE {sc}.\"order\" "
+                "SET metadata = COALESCE(metadata, '{}'::jsonb) || " + _sql_json(patch) + " "
+                "WHERE id = " + _sql_lit(order_id) + ";"
+            )
 
     def release_enrolment_claim(self, order_id: str) -> None:
         self._ensure_tables()
+        sc = self.schema
         self._run_psql(
-            "UPDATE public.\"order\" "
+            f"UPDATE {sc}.\"order\" "
             "SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('cs_enrolment_in_progress', false) "
             "WHERE id = " + _sql_lit(order_id) + ";"
         )
 
     def mark_order_enrolment_not_applicable(self, order_id: str) -> None:
         self._ensure_tables()
+        sc = self.schema
         self._run_psql(
-            "UPDATE public.\"order\" "
+            f"UPDATE {sc}.\"order\" "
             "SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('cs_enrolment_status', 'not_applicable', 'cs_enrolment_in_progress', false) "
             "WHERE id = " + _sql_lit(order_id) + ";"
         )
 
-    def save_unmatched_avizo(self, avizo: ParsedCsPaymentAvizo) -> None:
+    def save_unmatched_avizo(self, avizo: ParsedCsPaymentAvizo, *, status: str = "pending") -> None:
         self._ensure_tables()
+        sc = self.schema
+        clean_status = str(status or "pending").strip() or "pending"
         self._run_psql(
-            "INSERT INTO public.polarita_cs_unmatched_aviza (tx_id, message_id, vs, avizo_json, status) "
+            f"INSERT INTO {sc}.polarita_cs_unmatched_aviza (tx_id, message_id, vs, avizo_json, status) "
             "VALUES ("
             + ", ".join([
                 _sql_lit(avizo.tx_id),
                 _sql_lit(avizo.message_id),
                 _sql_lit(avizo.vs),
                 _sql_json(avizo.to_dict()),
-                _sql_lit("pending"),
+                _sql_lit(clean_status),
             ])
             + ") ON CONFLICT (tx_id) DO NOTHING;"
         )
 
-    def list_pending_unmatched_aviza(self) -> list[ParsedCsPaymentAvizo]:
-        self._ensure_tables()
+    def count_pending_unmatched_aviza(self, *, statuses: Sequence[str] = ("pending",)) -> int:
+        if not self._table_exists("polarita_cs_unmatched_aviza"):
+            return 0
+        sc = self.schema
+        clean_statuses = [str(s).strip() for s in statuses if str(s).strip()] or ["pending"]
+        if len(clean_statuses) == 1:
+            where_clause = "WHERE status = " + _sql_lit(clean_statuses[0])
+        else:
+            where_clause = "WHERE status IN (" + ", ".join(_sql_lit(s) for s in clean_statuses) + ")"
+        out = self._run_psql(f"SELECT count(*) FROM {sc}.polarita_cs_unmatched_aviza {where_clause};")
+        return int(out.strip()) if out.strip().isdigit() else 0
+
+    def list_pending_unmatched_aviza_page(
+        self,
+        *,
+        statuses: Sequence[str] = ("pending",),
+        batch_size: int = 200,
+        after_created_at: str | None = None,
+        after_tx_id: str | None = None,
+    ) -> tuple[list[ParsedCsPaymentAvizo], tuple[str, str] | None]:
+        """Stránkované read-only čtení fronty pomocí keyset kurzoru `(created_at, tx_id)` (bez `LIMIT 200` uváznutí)."""
+        if not self._table_exists("polarita_cs_unmatched_aviza"):
+            return [], None
+        sc = self.schema
+        clean_statuses = [str(s).strip() for s in statuses if str(s).strip()] or ["pending"]
+        if len(clean_statuses) == 1:
+            conds = ["status = " + _sql_lit(clean_statuses[0])]
+        else:
+            conds = ["status IN (" + ", ".join(_sql_lit(s) for s in clean_statuses) + ")"]
+        if after_created_at is not None and after_tx_id is not None:
+            ts_lit = _sql_lit(after_created_at)
+            tx_lit = _sql_lit(after_tx_id)
+            conds.append(f"(created_at, tx_id) > ({ts_lit}::timestamptz, {tx_lit})")
+        limit_n = max(1, int(batch_size))
         rows = self._query_json(
-            "SELECT avizo_json FROM public.polarita_cs_unmatched_aviza "
-            "WHERE status = 'pending' ORDER BY created_at ASC LIMIT 200"
+            "SELECT avizo_json, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"') AS cursor_ts, "
+            f"tx_id AS cursor_tx FROM {sc}.polarita_cs_unmatched_aviza "
+            f"WHERE {' AND '.join(conds)} ORDER BY created_at ASC, tx_id ASC LIMIT {limit_n}"
         )
         out: list[ParsedCsPaymentAvizo] = []
+        last_cursor: tuple[str, str] | None = None
         for row in rows:
             payload = row.get("avizo_json")
             if isinstance(payload, Mapping):
                 out.append(ParsedCsPaymentAvizo.from_dict(payload))
-        return out
+            c_ts = str(row.get("cursor_ts") or "").strip()
+            c_tx = str(row.get("cursor_tx") or "").strip()
+            if c_ts and c_tx:
+                last_cursor = (c_ts, c_tx)
+        next_cursor = last_cursor if len(rows) >= limit_n else None
+        return out, next_cursor
+
+    def list_pending_unmatched_aviza(self, *, statuses: Sequence[str] = ("pending",)) -> list[ParsedCsPaymentAvizo]:
+        if not self._table_exists("polarita_cs_unmatched_aviza"):
+            return []
+        sc = self.schema
+        clean_statuses = [str(s).strip() for s in statuses if str(s).strip()] or ["pending"]
+        if len(clean_statuses) == 1:
+            where_clause = "WHERE status = " + _sql_lit(clean_statuses[0])
+        else:
+            where_clause = "WHERE status IN (" + ", ".join(_sql_lit(s) for s in clean_statuses) + ")"
+        first_batch_size = 200
+        rows = self._query_json(
+            f"SELECT avizo_json FROM {sc}.polarita_cs_unmatched_aviza "
+            f"{where_clause} ORDER BY created_at ASC, tx_id ASC LIMIT {first_batch_size}"
+        )
+        if len(rows) < first_batch_size:
+            out: list[ParsedCsPaymentAvizo] = []
+            for row in rows:
+                payload = row.get("avizo_json")
+                if isinstance(payload, Mapping):
+                    out.append(ParsedCsPaymentAvizo.from_dict(payload))
+            return out
+        # 200+ záznamů: projdi kompletně keyset kurzorem bez zkrácení na 200!
+        all_items: list[ParsedCsPaymentAvizo] = []
+        cursor: tuple[str, str] | None = None
+        while True:
+            page, next_cursor = self.list_pending_unmatched_aviza_page(
+                statuses=statuses,
+                batch_size=first_batch_size,
+                after_created_at=cursor[0] if cursor else None,
+                after_tx_id=cursor[1] if cursor else None,
+            )
+            all_items.extend(page)
+            if next_cursor is None or not page:
+                break
+            cursor = next_cursor
+        return all_items
+
+    def list_awaiting_bank_settlement_aviza(self) -> list[ParsedCsPaymentAvizo]:
+        return self.list_pending_unmatched_aviza(statuses=("awaiting_bank_settlement",))
+
+    def get_unmatched_avizo(
+        self,
+        tx_id: str,
+        *,
+        statuses: Sequence[str] = ("awaiting_bank_settlement", "pending"),
+    ) -> tuple[ParsedCsPaymentAvizo, str] | None:
+        if not self._table_exists("polarita_cs_unmatched_aviza"):
+            return None
+        clean_tx = str(tx_id or "").strip()
+        if not clean_tx:
+            return None
+        sc = self.schema
+        clean_statuses = [str(s).strip() for s in statuses if str(s).strip()] or ["awaiting_bank_settlement", "pending"]
+        status_list = ", ".join(_sql_lit(s) for s in clean_statuses)
+        rows = self._query_json(
+            f"SELECT avizo_json, status FROM {sc}.polarita_cs_unmatched_aviza "
+            f"WHERE tx_id = {_sql_lit(clean_tx)} AND status IN ({status_list}) LIMIT 1"
+        )
+        if not rows:
+            return None
+        payload = rows[0].get("avizo_json")
+        if not isinstance(payload, Mapping):
+            return None
+        return ParsedCsPaymentAvizo.from_dict(payload), str(rows[0].get("status") or "")
+
+    def confirm_bank_settlement(
+        self,
+        tx_id: str,
+        *,
+        settlement_source: str = "bank_api_confirmed",
+        trust_reason: str = "bank_settlement_confirmed",
+    ) -> ParsedCsPaymentAvizo | None:
+        self._ensure_tables()
+        clean_tx = str(tx_id or "").strip()
+        if not clean_tx:
+            return None
+        sc = self.schema
+        patch = {
+            "bank_settlement_confirmed": True,
+            "settlement_source": str(settlement_source or "bank_api_confirmed").strip(),
+            "trust_reason": str(trust_reason or "bank_settlement_confirmed").strip(),
+        }
+        raw = self._run_psql(
+            f"WITH upd AS ("
+            f"  UPDATE {sc}.polarita_cs_unmatched_aviza "
+            "   SET avizo_json = avizo_json || " + _sql_json(patch) + ", "
+            "       status = 'pending', updated_at = NOW() "
+            "   WHERE tx_id = " + _sql_lit(clean_tx) + " "
+            "     AND status IN ('awaiting_bank_settlement', 'pending') "
+            "   RETURNING avizo_json"
+            ") SELECT coalesce(jsonb_agg(to_jsonb(upd)), '[]'::jsonb)::text FROM upd;"
+        )
+        rows = _parse_psql_json_list(raw)
+        if not rows:
+            return None
+        payload = rows[0].get("avizo_json")
+        return ParsedCsPaymentAvizo.from_dict(payload) if isinstance(payload, Mapping) else None
 
     def mark_unmatched_avizo_resolved(self, tx_id: str, *, order_id: str = "", status: str = "paired") -> None:
         self._ensure_tables()
+        sc = self.schema
         self._run_psql(
-            "UPDATE public.polarita_cs_unmatched_aviza "
+            f"UPDATE {sc}.polarita_cs_unmatched_aviza "
             "SET status = " + _sql_lit(status) + ", paired_order_id = " + _sql_lit(order_id) + ", updated_at = NOW() "
             "WHERE tx_id = " + _sql_lit(tx_id) + ";"
         )
@@ -3888,6 +5631,29 @@ def pair_cs_payment_avizo(
         "settlement_source": settlement_source,
     }
 
+    # 0. Fail-closed kontrola rozporné částky nebo měny v těle bankovního avíza
+    if bool(getattr(avizo, "amount_conflict", False)):
+        return {
+            "status": "amount_conflict_manual_review",
+            "matched": False,
+            "duplicate": False,
+            "amount_conflict": True,
+            "manual_review_required": True,
+            "target_agent_id": "3601",
+            "reason": (
+                str(getattr(avizo, "amount_conflict_reason", "") or "").strip()
+                or "Rozporná částka nebo měna v těle bankovního avíza — předáno účetní (3601) k ruční kontrole."
+            ),
+            "tx_id": avizo.tx_id,
+            "vs": avizo.vs,
+            "amount_czk": avizo.amount_czk,
+            "currency": avizo.currency,
+            "enrolment_triggered": False,
+            "enrolment_completed": False,
+            "retry_required": False,
+            **trust_fields,
+        }
+
     # 1. Fail-closed kontrola původu bankovní transakce
     if not bank_settlement_confirmed and not mail_origin_verified:
         return {
@@ -3911,18 +5677,29 @@ def pair_cs_payment_avizo(
             **trust_fields,
         }
 
-    # 2. Přísný režim vyžadující potvrzené bankovní zaúčtování (API / výpis), nikoli samotný e-mail
+    # 2. Přísný režim vyžadující potvrzené bankovní zaúčtování (API / výpis), nikoli samotný e-mail.
+    #    Ověřené e-mailové avízo uložíme do evidence čekajících avíz (`awaiting_bank_settlement`),
+    #    aby se neztratilo v zapomenutém IMAP UID a dalo se po příchodu bankovního potvrzení (i po restartu) dopárovat.
     if require_bank_settlement and not bank_settlement_confirmed:
+        queued_settlement = False
+        if not dry_run and hasattr(order_store, "save_unmatched_avizo") and callable(order_store.save_unmatched_avizo):
+            try:
+                order_store.save_unmatched_avizo(avizo, status="awaiting_bank_settlement")
+            except TypeError:
+                order_store.save_unmatched_avizo(avizo)
+            queued_settlement = True
         return {
             "status": "awaiting_bank_settlement_confirmation",
             "matched": False,
             "duplicate": False,
             "sender_verified": True,
             "manual_review_required": True,
+            "queued_for_settlement_confirmation": queued_settlement,
+            "queue_status": "awaiting_bank_settlement" if queued_settlement else "",
             "target_agent_id": "3601",
             "reason": (
                 "Původ e-mailového avíza byl ověřen (DKIM+SPF), ale chybí potvrzené bankovní zaúčtování "
-                "(bank_settlement_confirmed=False) — předáno účetní (3601) ke schválení."
+                "(bank_settlement_confirmed=False) — zařazeno do fronty awaiting_bank_settlement a předáno účetní (3601)."
             ),
             "tx_id": avizo.tx_id,
             "vs": avizo.vs,
@@ -3962,6 +5739,57 @@ def pair_cs_payment_avizo(
         }
 
     if not matches:
+        existing_txs_unmatched = _lookup_existing_payment_txs(
+            order_store,
+            tx_id=avizo.tx_id,
+            message_id=avizo.message_id,
+        )
+        if existing_txs_unmatched:
+            for ex_row in existing_txs_unmatched:
+                ex_oid = str(ex_row.get("order_id") or "")
+                ex_vs = str(ex_row.get("vs") or "").strip()
+                ex_tx = str(ex_row.get("tx_id") or "")
+                ex_amt = ex_row.get("amount_hellers")
+                if (
+                    len(existing_txs_unmatched) > 1
+                    or (ex_vs and ex_vs != str(avizo.vs or "").strip())
+                    or (ex_tx and ex_tx != str(avizo.tx_id or "").strip())
+                    or (ex_amt is not None and int(ex_amt) != int(avizo.amount_hellers))
+                ):
+                    return {
+                        "status": "duplicate_tx_order_conflict_manual_review",
+                        "matched": False,
+                        "duplicate": False,
+                        "duplicate_tx_order_conflict": True,
+                        "manual_review_required": True,
+                        "target_agent_id": "3601",
+                        "existing_order_id": ex_oid,
+                        "existing_vs": ex_vs,
+                        "existing_tx_id": ex_tx,
+                        "reason": (
+                            f"Kolize bankovní transakce / Message-ID ({avizo.tx_id}): již je zapsána u objednávky "
+                            f"{ex_oid} (VS {ex_vs}), ale přišla s rozpornými údaji pro VS {avizo.vs} — nepřipsáno, předáno účetní (3601)."
+                        ),
+                        "tx_id": avizo.tx_id,
+                        "vs": avizo.vs,
+                        "amount_czk": avizo.amount_czk,
+                        "enrolment_triggered": False,
+                        "enrolment_completed": False,
+                        "retry_required": False,
+                        **trust_fields,
+                    }
+            return {
+                "status": "duplicate",
+                "matched": True,
+                "duplicate": True,
+                "tx_id": avizo.tx_id,
+                "vs": avizo.vs,
+                "amount_czk": avizo.amount_czk,
+                "enrolment_triggered": False,
+                "enrolment_completed": False,
+                "retry_required": False,
+                **trust_fields,
+            }
         if order_store.has_payment_tx(tx_id=avizo.tx_id, message_id=avizo.message_id):
             return {
                 "status": "duplicate",
@@ -3995,6 +5823,29 @@ def pair_cs_payment_avizo(
 
     order = matches[0]
     order_id = str(order["id"])
+
+    vs_conflict, vs_conflict_reason, conflicting_vs = _collect_order_vs_conflict(order, avizo.vs)
+    if vs_conflict:
+        return {
+            "status": "vs_conflict_manual_review",
+            "matched": True,
+            "duplicate": False,
+            "vs_conflict": True,
+            "manual_review_required": True,
+            "target_agent_id": "3601",
+            "reason": vs_conflict_reason,
+            "conflicting_vs": conflicting_vs,
+            "tx_id": avizo.tx_id,
+            "order_id": order_id,
+            "display_id": order.get("display_id"),
+            "vs": avizo.vs,
+            "amount_czk": avizo.amount_czk,
+            "enrolment_triggered": False,
+            "enrolment_completed": False,
+            "retry_required": False,
+            **trust_fields,
+        }
+
     order_currency = str(order.get("currency_code") or "").strip().upper() or "CZK"
     avizo_currency = str(avizo.currency or "").strip().upper() or "CZK"
     if avizo_currency != order_currency:
@@ -4023,16 +5874,87 @@ def pair_cs_payment_avizo(
         }
 
     enrolment_not_applicable = False
+    missing_course_skus: list[str] = []
     if dry_run:
         is_canceled = _is_order_canceled_status(order)
-        dup_tx = bool(order_store.has_payment_tx(tx_id=avizo.tx_id, message_id=avizo.message_id))
-        order_total_hellers = _decimal_to_hellers(Decimal(str(order.get("total") or 0)))
-        prev_paid_hellers = _decimal_to_hellers(Decimal(str(order.get("paid_total") or 0)))
+        resolved_total_dry = _resolve_order_total_decimal(order)
+        if not is_canceled and resolved_total_dry is None:
+            return {
+                "status": "unknown_order_total_manual_review",
+                "matched": False,
+                "duplicate": False,
+                "dry_run": True,
+                "unknown_order_total": True,
+                "manual_review_required": True,
+                "target_agent_id": "3601",
+                "reason": (
+                    f"Objednávka {order_id} (VS {avizo.vs}) nemá doloženou celkovou cenu "
+                    "(chybí order_summary, položky i explicitní total) — nepřipsáno, předáno účetní (3601)."
+                ),
+                "tx_id": avizo.tx_id,
+                "order_id": order_id,
+                "display_id": order.get("display_id"),
+                "vs": avizo.vs,
+                "amount_czk": avizo.amount_czk,
+                "order_total_czk": None,
+                "enrolment_triggered": False,
+                "enrolment_completed": False,
+                "retry_required": False,
+                **trust_fields,
+            }
+        existing_txs_dry = _lookup_existing_payment_txs(
+            order_store,
+            tx_id=avizo.tx_id,
+            message_id=avizo.message_id,
+        )
+        if existing_txs_dry:
+            tx_conf_dry, tx_conf_dry_reason, bad_dry = _existing_txs_have_conflict(
+                existing_txs_dry,
+                order_id=order_id,
+                vs=avizo.vs,
+                tx_id=avizo.tx_id,
+                amount_hellers=avizo.amount_hellers,
+            )
+            if tx_conf_dry:
+                row_dry = bad_dry or existing_txs_dry[0]
+                return {
+                    "status": "duplicate_tx_order_conflict_manual_review",
+                    "matched": False,
+                    "duplicate": False,
+                    "duplicate_tx_order_conflict": True,
+                    "dry_run": True,
+                    "manual_review_required": True,
+                    "target_agent_id": "3601",
+                    "existing_order_id": str(row_dry.get("order_id") or ""),
+                    "existing_vs": str(row_dry.get("vs") or ""),
+                    "existing_tx_id": str(row_dry.get("tx_id") or ""),
+                    "existing_amount_hellers": row_dry.get("amount_hellers"),
+                    "reason": tx_conf_dry_reason,
+                    "tx_id": avizo.tx_id,
+                    "order_id": order_id,
+                    "display_id": order.get("display_id"),
+                    "vs": avizo.vs,
+                    "amount_czk": avizo.amount_czk,
+                    "enrolment_triggered": False,
+                    "enrolment_completed": False,
+                    "retry_required": False,
+                    **trust_fields,
+                }
+        dup_tx = (
+            bool(existing_txs_dry)
+            if existing_txs_dry is not None
+            else bool(order_store.has_payment_tx(tx_id=avizo.tx_id, message_id=avizo.message_id))
+        )
+        order_total_hellers = _decimal_to_hellers(resolved_total_dry if resolved_total_dry is not None else Decimal("0"))
+        raw_paid = order.get("paid_total")
+        prev_paid_hellers = _decimal_to_hellers(Decimal(str(raw_paid if raw_paid is not None else 0)))
         paid_hellers = prev_paid_hellers if dup_tx else (prev_paid_hellers + avizo.amount_hellers)
         remaining_hellers = max(0, order_total_hellers - paid_hellers)
         overpaid_hellers = max(0, paid_hellers - order_total_hellers)
-        is_fully_paid = order_total_hellers > 0 and paid_hellers >= order_total_hellers
-        already_enrolled = bool(order.get("enrolled"))
+        is_fully_paid = paid_hellers >= order_total_hellers and (order_total_hellers > 0 or paid_hellers > 0)
+        missing_course_skus = _missing_course_skus(order)
+        current_skus_dry = _extract_order_course_skus(order)
+        already_enrolled = (len(missing_course_skus) == 0) if current_skus_dry else bool(order.get("enrolled"))
         new_payment_status = (
             "canceled" if is_canceled else ("paid" if is_fully_paid else ("partially_paid" if paid_hellers > 0 else "unpaid"))
         )
@@ -4044,12 +5966,78 @@ def pair_cs_payment_avizo(
             avizo=avizo,
             claim_enrolment=(enrol_callback is not None),
         )
+        if snap.get("ambiguous_vs"):
+            cand_ids = [str(cid) for cid in (snap.get("candidate_order_ids") or []) if str(cid)]
+            return {
+                "status": "ambiguous_vs",
+                "matched": False,
+                "ambiguous": True,
+                "duplicate": False,
+                "manual_review_required": True,
+                "target_agent_id": "3601",
+                "reason": (
+                    f"Kolize historického VS {avizo.vs} zjištěna při transakčním zámku: nalezeno "
+                    f"{len(cand_ids)} objednávek — předáno účetní (3601) k ručnímu dořešení."
+                ),
+                "candidate_order_ids": cand_ids,
+                "tx_id": avizo.tx_id,
+                "vs": avizo.vs,
+                "amount_czk": avizo.amount_czk,
+                "enrolment_triggered": False,
+                "enrolment_completed": False,
+                "retry_required": False,
+                **trust_fields,
+            }
+        if snap.get("vs_not_found_or_changed"):
+            return {
+                "status": "vs_not_found_or_changed",
+                "matched": False,
+                "duplicate": False,
+                "manual_review_required": True,
+                "target_agent_id": "3601",
+                "reason": (
+                    f"VS {avizo.vs} objednávky {order_id} se mezi vyhledáním a transakčním zámkem změnil "
+                    "nebo přestal patřit objednávce — platba nepřipsána, předáno účetní (3601)."
+                ),
+                "candidate_order_ids": [str(cid) for cid in (snap.get("candidate_order_ids") or []) if str(cid)],
+                "tx_id": avizo.tx_id,
+                "order_id": order_id,
+                "vs": avizo.vs,
+                "amount_czk": avizo.amount_czk,
+                "enrolment_triggered": False,
+                "enrolment_completed": False,
+                "retry_required": False,
+                **trust_fields,
+            }
         if not snap.get("order_found"):
             return {
                 "status": "unmatched",
                 "matched": False,
                 "duplicate": False,
                 "tx_id": avizo.tx_id,
+                "vs": avizo.vs,
+                "amount_czk": avizo.amount_czk,
+                "enrolment_triggered": False,
+                "enrolment_completed": False,
+                "retry_required": False,
+                **trust_fields,
+            }
+        if snap.get("vs_conflict"):
+            return {
+                "status": "vs_conflict_manual_review",
+                "matched": True,
+                "duplicate": False,
+                "vs_conflict": True,
+                "manual_review_required": True,
+                "target_agent_id": "3601",
+                "reason": (
+                    str(snap.get("vs_conflict_reason") or "").strip()
+                    or f"Konflikt VS pro objednávku {order_id} (VS {avizo.vs}) — předáno účetní (3601)."
+                ),
+                "conflicting_vs": list(snap.get("conflicting_vs") or []),
+                "tx_id": avizo.tx_id,
+                "order_id": order_id,
+                "display_id": order.get("display_id"),
                 "vs": avizo.vs,
                 "amount_czk": avizo.amount_czk,
                 "enrolment_triggered": False,
@@ -4071,6 +6059,74 @@ def pair_cs_payment_avizo(
                     f"Nesoulad měny pro objednávku {order_id} (VS {avizo.vs}): "
                     f"avízo v {avizo_currency}, objednávka v {order_currency} — předáno účetní (3601)."
                 ),
+                "tx_id": avizo.tx_id,
+                "order_id": order_id,
+                "display_id": order.get("display_id"),
+                "vs": avizo.vs,
+                "amount_czk": avizo.amount_czk,
+                "enrolment_triggered": False,
+                "enrolment_completed": False,
+                "retry_required": False,
+                **trust_fields,
+            }
+        if snap.get("unknown_order_total"):
+            return {
+                "status": "unknown_order_total_manual_review",
+                "matched": False,
+                "duplicate": False,
+                "unknown_order_total": True,
+                "manual_review_required": True,
+                "target_agent_id": "3601",
+                "reason": (
+                    f"Objednávka {order_id} (VS {avizo.vs}) nemá doloženou celkovou cenu "
+                    "(chybí order_summary, položky i explicitní total) — nepřipsáno, předáno účetní (3601)."
+                ),
+                "tx_id": avizo.tx_id,
+                "order_id": order_id,
+                "display_id": order.get("display_id"),
+                "vs": avizo.vs,
+                "amount_czk": avizo.amount_czk,
+                "order_total_czk": None,
+                "enrolment_triggered": False,
+                "enrolment_completed": False,
+                "retry_required": False,
+                **trust_fields,
+            }
+        if snap.get("duplicate_tx_order_conflict"):
+            ex_oid = str(snap.get("existing_order_id") or "")
+            ex_vs = str(snap.get("existing_vs") or "")
+            ex_tx = str(snap.get("existing_tx_id") or "")
+            ex_amt = snap.get("existing_amount_hellers")
+            custom_reason = str(snap.get("duplicate_tx_conflict_reason") or "").strip()
+            if not custom_reason:
+                if ex_oid != order_id or ex_vs != str(avizo.vs or "").strip():
+                    custom_reason = (
+                        f"Kolize bankovní transakce / Message-ID ({avizo.tx_id}): již je zapsána u objednávky "
+                        f"{ex_oid} (VS {ex_vs}), ale přišla pro objednávku {order_id} (VS {avizo.vs}) "
+                        "— nepřipsáno, předáno účetní (3601)."
+                    )
+                elif ex_tx and ex_tx != str(avizo.tx_id or "").strip():
+                    custom_reason = (
+                        f"Kolize Message-ID u objednávky {order_id} (VS {avizo.vs}): e-mail je již svázán s jiným "
+                        f"bankovním tx_id ({ex_tx} vs {avizo.tx_id}) — nepřipsáno, předáno účetní (3601)."
+                    )
+                else:
+                    custom_reason = (
+                        f"Kolize částky u shodného bankovního tx_id {avizo.tx_id} pro objednávku {order_id} (VS {avizo.vs}) "
+                        "— nepřipsáno, předáno účetní (3601)."
+                    )
+            return {
+                "status": "duplicate_tx_order_conflict_manual_review",
+                "matched": False,
+                "duplicate": False,
+                "duplicate_tx_order_conflict": True,
+                "manual_review_required": True,
+                "target_agent_id": "3601",
+                "existing_order_id": ex_oid,
+                "existing_vs": ex_vs,
+                "existing_tx_id": ex_tx,
+                "existing_amount_hellers": ex_amt,
+                "reason": custom_reason,
                 "tx_id": avizo.tx_id,
                 "order_id": order_id,
                 "display_id": order.get("display_id"),
@@ -4115,18 +6171,88 @@ def pair_cs_payment_avizo(
         new_payment_status = str(snap.get("payment_status") or "unpaid")
         already_enrolled = bool(snap.get("enrolled"))
         enrolment_not_applicable = bool(snap.get("enrolment_not_applicable"))
+        missing_course_skus = (
+            list(snap.get("missing_course_skus"))
+            if isinstance(snap.get("missing_course_skus"), list)
+            else _missing_course_skus(updated_order)
+        )
         enrolment_claimed = bool(snap.get("enrolment_claimed"))
     else:
         is_canceled = _is_order_canceled_status(order)
-        dup_tx = bool(order_store.has_payment_tx(tx_id=avizo.tx_id, message_id=avizo.message_id))
-        order_total_hellers = _decimal_to_hellers(Decimal(str(order.get("total") or 0)))
-        prev_paid_hellers = _decimal_to_hellers(Decimal(str(order.get("paid_total") or 0)))
+        resolved_total_fb = _resolve_order_total_decimal(order)
+        if not is_canceled and resolved_total_fb is None:
+            return {
+                "status": "unknown_order_total_manual_review",
+                "matched": False,
+                "duplicate": False,
+                "unknown_order_total": True,
+                "manual_review_required": True,
+                "target_agent_id": "3601",
+                "reason": (
+                    f"Objednávka {order_id} (VS {avizo.vs}) nemá doloženou celkovou cenu "
+                    "(chybí order_summary, položky i explicitní total) — nepřipsáno, předáno účetní (3601)."
+                ),
+                "tx_id": avizo.tx_id,
+                "order_id": order_id,
+                "display_id": order.get("display_id"),
+                "vs": avizo.vs,
+                "amount_czk": avizo.amount_czk,
+                "order_total_czk": None,
+                "enrolment_triggered": False,
+                "enrolment_completed": False,
+                "retry_required": False,
+                **trust_fields,
+            }
+        existing_txs_fb = _lookup_existing_payment_txs(
+            order_store,
+            tx_id=avizo.tx_id,
+            message_id=avizo.message_id,
+        )
+        if existing_txs_fb:
+            tx_conf_fb, tx_conf_fb_reason, bad_fb = _existing_txs_have_conflict(
+                existing_txs_fb,
+                order_id=order_id,
+                vs=avizo.vs,
+                tx_id=avizo.tx_id,
+                amount_hellers=avizo.amount_hellers,
+            )
+            if tx_conf_fb:
+                row_fb = bad_fb or existing_txs_fb[0]
+                return {
+                    "status": "duplicate_tx_order_conflict_manual_review",
+                    "matched": False,
+                    "duplicate": False,
+                    "duplicate_tx_order_conflict": True,
+                    "manual_review_required": True,
+                    "target_agent_id": "3601",
+                    "existing_order_id": str(row_fb.get("order_id") or ""),
+                    "existing_vs": str(row_fb.get("vs") or ""),
+                    "existing_tx_id": str(row_fb.get("tx_id") or ""),
+                    "existing_amount_hellers": row_fb.get("amount_hellers"),
+                    "reason": tx_conf_fb_reason,
+                    "tx_id": avizo.tx_id,
+                    "order_id": order_id,
+                    "display_id": order.get("display_id"),
+                    "vs": avizo.vs,
+                    "amount_czk": avizo.amount_czk,
+                    "enrolment_triggered": False,
+                    "enrolment_completed": False,
+                    "retry_required": False,
+                    **trust_fields,
+                }
+        dup_tx = (
+            bool(existing_txs_fb)
+            if existing_txs_fb is not None
+            else bool(order_store.has_payment_tx(tx_id=avizo.tx_id, message_id=avizo.message_id))
+        )
+        order_total_hellers = _decimal_to_hellers(resolved_total_fb if resolved_total_fb is not None else Decimal("0"))
+        raw_paid = order.get("paid_total")
+        prev_paid_hellers = _decimal_to_hellers(Decimal(str(raw_paid if raw_paid is not None else 0)))
         paid_hellers = prev_paid_hellers if dup_tx else (prev_paid_hellers + avizo.amount_hellers)
         remaining_hellers = max(0, order_total_hellers - paid_hellers)
         overpaid_hellers = max(0, paid_hellers - order_total_hellers)
-        is_fully_paid = order_total_hellers > 0 and paid_hellers >= order_total_hellers
-        new_payment_status = "canceled" if is_canceled else ("paid" if is_fully_paid else "partially_paid")
-        already_enrolled = bool(order.get("enrolled"))
+        is_fully_paid = paid_hellers >= order_total_hellers and (order_total_hellers > 0 or paid_hellers > 0)
+        new_payment_status = "canceled" if is_canceled else ("paid" if is_fully_paid else ("partially_paid" if paid_hellers > 0 else "unpaid"))
         updated_order = order if dup_tx else order_store.record_cs_payment(
             order_id=order_id,
             avizo=avizo,
@@ -4134,6 +6260,9 @@ def pair_cs_payment_avizo(
             remaining_hellers=remaining_hellers,
             new_payment_status=new_payment_status,
         )
+        missing_course_skus = _missing_course_skus(updated_order)
+        current_skus_fb = _extract_order_course_skus(updated_order)
+        already_enrolled = (len(missing_course_skus) == 0) if current_skus_fb else bool(updated_order.get("enrolled"))
         enrolment_claimed = (not is_canceled and is_fully_paid and not already_enrolled and enrol_callback is not None)
 
     if is_canceled:
@@ -4167,11 +6296,16 @@ def pair_cs_payment_avizo(
             **trust_fields,
         }
 
-    # Objednávka běžného zboží (explicitní seznam položek bez kurzového SKU) nevyžaduje zápis do Moodle!
+    # Objednávka běžného zboží (nebo objednávka se všemi smazanými kurzy) nevyžaduje zápis do Moodle!
     explicit_items_without_courses = (
-        "items" in updated_order
-        and isinstance(updated_order.get("items"), Sequence)
-        and not isinstance(updated_order.get("items"), (str, bytes))
+        (
+            bool(updated_order.get("has_order_items"))
+            or (
+                "items" in updated_order
+                and isinstance(updated_order.get("items"), Sequence)
+                and not isinstance(updated_order.get("items"), (str, bytes))
+            )
+        )
         and len(_extract_order_course_skus(updated_order)) == 0
     )
     if explicit_items_without_courses:
@@ -4228,6 +6362,7 @@ def pair_cs_payment_avizo(
         "overpaid_czk": _hellers_to_czk(overpaid_hellers),
         "payment_status": new_payment_status,
         "enrolment_status": "not_applicable" if enrolment_not_applicable else ("enrolled" if already_enrolled else "pending"),
+        "missing_course_skus": list(missing_course_skus),
         "enrolment_triggered": False,
         "enrolment_completed": already_enrolled,
         "enrolment_result": None,
@@ -4262,15 +6397,141 @@ def pair_cs_payment_avizo(
             err_msg = f"Výjimka při zápisu do kurzu: {exc}"
 
         result["enrolment_result"] = _sanitize_sensitive_payload(enrol_res)
+        enrol_acct_created = (
+            bool(enrol_res.get("account_created"))
+            if isinstance(enrol_res, Mapping) and "account_created" in enrol_res
+            else None
+        )
+        enrol_done_flag = (
+            bool(enrol_res.get("enrolment_done"))
+            if isinstance(enrol_res, Mapping) and "enrolment_done" in enrol_res
+            else None
+        )
+        enrol_mail_relay = (
+            bool(enrol_res.get("access_email_relay_accepted"))
+            if isinstance(enrol_res, Mapping) and "access_email_relay_accepted" in enrol_res
+            else None
+        )
+        enrol_mail_delivered = (
+            bool(enrol_res.get("access_email_delivered"))
+            if isinstance(enrol_res, Mapping) and "access_email_delivered" in enrol_res
+            else None
+        )
+        enrol_mail_stage = (
+            str(enrol_res.get("access_email_delivery_stage") or "").strip() or None
+            if isinstance(enrol_res, Mapping) and "access_email_delivery_stage" in enrol_res
+            else None
+        )
+        enrol_by_sku = (
+            dict(enrol_res.get("enrolment_by_sku"))
+            if isinstance(enrol_res, Mapping) and isinstance(enrol_res.get("enrolment_by_sku"), Mapping)
+            else None
+        )
         if confirmed:
+            # Pokud vlastní callback nevrátil per-SKU mapu, zaznamenej všechna aktuální kurzová SKU,
+            # aby při budoucí editaci objednávky (v2 s přidaným 2. kurzem) bylo zřejmé, které SKU již byly aktivovány!
+            if enrol_by_sku is None:
+                active_skus_now: list[str] = []
+                for sku_cand in [*_extract_legacy_enrolled_skus(updated_order), *_extract_order_course_skus(updated_order)]:
+                    if sku_cand not in active_skus_now:
+                        active_skus_now.append(sku_cand)
+                if active_skus_now:
+                    mb_flag = bool(enrol_mail_delivered) if enrol_mail_delivered is not None else False
+                    relay_flag = bool(enrol_mail_relay) if enrol_mail_relay is not None else True
+                    stage_val = enrol_mail_stage or ("mailbox_delivery_confirmed" if mb_flag else "relay_accepted_data_250")
+                    enrol_by_sku = {
+                        sku: {
+                            "enrolled": True,
+                            "relay_accepted": relay_flag,
+                            "mailbox_delivered": mb_flag,
+                            "delivered": mb_flag,
+                            "email_delivered": mb_flag,
+                            "delivery_stage": stage_val,
+                        }
+                        for sku in active_skus_now
+                    }
             if hasattr(order_store, "mark_order_enrolled") and callable(order_store.mark_order_enrolled):
-                order_store.mark_order_enrolled(order_id)
+                try:
+                    order_store.mark_order_enrolled(
+                        order_id,
+                        account_created=enrol_acct_created,
+                        access_email_delivered=enrol_mail_delivered,
+                        access_email_relay_accepted=enrol_mail_relay,
+                        access_email_delivery_stage=enrol_mail_stage,
+                        enrolment_by_sku=enrol_by_sku,
+                    )
+                except TypeError:
+                    try:
+                        order_store.mark_order_enrolled(
+                            order_id,
+                            account_created=enrol_acct_created,
+                            access_email_delivered=enrol_mail_delivered,
+                            enrolment_by_sku=enrol_by_sku,
+                        )
+                    except TypeError:
+                        try:
+                            order_store.mark_order_enrolled(
+                                order_id,
+                                account_created=enrol_acct_created,
+                                access_email_delivered=enrol_mail_delivered,
+                            )
+                        except TypeError:
+                            order_store.mark_order_enrolled(order_id)
             result["enrolment_status"] = "enrolled"
             result["enrolment_triggered"] = True
             result["enrolment_completed"] = True
             result["retry_required"] = False
             result["status"] = "paired_full"
+            if enrol_acct_created is not None:
+                result["account_created"] = enrol_acct_created
+            if enrol_done_flag is not None:
+                result["enrolment_done"] = enrol_done_flag
+            if enrol_mail_relay is not None:
+                result["access_email_relay_accepted"] = enrol_mail_relay
+            if enrol_mail_delivered is not None:
+                result["access_email_delivered"] = enrol_mail_delivered
+                result["mailbox_delivered"] = enrol_mail_delivered
+            if enrol_mail_stage is not None:
+                result["access_email_delivery_stage"] = enrol_mail_stage
+            if enrol_by_sku is not None:
+                result["enrolment_by_sku"] = enrol_by_sku
         else:
+            if (
+                isinstance(enrol_res, Mapping)
+                and hasattr(order_store, "update_enrolment_progress")
+                and callable(order_store.update_enrolment_progress)
+                and (
+                    enrol_acct_created is not None
+                    or enrol_done_flag is not None
+                    or enrol_mail_relay is not None
+                    or enrol_mail_delivered is not None
+                    or enrol_mail_stage is not None
+                    or enrol_by_sku is not None
+                )
+            ):
+                try:
+                    order_store.update_enrolment_progress(
+                        order_id,
+                        account_created=enrol_acct_created,
+                        enrolment_done=enrol_done_flag,
+                        access_email_delivered=enrol_mail_delivered,
+                        access_email_relay_accepted=enrol_mail_relay,
+                        access_email_delivery_stage=enrol_mail_stage,
+                        enrolment_by_sku=enrol_by_sku,
+                    )
+                except TypeError:
+                    try:
+                        order_store.update_enrolment_progress(
+                            order_id,
+                            account_created=enrol_acct_created,
+                            enrolment_done=enrol_done_flag,
+                            access_email_delivered=enrol_mail_delivered,
+                            enrolment_by_sku=enrol_by_sku,
+                        )
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
             if hasattr(order_store, "release_enrolment_claim") and callable(order_store.release_enrolment_claim):
                 try:
                     order_store.release_enrolment_claim(order_id)
@@ -4282,8 +6543,400 @@ def pair_cs_payment_avizo(
             result["enrolment_completed"] = False
             result["enrolment_error"] = err_msg
             result["retry_required"] = True
+            if enrol_acct_created is not None:
+                result["account_created"] = enrol_acct_created
+            if enrol_done_flag is not None:
+                result["enrolment_done"] = enrol_done_flag
+            if enrol_mail_relay is not None:
+                result["access_email_relay_accepted"] = enrol_mail_relay
+            if enrol_mail_delivered is not None:
+                result["access_email_delivered"] = enrol_mail_delivered
+                result["mailbox_delivered"] = enrol_mail_delivered
+            if enrol_mail_stage is not None:
+                result["access_email_delivery_stage"] = enrol_mail_stage
+            if enrol_by_sku is not None:
+                result["enrolment_by_sku"] = enrol_by_sku
 
     return _sanitize_sensitive_payload(result)
+
+
+def _summarize_confirm_settlement_reprocess(
+    clean_tx: str,
+    *,
+    items: Sequence[Mapping[str, Any]],
+    errors: Sequence[str],
+    reprocess_scope: str,
+) -> dict[str, Any]:
+    """Oddělí výsledek konkrétního cílového TX od zbytku zpracované fronty."""
+    target_item: dict[str, Any] | None = None
+    for item in items:
+        if str(item.get("tx_id") or "").strip() == clean_tx:
+            target_item = dict(item)
+            break
+
+    paired_statuses = {"paired_full", "paired_partial", "duplicate"}
+    error_statuses = {"enrolment_failed", "enrolment_pending", "pairing_error", "error"}
+
+    if target_item is not None:
+        target_status = str(target_item.get("status") or "").strip()
+    elif any(clean_tx in str(err) for err in errors):
+        target_status = "error"
+    else:
+        target_status = "not_processed"
+
+    target_manual_review = bool(
+        target_item is not None
+        and (
+            target_item.get("manual_review_required")
+            or target_status.endswith("_manual_review")
+            or target_status in {"ambiguous_vs", "canceled_refund_required"}
+        )
+    )
+    target_waiting_for_order = bool(target_status == "unmatched")
+    target_enrolment_retry_required = bool(
+        target_item is not None
+        and (
+            target_status in {"enrolment_failed", "enrolment_pending"}
+            or bool(target_item.get("retry_required"))
+        )
+    )
+    try:
+        paid_total_val = float(target_item.get("paid_total_czk") or 0) if target_item is not None else 0.0
+    except (TypeError, ValueError):
+        paid_total_val = 0.0
+    target_paired = bool(
+        target_item is not None
+        and not target_manual_review
+        and (
+            target_status in paired_statuses
+            or (
+                target_item.get("matched") is True
+                and (
+                    str(target_item.get("payment_status") or "").strip().lower() in {"paid", "partially_paid"}
+                    or paid_total_val > 0.0
+                )
+            )
+        )
+    )
+    if target_enrolment_retry_required:
+        target_enrolment_ok: bool | None = False
+    elif target_item is not None and (
+        target_item.get("enrolment_completed") is True
+        or str(target_item.get("enrolment_status") or "").strip() in {"enrolled", "not_applicable"}
+    ):
+        target_enrolment_ok = True
+    else:
+        target_enrolment_ok = None
+
+    target_pending = bool(target_waiting_for_order or target_enrolment_retry_required or target_manual_review)
+    target_error = bool(
+        target_status in error_statuses
+        or target_enrolment_retry_required
+        or target_status == "not_processed"
+    )
+    if target_waiting_for_order:
+        target_status_label = "unmatched (čeká ve frontě na spárování s objednávkou)"
+    elif target_paired and target_enrolment_retry_required:
+        enrol_res_obj = (
+            target_item.get("enrolment_result")
+            if target_item is not None and isinstance(target_item.get("enrolment_result"), Mapping)
+            else None
+        )
+        enrol_map_obj = (
+            target_item.get("enrolment_by_sku")
+            if target_item is not None and isinstance(target_item.get("enrolment_by_sku"), Mapping)
+            else (
+                enrol_res_obj.get("enrolment_by_sku")
+                if enrol_res_obj is not None and isinstance(enrol_res_obj.get("enrolment_by_sku"), Mapping)
+                else None
+            )
+        )
+        failure_stage = (
+            str(enrol_res_obj.get("enrolment_failure_stage") or "").strip()
+            if enrol_res_obj is not None
+            else ""
+        )
+        all_skus_enrolled_flag = (
+            enrol_res_obj.get("all_skus_enrolled")
+            if enrol_res_obj is not None and "all_skus_enrolled" in enrol_res_obj
+            else None
+        )
+        any_sku_not_enrolled = bool(
+            enrol_map_obj is not None
+            and any(not bool((v or {}).get("enrolled")) for v in enrol_map_obj.values() if isinstance(v, Mapping))
+        )
+        if failure_stage == "smtp_delivery" and all_skus_enrolled_flag is True and not any_sku_not_enrolled:
+            smtp_only_retry = True
+        else:
+            smtp_only_retry = False
+        if smtp_only_retry:
+            target_status_label = f"{target_status} (platba zaúčtována, účastník zapsán, opakujte odeslání přístupu)"
+        else:
+            target_status_label = f"{target_status} (platba zaúčtována, nutné opakovat zápis do kurzu)"
+    else:
+        target_status_label = target_status
+
+    queue_errors_count = len(errors)
+    queue_manual_review_count = sum(
+        1
+        for it in items
+        if (
+            it.get("manual_review_required")
+            or str(it.get("status") or "").endswith("_manual_review")
+            or str(it.get("status") or "") in {"ambiguous_vs", "canceled_refund_required"}
+        )
+    )
+    queue_reprocess_ok = queue_errors_count == 0 and queue_manual_review_count == 0
+    overall_ok = (not target_error) and (not target_manual_review) and (queue_errors_count == 0)
+
+    return {
+        "reprocess_scope": reprocess_scope,
+        "target_tx_result": target_item,
+        "target_tx_status": target_status,
+        "target_tx_status_label": target_status_label,
+        "target_tx_paired": target_paired,
+        "target_tx_enrolment_ok": target_enrolment_ok,
+        "target_tx_enrolment_retry_required": target_enrolment_retry_required,
+        "target_tx_waiting_for_order": target_waiting_for_order,
+        "target_tx_pending": target_pending,
+        "target_tx_manual_review_required": target_manual_review,
+        "target_tx_error": target_error,
+        "queue_reprocess_ok": queue_reprocess_ok,
+        "queue_errors_count": queue_errors_count,
+        "queue_manual_review_count": queue_manual_review_count,
+        "overall_ok": overall_ok,
+    }
+
+
+def confirm_bank_settlement(
+    tx_id: str,
+    *,
+    order_store: Any,
+    enrol_callback: Callable[[Mapping[str, Any], ParsedCsPaymentAvizo, Mapping[str, Any]], Any] | None = None,
+    dry_run: bool = False,
+    settlement_source: str = "bank_api_confirmed",
+    trust_reason: str = "bank_settlement_confirmed",
+    auto_reprocess: bool = False,
+) -> dict[str, Any]:
+    """Potvrdí samostatné bankovní zaúčtování pro dříve zařazené ověřené avízo a volitelně jej ihned dopáruje.
+
+    Při `dry_run=True` neprovádí ŽÁDNÝ zápis do databáze ani do fronty `polarita_cs_unmatched_aviza`
+    a vrátí pouze simulovaný náhled.
+    """
+    clean_tx = str(tx_id or "").strip()
+    if not clean_tx:
+        return {
+            "ok": False,
+            "settlement_confirmed": False,
+            "confirmed": False,
+            "dry_run": bool(dry_run),
+            "tx_id": "",
+            "reprocess_scope": "none",
+            "target_tx_result": None,
+            "target_tx_status": "",
+            "target_tx_paired": False,
+            "target_tx_manual_review_required": False,
+            "queue_reprocess_ok": None,
+            "queue_errors_count": 0,
+            "queue_manual_review_count": 0,
+            "error": "Chybí tx_id bankovní transakce.",
+        }
+    if not (hasattr(order_store, "confirm_bank_settlement") and callable(order_store.confirm_bank_settlement)):
+        return {
+            "ok": False,
+            "settlement_confirmed": False,
+            "confirmed": False,
+            "dry_run": bool(dry_run),
+            "tx_id": clean_tx,
+            "reprocess_scope": "none",
+            "target_tx_result": None,
+            "target_tx_status": "",
+            "target_tx_paired": False,
+            "target_tx_manual_review_required": False,
+            "queue_reprocess_ok": None,
+            "queue_errors_count": 0,
+            "queue_manual_review_count": 0,
+            "error": "Úložiště objednávek nepodporuje confirm_bank_settlement.",
+        }
+
+    if dry_run:
+        found_avizo: ParsedCsPaymentAvizo | None = None
+        current_status = "awaiting_bank_settlement"
+        if hasattr(order_store, "get_unmatched_avizo") and callable(order_store.get_unmatched_avizo):
+            got = order_store.get_unmatched_avizo(clean_tx, statuses=("awaiting_bank_settlement", "pending"))
+            if got is not None:
+                found_avizo, current_status = got
+        elif hasattr(order_store, "list_pending_unmatched_aviza") and callable(order_store.list_pending_unmatched_aviza):
+            for st in ("awaiting_bank_settlement", "pending"):
+                try:
+                    candidates = list(order_store.list_pending_unmatched_aviza(statuses=(st,)) or [])
+                except TypeError:
+                    candidates = list(order_store.list_pending_unmatched_aviza() or []) if st == "pending" else []
+                for cand in candidates:
+                    if cand.tx_id == clean_tx:
+                        found_avizo = cand
+                        current_status = st
+                        break
+                if found_avizo is not None:
+                    break
+        if found_avizo is None:
+            return {
+                "ok": False,
+                "settlement_confirmed": False,
+                "confirmed": False,
+                "dry_run": True,
+                "tx_id": clean_tx,
+                "reprocess_scope": "none",
+                "target_tx_result": None,
+                "target_tx_status": "not_found",
+                "target_tx_paired": False,
+                "target_tx_manual_review_required": False,
+                "queue_reprocess_ok": None,
+                "queue_errors_count": 0,
+                "queue_manual_review_count": 0,
+                "error": f"Čekající ověřené avízo {clean_tx!r} nebylo ve frontě nalezeno.",
+            }
+        sim_payload = found_avizo.to_dict()
+        sim_payload["bank_settlement_confirmed"] = True
+        sim_payload["settlement_source"] = str(settlement_source or "bank_api_confirmed").strip()
+        sim_payload["trust_reason"] = str(trust_reason or "bank_settlement_confirmed").strip()
+        simulated_avizo = ParsedCsPaymentAvizo.from_dict(sim_payload)
+        out_sim: dict[str, Any] = {
+            "ok": True,
+            "settlement_confirmed": False,
+            "confirmed": False,
+            "simulated_confirmed": True,
+            "dry_run": True,
+            "tx_id": clean_tx,
+            "status": current_status,
+            "reprocess_scope": "none",
+            "target_tx_result": None,
+            "target_tx_status": "not_reprocessed",
+            "target_tx_status_label": "not_reprocessed",
+            "target_tx_paired": False,
+            "target_tx_enrolment_ok": None,
+            "target_tx_enrolment_retry_required": False,
+            "target_tx_waiting_for_order": False,
+            "target_tx_pending": False,
+            "target_tx_manual_review_required": False,
+            "queue_reprocess_ok": None,
+            "queue_errors_count": 0,
+            "queue_manual_review_count": 0,
+            "avizo": simulated_avizo.to_dict(),
+        }
+        if auto_reprocess:
+            sim_pair = pair_cs_payment_avizo(
+                simulated_avizo,
+                order_store=order_store,
+                enrol_callback=enrol_callback,
+                dry_run=True,
+                require_bank_settlement=True,
+            )
+            sim_summary = _summarize_confirm_settlement_reprocess(
+                clean_tx,
+                items=[sim_pair],
+                errors=[],
+                reprocess_scope="target_tx_only_preview",
+            )
+            out_sim["reprocess_scope"] = sim_summary["reprocess_scope"]
+            out_sim["target_tx_result"] = sim_summary["target_tx_result"]
+            out_sim["target_tx_status"] = sim_summary["target_tx_status"]
+            out_sim["target_tx_status_label"] = sim_summary["target_tx_status_label"]
+            out_sim["target_tx_paired"] = sim_summary["target_tx_paired"]
+            out_sim["target_tx_enrolment_ok"] = sim_summary["target_tx_enrolment_ok"]
+            out_sim["target_tx_enrolment_retry_required"] = sim_summary["target_tx_enrolment_retry_required"]
+            out_sim["target_tx_waiting_for_order"] = sim_summary["target_tx_waiting_for_order"]
+            out_sim["target_tx_pending"] = sim_summary["target_tx_pending"]
+            out_sim["target_tx_manual_review_required"] = sim_summary["target_tx_manual_review_required"]
+            out_sim["queue_reprocess_ok"] = sim_summary["queue_reprocess_ok"]
+            out_sim["queue_errors_count"] = sim_summary["queue_errors_count"]
+            out_sim["queue_manual_review_count"] = sim_summary["queue_manual_review_count"]
+            out_sim["ok"] = sim_summary["overall_ok"]
+            out_sim["reprocess"] = {
+                "scope": "target_tx_only_preview",
+                "checked": 1,
+                "resolved": 0,
+                "remaining": 1,
+                "dry_run": True,
+                "items": [sim_pair],
+                "errors": [],
+            }
+        return _sanitize_sensitive_payload(out_sim)
+
+    confirmed_avizo = order_store.confirm_bank_settlement(
+        clean_tx,
+        settlement_source=settlement_source,
+        trust_reason=trust_reason,
+    )
+    if confirmed_avizo is None:
+        return {
+            "ok": False,
+            "settlement_confirmed": False,
+            "confirmed": False,
+            "dry_run": False,
+            "tx_id": clean_tx,
+            "reprocess_scope": "none",
+            "target_tx_result": None,
+            "target_tx_status": "not_found",
+            "target_tx_paired": False,
+            "target_tx_manual_review_required": False,
+            "queue_reprocess_ok": None,
+            "queue_errors_count": 0,
+            "queue_manual_review_count": 0,
+            "error": f"Čekající ověřené avízo {clean_tx!r} nebylo ve frontě nalezeno.",
+        }
+    out: dict[str, Any] = {
+        "ok": True,
+        "settlement_confirmed": True,
+        "confirmed": True,
+        "dry_run": False,
+        "tx_id": clean_tx,
+        "status": "pending",
+        "reprocess_scope": "none",
+        "target_tx_result": None,
+        "target_tx_status": "not_reprocessed",
+        "target_tx_status_label": "not_reprocessed",
+        "target_tx_paired": False,
+        "target_tx_enrolment_ok": None,
+        "target_tx_enrolment_retry_required": False,
+        "target_tx_waiting_for_order": False,
+        "target_tx_pending": False,
+        "target_tx_manual_review_required": False,
+        "queue_reprocess_ok": None,
+        "queue_errors_count": 0,
+        "queue_manual_review_count": 0,
+        "avizo": confirmed_avizo.to_dict(),
+    }
+    if auto_reprocess:
+        reproc = reprocess_pending_unmatched_aviza(
+            order_store=order_store,
+            enrol_callback=enrol_callback,
+            dry_run=False,
+            require_bank_settlement=True,
+        )
+        reproc["scope"] = "all_confirmed_pending_queue"
+        summary = _summarize_confirm_settlement_reprocess(
+            clean_tx,
+            items=list(reproc.get("items") or []),
+            errors=list(reproc.get("errors") or []),
+            reprocess_scope="all_confirmed_pending_queue",
+        )
+        out["reprocess"] = reproc
+        out["reprocess_scope"] = summary["reprocess_scope"]
+        out["target_tx_result"] = summary["target_tx_result"]
+        out["target_tx_status"] = summary["target_tx_status"]
+        out["target_tx_status_label"] = summary["target_tx_status_label"]
+        out["target_tx_paired"] = summary["target_tx_paired"]
+        out["target_tx_enrolment_ok"] = summary["target_tx_enrolment_ok"]
+        out["target_tx_enrolment_retry_required"] = summary["target_tx_enrolment_retry_required"]
+        out["target_tx_waiting_for_order"] = summary["target_tx_waiting_for_order"]
+        out["target_tx_pending"] = summary["target_tx_pending"]
+        out["target_tx_manual_review_required"] = summary["target_tx_manual_review_required"]
+        out["queue_reprocess_ok"] = summary["queue_reprocess_ok"]
+        out["queue_errors_count"] = summary["queue_errors_count"]
+        out["queue_manual_review_count"] = summary["queue_manual_review_count"]
+        out["ok"] = summary["overall_ok"]
+    return _sanitize_sensitive_payload(out)
 
 
 def reprocess_pending_unmatched_aviza(
@@ -4292,42 +6945,76 @@ def reprocess_pending_unmatched_aviza(
     enrol_callback: Callable[[Mapping[str, Any], ParsedCsPaymentAvizo, Mapping[str, Any]], Any] | None = None,
     dry_run: bool = False,
     require_bank_settlement: bool = True,
+    batch_size: int = 200,
 ) -> dict[str, Any]:
-    """Znovu se pokusí spárovat čekající nespárovaná ověřená ČS avíza po doplnění objednávky/VS."""
-    if not (hasattr(order_store, "list_pending_unmatched_aviza") and callable(order_store.list_pending_unmatched_aviza)):
+    """Znovu se pokusí spárovat VŠECHNA čekající nespárovaná ověřená ČS avíza stránkovaně po dávkách (bez LIMIT 200 uváznutí)."""
+    has_paged = hasattr(order_store, "list_pending_unmatched_aviza_page") and callable(order_store.list_pending_unmatched_aviza_page)
+    has_list = hasattr(order_store, "list_pending_unmatched_aviza") and callable(order_store.list_pending_unmatched_aviza)
+    if not has_paged and not has_list:
         return {"checked": 0, "resolved": 0, "remaining": 0, "items": [], "errors": []}
 
-    pending_list = list(order_store.list_pending_unmatched_aviza() or [])
     items: list[dict[str, Any]] = []
     errors: list[str] = []
+    checked = 0
     resolved = 0
-    for avizo in pending_list:
-        try:
-            res = pair_cs_payment_avizo(
-                avizo,
-                order_store=order_store,
-                enrol_callback=enrol_callback,
-                dry_run=dry_run,
-                require_bank_settlement=require_bank_settlement,
-            )
-            items.append(res)
-            p_status = str(res.get("status") or "")
-            if not dry_run and p_status in {"paired_full", "paired_partial", "duplicate", "canceled_refund_required"} and not res.get("retry_required"):
-                if hasattr(order_store, "mark_unmatched_avizo_resolved") and callable(order_store.mark_unmatched_avizo_resolved):
-                    order_store.mark_unmatched_avizo_resolved(
-                        avizo.tx_id,
-                        order_id=str(res.get("order_id") or ""),
-                        status=p_status,
-                    )
-                resolved += 1
-            elif p_status in {"enrolment_failed", "enrolment_pending", "pairing_error"} or res.get("retry_required"):
-                errors.append(f"Čekající ČS avízo {avizo.tx_id} (VS {avizo.vs}): {res.get('enrolment_error') or p_status}")
-        except Exception as exc:
-            errors.append(f"Čekající ČS avízo {avizo.tx_id} (VS {avizo.vs}): {exc}")
 
-    remaining_after = len(order_store.list_pending_unmatched_aviza() or [])
+    def _process_batch(batch: Sequence[ParsedCsPaymentAvizo]) -> None:
+        nonlocal checked, resolved
+        for avizo in batch:
+            checked += 1
+            try:
+                res = pair_cs_payment_avizo(
+                    avizo,
+                    order_store=order_store,
+                    enrol_callback=enrol_callback,
+                    dry_run=dry_run,
+                    require_bank_settlement=require_bank_settlement,
+                )
+                items.append(res)
+                p_status = str(res.get("status") or "")
+                if not dry_run and p_status in {"paired_full", "paired_partial", "duplicate", "canceled_refund_required"} and not res.get("retry_required"):
+                    if hasattr(order_store, "mark_unmatched_avizo_resolved") and callable(order_store.mark_unmatched_avizo_resolved):
+                        order_store.mark_unmatched_avizo_resolved(
+                            avizo.tx_id,
+                            order_id=str(res.get("order_id") or ""),
+                            status=p_status,
+                        )
+                    resolved += 1
+                elif p_status in {"enrolment_failed", "enrolment_pending", "pairing_error"} or res.get("retry_required"):
+                    errors.append(f"Čekající ČS avízo {avizo.tx_id} (VS {avizo.vs}): {res.get('enrolment_error') or p_status}")
+            except Exception as exc:
+                errors.append(f"Čekající ČS avízo {avizo.tx_id} (VS {avizo.vs}): {exc}")
+
+    if has_paged:
+        cursor: tuple[str, str] | None = None
+        seen_txs: set[str] = set()
+        while True:
+            page, next_cursor = order_store.list_pending_unmatched_aviza_page(
+                statuses=("pending",),
+                batch_size=max(1, int(batch_size)),
+                after_created_at=cursor[0] if cursor else None,
+                after_tx_id=cursor[1] if cursor else None,
+            )
+            fresh_page = [av for av in page if av.tx_id not in seen_txs]
+            for av in fresh_page:
+                seen_txs.add(av.tx_id)
+            if fresh_page:
+                _process_batch(fresh_page)
+            if next_cursor is None or not page:
+                break
+            cursor = next_cursor
+    else:
+        pending_list = list(order_store.list_pending_unmatched_aviza() or [])
+        _process_batch(pending_list)
+
+    if hasattr(order_store, "count_pending_unmatched_aviza") and callable(order_store.count_pending_unmatched_aviza):
+        remaining_after = int(order_store.count_pending_unmatched_aviza(statuses=("pending",)))
+    elif has_list:
+        remaining_after = len(order_store.list_pending_unmatched_aviza() or [])
+    else:
+        remaining_after = max(0, checked - resolved)
     return {
-        "checked": len(pending_list),
+        "checked": checked,
         "resolved": resolved,
         "remaining": remaining_after,
         "items": items,
@@ -4392,8 +7079,13 @@ def sync_info_mailbox(
         "duplicates": 0,
         "unmatched": 0,
         "ambiguous_vs": 0,
+        "vs_conflict_manual_review": 0,
+        "vs_not_found_or_changed": 0,
+        "unknown_order_total_manual_review": 0,
+        "duplicate_tx_order_conflict_manual_review": 0,
         "ambiguous_duplicate": 0,
         "currency_mismatch": 0,
+        "amount_conflict_manual_review": 0,
         "unverified_sender_manual_review": 0,
         "awaiting_bank_settlement_confirmation": 0,
         "canceled_refund_required": 0,
@@ -4441,10 +7133,20 @@ def sync_info_mailbox(
             cs_payments_summary["unmatched"] += 1
         elif p_status == "ambiguous_vs":
             cs_payments_summary["ambiguous_vs"] += 1
+        elif p_status == "vs_conflict_manual_review":
+            cs_payments_summary["vs_conflict_manual_review"] += 1
+        elif p_status == "vs_not_found_or_changed":
+            cs_payments_summary["vs_not_found_or_changed"] += 1
+        elif p_status == "unknown_order_total_manual_review":
+            cs_payments_summary["unknown_order_total_manual_review"] += 1
+        elif p_status == "duplicate_tx_order_conflict_manual_review":
+            cs_payments_summary["duplicate_tx_order_conflict_manual_review"] += 1
         elif p_status in {"ambiguous_duplicate", "duplicate_without_tx_id_manual_review"}:
             cs_payments_summary["ambiguous_duplicate"] += 1
         elif p_status in {"currency_mismatch", "currency_mismatch_manual_review"}:
             cs_payments_summary["currency_mismatch"] += 1
+        elif p_status == "amount_conflict_manual_review":
+            cs_payments_summary["amount_conflict_manual_review"] += 1
         elif p_status == "unverified_sender_manual_review":
             cs_payments_summary["unverified_sender_manual_review"] += 1
         elif p_status == "awaiting_bank_settlement_confirmation":
@@ -4722,8 +7424,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--sync", action="store_true", help="Synchronizuje nové e-maily z Forpsi IMAP (readonly=True, BODY.PEEK[]).")
     p.add_argument("--reprocess-invoices", action="store_true", help="Idempotentně do-zpracuje nepropojené faktury (category='faktura_ocr') do /ocr-faktur.")
     p.add_argument("--check-smtp-noop", action="store_true", help="Ověří živé přihlášení k Forpsi SMTP TLS přes NOOP (bez odeslání e-mailu).")
+    p.add_argument("--list-awaiting-settlement", action="store_true", help="Vypíše ověřená ČS avíza čekající na bankovní potvrzení (awaiting_bank_settlement).")
+    p.add_argument("--confirm-bank-settlement", default="", metavar="TX_ID", help="Potvrdí bankovní zaúčtování pro čekající tx_id (oprávněná role 3601/1001; podporuje --dry-run).")
+    p.add_argument("--auto-reprocess", action="store_true", help="Po --confirm-bank-settlement ihned dopáruje čekající potvrzená avíza.")
+    p.add_argument("--approved-by", default="", help="Role schvalující obsluhy pro --confirm-bank-settlement (3601 účetní nebo 1001 jednatel).")
+    p.add_argument("--settlement-source", default="bank_api_confirmed", help="Zdroj bankovního potvrzení pro --confirm-bank-settlement.")
     p.add_argument("--since", default="", help=f"IMAP datum SINCE ve formátu DD-Mon-YYYY (výchozí {DEFAULT_SINCE_DATE}).")
     p.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE, help=f"Cesta k env souboru Forpsi (výchozí {DEFAULT_ENV_FILE}).")
+    p.add_argument("--smtp-env-file", type=Path, default=None, help="Volitelná cesta k SMTP env souboru pro odesílání přístupových e-mailů (výchozí: hodnota --env-file).")
     p.add_argument("--pg-vm", default=os.environ.get("POLARITA_PG_VM", DEFAULT_PG_VM), help="Incus VM s PostgreSQL.")
     p.add_argument("--pg-database", default=os.environ.get("POLARITA_PG_DATABASE", DEFAULT_PG_DATABASE), help="Název PostgreSQL databáze.")
     p.add_argument("--no-ocr", action="store_true", help="Vypne automatické předávání PDF/ISDOC příloh do OCR M-19.")
@@ -4738,9 +7446,87 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    if not (args.sync or args.reprocess_invoices or args.check_smtp_noop):
+    if not (
+        args.sync
+        or args.reprocess_invoices
+        or args.check_smtp_noop
+        or args.list_awaiting_settlement
+        or str(args.confirm_bank_settlement or "").strip()
+    ):
         parser.print_help()
         return 0
+
+    effective_smtp_env_file = args.smtp_env_file or args.env_file
+    cli_enrol_cb: Callable[..., Any] | None = (
+        None
+        if args.dry_run
+        else (
+            lambda order_obj, avizo_obj, pairing_obj, _env=effective_smtp_env_file: enrol_paid_order_in_moodle(
+                order_obj,
+                avizo_obj,
+                pairing_obj,
+                smtp_env_file=_env,
+            )
+        )
+    )
+
+    if args.list_awaiting_settlement or str(args.confirm_bank_settlement or "").strip():
+        pg_store = PgMedusaOrderPaymentStore(vm=args.pg_vm, eshop_database=DEFAULT_ESHOP_PG_DATABASE)
+        if args.list_awaiting_settlement:
+            waiting = pg_store.list_awaiting_bank_settlement_aviza()
+            out_list = {
+                "ok": True,
+                "count": len(waiting),
+                "items": [_sanitize_sensitive_payload(w.to_dict()) for w in waiting],
+            }
+            if args.json:
+                print(json.dumps(out_list, ensure_ascii=False, indent=2))
+            else:
+                print(f"awaiting_bank_settlement: count={len(waiting)}")
+            return 0
+        approver = str(args.approved_by or "").strip()
+        if approver not in {"3601", "1001"}:
+            err_payload = {
+                "ok": False,
+                "confirmed": False,
+                "dry_run": bool(args.dry_run),
+                "tx_id": str(args.confirm_bank_settlement).strip(),
+                "error": "Potvrzení bankovního zaúčtování vyžaduje --approved-by 3601 (účetní) nebo 1001 (jednatel).",
+            }
+            if args.json:
+                print(json.dumps(err_payload, ensure_ascii=False, indent=2))
+            else:
+                print(err_payload["error"], file=sys.stderr)
+            return 2
+        res_conf = confirm_bank_settlement(
+            str(args.confirm_bank_settlement).strip(),
+            order_store=pg_store,
+            enrol_callback=cli_enrol_cb,
+            dry_run=bool(args.dry_run),
+            settlement_source=str(args.settlement_source or "bank_api_confirmed").strip(),
+            trust_reason=f"bank_settlement_confirmed_by_{approver}",
+            auto_reprocess=bool(args.auto_reprocess),
+        )
+        if args.json:
+            print(json.dumps(res_conf, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"confirm_bank_settlement tx_id={res_conf.get('tx_id')}: "
+                f"ok={res_conf.get('ok')} settlement_confirmed={res_conf.get('settlement_confirmed')} "
+                f"confirmed={res_conf.get('confirmed')} dry_run={res_conf.get('dry_run')} "
+                f"reprocess_scope={res_conf.get('reprocess_scope') or 'none'} "
+                f"target_tx_status={res_conf.get('target_tx_status_label') or res_conf.get('target_tx_status') or 'not_reprocessed'} "
+                f"target_tx_paired={res_conf.get('target_tx_paired')} "
+                f"target_tx_enrolment_ok={res_conf.get('target_tx_enrolment_ok')} "
+                f"target_tx_enrolment_retry_required={res_conf.get('target_tx_enrolment_retry_required')} "
+                f"target_tx_waiting_for_order={res_conf.get('target_tx_waiting_for_order')} "
+                f"target_tx_pending={res_conf.get('target_tx_pending')} "
+                f"target_tx_manual_review={res_conf.get('target_tx_manual_review_required')} "
+                f"queue_reprocess_ok={res_conf.get('queue_reprocess_ok')} "
+                f"queue_errors={res_conf.get('queue_errors_count', 0)} "
+                f"queue_manual_review={res_conf.get('queue_manual_review_count', 0)}"
+            )
+        return 0 if res_conf.get("ok") else 1
 
     config = load_forpsi_config(env_file=args.env_file)
 
@@ -4768,7 +7554,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit=args.limit if args.limit > 0 else None,
             pg_vm=args.pg_vm,
             pg_database=args.pg_database,
-            enrol_callback=None if args.dry_run else enrol_paid_order_in_moodle,
+            enrol_callback=cli_enrol_cb,
             require_bank_settlement=True,
         )
     if args.reprocess_invoices:

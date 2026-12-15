@@ -2,7 +2,7 @@ import type { MedusaRequest, MedusaResponse } from "@medusajs/framework/http"
 import { ContainerRegistrationKeys } from "@medusajs/framework/utils"
 import {
   allocateAuthoritativeVs,
-  normalizeValidVs,
+  resolveHistoricalVsOrThrow,
   VsCollisionError,
   type PgRawConnection,
 } from "../../../lib/vs-evidence"
@@ -54,10 +54,11 @@ async function handleAllocate(
     const row = existingOrder.rows[0]
     const serverDisplayId =
       row.display_id !== undefined && row.display_id !== null ? String(row.display_id) : null
-    const serverHistoricalVs =
-      normalizeValidVs(row.meta_vs) ||
-      normalizeValidVs(row.meta_vs_short) ||
-      normalizeValidVs(row.meta_payment_vs)
+    const serverHistoricalVs = resolveHistoricalVsOrThrow(orderId, {
+      meta_vs: row.meta_vs,
+      meta_vs_short: row.meta_vs_short,
+      meta_payment_vs: row.meta_payment_vs,
+    })
 
     const allocated = await allocateAuthoritativeVs(pg, {
       orderRef: orderId,

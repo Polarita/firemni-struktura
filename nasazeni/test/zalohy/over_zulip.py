@@ -27,34 +27,61 @@ def verify(root):
         secrets.read_file(stream)
     if not all(secrets.get("secrets", key) for key in ("secret_key", "avatar_salt")):
         raise RuntimeError("Chybí nativní konfigurace obnoveného Zulipu")
+    channels = dict(zip(("11","12","13","14","15","16","17","18"), (
+        "11-vedeni","12-marketing","13-eshop-a-nakup","14-elektro-a-zakazky",
+        "15-pravo-a-normy","16-finance-a-kancelar","17-it-secops","18-hr-a-teren",
+    )))
     expected = json.loads((data / "pozice.json").read_bytes())
-    if len(expected) != 20 or any(not re.fullmatch(r"1[1-8]\d{3}", code) for code in expected):
+    if (
+        len(expected) != 20
+        or any(not re.fullmatch(r"1[1-8]\d{3}", code) for code in expected)
+        or {code[:2] for code in expected} != set(channels)
+    ):
         raise RuntimeError("Neplatné karty pozic v obnově Zulipu")
+    active_owners = query("""
+        SELECT count(*)
+        FROM zerver_userprofile adm
+        JOIN zerver_realm r ON r.id=adm.realm_id
+        WHERE r.string_id='' AND r.name='Ředitelství Polarity' AND r.invite_required
+          AND NOT r.enable_spectator_access
+          AND NOT adm.is_bot AND adm.is_active AND adm.role=100
+    """)
+    if not active_owners or int(active_owners[0]) < 1:
+        raise RuntimeError("Obnovený Zulip postrádá aktivního lidského správce (role=100)")
     subscriptions = query("""
-        SELECT DISTINCT json_build_array(u.delivery_email, u.full_name, s.name)::text
+        SELECT DISTINCT json_build_array(u.delivery_email, u.full_name, s.name, u.bot_type)::text
         FROM zerver_userprofile u
         JOIN zerver_realm r ON r.id=u.realm_id
         JOIN zerver_userprofile owner ON owner.id=u.bot_owner_id AND owner.realm_id=r.id
         JOIN zerver_subscription sub ON sub.user_profile_id=u.id AND sub.active
         JOIN zerver_stream s ON s.recipient_id=sub.recipient_id AND s.realm_id=r.id
         WHERE r.string_id='' AND r.name='Ředitelství Polarity' AND r.invite_required
-          AND NOT r.enable_spectator_access AND owner.is_active AND owner.role=100
-          AND owner.delivery_email='spravce@polarita.test' AND u.is_bot AND u.is_active
+          AND NOT r.enable_spectator_access
+          AND NOT owner.is_bot AND owner.role=100
+          AND (owner.is_active OR owner.delivery_email='spravce@polarita.test')
+          AND u.is_bot AND u.is_active
           AND s.invite_only AND NOT s.is_web_public AND NOT s.deactivated
     """)
-    channels = dict(zip(("11","12","13","14","15","16","17","18"), (
-        "11-vedeni","12-marketing","13-eshop-a-nakup","14-elektro-a-zakazky",
-        "15-pravo-a-normy","16-finance-a-kancelar","17-it-secops","18-hr-a-teren",
-    )))
     actual = {tuple(json.loads(row)) for row in subscriptions}
     for code, display in expected.items():
-        if (f"ai-{code}-bot@polarita.test", display, channels[code[:2]]) not in actual:
+        if (f"ai-{code}-bot@polarita.test", display, channels[code[:2]], 1) not in actual:
             raise RuntimeError("Obnovený Zulip postrádá odběr účtu " + code)
     if (data / "verze-obnovy").exists():
         if (data / "verze-obnovy").read_text().strip() != "2":
             raise RuntimeError("Neznámá verze obnovy chatu")
-        if ("checkmk-bot@polarita.test", "Checkmk TEST", "17-it-secops") not in actual:
+        if ("checkmk-bot@polarita.test", "Checkmk TEST", "17-it-secops", 2) not in actual:
             raise RuntimeError("Chybí obnovený příjmový bot monitoringu")
+        checkmk_all_streams = set(query("""
+            SELECT s.name
+            FROM zerver_userprofile u
+            JOIN zerver_realm r ON r.id=u.realm_id
+            JOIN zerver_subscription sub ON sub.user_profile_id=u.id AND sub.active
+            JOIN zerver_stream s ON s.recipient_id=sub.recipient_id AND s.realm_id=r.id
+            WHERE r.string_id='' AND r.name='Ředitelství Polarity'
+              AND u.delivery_email='checkmk-bot@polarita.test' AND u.is_bot AND u.is_active
+        """))
+        if checkmk_all_streams != {"17-it-secops"}:
+            raise RuntimeError("Nesouhlasí výlučný soukromý odběr monitoringu Checkmk (očekáváno pouze 17-it-secops)")
         alerts = query("""
             SELECT DISTINCT broken.subject FROM zerver_message broken
             JOIN zerver_message recovered ON recovered.sender_id=broken.sender_id
