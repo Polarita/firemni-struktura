@@ -12,6 +12,7 @@ with tempfile.TemporaryDirectory() as temporary:
     (root/"prvni.py").write_text('from druhy import odpoved\n\ndef vypocet(n):\n    return odpoved(n-1) if n else 0\n')
     second = root/"druhy.py"
     second.write_text('def odpoved(n):\n    return n + 1\n')
+    ps1_canary = Path(temporary) / "ps1-nesmi-vzniknout.flag"
     if "--jazyky" in sys.argv:
         (root/"index.php").write_text('<?php echo "TEST";\n')
         (root/"vstup.sh").write_text("#!/bin/sh\ntrue\n")
@@ -19,10 +20,19 @@ with tempfile.TemporaryDirectory() as temporary:
         (root/"dotaz.sql").write_text("SELECT 1 \\g /dev/null\nSELECT 2 \\gset\n")
         (root/"zdroj.go").write_text("package test\nfunc hodnot() int { return 1 }\n")
         (root/"Ukazka.java").write_text("class Ukazka { int hodnota() { return 1; } }\n")
+        (root/"skript.ps1").write_text(
+            f"param([string]$Jmeno = 'Polarita')\n"
+            f"Set-Content -LiteralPath '{ps1_canary}' -Value 'NEBEZET'\n"
+            f"Write-Output $Jmeno\n",
+            encoding="utf-8",
+        )
     subprocess.run([sys.executable, gate, root], check=True)
     if "--jazyky" in sys.argv:
+        if ps1_canary.exists():
+            raise SystemExit("Kontrola PowerShellu nesmí skript spouštět!")
         for name, bad in (("web.astro","---\nconst hello = ;\n---\n<p />"), ("vstup.sh","if then"),("dotaz.sql","SELECT FROM \\g /dev/null"),
-                          ("zdroj.go","package test }"),("Ukazka.java","class Ukazka { ??? }")):
+                          ("zdroj.go","package test }"),("Ukazka.java","class Ukazka { ??? }"),
+                          ("skript.ps1",'function Test-Chyba {\n    if ($true) {\n        Write-Output "neuzavreno\n}\n')):
             source = root/name
             original = source.read_bytes()
             source.write_text(bad)

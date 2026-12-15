@@ -3,10 +3,12 @@ on:
   push:
     tags: ['Polarita-*']
 permissions:
-  contents: write
+  contents: read
 jobs:
   sestaveni:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
       - name: Ověřit zdroje a sestavit tiskové dokumenty
@@ -16,6 +18,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_REF_NAME" = "$(python -c 'import json; print(json.load(open("nastroje/kanon.json"))["release_tag"])')"
+          test "$GITHUB_SHA" = "$(git rev-parse HEAD)"
           python -m venv "$RUNNER_TEMP/pdf-env"
           source "$RUNNER_TEMP/pdf-env/bin/activate"
           pip install -r nastroje/requirements.txt -r balicky/S1-generator-cistopisu/requirements.txt
@@ -44,12 +47,31 @@ jobs:
           python nastroje/build_software_pdfs.py
           python balicky/S1-generator-cistopisu/generate_pdfs.py --output-dir "$RUNNER_TEMP/s1"
           python balicky/S3-konfigurator-a-tarify/pricing.py --build
-          mkdir release-assets
-          cp ./*.pdf "$RUNNER_TEMP"/s1/*.pdf balicky/S3-konfigurator-a-tarify/konfigurator.html release-assets/
-          zip -j release-assets/manifesty-S1.zip "$RUNNER_TEMP"/s1/*.manifest.json
-          cd release-assets
-          sha256sum *.pdf *.zip *.html > SHA256SUMS
-      - name: Zveřejnit ověřené přílohy
+          mkdir -p release-bundle/assets
+          cp ./*.pdf "$RUNNER_TEMP"/s1/*.pdf balicky/S3-konfigurator-a-tarify/konfigurator.html release-bundle/assets/
+          zip -j release-bundle/assets/manifesty-S1.zip "$RUNNER_TEMP"/s1/*.manifest.json
+          (cd release-bundle/assets && sha256sum *.pdf *.zip *.html > SHA256SUMS)
+          python nastroje/publish_release.py --prepare release-bundle/assets --provenance release-bundle/provenance.json --kanon nastroje/kanon.json --repo-root .
+      - name: Archivovat ověřené sestavení před publikací
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ github.ref_name }}-${{ github.sha }}
+          path: release-bundle
+          if-no-files-found: error
+          retention-days: 90
+  zverejneni:
+    needs: sestaveni
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Stáhnout ověřený archiv sestavení
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ github.ref_name }}-${{ github.sha }}
+          path: release-bundle
+      - name: Zveřejnit ověřené přílohy z archivu
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python nastroje/publish_release.py release-assets
+        run: python nastroje/publish_release.py --publish release-bundle/assets --provenance release-bundle/provenance.json --repo-root .

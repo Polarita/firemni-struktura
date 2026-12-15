@@ -15,18 +15,25 @@ jobs:
   opakovani:
     runs-on: ubuntu-latest
     steps:
-      - name: Navázat na původní vydání
+      - name: Navázat na původní ověřený archiv vydání
         env:
           GH_TOKEN: ${{ github.token }}
           ZVOLENY_TAG: ${{ inputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
+          export LC_ALL=C
           tag=${ZVOLENY_TAG:-${GITHUB_REF_NAME##*/}}
-          [[ $tag =~ ^Polarita-[0-9]+(\.[0-9]+){1,2}$ ]]
+          [[ $tag =~ ^Polarita-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           repo="repos/$GITHUB_REPOSITORY"
           rev=$(gh api "$repo/commits/$tag" --jq '.sha')
           [[ $rev =~ ^[a-f0-9]{40}$ ]]
+          releases=$(gh api --paginate --slurp "$repo/releases?per_page=100")
+          published=$(jq -r --arg tag "$tag" '[.[][] | select(.tag_name==$tag and (.draft | not))] | length' <<<"$releases")
+          if [[ $published -gt 0 ]]; then
+            echo "Vydání $tag je již zveřejněno; zveřejněné vydání se nepřepisuje." >&2
+            exit 1
+          fi
           runs=$(gh api "$repo/actions/workflows/vydani.yml/runs?event=push&head_sha=$rev")
           run=$(jq -ce --arg tag "$tag" --arg rev "$rev" '
             [.workflow_runs[] | select(.head_branch==$tag and .head_sha==$rev)] | max_by(.run_started_at) // empty' <<<"$runs")
@@ -35,7 +42,18 @@ jobs:
             exit 0
           fi
           id=$(jq -er .id <<<"$run")
-          jobs=$(gh api "$repo/actions/runs/$id/jobs")
-          jq -e 'any(.jobs[]; any(.steps[]; .name=="Ověřit zdroje a sestavit tiskové dokumenty" and .conclusion=="success") and
-                              any(.steps[]; .name=="Zveřejnit ověřené přílohy" and .conclusion=="failure"))' <<<"$jobs" >/dev/null
+          jobs=$(gh api --paginate --slurp "$repo/actions/runs/$id/jobs?filter=all&per_page=100")
+          jq -e '
+            (([.[].jobs[] | select(.name=="sestaveni")] | max_by([(.run_attempt // 0), .id])) as $latest_build |
+              ($latest_build != null and $latest_build.status=="completed" and $latest_build.conclusion=="success" and
+               any($latest_build.steps[]; .name=="Archivovat ověřené sestavení před publikací" and .conclusion=="success")))
+            and
+            (([.[].jobs[] | select(.name=="zverejneni")] | max_by([(.run_attempt // 0), .id])) as $latest_pub |
+              ($latest_pub != null and $latest_pub.status=="completed" and $latest_pub.conclusion=="failure"))
+          ' <<<"$jobs" >/dev/null
+          artifact_name="release-bundle-${tag}-${rev}"
+          artifacts=$(gh api --paginate --slurp "$repo/actions/runs/$id/artifacts?per_page=100")
+          jq -e --arg name "$artifact_name" '
+            [.[].artifacts[]] | any(.name==$name and (.expired | not))
+          ' <<<"$artifacts" >/dev/null
           gh run rerun "$id" --failed --repo "$GITHUB_REPOSITORY"

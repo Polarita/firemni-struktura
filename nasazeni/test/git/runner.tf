@@ -4,9 +4,10 @@ resource "incus_instance" "runner" {
   profiles = ["default", "app_internal"]
   config = {
     "boot.autostart"     = "false"
-    "limits.cpu"         = "1"
-    "limits.memory"      = "512MiB"
+    "limits.cpu"         = "2"
+    "limits.memory"      = "1536MiB"
     "limits.memory.swap" = "false"
+    "limits.processes"   = "1024"
     "user.polarita.role" = "gitea-runner-test"
   }
   device {
@@ -46,6 +47,32 @@ resource "incus_instance" "runner" {
       source   = "/srv/polarita/infra/gitea-runner-test/podklady/aigis"
       path     = "/opt/polarita-aigis"
       readonly = "true"
+    }
+  }
+  device {
+    name = "e2e-deps"
+    type = "disk"
+    properties = {
+      source   = "/srv/polarita/infra/gitea-runner-test/podklady/e2e-deps"
+      path     = "/opt/polarita-e2e-deps"
+      readonly = "true"
+    }
+  }
+  device {
+    name = "nodejs"
+    type = "disk"
+    properties = {
+      source   = "/srv/polarita/infra/medusa-test/distribuce/node-v26.13.1-linux-x64"
+      path     = "/opt/node"
+      readonly = "true"
+    }
+  }
+  device {
+    name = "s6-vault"
+    type = "disk"
+    properties = {
+      source = "/srv/polarita/vault/07-IT-a-Architektura/ziva-prirucka"
+      path   = "/srv/polarita/vault/07-IT-a-Architektura"
     }
   }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Komplexní regresní testy pro vlnu H-1 (Polarita-5.4) pokrývající všech 5 nálezů auditu 5.2:
+"""Komplexní regresní testy pro vlnu H-1 (Polarita-5.5) pokrývající všech 5 nálezů auditu 5.2:
 
 1. P1-01 (`nakup.js` + `obchod.astro`):
    - Storno má přednost před nezaplaceno (`status === "canceled"` / `payment_status === "canceled"`).

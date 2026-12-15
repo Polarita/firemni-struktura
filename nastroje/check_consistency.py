@@ -622,6 +622,8 @@ def check_file(path: Path, text: str, canon: dict, is_core: bool, report: Report
 def run() -> Report:
     canon = json.loads(CANON_PATH.read_text(encoding="utf-8"))
     report = Report()
+    if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", str(canon.get("version", "")), re.ASCII):
+        report.error(CANON_FILE, f"version {canon.get('version')!r} must use two components major.minor (no patch)")
     if canon.get("release_tag") != f"Polarita-{canon['version']}":
         report.error(CANON_FILE, f"release_tag {canon.get('release_tag')} differs from Polarita-{canon['version']}")
     core_files = set(core_markdown())

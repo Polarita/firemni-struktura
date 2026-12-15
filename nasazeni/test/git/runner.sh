@@ -58,9 +58,11 @@ git --version
 gitleaks version
 python3 --version'
 python3 "$src/runner-astro.py"
+python3 "$src/runner-pwsh.py"
 bin=/srv/polarita/infra/gitea-test/bin/gitea-runner-6.0.1-linux-amd64
 echo "37be79b1e72e31e3e02004ee1d768a0bc23224b9520351f46bb7157de7433fbd  $bin" | sha256sum --check --status
-incus file push --mode=0755 "$bin" "$vm/opt/polarita-runner/runner"
+incus file push --mode=0755 "$bin" "$vm/opt/polarita-runner/runner.next"
+"${inside[@]}" mv -T /opt/polarita-runner/runner.next /opt/polarita-runner/runner
 apparmor_parser -r -n 'incus-gitea-runner-test_<var-lib-incus>' /etc/polarita/runner-chromium.apparmor
 "${inside[@]}" ln -sfn /opt/polarita-prohlizec/chrome-headless-shell-linux64/chrome-headless-shell /usr/local/bin/chromium
 "${inside[@]}" /opt/polarita-runner/runner --version

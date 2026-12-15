@@ -56,10 +56,14 @@ def sql(text):
         raise ValueError("Neuzavřená podmínka psql")
     parse_sql("\n".join(statements))
 
-def over(root, unsupported, tools_dir):
+DEFAULT_PWSH_BIN = "/opt/polarita-pwsh-ci/pwsh"
+
+
+def over(root, unsupported, tools_dir, *, pwsh_bin=DEFAULT_PWSH_BIN):
     counts = Counter()
     java = []
     astro = []
+    ps1 = []
     for item in unsupported:
         relative = Path(item["file_path"])
         path = root / relative
@@ -77,6 +81,14 @@ def over(root, unsupported, tools_dir):
             astro.append(path)
         elif lang == "java":
             java.append(path)
+        elif lang == "ps1":
+            try:
+                raw_ps1 = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError as error:
+                raise ValueError("Kontrola PowerShellu selhala (neplatné UTF-8): " + str(relative)) from error
+            if "\x00" in raw_ps1:
+                raise ValueError("Kontrola PowerShellu selhala (nulový bajt): " + str(relative))
+            ps1.append(path)
         elif lang == "sql":
             try:
                 sql(path.read_text())
@@ -91,4 +103,23 @@ def over(root, unsupported, tools_dir):
         program = tools_dir / "KontrolaJavy.java"
         program.write_text(JAVA)
         subprocess.run(["java","-Xmx64m",program,*java],check=True,timeout=90)
+    if ps1:
+        checker = Path(__file__).resolve().with_name("kontrola-ps1.ps1")
+        if not checker.is_file():
+            raise FileNotFoundError("Chybí ověřovací skript PowerShellu: " + str(checker))
+        pwsh_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tools_dir),
+            "LANG": "C.UTF-8",
+            "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1",
+            "POWERSHELL_TELEMETRY_OPTOUT": "1",
+            "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+            "DOTNET_EnableWriteXorExecute": "0",
+        }
+        subprocess.run(
+            [str(pwsh_bin), "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(checker), *ps1],
+            env=pwsh_env,
+            check=True,
+            timeout=90,
+        )
     print("Jazykové kontroly všech zdrojů mimo podporu AigisCode:", dict(sorted(counts.items())), flush=True)
