@@ -56,6 +56,7 @@ test "$(id -u pol-ci)" = 17308
 install -d -m 0755 /opt/polarita-runner
 git --version
 gitleaks version
+jq --version
 python3 --version'
 python3 "$src/runner-astro.py"
 python3 "$src/runner-pwsh.py"
