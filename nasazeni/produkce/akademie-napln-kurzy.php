@@ -2784,7 +2784,7 @@ function polarita_ensure_certificate(stdClass $course, array $courseData, stdCla
  * - U online kurzu bez komise se vylucuji nehodnocene cvicne testy (q.grade > 0).
  */
 function polarita_get_verify_certificate_php_source(): string {
-    return <<<'VERIFYPHP'
+    $source = <<<'VERIFYPHP'
 <?php
 // Polarita s.r.o. — živé QR ověření potvrzení Moodle (oddělení pravosti vydání od aktuální platnosti,
 // povinný záznam prezenční zkoušky / komisionálního protokolu pro E2A/VED, kontrola 3leté expirace
@@ -3664,7 +3664,8 @@ if ($lookupDone) {
 }
 
 echo $OUTPUT->footer();
-VERIFYPHP . "\n";
+VERIFYPHP;
+    return $source . "\n";
 }
 
 /**
@@ -3744,7 +3745,7 @@ GUARDPHP;
  * Vrati zdrojovy kod bezpecneho CLI pomocnika pro provozni zapis uzavreneho komisionalniho protokolu do Moodle.
  */
 function polarita_get_publish_protocol_php_source(): string {
-    return <<<'PUBPHP'
+    $source = <<<'PUBPHP'
 <?php
 // Polarita s.r.o. — provozní zápis uzavřeného komisionálního protokolu do Moodle (STDIN JSON -> mdl_config_plugins).
 define('CLI_SCRIPT', true);
@@ -4250,7 +4251,8 @@ echo json_encode([
     'written_keys' => $writtenKeys,
     'previous_snapshot' => $previousSnapshot,
 ], JSON_UNESCAPED_UNICODE) . "\n";
-PUBPHP . "\n";
+PUBPHP;
+    return $source . "\n";
 }
 
 /**
