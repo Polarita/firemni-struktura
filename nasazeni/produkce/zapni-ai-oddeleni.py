@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -417,11 +419,16 @@ def apply_live_mode_to_agents(by_pid: dict[str, dict[str, Any]]) -> None:
             acfg["cwd"] = ws_dir
 
         # Zajisti existenci workspace složky a aktualizuj řízený AGENTS.md uvnitř paperclip-test
+        if not re.fullmatch(r"[0-9a-fA-F-]{1,64}", str(aid)):
+            raise ValueError(f"Neplatné ID agenta: {aid!r}")
         header = build_live_header(pid, name, office)
         inst_path = acfg.get("instructionsFilePath") or f"{company_dir}/{aid}/instructions/AGENTS.md"
+        if ".." in Path(inst_path).parts or not str(inst_path).startswith(f"{company_dir}/{aid}/"):
+            raise ValueError(f"Neplatná cesta instrukcí mimo složku agenta: {inst_path!r}")
         update_py = (
-            "import os, pathlib, re, sys\n"
-            "ws, inst, header = sys.argv[1], sys.argv[2], sys.stdin.read()\n"
+            "import json, os, pathlib, re, sys\n"
+            "payload = json.loads(sys.stdin.read())\n"
+            "ws, inst, header = payload['ws'], payload['inst'], payload['header']\n"
             "pathlib.Path(ws).mkdir(parents=True, exist_ok=True)\n"
             "p = pathlib.Path(inst)\n"
             "p.parent.mkdir(parents=True, exist_ok=True)\n"
@@ -431,8 +438,8 @@ def apply_live_mode_to_agents(by_pid: dict[str, dict[str, Any]]) -> None:
             "os.chmod(inst, 0o600)\n"
         )
         subprocess.run(
-            ["incus", "exec", "-T", "paperclip-test", "--", "python3", "-c", update_py, ws_dir, inst_path],
-            input=header,
+            ["incus", "exec", "-T", "paperclip-test", "--", "python3", "-c", update_py],
+            input=json.dumps({"ws": ws_dir, "inst": inst_path, "header": header}, ensure_ascii=False),
             text=True,
             check=True,
         )

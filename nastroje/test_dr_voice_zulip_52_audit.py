@@ -1731,11 +1731,13 @@ class TestOffsiteWalAndSiteLossDrRpo(unittest.TestCase):
             (work_rw / "conf").mkdir(parents=True)
             fbin = broot / "bin"
             fbin.mkdir()
-            capture_json = broot / "capture.json"
+            capture_argv = broot / "capture.argv"
+            capture_stdin = broot / "capture.stdin"
             (fbin / "incus").write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, os, sys\n"
-                f"open({str(capture_json)!r}, 'w', encoding='utf-8').write(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}))\n",
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f"printf '%s\\0' \"$@\" > {str(capture_argv)!r}\n"
+                f"cat > {str(capture_stdin)!r}\n",
                 encoding="utf-8",
             )
             os.chmod(fbin / "incus", 0o755)
@@ -1751,18 +1753,19 @@ class TestOffsiteWalAndSiteLossDrRpo(unittest.TestCase):
             )
             os.chmod(work_ro, 0o500)
             os.chmod(work_ro / "conf", 0o500)
-            env_fake = {**os.environ, "PATH": f"{fbin}:{os.environ.get('PATH', '')}"}
+            env_fake = {"PATH": f"{fbin}:/usr/bin:/bin", "HOME": str(broot), "LANG": "C.UTF-8"}
             try:
                 for ro_flag in ("--read-only", "--pouze-cteni"):
-                    capture_json.unlink(missing_ok=True)
+                    capture_argv.unlink(missing_ok=True)
+                    capture_stdin.unlink(missing_ok=True)
                     r = subprocess.run(["bash", str(test_boti_ro), ro_flag], env=env_fake, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
                     self.assertEqual(r.returncode, 0, msg=f"{ro_flag}: {r.stderr}")
-                    cap = json.loads(capture_json.read_text(encoding="utf-8"))
-                    argv = cap["argv"]
+                    argv = [x for x in capture_argv.read_bytes().decode("utf-8").split("\x00")[:-1]]
+                    captured_stdin = capture_stdin.read_text(encoding="utf-8")
                     self.assertNotIn(ro_flag, argv[: argv.index("-c")])
                     self.assertIn("POLARITA_ZULIP_READ_ONLY=1", argv)
                     self.assertIn('--read-only', argv[argv.index("-c") + 1])
-                    self.assertIn("POLARITA_ZULIP_READ_ONLY", cap["stdin"])
+                    self.assertIn("POLARITA_ZULIP_READ_ONLY", captured_stdin)
                     self.assertFalse((work_ro / ".organizace").exists())
                     self.assertFalse((work_ro / "conf" / "zkouska_botu.py").exists())
             finally:
@@ -1776,11 +1779,12 @@ class TestOffsiteWalAndSiteLossDrRpo(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            capture_json.unlink(missing_ok=True)
+            capture_argv.unlink(missing_ok=True)
+            capture_stdin.unlink(missing_ok=True)
             rlive = subprocess.run(["bash", str(test_boti_live)], env=env_fake, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
             self.assertEqual(rlive.returncode, 0, msg=rlive.stderr)
-            cap_live = json.loads(capture_json.read_text(encoding="utf-8"))
-            self.assertNotIn("POLARITA_ZULIP_READ_ONLY=1", cap_live["argv"])
+            argv_live = [x for x in capture_argv.read_bytes().decode("utf-8").split("\x00")[:-1]]
+            self.assertNotIn("POLARITA_ZULIP_READ_ONLY=1", argv_live)
             self.assertTrue((work_rw / ".organizace").is_file())
             self.assertTrue((work_rw / "conf" / "zkouska_botu.py").is_file())
 

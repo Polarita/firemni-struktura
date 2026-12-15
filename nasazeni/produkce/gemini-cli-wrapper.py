@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import fcntl
 import json
 import os
@@ -121,7 +122,9 @@ def main() -> int:
     os.environ["NODE_OPTIONS"] = "--max-old-space-size=384"
     os.environ["GEMINI_CLI_NO_RELAUNCH"] = "true"
 
-    args = sys.argv[1:]
+    parser = argparse.ArgumentParser(add_help=False)
+    _, raw_args = parser.parse_known_args()
+    args = [str(a) for a in raw_args if "\x00" not in str(a)]
     json_mode, model = parse_args_meta(args)
     cmd = [NODE_BIN, GEMINI_BIN, *args]
 
