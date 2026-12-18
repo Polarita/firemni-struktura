@@ -52,3 +52,28 @@ Neověřené právní a normové údaje balíčků a hodnoty čekající na rozh
 ## Zásobník dalších návrhů (`S8+`)
 
 Navazující rozvoj nad rámec `S1–S7` (sjednocení hlasové `ai` vrstvy `S8` — `gemini-4-live`, `Parakeet-TDT-0.6B-v3`, živá sekretářka v Kokpitu, `Scriberr` pro učebny `Moodle` a porady — a ERP/terénních/SVJ rozšíření `S9` inspirovaných architekturou Draivix a vybranými open-source repozitáři) je podrobně rozpracován krok za krokem (`M-00` až `M-24`) v dokumentu [`07-MASTER-PLAN-ROZVOJE-ERP-A-HLASOVE-KOMUNIKACE-2026.md`](./07-MASTER-PLAN-ROZVOJE-ERP-A-HLASOVE-KOMUNIKACE-2026.md). Každá vlna a jednotlivé kroky se aktivují postupným rozhodnutím jednatele `1001` v `Decisions` bez navýšení počtu `ai` (`20`) či stropu `470 USD / měsíc`.
+
+### Hlášení chyb z aplikací Polarita
+
+- [ ] **Návrh z 17. 12. 2026 k pozdějšímu posouzení.** Prověřit, co už pokrývají Checkmk, testy Playwright v S6, Gitea a Paperclip. Porovnat vlastní řešení s nástroji Sentry nebo GlitchTip a Jam.dev nebo Marker.io.
+- [ ] Ověřit na testovací chybě automatické zachycení a seskupení výjimek na webu i serveru. Zaznamenat verzi, čas, místo chyby a identifikátor požadavku.
+- [ ] Navrhnout tlačítko **Nahlásit chybu** s popisem, volitelným snímkem nebo krátkým záznamem a očištěnými údaji z konzole a sítě. Před odesláním umožnit kontrolu příloh. Vyloučit hesla, tokeny, cookies a osobní údaje.
+- [ ] Ověřit předání do jednoho vývojářského úkolu s odkazem na opravu a výsledkem opakovaného testu. Při dalším výskytu téže chyby aktualizovat původní úkol. Zvážit Gitea Issues a Paperclip před zavedením další služby.
+
+### Přeinstalace cílového produkčního NVMe serveru na Ubuntu Linux a přesun Polarity
+
+- [ ] **Rozhodnutí z 18. 12. 2026 (čeká na pokyn jednatele po přípravě serveru).** Před přeinstalací cílového produkčního serveru zabezpečit/uchovat stávající data na sekundárním HDD (`10 TB`) a stav běžících testovacích kontejnerů, přepojit síťovou kartu ze 100 Mb/s na 1 Gb/s a zvážit zálohu napájení (UPS).
+- [ ] Čistá instalace **Ubuntu Linux** přímo na cílový produkční NVMe server (`2 TB NVMe SSD` + `10 TB HDD`, `32 GiB RAM`), zprovoznění KVM (`/dev/kvm`), Incus s podporou VM (`qemu` + `swtpm` / TPM 2.0), ZFS na NVMe, Tailscale a znovupřipojení do clusteru Incus.
+- [ ] Teprve po přípravě Linuxu provést ostrou zkušební obnovu celé `polarita-hq` ze vzdáleného off-site uzlu na NVMe (16–20 GiB pevné RAM, 8–10 vCPU, přezapečetění `systemd-creds` / OpenBao na nové vTPM), projít povinnou nezávislou červenou oponenturou a řízeně přepnout ostrý provoz (Tailscale, Cloudflare Tunnel, Odorik SIP); vzdálený off-site uzel zachovat výhradně jako nezávislou 3-2-1-1-0 zálohu a sekundární 10 TB HDD využít pro druhou šifrovanou kopii.
+
+### Nový obecný GitHub projekt: univerzální firemní platforma („kontejner = kancelář“)
+
+- [ ] **Rozhodnutí z 18. 12. 2026 (spustit po dotažení Polarity do produkčního stavu a přesunu na NVMe produkční server).** Stávající repozitář ponechat samostatně pro firmu Polarita s.r.o. a založit nový samostatný GitHub repozitář pro obecnou multi-oborovou firemní platformu (stáhnout na libovolný server, nakonfigurovat a spustit např. pro *Pekárny Chloupek* či jakoukoli jinou firmu).
+- [ ] Odstranit natvrdo zadrátované názvy firmy (`polarita*`) a prostředí (`*-test`) z kontejnerů, cest, jednotek i skriptů — použít generické názvy jádrových služeb (`postgres`, `keycloak`, `openbao`, `vaultwarden`, `paperclip`, `zulip`, `stalwart-mx`, `asterisk`, `paperless`, `vikunja`, `gitea`, `checkmk`, `restic`, `caddy`, `portal`) a veškerou identitu firmy číst z jednoho manifestu (`firma.yaml`) + volitelných oborových modulů (blueprints).
+- [ ] Navrhnout izolaci **každý kontejner = jedna kancelář / oddělení firmy** (vlastní výpočetní limity, síťová pravidla, oprávnění v OpenBao/Keycloaku a napojení `ai` specialistů oddělení), aby zátěž nebo úprava jednoho oddělení nemohla shodit jinou kancelář ani jádro firmy.
+- [ ] Postupně a bezpečně (bez výpadku běžící Polarity) odstraňovat zbytečné tvrdé vazby na `polarita`/`-test` i při dalších úpravách kódu Polarity.
+
+### Optimalizace rychlosti nočních záloh (`sber.py`)
+
+- [ ] Prověřit obsah složky `paperclip` (která na Ceph HDD trvala ~62 min při kopírování `zdroje_pred_db` a výrazně prodloužila `hashovani_pred_db`), bezpečně vyčlenit nebo vyloučit pouze nepodstatné dočasné, cache a log soubory (nikdy zdrojová data ani konfiguraci) a vyhnout se zbytečnému dvojímu kopírování a hashování při zachování plné obnovitelnosti a kontroly integrity.
+- [ ] Změřit zkrácení doby běhu po optimalizaci a následně po přesunu `polarita-hq` na NVMe SSD cílového produkčního serveru.
