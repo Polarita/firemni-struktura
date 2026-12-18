@@ -45,7 +45,7 @@ python3 /srv/polarita/infra/produkce/nastav-iam-keycloak.py \
 | :--- | :---: | :--- | :--- |
 | **Ředitelství jednatele** | `firma.polarita.cz` / `:443` | `oauth2-proxy` + Keycloak (`reditelstvi-jednatel`) | Jednatel `STAT-1001` (YubiKey) |
 | **Zulip** | `:8444` | Nativní OIDC (`zulip`) | Kmenoví zaměstnanci (`email_verified=true`) |
-| **Paperclip (`ai` & FinOps)** | `:8445` | `Caddy forward_auth` → `polarita-paperclip-oidc.service` (`10.239.31.1:18445`) | Výhradně role `oauth2-proxy-paperclip:paperclip-board` (`/kancelare/11-vedeni`) |
+| **Paperclip (`ai` & FinOps)** | `:8445` | `Caddy forward_auth` (`polarita-paperclip-oidc.service`, `10.239.31.1:18445`) + bezheslový SSO most `polarita-paperclip-sso.service` (`nasazeni/produkce/paperclip-sso-bridge.mjs`, port `3101`, Better Auth signed cookie) | Výhradně role `oauth2-proxy-paperclip:paperclip-board` (`/kancelare/11-vedeni`); automatické přihlášení existujících aktivních účtů z Keycloaku bez druhého hesla (`archived` / neznámé účty `403`) |
 | **Vault (`SilverBullet`)** | `:8446` | `polarita-silverbullet-oidc.service` (`keycloak-oidc`, `--session-cookie-minimal`, role `vault-read` / `vault-write` bez statického seznamu e-mailů) | Kanceláře `11, 12, 14, 15, 16, 17` |
 | **Vikunja** | `:8447` | Nativní OIDC (`vikunja`, JIT) | Kmenoví zaměstnanci |
 | **Paperless-ngx** | `:8448` | Nativní OIDC (`paperless`) | Kanceláře `11, 14, 15, 16` |
