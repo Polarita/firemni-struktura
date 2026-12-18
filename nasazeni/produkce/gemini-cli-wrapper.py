@@ -25,7 +25,7 @@ RATES_PATH = Path("/etc/polarita-paperclip/gemini-rates.json")
 LOCK_PATH = Path("/tmp/polarita-gemini-run.lock")
 
 DEFAULT_RATES = {
-    "gemini-4-hydrogen": {"input_per_1m": 1.50, "cached_per_1m": 0.075, "output_per_1m": 7.50},
+    "gemini-helium": {"input_per_1m": 1.50, "cached_per_1m": 0.075, "output_per_1m": 7.50},
     "gemini-4-neon": {"input_per_1m": 3.00, "cached_per_1m": 0.15, "output_per_1m": 15.00},
     "default": {"input_per_1m": 3.00, "cached_per_1m": 0.15, "output_per_1m": 15.00},
 }

@@ -1,4 +1,4 @@
-# Přepínací příručka do ostrého provozu — Polarita s.r.o. (Verze 5.5)
+# Přepínací příručka do ostrého provozu — Polarita s.r.o. (Verze 5.6)
 
 Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáze 2 a Fáze 3** pro jednatele `STAT-1001` (Václav Šercl) na základě stavu VM `polarita-hq` ke **2. prosinci 2026 (Fáze 1 dokončena na 100 %, rozhodnutí jednatele k Fázi 2 zaznamenána)**.
 
@@ -8,7 +8,7 @@ Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáz
 
 ### 1.1 Jediný společný živý běh `Eval Suite Stage 2` přes reálné `ai` agenty v Paperclipu
 - [x] **HOTOVO (`20/20 VERIFIED_PASS`, `100.0 %`, `evidence=AUDIT_LOG`, 1. 12. 2026):**
-  - Všech `20` rolí v Paperclipu převedeno na nativní adaptér `gemini_local` (`@google/gemini-cli` přes šifrované firemní tajemství `GEMINI_API_KEY`): CEO (`3101`) na `gemini-4-neon` (`thinkingLevel: HIGH`), ostatních `19` rolí (`3201`–`3801`) na `gemini-4-hydrogen` (`thinkingLevel: HIGH`).
+  - Všech `20` rolí v Paperclipu převedeno na nativní adaptér `gemini_local` (`@google/gemini-cli` přes šifrované firemní tajemství `GEMINI_API_KEY`): CEO (`3101`) na `gemini-4-neon` (`thinkingLevel: HIGH`), ostatních `19` rolí (`3201`–`3801`) na `gemini-helium` (`thinkingLevel: HIGH`).
   - Nasazen FinOps wrapper `/usr/local/bin/gemini` + ceník `/etc/polarita-paperclip/gemini-rates.json` (zdroj `nasazeni/produkce/gemini-cli-wrapper.py`), který počítá reálné `total_cost_usd` (`cost_status = reported`) — `0` otevřených rozpočtových incidentů.
   - Neupravený `run_eval_suite.py --mode live --suite base` proti oddělené HTTPS bráně (`https://eval-test.polarita.internal:18456/eval/decide`) s nezávislým auditem pod `pol-eval-tools` (`/var/lib/pol-eval-tools/audit/stage2-tool-audit.jsonl`, `EACCES` izolace ověřena) doběhl s výsledkem **`VERIFIED_PASS: 20/20 (100.0 %)`** (`run_id=7fe5220cc6fb707d1d36fed31022c18a`, protokol `workspace/dukazy/blok-12/stage2-gemini-4-hydrogen-final/eval-report-live-20261201T214524-278211Z.md`).
   - Ověřena reálná offline zvuková cesta (`asterisk-test` + `sandbox_airgap` + `faster-whisper-small` + `Silero VAD` + `librosa`, `workspace/dukazy/blok-12/overeni-zvukove-cesty-20261201.json`).
