@@ -1,0 +1,37 @@
+[Unit]
+Description=Bezheslový Keycloak -> Paperclip SSO most
+After=network-online.target polarita-paperclip.service
+Wants=network-online.target
+ConditionPathExists=/run/secrets/pg-db_paperclip
+ConditionPathExists=/run/secrets/paperclip-auth
+
+[Service]
+Type=simple
+User=paperclip-test
+Group=paperclip-test
+WorkingDirectory=/opt/paperclip/current
+Environment=NODE_PATH=/opt/paperclip/current/node_modules
+Environment=SSO_BRIDGE_HOST=10.239.32.18
+Environment=SSO_BRIDGE_PORT=3101
+Environment=TRUSTED_PROXY_IPS=10.239.31.10
+Environment=AUTH_COOKIE_PREFIX=paperclip-default
+Environment=SESSION_TTL_SECONDS=28800
+Environment=PGHOST=postgres.polarita.test
+Environment=PGPORT=5432
+Environment=PGDATABASE=db_paperclip
+Environment=PGUSER=db_paperclip
+Environment=PGPASSWORD_FILE=/run/secrets/pg-db_paperclip
+Environment=PGSSLROOTCERT=/etc/polarita-paperclip/postgres.crt
+Environment=AUTH_SECRET_FILE=/run/secrets/paperclip-auth
+ExecStart=/opt/node/bin/node /etc/polarita-paperclip/sso-bridge.mjs
+Restart=on-failure
+RestartSec=5
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
