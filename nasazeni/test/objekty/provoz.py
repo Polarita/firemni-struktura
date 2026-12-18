@@ -13,6 +13,7 @@ import ssl
 import subprocess
 import sys
 import time
+from urllib.error import HTTPError
 
 import boto3
 from botocore.config import Config
@@ -31,10 +32,19 @@ CERT = Path("/srv/polarita/infra/garage-test/verejny-certifikat.pem")
 def client(key):
     return boto3.client("s3", region_name="polarita-test", endpoint_url="https://10.239.33.14:8443",
                         aws_access_key_id=key["id"], aws_secret_access_key=key["tajemstvi"], verify=str(CERT),
-                        config=Config(signature_version="s3v4", connect_timeout=5, read_timeout=15,
-                                      retries={"max_attempts": 2}, s3={"addressing_style": "path"},
+                        config=Config(signature_version="s3v4", connect_timeout=10, read_timeout=60,
+                                      retries={"max_attempts": 4}, s3={"addressing_style": "path"},
                                       request_checksum_calculation="when_required",
                                       response_checksum_validation="when_required"))
+
+
+def _revoke_best_effort(token):
+    """Odvolá krátkodobý token OpenBao; již expirovaný token (HTTP 403) je v pořádku."""
+    try:
+        p.request("POST", "auth/token/revoke-self", {}, token)
+    except HTTPError as error:
+        if error.code != 403:
+            raise
 
 
 @contextmanager
@@ -44,7 +54,7 @@ def manager():
     try:
         yield token
     finally:
-        p.request("POST", "auth/token/revoke-self", {}, token)
+        _revoke_best_effort(token)
 
 
 def key_for(bucket, admin):
@@ -55,7 +65,7 @@ def key_for(bucket, admin):
         p.expect_forbidden("GET", "test/data/pki/garage-test", token)
         return p.request("GET", "test/data/objekty/" + bucket, token=token)["data"]["data"]
     finally:
-        p.request("POST", "auth/token/revoke-self", {}, token)
+        _revoke_best_effort(token)
 
 
 def expire(s3, now):

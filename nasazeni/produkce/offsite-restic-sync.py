@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 import datetime as dt
 import fcntl
 import hashlib
@@ -32,6 +33,7 @@ LOCAL_REPO = "rest:https://10.239.33.15:8443/polarita-test/firma/"
 LOCAL_USER = "polarita-test"
 LOCAL_CA = "/srv/polarita/infra/restic-test/server.crt"
 LOCK_FILE = Path("/srv/polarita/infra/restic-test/.offsite-sync.lock")
+SBER_LOCK_FILE = Path("/srv/polarita/infra/restic-test/.sber")
 RECEIPT_FILE = Path("/srv/polarita/infra/restic-test/posledni-offsite-zaloha.json")
 VOICE_ARCHIVE_REPO_NAME = "hovory-archiv"
 VOICE_RECEIPT_FILE = Path("/srv/polarita/infra/restic-test/posledni-offsite-hovory.json")
@@ -603,6 +605,29 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return p
 
 
+@contextmanager
+def coordinate_with_sber(sber_lock_file: Path | None = SBER_LOCK_FILE):
+    """Sdíleným zámkem nad `.sber` zabrání souběhu off-site replikace s běžícím sběrem zálohy."""
+    if sber_lock_file is None:
+        yield
+        return
+    sber_lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with sber_lock_file.open("a") as sber_lf:
+        try:
+            fcntl.flock(sber_lf.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(
+                "[offsite] Probíhá sběr místní zálohy (.sber), čekám na jeho dokončení před replikací.",
+                file=sys.stderr,
+                flush=True,
+            )
+            fcntl.flock(sber_lf.fileno(), fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(sber_lf.fileno(), fcntl.LOCK_UN)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(list(argv) if argv is not None else [])
@@ -623,7 +648,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     required_paths = resolve_required_scope_paths(cli_paths=args.required_paths, cfg=cfg)
 
     LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with LOCK_FILE.open("w") as lf:
+    with coordinate_with_sber(SBER_LOCK_FILE), LOCK_FILE.open("w") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         # Sloučený dočasný CA bundle (lokální + off-site certifikát) pro restic copy

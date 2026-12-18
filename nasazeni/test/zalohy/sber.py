@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 from urllib.request import Request
 
 from pristup import CA, REPO, credential
@@ -29,6 +30,27 @@ from znalosti import DOCS
 
 WORK = Path("/srv/polarita/infra/restic-test")
 BACKUPS = Path("/srv/polarita/backups")
+STAGE_PREFIX = "sber-"
+
+
+def log_phase(name, started_monotonic):
+    """Vypíše dobu běhu dílčí fáze sběru bez jakýchkoli citlivých údajů."""
+    elapsed = max(0.0, time.monotonic() - started_monotonic)
+    print(f"[sber] faze={name} trvani={elapsed:.1f}s", flush=True)
+
+
+def cleanup_stale_stages(backups_dir=BACKUPS, prefix=STAGE_PREFIX):
+    """Odstraní pouze předchozí nedokončené pracovní složky sber-* (volat pod výlučným zámkem .sber)."""
+    removed = []
+    root = Path(backups_dir)
+    if not root.is_dir():
+        return removed
+    for entry in sorted(root.iterdir()):
+        if entry.is_dir() and not entry.is_symlink() and entry.name.startswith(prefix):
+            shutil.rmtree(entry)
+            removed.append(entry.name)
+            print(f"[sber] odstranena nedokoncena pracovni slozka {entry.name}", flush=True)
+    return removed
 
 
 def rest_env(repo=REPO):
@@ -197,6 +219,7 @@ def select_pgbackrest_paths(pgbackrest_root, stanza="polarita"):
 def collect(root):
     # Nejprve posbíráme všechny nedatabázové zdroje, aby PITR bod a export PostgreSQL
     # proběhly těsně před Restic snapshotem (minimalizace RPO odstupu transakce od snímku).
+    t_sources = time.monotonic()
     with snapshot("polarita_zfs/data/incus/pool/containers/postgres-test") as src:
         inzenyring.sber(src/"rootfs",root/"inzenyring")
     with snapshot("polarita_zfs/vault") as src:
@@ -219,18 +242,23 @@ def collect(root):
         for area in provoz.hovory.uloz.AREAS:
             copytree(src/area,target/area)
     collect_muj_profil(root)
+    t_bao = time.monotonic()
     with provoz.manager() as admin:
         token = provoz.p.login(provoz.p.credentials("reditelstvi-test", admin))
         try:
             value = provoz.p.request("GET", "test/data/reditelstvi", token=token)["data"]["data"]["vzorek"]
             (root/"openbao.sha256").write_text(hashlib.sha256(value.encode()).hexdigest()+"\n")
         finally:
-            provoz.p.request("POST", "auth/token/revoke-self", {}, token)
+            provoz._revoke_best_effort(token)
         req=Request(provoz.p.BASE+"sys/storage/raft/snapshot",headers={"X-Vault-Token":admin})
-        with provoz.p.HTTP.open(req,timeout=60) as remote,(root/"openbao.snap").open("xb") as out:
+        with provoz.p.HTTP.open(req,timeout=180) as remote,(root/"openbao.snap").open("xb") as out:
             shutil.copyfileobj(remote,out)
-        keys={name:provoz.key_for(name,admin) for name in provoz.p.BUCKETS if name!="hovory"}
-    for bucket,key in keys.items():
+    log_phase("openbao_snapshot", t_bao)
+
+    t_garage = time.monotonic()
+    for bucket in [name for name in provoz.p.BUCKETS if name != "hovory"]:
+        with provoz.manager() as admin:
+            key = provoz.key_for(bucket, admin)
         dst=root/"garage"/bucket
         dst.mkdir(parents=True)
         listing=[]
@@ -246,6 +274,7 @@ def collect(root):
                         raise RuntimeError("Garage změnila objekt během sběru")
                     listing.append({"klic":name,"soubor":filename,"metadata":reply["Metadata"],"typ":reply.get("ContentType","application/octet-stream")})
         (dst/"seznam.json").write_text(json.dumps(listing,ensure_ascii=False))
+    log_phase("garage_buckets", t_garage)
     chat = root / "zulip"
     chat.mkdir()
     with snapshot("polarita_zfs/data/zulip") as source:
@@ -264,9 +293,13 @@ def collect(root):
             shutil.copyfile(source / "finops.json", target / "finops.json")
         copytree(source / "test", target / "data")
     infrastruktura.collect(root, snapshot)
+    log_phase("zdroje_pred_db", t_sources)
     # Předběžné zahashování nedatabázových souborů ještě před vytvořením PITR bodu PostgreSQL.
+    t_hashes = time.monotonic()
     sums={str(f.relative_to(root)):hashfile(f) for f in root.rglob("*") if not f.is_symlink() and f.is_file()}
+    log_phase("hashovani_pred_db", t_hashes)
     # PostgreSQL logický export + čerstvý PITR WAL bod + minimální pgBackRest řetězec až na konci sběru.
+    t_dump = time.monotonic()
     original = pg.proof(pg.DB,"postgres").hex()
     with subprocess.Popen(["incus","exec","-T",pg.DB,"--","runuser","-u","postgres","--",
                            pg.PG+"pg_dumpall","--no-tablespaces"],stdin=subprocess.DEVNULL,
@@ -278,16 +311,21 @@ def collect(root):
     if pg.proof(pg.DB,"postgres").hex()!=original:
         raise RuntimeError("Během sběru se změnila struktura databází")
     (root/"postgres.sha256").write_text(original+"\n")
+    log_phase("pg_dumpall", t_dump)
+    t_wal = time.monotonic()
     point = subprocess.run(["incus","exec","-T",pg.DB,"--","bash","-se"],
                            input=(TEST/"zalohy/wal-sber.sh").read_bytes(),stdout=subprocess.PIPE,
                            check=True,timeout=1800).stdout.decode().splitlines()[-1]
     if not re.fullmatch(r"polarita_[0-9a-f]{32} [0-9A-F]+/[0-9A-F]+ [0-9A-F]+/[0-9A-F]+", point):
         raise RuntimeError("Chybí cílový bod obnovy v potvrzeném WAL segmentu")
     (root/"pitr-cil.txt").write_text(point+"\n")
+    log_phase("wal_sber", t_wal)
+    t_backrest = time.monotonic()
     with snapshot("polarita_zfs/data/postgres") as src:
         backrest_src = src / "test/pgbackrest"
         rel_paths = select_pgbackrest_paths(backrest_src)
         subprocess.run(["tar","-cf",str(root/"pgbackrest.tar"),"-C",str(backrest_src),*rel_paths],check=True)
+    log_phase("pgbackrest_tar", t_backrest)
     for rel_name in ("cluster.sql.gz", "postgres.sha256", "pitr-cil.txt", "pgbackrest.tar"):
         sums[rel_name] = hashfile(root / rel_name)
     (root/"soubory.sha256.json").write_text(json.dumps(sums,sort_keys=True))
@@ -295,18 +333,27 @@ def collect(root):
 
 
 def backup():
+    t_total=time.monotonic()
     env=rest_env()
     ensure_repo(env)
-    with TemporaryDirectory(dir=BACKUPS) as stage:
+    cleanup_stale_stages(BACKUPS)
+    with TemporaryDirectory(prefix=STAGE_PREFIX,dir=BACKUPS) as stage:
         root=Path(stage)
+        t_collect=time.monotonic()
         count=collect(root)
+        log_phase("collect",t_collect)
+        t_restic=time.monotonic()
         result=rest(env,"backup","--json","--host","polarita-hq","--tag","firma-test",".",cwd=root,stdout=subprocess.PIPE)
+        log_phase("restic_backup",t_restic)
     summary=[json.loads(line) for line in result.stdout.splitlines()]
     snap=next(row["snapshot_id"] for row in summary if row["message_type"]=="summary")
+    t_check=time.monotonic()
     rest(env,"check","--read-data",stdout=subprocess.DEVNULL)
+    log_phase("restic_check",t_check)
     temp=WORK/".posledni-otisk"
     temp.write_text(snap+"\n")
     temp.replace(WORK/"posledni-otisk")
+    log_phase("celkem",t_total)
     print(f"Restic uložil {count} souborů v šifrovaném snapshotu {snap} a přečetl data při kontrole.",flush=True)
     return snap
 

@@ -192,9 +192,11 @@ def user_slug(profile: dict[str, Any]) -> str:
 
 
 METRICS_LOCK = threading.Lock()
+CHECKMK_STALE_SECONDS = 180
 METRICS_CACHE: dict[str, Any] = {
     "ts": 0.0,
     "samples": {},
+    "chk_error": None,
     "data": {
         "decisions_pending": None,
         "ai_total": 20,
@@ -206,9 +208,185 @@ METRICS_CACHE: dict[str, Any] = {
         "chk_ok": 0,
         "chk_warn": 0,
         "chk_down": 0,
+        "chk_unknown": 0,
+        "chk_stale": False,
+        "chk_error": None,
         "chk_total": 0,
     },
 }
+
+
+def evaluate_checkmk_samples(
+    raw_samples: dict[str, Any] | None,
+    *,
+    now_ts: float | None = None,
+    read_error: str | None = None,
+) -> dict[str, Any]:
+    """Vyhodnotí čerstvost a stavy sond Checkmk včetně stavu hlavní kontroly Check_MK a _meta."""
+    eff_now = float(time.time() if now_ts is None else now_ts)
+    warnings: list[str] = []
+    if read_error:
+        warnings.append(f"Nepodařilo se načíst aktuální stav dohledu ({read_error}).")
+    if not isinstance(raw_samples, dict) or not raw_samples:
+        if not read_error:
+            warnings.append("Soubor dohledu Checkmk je prázdný nebo neplatný.")
+        return {
+            "rows": [],
+            "cnt_ok": 0,
+            "cnt_warn": 0,
+            "cnt_down": 0,
+            "cnt_unknown": 0,
+            "total": 0,
+            "is_stale": True,
+            "warnings": warnings,
+            "core_check": None,
+            "meta": None,
+            "max_age_s": None,
+        }
+
+    meta = raw_samples.get("_meta") if isinstance(raw_samples.get("_meta"), dict) else None
+    core_check = raw_samples.get("Check_MK") if isinstance(raw_samples.get("Check_MK"), dict) else None
+
+    meta_stale = False
+    livestatus_failed = False
+    if meta is None:
+        meta_stale = True
+        warnings.append("Chybí metadata přenosu Checkmk (_meta).")
+    else:
+        if meta.get("livestatus_ok") is not True:
+            livestatus_failed = True
+            err_txt = str(meta.get("chyba") or "stav livestatus_ok není potvrzen").strip()
+            warnings.append(f"Dotaz na jádro Checkmk (Livestatus) selhal: {err_txt}.")
+        written_ts = meta.get("zapsano")
+        if isinstance(written_ts, (int, float)) and not isinstance(written_ts, bool) and written_ts > 0:
+            meta_age = eff_now - float(written_ts)
+            if meta_age > CHECKMK_STALE_SECONDS or meta_age < -60:
+                meta_stale = True
+                warnings.append(
+                    f"Přenos z Checkmk je zastaralý (poslední zápis před {int(max(0.0, meta_age))} s; limit {CHECKMK_STALE_SECONDS} s)."
+                )
+        else:
+            meta_stale = True
+            warnings.append("Chybí platný čas zápisu přenosu Checkmk.")
+
+    core_problem = False
+    if core_check is None:
+        core_problem = True
+        warnings.append("Chybí hlavní aktivní kontrola jádra Check_MK.")
+    else:
+        core_st = core_check.get("stav")
+        core_ts = core_check.get("cas")
+        core_detail = str(core_check.get("detail") or "").strip()
+        if core_st != 0:
+            core_problem = True
+            warnings.append(
+                f"Hlavní aktivní kontrola Check_MK není v pořádku (stav {core_st}"
+                + (f": {core_detail}" if core_detail else "")
+                + ")."
+            )
+        if isinstance(core_ts, (int, float)) and not isinstance(core_ts, bool) and core_ts > 0:
+            core_age = eff_now - float(core_ts)
+            if core_age > CHECKMK_STALE_SECONDS or core_age < -60:
+                core_problem = True
+                warnings.append(
+                    f"Hlavní kontrola Check_MK nemá čerstvé měření (stáří {int(max(0.0, core_age))} s > {CHECKMK_STALE_SECONDS} s)."
+                )
+        else:
+            core_problem = True
+            warnings.append("Hlavní kontrola Check_MK nemá platný čas měření.")
+
+    rows: list[dict[str, Any]] = []
+    cnt_ok = cnt_warn = cnt_down = cnt_unknown = 0
+    max_age_s: int | None = None
+    any_row_stale = False
+
+    for name, info in raw_samples.items():
+        if name in ("_meta", "Check_MK") or not isinstance(info, dict):
+            continue
+        try:
+            raw_st = int(info.get("stav", 3))
+        except (TypeError, ValueError):
+            raw_st = 3
+        if raw_st not in (0, 1, 2, 3):
+            raw_st = 3
+
+        ts_val = info.get("cas")
+        age_s: float | None = None
+        if isinstance(ts_val, (int, float)) and not isinstance(ts_val, bool) and ts_val > 0:
+            age_s = eff_now - float(ts_val)
+            age_int = int(max(0.0, age_s))
+            if max_age_s is None or age_int > max_age_s:
+                max_age_s = age_int
+
+        row_stale = (
+            bool(read_error)
+            or livestatus_failed
+            or meta_stale
+            or core_problem
+            or (age_s is None)
+            or (age_s > CHECKMK_STALE_SECONDS)
+            or (age_s < -60)
+        )
+        if row_stale:
+            any_row_stale = True
+            eff_st = 3
+        else:
+            eff_st = raw_st
+
+        if eff_st == 0:
+            cnt_ok += 1
+        elif eff_st == 1:
+            cnt_warn += 1
+        elif eff_st == 2:
+            cnt_down += 1
+        else:
+            cnt_unknown += 1
+
+        detail = str(info.get("detail") or "").strip()
+        if row_stale:
+            if age_s is None:
+                stale_note = "Chybí čas měření"
+            elif age_s > CHECKMK_STALE_SECONDS or age_s < -60:
+                stale_note = f"Zastaralé měření (stáří {int(max(0.0, age_s))} s > {CHECKMK_STALE_SECONDS} s)"
+            else:
+                stale_note = "Jádro Check_MK nehlásí aktuální stav — výsledek neověřen"
+            detail = f"{stale_note}" + (f" · {detail}" if detail else "")
+
+        rows.append(
+            {
+                "name": name,
+                "stav": eff_st,
+                "raw_stav": raw_st,
+                "cas": ts_val,
+                "age_s": int(max(0.0, age_s)) if age_s is not None else None,
+                "stale": row_stale,
+                "zmeny_pct": info.get("zmeny_pct"),
+                "detail": detail,
+            }
+        )
+
+    if any_row_stale and not (read_error or livestatus_failed or meta_stale):
+        warnings.append(
+            f"Část nebo všechna měření překročila limit čerstvosti {CHECKMK_STALE_SECONDS} s"
+            + (f" (nejstarší {max_age_s} s)." if max_age_s is not None else ".")
+        )
+    if not rows and not warnings:
+        warnings.append("V souboru dohledu nejsou evidovány žádné služby Polarita.")
+
+    is_stale = bool(read_error or livestatus_failed or meta_stale or core_problem or any_row_stale or not rows)
+    return {
+        "rows": rows,
+        "cnt_ok": cnt_ok,
+        "cnt_warn": cnt_warn,
+        "cnt_down": cnt_down,
+        "cnt_unknown": cnt_unknown,
+        "total": len(rows),
+        "is_stale": is_stale,
+        "warnings": warnings,
+        "core_check": core_check,
+        "meta": meta,
+        "max_age_s": max_age_s,
+    }
 
 
 def _refresh_executive_metrics_once() -> None:
@@ -223,6 +401,9 @@ def _refresh_executive_metrics_once() -> None:
         "chk_ok": 0,
         "chk_warn": 0,
         "chk_down": 0,
+        "chk_unknown": 0,
+        "chk_stale": False,
+        "chk_error": None,
         "chk_total": 0,
     }
     try:
@@ -264,6 +445,7 @@ def _refresh_executive_metrics_once() -> None:
         pass
 
     chk_samples: dict[str, Any] = {}
+    chk_read_error: str | None = None
     try:
         chk_raw = subprocess.check_output(
             ["incus", "exec", "-T", "reditelstvi-test", "--", "cat", "/usr/local/share/polarita-dohled.json"],
@@ -272,33 +454,38 @@ def _refresh_executive_metrics_once() -> None:
         samples = json.loads(chk_raw)
         if isinstance(samples, dict):
             chk_samples = samples
-            data["chk_total"] = len(samples)
-            for v in samples.values():
-                st = v.get("stav")
-                if st == 0:
-                    data["chk_ok"] += 1
-                elif st == 1:
-                    data["chk_warn"] += 1
-                else:
-                    data["chk_down"] += 1
-    except Exception:
-        pass
+        else:
+            chk_read_error = "Neplatný formát JSON dohledu"
+    except Exception as exc:
+        chk_read_error = type(exc).__name__
 
     with METRICS_LOCK:
+        effective_samples = chk_samples if chk_samples else dict(METRICS_CACHE.get("samples") or {})
+        ev = evaluate_checkmk_samples(effective_samples, read_error=chk_read_error)
+        data["chk_total"] = ev["total"]
+        data["chk_ok"] = ev["cnt_ok"]
+        data["chk_warn"] = ev["cnt_warn"]
+        data["chk_down"] = ev["cnt_down"]
+        data["chk_unknown"] = ev["cnt_unknown"]
+        data["chk_stale"] = ev["is_stale"]
+        data["chk_error"] = "; ".join(ev["warnings"]) if ev["warnings"] else None
         METRICS_CACHE["ts"] = time.time()
         METRICS_CACHE["data"] = data
+        METRICS_CACHE["chk_error"] = chk_read_error
         if chk_samples:
             METRICS_CACHE["samples"] = chk_samples
 
 
-def get_checkmk_samples() -> dict[str, Any]:
+def get_checkmk_samples() -> tuple[dict[str, Any], str | None]:
     with METRICS_LOCK:
         cached = dict(METRICS_CACHE.get("samples") or {})
-    if cached:
-        return cached
+        cached_err = METRICS_CACHE.get("chk_error")
+        cached_ts = float(METRICS_CACHE.get("ts") or 0.0)
+    if cached_ts > 0 and ((time.time() - cached_ts) < 60 or cached or cached_err):
+        return cached, cached_err
     _refresh_executive_metrics_once()
     with METRICS_LOCK:
-        return dict(METRICS_CACHE.get("samples") or {})
+        return dict(METRICS_CACHE.get("samples") or {}), METRICS_CACHE.get("chk_error")
 
 
 def _metrics_bg_loop() -> None:
@@ -313,7 +500,14 @@ def _metrics_bg_loop() -> None:
 def get_executive_metrics() -> dict[str, Any]:
     """Vrátí okamžitě poslední živé ukazatele z paměťové cache (obnovované na pozadí každých 30 s)."""
     with METRICS_LOCK:
-        return dict(METRICS_CACHE["data"])
+        data = dict(METRICS_CACHE["data"])
+        ts = float(METRICS_CACHE.get("ts") or 0.0)
+    if ts > 0 and (time.time() - ts) > CHECKMK_STALE_SECONDS:
+        data["chk_stale"] = True
+        data["chk_ok"] = 0
+        data["chk_unknown"] = int(data.get("chk_total") or 0)
+        data["chk_error"] = data.get("chk_error") or "Metriky dohledu v paměti portálu jsou zastaralé."
+    return data
 
 
 def create_paperclip_directive(assignee_pid: str, title: str, description: str, priority: str, created_by: str) -> dict[str, str]:
@@ -1377,8 +1571,11 @@ def render_profile_page(
         dec_val = str(dec_n) if dec_n is not None else "—"
         dec_style = "border-color:#f59e0b;background:#fffbeb" if (dec_n or 0) > 0 else "border-color:#86efac;background:#f0fdf4"
         chk_style = (
-            "border-color:#fca5a5;background:#fef2f2" if m["chk_down"] > 0
-            else ("border-color:#fcd34d;background:#fffbeb" if m["chk_warn"] > 0 else "border-color:#86efac;background:#f0fdf4")
+            "border-color:#fca5a5;background:#fef2f2" if (m["chk_down"] > 0 or m.get("chk_stale") or m.get("chk_error"))
+            else (
+                "border-color:#fcd34d;background:#fffbeb" if (m["chk_warn"] > 0 or m.get("chk_unknown", 0) > 0)
+                else ("border-color:#86efac;background:#f0fdf4" if m["chk_total"] > 0 else "border-color:#cbd5e1;background:#f8fafc")
+            )
         )
         vm_style = "border-color:#93c5fd;background:#eff6ff" if m["vm9999_msgs"] > 0 else ""
 
@@ -1419,7 +1616,7 @@ def render_profile_page(
           <a class="app-tile" href="{dohled_url}" target="_blank" rel="noopener noreferrer" style="{chk_style}">
             <span style="font-size:11.5px;font-weight:700;text-transform:uppercase;color:#475569">Stav služeb (Checkmk)</span>
             <strong style="font-size:24px;margin:2px 0">{m['chk_ok']}/{m['chk_total']} OK</strong>
-            <span>Upozornění: {m['chk_warn']} · výpadky: {m['chk_down']}</span>
+            <span>Upozornění: {m['chk_warn']} · výpadky: {m['chk_down']} · neznámé/zastaralé: {m.get('chk_unknown', 0)}</span>
           </a>
         </div>
         """
@@ -1810,7 +2007,14 @@ def build_invite_texts(target: dict[str, Any], invite_url: str) -> dict[str, str
     }
 
 
-def render_dohled_page(profile: dict[str, Any], *, prefix: str = "") -> str:
+def render_dohled_page(
+    profile: dict[str, Any],
+    *,
+    prefix: str = "",
+    raw_samples: dict[str, Any] | None = None,
+    read_error: str | None = None,
+    now_ts: float | None = None,
+) -> str:
     """Živý přehled stavu firemních služeb (Checkmk · polarita-hq) přímo v portálu."""
     from zoneinfo import ZoneInfo
 
@@ -1819,40 +2023,42 @@ def render_dohled_page(profile: dict[str, Any], *, prefix: str = "") -> str:
     p = prefix.rstrip("/")
     back_url = f"{p}/{slug}" if p else f"/{slug}"
     self_url = f"{p}/dohled" if p else "/dohled"
-    samples = get_checkmk_samples()
+    if raw_samples is None and read_error is None:
+        samples, read_error = get_checkmk_samples()
+    else:
+        samples = raw_samples or {}
+    ev = evaluate_checkmk_samples(samples, now_ts=now_ts, read_error=read_error)
     tz_prg = ZoneInfo("Europe/Prague")
 
     state_meta = {
-        0: ("V provozu", "#dcfce7", "#166534", 3),
+        0: ("V provozu", "#dcfce7", "#166534", 4),
         1: ("Upozornění", "#fef3c7", "#92400e", 1),
         2: ("Výpadek", "#fee2e2", "#991b1b", 0),
-        3: ("Neznámý", "#e2e8f0", "#334155", 2),
+        3: ("Neznámý / zastaralé", "#e2e8f0", "#334155", 2),
     }
 
     rows_data = []
-    cnt_ok = cnt_warn = cnt_down = 0
-    for name, info in samples.items():
-        if not isinstance(info, dict):
-            continue
-        st = int(info.get("stav", 3))
-        if st == 0:
-            cnt_ok += 1
-        elif st == 1:
-            cnt_warn += 1
-        else:
-            cnt_down += 1
+    for item in ev["rows"]:
+        st = item["stav"]
         label, bg, fg, prio = state_meta.get(st, state_meta[3])
-        ts_val = info.get("cas")
+        if item["stale"]:
+            label = "Zastaralé / neznámý"
+        ts_val = item["cas"]
         if isinstance(ts_val, (int, float)) and ts_val > 0:
             when_str = datetime.fromtimestamp(float(ts_val), tz=timezone.utc).astimezone(tz_prg).strftime("%Y-%m-%d %H:%M:%S")
         else:
             when_str = "—"
-        fluct = info.get("zmeny_pct")
+        fluct = item.get("zmeny_pct")
         fluct_str = f"{float(fluct):.1f} %" if isinstance(fluct, (int, float)) else "—"
-        rows_data.append((prio, name.lower(), name, label, bg, fg, fluct_str, when_str))
+        detail_str = item.get("detail") or "—"
+        rows_data.append((prio, item["name"].lower(), item["name"], label, bg, fg, fluct_str, when_str, detail_str))
 
     rows_data.sort(key=lambda x: (x[0], x[1]))
-    total = len(rows_data)
+    cnt_ok = ev["cnt_ok"]
+    cnt_warn = ev["cnt_warn"]
+    cnt_down = ev["cnt_down"]
+    cnt_unknown = ev["cnt_unknown"]
+    total = ev["total"]
     if rows_data:
         tbody = "".join(
             f"<tr>"
@@ -1860,11 +2066,22 @@ def render_dohled_page(profile: dict[str, Any], *, prefix: str = "") -> str:
             f"<td><span class='badge' style='background:{bg};color:{fg}'>{esc(label)}</span></td>"
             f"<td>{esc(fluct_str)}</td>"
             f"<td><code>{esc(when_str)}</code></td>"
+            f"<td style='color:var(--muted);font-size:13px'>{esc(detail_str)}</td>"
             f"</tr>"
-            for _, _, name, label, bg, fg, fluct_str, when_str in rows_data
+            for _, _, name, label, bg, fg, fluct_str, when_str, detail_str in rows_data
         )
     else:
-        tbody = "<tr><td colspan='4'>Výsledky Checkmk se právě načítají — zkuste stránku za pár sekund obnovit.</td></tr>"
+        tbody = "<tr><td colspan='5'>Výsledky Checkmk nejsou momentálně dostupné — ověřte stav jádra Checkmk a spojení.</td></tr>"
+
+    banner_html = ""
+    if ev["warnings"]:
+        warn_items = "".join(f"<li>{esc(w)}</li>" for w in ev["warnings"])
+        banner_html = (
+            "<div class='card' role='alert' style='border-color:#fca5a5;background:#fef2f2;color:#7f1d1d'>"
+            "<strong>Pozor — přehled dohledu není aktuální nebo úplný:</strong>"
+            f"<ul style='margin:8px 0 0;padding-left:20px'>{warn_items}</ul>"
+            "</div>"
+        )
 
     return f"""<!doctype html>
 <html lang="cs">
@@ -1878,9 +2095,9 @@ def render_dohled_page(profile: dict[str, Any], *, prefix: str = "") -> str:
   body{{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink);line-height:1.5}}
   header{{background:#0f1d33;color:#fff;padding:14px 22px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}}
   header a{{color:#dbeafe;text-decoration:none;font-size:14px}}
-  main{{max-width:980px;margin:24px auto;padding:0 16px 40px}}
+  main{{max-width:1120px;margin:24px auto;padding:0 16px 40px}}
   .card{{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:20px;margin-bottom:18px;box-shadow:0 1px 3px rgba(15,29,51,.05)}}
-  .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:18px}}
+  .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:18px}}
   .kpi{{background:#fff;border:1px solid var(--line);border-radius:10px;padding:14px 16px}}
   .kpi span{{display:block;font-size:12px;font-weight:700;text-transform:uppercase;color:var(--muted)}}
   .kpi strong{{font-size:24px}}
@@ -1901,16 +2118,18 @@ def render_dohled_page(profile: dict[str, Any], *, prefix: str = "") -> str:
   </div>
 </header>
 <main>
+  {banner_html}
   <div class="grid">
-    <div class="kpi" style="border-color:#86efac;background:#f0fdf4"><span>V provozu</span><strong style="color:#166534">{cnt_ok} / {total}</strong></div>
+    <div class="kpi" style="border-color:{'#86efac' if (cnt_ok == total and total > 0 and not ev['is_stale']) else '#dce3ec'};background:{'#f0fdf4' if (cnt_ok == total and total > 0 and not ev['is_stale']) else '#fff'}"><span>V provozu</span><strong style="color:{'#166534' if (cnt_ok == total and total > 0 and not ev['is_stale']) else '#132030'}">{cnt_ok} / {total}</strong></div>
     <div class="kpi" style="border-color:{'#fcd34d' if cnt_warn else '#dce3ec'};background:{'#fffbeb' if cnt_warn else '#fff'}"><span>Upozornění</span><strong style="color:{'#92400e' if cnt_warn else '#132030'}">{cnt_warn}</strong></div>
     <div class="kpi" style="border-color:{'#fca5a5' if cnt_down else '#dce3ec'};background:{'#fef2f2' if cnt_down else '#fff'}"><span>Výpadky</span><strong style="color:{'#991b1b' if cnt_down else '#132030'}">{cnt_down}</strong></div>
+    <div class="kpi" style="border-color:{'#cbd5e1' if cnt_unknown else '#dce3ec'};background:{'#f1f5f9' if cnt_unknown else '#fff'}"><span>Neznámý / zastaralé</span><strong style="color:#334155">{cnt_unknown}</strong></div>
   </div>
   <div class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px">
       <div>
         <h1 style="margin:0;font-size:20px">Živý dohled Checkmk · polarita-hq</h1>
-        <div style="font-size:13px;color:var(--muted)">Výpadky a upozornění jsou řazeny vždy nahoře · obnovováno automaticky každých 30 s.</div>
+        <div style="font-size:13px;color:var(--muted)">Výpadky, upozornění a zastaralá měření jsou řazeny nahoře · limit čerstvosti 180 s.</div>
       </div>
       <div style="display:flex;gap:8px">
         <a class="btn" href="{esc(self_url)}">Obnovit stav</a>
@@ -1918,7 +2137,7 @@ def render_dohled_page(profile: dict[str, Any], *, prefix: str = "") -> str:
       </div>
     </div>
     <table>
-      <thead><tr><th>Služba / sonda</th><th>Stav</th><th>Kolísání</th><th>Poslední měření (Praha)</th></tr></thead>
+      <thead><tr><th>Služba / sonda</th><th>Stav</th><th>Kolísání</th><th>Poslední měření (Praha)</th><th>Detail</th></tr></thead>
       <tbody>{tbody}</tbody>
     </table>
   </div>
