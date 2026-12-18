@@ -52,7 +52,7 @@ var souborDokladuAkademie = regexp.MustCompile(`^[0-9a-f]{64}\.pdf$`)
 
 const vzor = "/usr/local/share/predavaci-protokol-test.pdf"
 
-const monitorFile = "/usr/local/share/polarita-dohled.json"
+var monitorFile = "/usr/local/share/polarita-dohled.json"
 
 var monitorPage = template.Must(template.New("dohled").Parse(`<!doctype html>
 <html lang="cs"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Stav služeb | Ředitelství Polarity</title>
@@ -63,29 +63,59 @@ var monitorPage = template.Must(template.New("dohled").Parse(`<!doctype html>
 
 func showMonitor(w http.ResponseWriter) {
 	raw, err := os.ReadFile(monitorFile)
-	var samples map[string]struct {
-		State int   `json:"stav"`
-		Time  int64 `json:"cas"`
-	}
-	if err != nil || json.Unmarshal(raw, &samples) != nil || len(samples) == 0 {
+	var rawMap map[string]json.RawMessage
+	if err != nil || json.Unmarshal(raw, &rawMap) != nil || len(rawMap) == 0 {
 		http.Error(w, "Výsledky Checkmk zatím nejsou dostupné.", http.StatusServiceUnavailable)
 		return
 	}
+	isFresh := func(ts int64) bool {
+		if ts <= 0 {
+			return false
+		}
+		age := time.Since(time.Unix(ts, 0).UTC())
+		return age >= -time.Minute && age <= 3*time.Minute
+	}
+	globalStale := false
+	var meta struct {
+		LivestatusOK *bool `json:"livestatus_ok"`
+		Written      int64 `json:"zapsano"`
+	}
+	if metaRaw, ok := rawMap["_meta"]; !ok || json.Unmarshal(metaRaw, &meta) != nil || meta.LivestatusOK == nil || !*meta.LivestatusOK || !isFresh(meta.Written) {
+		globalStale = true
+	}
+	type sampleEntry struct {
+		State *int  `json:"stav"`
+		Time  int64 `json:"cas"`
+	}
+	var coreCheck sampleEntry
+	if coreRaw, ok := rawMap["Check_MK"]; !ok || json.Unmarshal(coreRaw, &coreCheck) != nil || coreCheck.State == nil || *coreCheck.State != 0 || !isFresh(coreCheck.Time) {
+		globalStale = true
+	}
 	type row struct{ Name, Status, When string }
-	rows := make([]row, 0, len(samples))
+	rows := make([]row, 0, len(rawMap))
 	states := []string{"V provozu", "Upozornění", "Výpadek", "Neznámý"}
-	for name, sample := range samples {
-		measured := time.Unix(sample.Time, 0).UTC()
+	for name, entryRaw := range rawMap {
+		if name == "_meta" || name == "Check_MK" {
+			continue
+		}
+		var sample sampleEntry
+		if json.Unmarshal(entryRaw, &sample) != nil {
+			continue
+		}
 		status := "Čeká na aktuální měření"
 		when := "Dosud neproběhlo"
 		if sample.Time > 0 {
+			measured := time.Unix(sample.Time, 0).UTC()
 			when = measured.Format("02. 01. 2006 15:04:05")
-			age := time.Since(measured)
-			if age >= 0 && age <= 5*time.Minute && sample.State >= 0 && sample.State < len(states) {
-				status = states[sample.State]
+			if !globalStale && isFresh(sample.Time) && sample.State != nil && *sample.State >= 0 && *sample.State < len(states) {
+				status = states[*sample.State]
 			}
 		}
 		rows = append(rows, row{strings.TrimPrefix(name, "Polarita "), status, when})
+	}
+	if len(rows) == 0 {
+		http.Error(w, "Výsledky Checkmk zatím nejsou dostupné.", http.StatusServiceUnavailable)
+		return
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].Name < rows[j].Name })
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

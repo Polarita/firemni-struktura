@@ -11,15 +11,18 @@ import socket
 import ssl
 import subprocess
 import time
+import urllib.error
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
-
-def run(*args):
-    return subprocess.run(args,check=True,capture_output=True,text=True,stdin=subprocess.DEVNULL,timeout=10).stdout.strip()
+LOCAL_LAST_OK_CACHE = Path("/run/polarita-dohled-posledni-uspech.json")
 
 
-def inside(name,*args):
-    return run("incus","exec","-T",name,"--",*args)
+def run(*args,timeout=10):
+    return subprocess.run(args,check=True,capture_output=True,text=True,stdin=subprocess.DEVNULL,timeout=timeout).stdout.strip()
+
+
+def inside(name,*args,timeout=10):
+    return run("incus","exec","-T",name,"--",*args,timeout=timeout)
 
 
 def state(ok,summary,metrics="-"):
@@ -105,12 +108,43 @@ def zulip():
 
 def paperclip():
     # Paperclip (:8445) je za Keycloak OIDC branou a firewall paperclip.nft blokuje přímé dotazy z hostitele.
-    out = inside(
-        "paperclip-test",
-        "python3",
-        "-c",
-        "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:3100/api/health', timeout=6).read().decode())",
-    )
+    try:
+        out = inside(
+            "paperclip-test",
+            "curl",
+            "--noproxy",
+            "*",
+            "-fsS",
+            "--max-time",
+            "8",
+            "http://127.0.0.1:3100/api/health",
+            timeout=14,
+        )
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 28:
+            raise TimeoutError("Paperclip curl timeout") from exc
+        if exc.returncode != 127:
+            raise
+        try:
+            out = inside(
+                "paperclip-test",
+                "python3",
+                "-c",
+                "import socket,sys,urllib.error,urllib.request\n"
+                "try:\n"
+                "    print(urllib.request.urlopen('http://127.0.0.1:3100/api/health', timeout=8).read().decode())\n"
+                "except (TimeoutError, socket.timeout):\n"
+                "    sys.exit(124)\n"
+                "except urllib.error.URLError as exc:\n"
+                "    if isinstance(exc.reason, (TimeoutError, socket.timeout)):\n"
+                "        sys.exit(124)\n"
+                "    raise\n",
+                timeout=14,
+            )
+        except subprocess.CalledProcessError as py_exc:
+            if py_exc.returncode == 124:
+                raise TimeoutError("Paperclip python fallback timeout") from py_exc
+            raise
     data = json.loads(out)
     ok = isinstance(data, dict) and data.get("status") == "ok" and data.get("deploymentMode") == "authenticated"
     return state(ok, "Orchestrátor přijímá přihlášené uživatele" if ok else "Orchestrátor nepotvrdil ověřovaný provoz")
@@ -136,7 +170,12 @@ def valkey():
 
 
 def garage():
-    out=inside("garage-test","curl","--noproxy","*","-fsS","--max-time","5","http://127.0.0.1:3903/health")
+    try:
+        out=inside("garage-test","curl","--noproxy","*","-fsS","--max-time","5","http://127.0.0.1:3903/health",timeout=12)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 28:
+            raise TimeoutError("Garage curl timeout") from exc
+        raise
     ok = "fully operational" in out.lower()
     return state(ok, "Cluster je v provozu" if ok else "Garage hlásí omezený provoz")
 
@@ -149,7 +188,7 @@ def mx():
 
 
 def queue():
-    raw=run("bash",str(Path(__file__).resolve().with_name("fronta_mx.sh")))
+    raw=run("bash",str(Path(__file__).resolve().with_name("fronta_mx.sh")),timeout=15)
     count=int(raw)
     return (2 if count>=100 else 1 if count>=25 else 0,f"queued={count};25;100",f"Počet zpráv v odchozí frontě {count}")
 
@@ -212,8 +251,8 @@ def offsite_wal_rpo(
     cas_age_s = max(0.0, eff_now - cas_ts)
     flush_age_s = max(0.0, eff_now - flush_ts)
     metrics = (
-        f"wal_lag={lag:.1f}s;{warn_s};{limit_s} "
-        f"wal_age={int(cas_age_s)}s;{warn_s};{limit_s} "
+        f"wal_lag={lag:.1f}s;{warn_s};{limit_s}|"
+        f"wal_age={int(cas_age_s)}s;{warn_s};{limit_s}|"
         f"rpo_age={int(flush_age_s)}s;{warn_s};{limit_s}"
     )
 
@@ -249,20 +288,90 @@ PROBES={"OpenZFS":pool,"RAM":memory,"CPU":cpu,"Incus":instances,"Sitova rozhrani
         "Zkusebni sluzba":sample}
 
 
+def _is_timeout_error(error):
+    if isinstance(error, (subprocess.TimeoutExpired, TimeoutError, socket.timeout)):
+        return True
+    if isinstance(error, urllib.error.URLError):
+        reason = getattr(error, "reason", None)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return True
+    return False
+
+
 def measure(item):
     name,probe=item
     try:
         return name,probe()
     except (OSError,subprocess.SubprocessError,ValueError,KeyError,IndexError) as error:
+        if _is_timeout_error(error):
+            if name=="MX fronta":
+                return name,(3,"-","Překročen čas měření fronty (počet zpráv neznámý)")
+            return name,(3,"-","Překročen čas měření (timeout) — stav služby neověřen")
         return name,(2,"-","Sonda neuspěla ("+type(error).__name__+")")
+
+
+def build_stav_record(results, *, previous_record=None, now_ts=None):
+    """Sestaví stavový záznam Checkmk a zachová čas posledního úspěchu (stav == 0) pro každou sondu."""
+    eff_now = int(time.time() if now_ts is None else now_ts)
+    last_ok = {}
+    if isinstance(previous_record, dict):
+        prev_ok = previous_record.get("posledni_uspech")
+        if isinstance(prev_ok, dict):
+            for k, v in prev_ok.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                    last_ok[str(k)] = int(v)
+        else:
+            prev_cas = previous_record.get("cas")
+            prev_srv = previous_record.get("sluzby")
+            if isinstance(prev_cas, (int, float)) and prev_cas > 0 and isinstance(prev_srv, dict):
+                for k, val in prev_srv.items():
+                    if isinstance(val, (list, tuple)) and len(val) >= 1 and val[0] == 0:
+                        last_ok[str(k)] = int(prev_cas)
+    for name, outcome in results.items():
+        if isinstance(outcome, (list, tuple)) and len(outcome) >= 1 and outcome[0] == 0:
+            last_ok[str(name)] = eff_now
+    return {"cas": eff_now, "sluzby": results, "posledni_uspech": last_ok}
+
+
+def _load_previous_record():
+    try:
+        raw = inside("checkmk-test", "cat", "/var/lib/polarita-dohled/stav.json", timeout=6)
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    try:
+        if LOCAL_LAST_OK_CACHE.is_file():
+            cached = json.loads(LOCAL_LAST_OK_CACHE.read_text(encoding="utf-8"))
+            if isinstance(cached, dict):
+                return cached
+    except Exception:
+        pass
+    return None
+
+
+def _save_local_last_ok_cache(last_ok):
+    try:
+        LOCAL_LAST_OK_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = LOCAL_LAST_OK_CACHE.with_name(f".{LOCAL_LAST_OK_CACHE.name}.{os.getpid()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"posledni_uspech": last_ok}, ensure_ascii=False))
+        os.replace(tmp, LOCAL_LAST_OK_CACHE)
+    except OSError:
+        pass
 
 
 def main():
     if socket.gethostname().split(".")[0]!="polarita-hq" or os.geteuid():
         raise SystemExit("Sběr potřebuje firemní VM")
+    previous_record = _load_previous_record()
     with ThreadPoolExecutor(max_workers=3) as pool:
         results=dict(pool.map(measure,PROBES.items()))
-    body=json.dumps({"cas":int(time.time()),"sluzby":results},ensure_ascii=False).encode()
+    record = build_stav_record(results, previous_record=previous_record)
+    _save_local_last_ok_cache(record["posledni_uspech"])
+    body=json.dumps(record,ensure_ascii=False).encode()
     subprocess.run(["incus","exec","-T","checkmk-test","--","bash","-ec",
                     """set -euo pipefail
 install -d -m 0755 /var/lib/polarita-dohled

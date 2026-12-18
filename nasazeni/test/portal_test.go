@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -295,5 +296,100 @@ func TestWebPreviewManifestAndLogout(t *testing.T) {
 		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" {
 			t.Fatalf("Post-logout %s expected 303 -> /, got %d", afterPath, rec.Code)
 		}
+	}
+}
+
+func TestShowMonitorRedTeam(t *testing.T) {
+	origMonitor := monitorFile
+	t.Cleanup(func() { monitorFile = origMonitor })
+	tmpDir := t.TempDir()
+	now := time.Now().UTC().Unix()
+
+	cases := []struct {
+		name           string
+		payload        string
+		wantCode       int
+		wantSubstr     string
+		forbidSubstr   string
+	}{
+		{
+			name:         "fresh_valid",
+			payload:      fmt.Sprintf(`{"_meta":{"zapsano":%d,"livestatus_ok":true},"Check_MK":{"stav":0,"cas":%d},"Polarita Paperclip":{"stav":0,"cas":%d}}`, now-5, now-5, now-5),
+			wantCode:     http.StatusOK,
+			wantSubstr:   "V provozu",
+			forbidSubstr: "Čeká na aktuální měření",
+		},
+		{
+			name:         "stale_181s",
+			payload:      fmt.Sprintf(`{"_meta":{"zapsano":%d,"livestatus_ok":true},"Check_MK":{"stav":0,"cas":%d},"Polarita Paperclip":{"stav":0,"cas":%d}}`, now-5, now-5, now-181),
+			wantCode:     http.StatusOK,
+			wantSubstr:   "Čeká na aktuální měření",
+			forbidSubstr: "V provozu",
+		},
+		{
+			name:         "livestatus_false",
+			payload:      fmt.Sprintf(`{"_meta":{"zapsano":%d,"livestatus_ok":false},"Check_MK":{"stav":0,"cas":%d},"Polarita Paperclip":{"stav":0,"cas":%d}}`, now-5, now-5, now-5),
+			wantCode:     http.StatusOK,
+			wantSubstr:   "Čeká na aktuální měření",
+			forbidSubstr: "V provozu",
+		},
+		{
+			name:         "missing_meta",
+			payload:      fmt.Sprintf(`{"Check_MK":{"stav":0,"cas":%d},"Polarita Paperclip":{"stav":0,"cas":%d}}`, now-5, now-5),
+			wantCode:     http.StatusOK,
+			wantSubstr:   "Čeká na aktuální měření",
+			forbidSubstr: "V provozu",
+		},
+		{
+			name:         "checkmk_failed",
+			payload:      fmt.Sprintf(`{"_meta":{"zapsano":%d,"livestatus_ok":true},"Check_MK":{"stav":2,"cas":%d},"Polarita Paperclip":{"stav":0,"cas":%d}}`, now-5, now-5, now-5),
+			wantCode:     http.StatusOK,
+			wantSubstr:   "Čeká na aktuální měření",
+			forbidSubstr: "V provozu",
+		},
+		{
+			name:         "missing_stav_field",
+			payload:      fmt.Sprintf(`{"_meta":{"zapsano":%d,"livestatus_ok":true},"Check_MK":{"stav":0,"cas":%d},"Polarita Paperclip":{"cas":%d}}`, now-5, now-5, now-5),
+			wantCode:     http.StatusOK,
+			wantSubstr:   "Čeká na aktuální měření",
+			forbidSubstr: "V provozu",
+		},
+		{
+			name:     "empty_json",
+			payload:  `{}`,
+			wantCode: http.StatusServiceUnavailable,
+		},
+		{
+			name:     "only_meta_and_core",
+			payload:  fmt.Sprintf(`{"_meta":{"zapsano":%d,"livestatus_ok":true},"Check_MK":{"stav":0,"cas":%d}}`, now-5, now-5),
+			wantCode: http.StatusServiceUnavailable,
+		},
+		{
+			name:     "bad_json",
+			payload:  `{not-json`,
+			wantCode: http.StatusServiceUnavailable,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(tmpDir, tc.name+".json")
+			if err := os.WriteFile(path, []byte(tc.payload), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			monitorFile = path
+			rec := httptest.NewRecorder()
+			showMonitor(rec)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("%s: expected HTTP %d, got %d (%s)", tc.name, tc.wantCode, rec.Code, rec.Body.String())
+			}
+			body := rec.Body.String()
+			if tc.wantSubstr != "" && !strings.Contains(body, tc.wantSubstr) {
+				t.Fatalf("%s: expected substring %q in %s", tc.name, tc.wantSubstr, body)
+			}
+			if tc.forbidSubstr != "" && strings.Contains(body, tc.forbidSubstr) {
+				t.Fatalf("%s: forbidden substring %q in %s", tc.name, tc.forbidSubstr, body)
+			}
+		})
 	}
 }

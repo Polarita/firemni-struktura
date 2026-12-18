@@ -7,17 +7,21 @@ tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
 for phase in sber obnova hovory; do
     cmd=sber.py
-    timeout_line="TimeoutStartSec=90min"
+    timeout_line="TimeoutStartSec=300min"
+    unit_extra="OnSuccess=polarita-restic-offsite.service"
     nice_line="Nice=5"
     io_prio_line="IOSchedulingPriority=2"
     if [[ $phase == obnova ]]; then
         cmd=obnov.py
         timeout_line="TimeoutStartSec=120min"
+        unit_extra=""
         nice_line="Nice=0"
         io_prio_line="IOSchedulingPriority=4"
     fi
     if [[ $phase == hovory ]]; then
         cmd=hovory_sber.py
+        timeout_line="TimeoutStartSec=90min"
+        unit_extra=""
         nice_line="Nice=10"
         io_prio_line="IOSchedulingPriority=5"
     fi
@@ -27,6 +31,7 @@ for phase in sber obnova hovory; do
 Description=Restic TEST – $phase uvnitř polarita-hq
 After=incus.service
 RequiresMountsFor=/srv/polarita/backups/restic-test /srv/polarita/infra/restic-test
+${unit_extra:+$unit_extra}
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 $src/$cmd
