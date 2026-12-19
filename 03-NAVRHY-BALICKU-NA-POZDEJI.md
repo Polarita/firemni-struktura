@@ -55,10 +55,10 @@ Navazující rozvoj nad rámec `S1–S7` (sjednocení hlasové `ai` vrstvy `S8` 
 
 ### Hlášení chyb z aplikací Polarita
 
-- [ ] **Návrh z 17. 12. 2026 k pozdějšímu posouzení.** Prověřit, co už pokrývají Checkmk, testy Playwright v S6, Gitea a Paperclip. Porovnat vlastní řešení s nástroji Sentry nebo GlitchTip a Jam.dev nebo Marker.io.
-- [ ] Ověřit na testovací chybě automatické zachycení a seskupení výjimek na webu i serveru. Zaznamenat verzi, čas, místo chyby a identifikátor požadavku.
-- [ ] Navrhnout tlačítko **Nahlásit chybu** s popisem, volitelným snímkem nebo krátkým záznamem a očištěnými údaji z konzole a sítě. Před odesláním umožnit kontrolu příloh. Vyloučit hesla, tokeny, cookies a osobní údaje.
-- [ ] Ověřit předání do jednoho vývojářského úkolu s odkazem na opravu a výsledkem opakovaného testu. Při dalším výskytu téže chyby aktualizovat původní úkol. Zvážit Gitea Issues a Paperclip před zavedením další služby.
+- [x] **Realizováno (`chybnik.py` + `chybnik-widget.js` + portál `/chyby`).** Checkmk hlídá infrastrukturu, `Playwright` v `S6` regresní scénáře, `Gitea Issues` evidují chyby u kódu a `Paperclip` řídí vývojáře (`3701`). Těžké externí SaaS nástroje (Jam.dev, Marker.io, Sentry cloud) byly nahrazeny lehkým vlastním 3pilířovým modulem připraveným i pro volitelný pozdější kontejner `GlitchTip` přes `CHYBNIK_SENTRY_DSN`.
+- [x] Automatické zachycení a seskupení výjimek na webu (`window.onerror`, `unhandledrejection`) i serveru (`auto_backend`) podle deterministického `fingerprint` včetně verze, času, místa chyby a `request_id`.
+- [x] Widget **Nahlásit chybu** s popisem, výběrem prvku stránky, volitelným snímkem obrazovky (`PNG/JPEG/WebP` do `1,5 MiB`) a očištěnými údaji z konzole a sítě. Před odesláním zobrazuje přesný náhled a kontrolu příloh; hesla, tokeny, cookies i osobní údaje jsou automaticky cenzurovány na klientu i serveru.
+- [x] Jediný úkol v `Gitea Issues` (s volitelným předáním do Paperclipu), aktualizace původního úkolu při opakovaném výskytu bez zakládání duplicit a uzavření s povinným výsledkem opakovaného testu i odkazem na opravu.
 
 ### Přeinstalace cílového produkčního NVMe serveru na Ubuntu Linux a přesun Polarity
 
@@ -75,5 +75,5 @@ Navazující rozvoj nad rámec `S1–S7` (sjednocení hlasové `ai` vrstvy `S8` 
 
 ### Optimalizace rychlosti nočních záloh (`sber.py`)
 
-- [ ] Prověřit obsah složky `paperclip` (která na Ceph HDD trvala ~62 min při kopírování `zdroje_pred_db` a výrazně prodloužila `hashovani_pred_db`), bezpečně vyčlenit nebo vyloučit pouze nepodstatné dočasné, cache a log soubory (nikdy zdrojová data ani konfiguraci) a vyhnout se zbytečnému dvojímu kopírování a hashování při zachování plné obnovitelnosti a kontroly integrity.
+- [x] **Realizováno (`sber.py`):** Bezpečné vyčlenění nepodstatných cache/tmp/běhových logů ve složce `paperclip` (`make_paperclip_ignore`: `.codex`, `.gemini/tmp`, `.gemini/history`, `run-logs`, `workspace-operation-logs`, `isolated-workspaces*`, `locks`, `codex-home`, `acp-engine`, `node_modules`, `__pycache__`) při 100 % zachování `eval`, `AGENTS.md`, nastavení, tajemství i pracovních dat a odstranění dvojího čtení souborů zavedením jedno-průchodového `copytree_hashed` / `copyfile_hashed`.
 - [ ] Změřit zkrácení doby běhu po optimalizaci a následně po přesunu `polarita-hq` na NVMe SSD cílového produkčního serveru.

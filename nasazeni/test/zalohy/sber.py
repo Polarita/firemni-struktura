@@ -32,6 +32,26 @@ WORK = Path("/srv/polarita/infra/restic-test")
 BACKUPS = Path("/srv/polarita/backups")
 STAGE_PREFIX = "sber-"
 
+PAPERCLIP_EXCLUDED_REL_PATHS = frozenset({
+    ".codex",
+    ".gemini/tmp",
+    ".gemini/history",
+    "instances/default/data/run-logs",
+    "instances/default/data/workspace-operation-logs",
+    "instances/default/isolated-workspace-attempts",
+    "instances/default/isolated-workspaces",
+    "instances/default/locks",
+})
+PAPERCLIP_EXCLUDED_COMPANY_DIRS = frozenset({"codex-home", "acp-engine"})
+PAPERCLIP_EXCLUDED_DIRNAMES = frozenset({
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    ".cache",
+    ".pytest_cache",
+    ".mypy_cache",
+})
+
 
 def log_phase(name, started_monotonic):
     """Vypíše dobu běhu dílčí fáze sběru bez jakýchkoli citlivých údajů."""
@@ -98,6 +118,85 @@ def copytree(src,dst):
 def hashfile(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream,"sha256").hexdigest()
+
+
+def make_paperclip_ignore(source_root, stats=None):
+    """Vyloučí pouze nepodstatné cache, dočasné soubory a běhové logy ve složce paperclip."""
+    base = Path(source_root).resolve()
+
+    def _ignore(dirpath, names):
+        cur = Path(dirpath).resolve()
+        try:
+            rel = cur.relative_to(base).as_posix()
+        except ValueError:
+            return []
+        rel_norm = "" if rel == "." else rel
+        ignored = []
+        for name in names:
+            if name in PAPERCLIP_EXCLUDED_DIRNAMES:
+                ignored.append(name)
+                continue
+            child_rel = f"{rel_norm}/{name}" if rel_norm else name
+            if child_rel in PAPERCLIP_EXCLUDED_REL_PATHS:
+                ignored.append(name)
+                continue
+            parts = child_rel.split("/")
+            if (
+                len(parts) == 5
+                and parts[0] == "instances"
+                and parts[1] == "default"
+                and parts[2] == "companies"
+                and parts[4] in PAPERCLIP_EXCLUDED_COMPANY_DIRS
+            ):
+                ignored.append(name)
+        if stats is not None and ignored:
+            stats["skipped_dirs"] = int(stats.get("skipped_dirs", 0)) + len(ignored)
+        return ignored
+
+    return _ignore
+
+
+def copyfile_hashed(src, dst, root, sums, chunk_size=1024 * 1024):
+    """Zkopíruje soubor z src do dst, zachová metadata a za jedno čtení spočítá SHA-256."""
+    src_path = Path(src)
+    dst_path = Path(dst)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256()
+    with src_path.open("rb") as fin, dst_path.open("wb") as fout:
+        while True:
+            buf = fin.read(chunk_size)
+            if not buf:
+                break
+            fout.write(buf)
+            digest.update(buf)
+    shutil.copystat(src_path, dst_path, follow_symlinks=False)
+    sums[str(dst_path.relative_to(root))] = digest.hexdigest()
+
+
+def copytree_hashed(src, dst, root, sums, ignore=None):
+    """Rekurzivně zkopíruje strom bez dvojího čtení a rovnou doplní SHA-256 do sums."""
+    src_root = Path(src)
+    dst_root = Path(dst)
+    root_path = Path(root)
+
+    def _walk(cur_src, cur_dst):
+        cur_dst.mkdir(parents=True, exist_ok=True)
+        entries = sorted(os.scandir(cur_src), key=lambda e: e.name)
+        excluded = set(ignore(str(cur_src), [e.name for e in entries])) if ignore is not None else set()
+        for entry in entries:
+            if entry.name in excluded:
+                continue
+            src_item = cur_src / entry.name
+            dst_item = cur_dst / entry.name
+            if entry.is_symlink():
+                os.symlink(os.readlink(src_item), dst_item)
+            elif entry.is_dir(follow_symlinks=False):
+                _walk(src_item, dst_item)
+            elif entry.is_file(follow_symlinks=False):
+                copyfile_hashed(src_item, dst_item, root_path, sums)
+        shutil.copystat(cur_src, cur_dst, follow_symlinks=False)
+
+    _walk(src_root, dst_root)
 
 
 def collect_muj_profil(root, source_dir=None):
@@ -220,27 +319,28 @@ def collect(root):
     # Nejprve posbíráme všechny nedatabázové zdroje, aby PITR bod a export PostgreSQL
     # proběhly těsně před Restic snapshotem (minimalizace RPO odstupu transakce od snímku).
     t_sources = time.monotonic()
+    sums = {}
     with snapshot("polarita_zfs/data/incus/pool/containers/postgres-test") as src:
         inzenyring.sber(src/"rootfs",root/"inzenyring")
     with snapshot("polarita_zfs/vault") as src:
         target=root/"znalosti"
         target.mkdir()
         for name in (".git",*DOCS):
-            copytree(src/name,target/name)
-        shutil.copyfile(src/".gitignore",target/".gitignore")
+            copytree_hashed(src/name,target/name,root,sums)
+        copyfile_hashed(src/".gitignore",target/".gitignore",root,sums)
     with snapshot("polarita_zfs/data/vaultwarden") as src:
-        copytree(src/"test",root/"vaultwarden")
+        copytree_hashed(src/"test",root/"vaultwarden",root,sums)
     with snapshot("polarita_zfs/data/gitea") as src:
-        copytree(src/"test/git",root/"gitea")
+        copytree_hashed(src/"test/git",root/"gitea",root,sums)
         for name in ("lfs","attachments","avatars","repo-avatars","packages","repo-archive","actions_log","actions_artifacts"):
             extra=src/"test/data"/name
             if extra.is_dir():
-                copytree(extra,root/"gitea-data"/name)
+                copytree_hashed(extra,root/"gitea-data"/name,root,sums)
     with snapshot("polarita_zfs/data/legal-archive/test") as src:
         target=root/"legal-archive"
         target.mkdir()
         for area in provoz.hovory.uloz.AREAS:
-            copytree(src/area,target/area)
+            copytree_hashed(src/area,target/area,root,sums)
     collect_muj_profil(root)
     t_bao = time.monotonic()
     with provoz.manager() as admin:
@@ -279,24 +379,32 @@ def collect(root):
     chat.mkdir()
     with snapshot("polarita_zfs/data/zulip") as source:
         app = source / "aplikace"
-        shutil.copyfile(app / "zulip-secrets.conf", chat / "zulip-secrets.conf")
-        copytree(app / "uploads", chat / "uploads")
-    shutil.copyfile("/srv/polarita/infra/zulip-test/conf/pozice.json", chat / "pozice.json")
+        copyfile_hashed(app / "zulip-secrets.conf", chat / "zulip-secrets.conf", root, sums)
+        copytree_hashed(app / "uploads", chat / "uploads", root, sums)
+    copyfile_hashed("/srv/polarita/infra/zulip-test/conf/pozice.json", chat / "pozice.json", root, sums)
     (chat / "verze-obnovy").write_text("2\n")
+    t_pc = time.monotonic()
+    paperclip_stats = {"skipped_dirs": 0}
     with snapshot("polarita_zfs/data/paperclip") as source:
         target = root / "paperclip"
         target.mkdir()
-        shutil.copyfile(source / "pozice.json", target / "pozice.json")
+        copyfile_hashed(source / "pozice.json", target / "pozice.json", root, sums)
         if (source / "rozhodnuti.json").exists():
-            shutil.copyfile(source / "rozhodnuti.json", target / "rozhodnuti.json")
+            copyfile_hashed(source / "rozhodnuti.json", target / "rozhodnuti.json", root, sums)
         if (source / "finops.json").exists():
-            shutil.copyfile(source / "finops.json", target / "finops.json")
-        copytree(source / "test", target / "data")
+            copyfile_hashed(source / "finops.json", target / "finops.json", root, sums)
+        copytree_hashed(source / "test", target / "data", root, sums, ignore=make_paperclip_ignore(source / "test", paperclip_stats))
+    print(f"[sber] paperclip_optimalizace preskoceno_slozek={paperclip_stats['skipped_dirs']}", flush=True)
+    log_phase("paperclip_copy", t_pc)
     infrastruktura.collect(root, snapshot)
     log_phase("zdroje_pred_db", t_sources)
-    # Předběžné zahashování nedatabázových souborů ještě před vytvořením PITR bodu PostgreSQL.
+    # Dohashování pouze dosud nezaúčtovaných souborů před vytvořením PITR bodu PostgreSQL.
     t_hashes = time.monotonic()
-    sums={str(f.relative_to(root)):hashfile(f) for f in root.rglob("*") if not f.is_symlink() and f.is_file()}
+    for f in root.rglob("*"):
+        if not f.is_symlink() and f.is_file():
+            rel = str(f.relative_to(root))
+            if rel not in sums:
+                sums[rel] = hashfile(f)
     log_phase("hashovani_pred_db", t_hashes)
     # PostgreSQL logický export + čerstvý PITR WAL bod + minimální pgBackRest řetězec až na konci sběru.
     t_dump = time.monotonic()

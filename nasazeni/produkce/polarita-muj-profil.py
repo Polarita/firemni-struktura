@@ -51,6 +51,7 @@ METADATA_SOCK = "/srv/polarita/infra/metadata-test/api.sock"
 CMDK_JS_FILE = Path("/usr/local/lib/polarita-portal/kokpit-cmdk.js")
 HLAS_JS_FILE = Path("/usr/local/lib/polarita-portal/kokpit-hlas.js")
 HLAS_WORKLET_FILE = Path("/usr/local/lib/polarita-portal/kokpit-hlas-worklet.js")
+CHYBNIK_JS_FILE = Path("/usr/local/lib/polarita-portal/chybnik-widget.js")
 BRAND_LOGO_FILE = Path("/usr/local/lib/polarita-portal/brand/polarita-logo.jpg")
 
 import sys as _sys_portal
@@ -64,6 +65,7 @@ try:
     import kokpit_hlas  # type: ignore  # noqa: E402
 except ImportError:
     kokpit_hlas = None
+import chybnik  # type: ignore  # noqa: E402
 import polarita_vlna34_portal  # noqa: E402
 import polarita_dilensky_terminal  # noqa: E402
 
@@ -119,6 +121,53 @@ IAM_CRED_FILE = Path("/etc/polarita/iam-proxy/polarita-iam-sprava.cred")
 DB_LOCK = threading.Lock()
 AUDIT_LOCK = threading.Lock()
 SIP_LOCK = threading.Lock()
+CHYBNIK_AUTO_RL_LOCK = threading.Lock()
+CHYBNIK_AUTO_RL: dict[str, list[float]] = {}
+
+
+def _allow_chybnik_auto_event(
+    ident: str,
+    limit: int = 10,
+    window_s: float = 60.0,
+    *,
+    bucket: str = "auto",
+) -> bool:
+    now = time.monotonic()
+    key = f"{bucket}:{(ident or 'anon').strip().lower()}"
+    with CHYBNIK_AUTO_RL_LOCK:
+        if len(CHYBNIK_AUTO_RL) > 512:
+            stale = [k for k, ts in CHYBNIK_AUTO_RL.items() if not any(now - t < 300.0 for t in ts)]
+            for k in stale:
+                CHYBNIK_AUTO_RL.pop(k, None)
+        stamps = [t for t in CHYBNIK_AUTO_RL.get(key, []) if now - t < window_s]
+        if len(stamps) >= limit:
+            CHYBNIK_AUTO_RL[key] = stamps
+            return False
+        stamps.append(now)
+        CHYBNIK_AUTO_RL[key] = stamps
+        return True
+
+
+def _record_backend_500(exc: BaseException, url_path: str, reporter: str = "backend") -> str:
+    req_id = secrets.token_hex(8)
+    try:
+        init_db()
+        with DB_LOCK:
+            con = sqlite3.connect(DB_PATH)
+            try:
+                chybnik.capture_backend_exception(
+                    con,
+                    exc,
+                    app="portal",
+                    url=url_path,
+                    request_id=req_id,
+                    reporter_label=reporter,
+                )
+            finally:
+                con.close()
+    except Exception:
+        pass
+    return req_id
 
 # Katalog aplikací dostupných zaměstnancům dle kanceláře / typu
 APPS_CATALOG: dict[str, dict[str, str]] = {
@@ -138,6 +187,7 @@ APPS_CATALOG: dict[str, dict[str, str]] = {
     "lhutnik": {"title": "Lhůtník & revize", "url": "/lhutnik/", "desc": "Hlídání termínů revizí, kalibrací a kontrol"},
     "dohled": {"title": "Stav firemních služeb", "url": "/dohled", "desc": "Živý dohled serveru a kontejnerů (Checkmk)"},
     "planovac": {"title": "Plánovač úloh & sledované weby", "url": "/planovac", "desc": "Živý výpis všech pravidelných úloh (systemd, Moodle, Paperclip) a sledovaných úředních webů"},
+    "chyby": {"title": "Hlášení chyb", "url": "/chyby", "desc": "Odeslané i automaticky zachycené chyby (Gitea Issues + Paperclip)"},
     "moodle": {"title": "Akademie Polarita (Moodle)", "url": "https://akademie.polarita.cz/my/", "desc": "Školení BOZP, odborné kurzy a zkoušky"},
     "chatwoot": {"title": "Zákaznická podpora (Chatwoot)", "url": f"https://{TAILNET_HOST}:8453/", "desc": "Dotazy zákazníků a příchozí požadavky"},
     "traccar": {"title": "GPS flotila (Traccar)", "url": f"https://{TAILNET_HOST}:8454/", "desc": "Sledování firemních vozidel a kniha jízd"},
@@ -163,7 +213,7 @@ EXEC_APP_GROUPS: list[tuple[str, str, list[str]]] = [
     ("14", "Oddělení 14 — Elektro zakázky, revize, sklad a Akademie", ["spisy", "lhutnik", "svj", "van_wms", "bom_ce", "konfigurator", "moodle"]),
     ("15", "Oddělení 15 — Právo, normy a dokumenty", ["paperless", "vault"]),
     ("16", "Oddělení 16 — Finance, pošta a kancelář", ["posta", "ocr_faktur", "cashflow", "zulip", "chatwoot", "telefon_web", "vikunja"]),
-    ("17", "Oddělení 17 — IT, bezpečnost a dohled", ["gitea", "hesla", "kc_admin", "planovac"]),
+    ("17", "Oddělení 17 — IT, bezpečnost a dohled", ["gitea", "hesla", "kc_admin", "planovac", "chyby"]),
     ("18", "Oddělení 18 — HR, flotila a terén", ["traccar"]),
 ]
 
@@ -656,6 +706,7 @@ def init_db() -> None:
                 );
                 """
             )
+            chybnik.init_schema(con)
             con.commit()
         finally:
             con.close()
@@ -1338,6 +1389,7 @@ def render_profile_page(
     phone_web_url = f"{p}/telefon/seznam" if p else "/telefon"
     dohled_url = f"{p}/dohled" if p else "/dohled"
     planovac_url = f"{p}/planovac" if p else "/planovac"
+    chyby_url = f"{p}/chyby" if p else "/chyby"
     posta_url = f"{p}/posta" if p else "/posta"
     hovory_url = f"{p}/hovory" if p else "/hovory"
     ocr_faktur_url = f"{p}/ocr-faktur" if p else "/ocr-faktur"
@@ -1352,6 +1404,7 @@ def render_profile_page(
         "telefon_web": phone_web_url,
         "dohled": dohled_url,
         "planovac": planovac_url,
+        "chyby": chyby_url,
         "posta": posta_url,
         "hovory": hovory_url,
         "ocr_faktur": ocr_faktur_url,
@@ -1695,7 +1748,10 @@ def render_profile_page(
     top_right_extra = (
         ""
         if profile["is_executive"]
-        else f'<a class="btn btn-sec" href="{phone_web_url}" target="_blank" rel="noopener noreferrer">Telefonní seznam</a>'
+        else (
+            f'<a class="btn btn-sec" href="{esc(chyby_url)}" target="_blank" rel="noopener noreferrer">Hlášení chyb</a>'
+            f'<a class="btn btn-sec" href="{phone_web_url}" target="_blank" rel="noopener noreferrer">Telefonní seznam</a>'
+        )
     )
     return f"""<!doctype html>
 <html lang="cs">
@@ -1766,6 +1822,7 @@ def render_profile_page(
   </div>
   <script src="{p}/kokpit-cmdk.js" defer></script>
   <script src="{p}/kokpit-hlas.js" data-api-base="{p}/api/hlas" data-worklet-url="{p}/kokpit-hlas-worklet.js" defer></script>
+  <script src="{p}/chybnik-widget.js" data-api-base="{p}/api/chyby" data-app="portal" data-release="Polarita-5.6" defer></script>
 </body>
 </html>
 """
@@ -2142,6 +2199,7 @@ def render_dohled_page(
     </table>
   </div>
 </main>
+<script src="{esc(p)}/chybnik-widget.js" data-api-base="{esc(p)}/api/chyby" data-app="dohled" data-release="Polarita-5.6" defer></script>
 </body>
 </html>"""
 
@@ -3384,6 +3442,7 @@ def render_planovac_page(
     </table>
   </div>
 </main>
+<script src="{esc(p)}/chybnik-widget.js" data-api-base="{esc(p)}/api/chyby" data-app="planovac" data-release="Polarita-5.6" defer></script>
 </body>
 </html>"""
 
@@ -3687,6 +3746,101 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 self.send_json({"error": str(exc)}, status=500)
             return
 
+        if path == "/chybnik-widget.js":
+            try:
+                self.current_profile()
+                js_path = CHYBNIK_JS_FILE if CHYBNIK_JS_FILE.is_file() else (Path(__file__).resolve().parent / "chybnik-widget.js")
+                raw = js_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/javascript; charset=utf-8")
+                self.send_header("Cache-Control", "no-store, private")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except PermissionError as exc:
+                self.send_json({"error": str(exc)}, status=403)
+            except Exception as exc:
+                _record_backend_500(exc, path)
+                self.send_json({"error": str(exc)}, status=500)
+            return
+
+        if path == "/chyby":
+            try:
+                profile = self.current_profile()
+                qs = parse_qs(parsed.query)
+                flash_msg = (qs.get("flash") or [""])[0][:200]
+                init_db()
+                with DB_LOCK:
+                    con = sqlite3.connect(DB_PATH)
+                    try:
+                        body_html = chybnik.render_chybnik_html(
+                            con,
+                            prefix=prefix,
+                            can_resolve=_can_access_planovac(profile),
+                            release_tag=chybnik.ChybnikConfig.from_env().release,
+                            flash=flash_msg,
+                        )
+                    finally:
+                        con.close()
+                self.send_html(body_html, status=200)
+            except PermissionError as exc:
+                self.send_html(f"<h1>Přístup odepřen</h1><p>{html.escape(str(exc))}</p>", status=403)
+            except Exception as exc:
+                _record_backend_500(exc, path)
+                self.send_html(f"<h1>Chyba načtení hlášení chyb</h1><p>{html.escape(str(exc))}</p>", status=500)
+            return
+
+        if path == "/api/chyby":
+            try:
+                self.current_profile()
+                init_db()
+                with DB_LOCK:
+                    con = sqlite3.connect(DB_PATH)
+                    try:
+                        items = chybnik.list_issues(con)
+                    finally:
+                        con.close()
+                self.send_json({"ok": True, "issues": items}, status=200)
+            except PermissionError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=403)
+            except Exception as exc:
+                _record_backend_500(exc, path)
+                self.send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
+        m_att = re.fullmatch(r"/api/chyby/priloha/([1-9][0-9]*)", path)
+        if m_att:
+            try:
+                self.current_profile()
+                init_db()
+                with DB_LOCK:
+                    con = sqlite3.connect(DB_PATH)
+                    try:
+                        att = chybnik.get_attachment(con, int(m_att.group(1)))
+                    finally:
+                        con.close()
+                if att is None:
+                    self.send_json({"ok": False, "error": "Příloha nebyla nalezena."}, status=404)
+                    return
+                mime, raw_img = att
+                if mime not in chybnik.ALLOWED_SCREENSHOT_MIMES:
+                    self.send_json({"ok": False, "error": "Nepodporovaný typ přílohy."}, status=400)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Cache-Control", "no-store, private")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(raw_img)))
+                self.end_headers()
+                self.wfile.write(raw_img)
+            except PermissionError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=403)
+            except Exception as exc:
+                _record_backend_500(exc, path)
+                self.send_json({"ok": False, "error": str(exc)}, status=500)
+            return
+
         if path == "/api/hledat":
             try:
                 profile = self.current_profile()
@@ -3920,13 +4074,33 @@ class ProfilHandler(BaseHTTPRequestHandler):
         self.send_html("<h1>404 Nenalezeno</h1>", status=404)
 
     def do_POST(self) -> None:
-        origin_hdr = (self.headers.get("Origin") or "").strip().rstrip("/")
-        if origin_hdr and origin_hdr not in (PORTAL_ORIGIN.rstrip("/"), "https://firma.polarita.cz"):
-            self.send_html("<h1>Neplatný původ požadavku (CSRF)</h1>", status=403)
-            return
         parsed = urlparse(self.path)
         origin, prefix = self.host_context()
         path = self.normalize_route(parsed.path)
+
+        allowed_origins = {
+            PORTAL_ORIGIN.rstrip("/").lower(),
+            "https://firma.polarita.cz",
+            origin.rstrip("/").lower(),
+        }
+        origin_hdr = (self.headers.get("Origin") or "").strip().rstrip("/")
+        referer_hdr = (self.headers.get("Referer") or "").strip()
+        referer_origin = ""
+        if referer_hdr:
+            rp = urlparse(referer_hdr)
+            if rp.scheme and rp.netloc:
+                referer_origin = f"{rp.scheme.lower()}://{rp.netloc.lower()}".rstrip("/")
+        if origin_hdr:
+            if origin_hdr.lower() not in allowed_origins:
+                self.send_html("<h1>Neplatný původ požadavku (CSRF)</h1>", status=403)
+                return
+        elif referer_origin:
+            if referer_origin not in allowed_origins:
+                self.send_html("<h1>Neplatný původ požadavku (CSRF)</h1>", status=403)
+                return
+        elif path != "/jednoklik/potvrdit":
+            self.send_html("<h1>Chybí ověřený původ požadavku (CSRF)</h1>", status=403)
+            return
 
         try:
             profile = self.current_profile()
@@ -3981,6 +4155,89 @@ class ProfilHandler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     self.send_html(f"<h1>Chyba modulu Vlny 3+4</h1><p>{html.escape(str(exc))}</p>", status=500)
                 return
+
+        if path in ("/api/chyby/hlaseni", "/api/chyby/automaticky", "/api/chyby/vyresit"):
+            req_id = secrets.token_hex(8)
+            reporter = f"{profile.get('full_name') or ''} ({profile.get('employee_id') or '?'})".strip()
+            try:
+                clen = int(self.headers.get("Content-Length") or "0")
+                max_bytes = 2_600_000 if path == "/api/chyby/hlaseni" else 131_072
+                if clen < 0 or clen > max_bytes:
+                    self.send_json({"ok": False, "error": "Požadavek překračuje povolenou velikost."}, status=413)
+                    return
+                raw_bytes = self.rfile.read(clen) if clen > 0 else b"{}"
+                ctype = (self.headers.get("Content-Type") or "").lower()
+
+                if path == "/api/chyby/vyresit":
+                    if not _can_access_planovac(profile):
+                        self.send_json({"ok": False, "error": "Uzavírání chyb je dostupné pouze vedení a oddělení IT."}, status=403)
+                        return
+                    if "application/json" in ctype:
+                        body = json.loads(raw_bytes.decode("utf-8", errors="replace") or "{}")
+                    else:
+                        parsed_form = parse_qs(raw_bytes.decode("utf-8", errors="replace"))
+                        body = {k: v[0] for k, v in parsed_form.items()}
+                    issue_id_raw = body.get("issue_id")
+                    if not str(issue_id_raw or "").isdigit():
+                        raise ValueError("Chybí platné číslo chyby (issue_id).")
+                    init_db()
+                    with DB_LOCK:
+                        con = sqlite3.connect(DB_PATH)
+                        try:
+                            res = chybnik.resolve_issue(
+                                con,
+                                int(issue_id_raw),
+                                fix_commit_url=str(body.get("fix_commit_url") or ""),
+                                retest_result=str(body.get("retest_result") or ""),
+                                resolved_by=reporter,
+                            )
+                        finally:
+                            con.close()
+                    if "application/json" in ctype:
+                        self.send_json(res, status=200)
+                    else:
+                        target_chyby = f"{prefix}/chyby?flash=" + urlencode({"v": f"Chyba #{res['issue_id']} byla označena jako vyřešená."})[2:]
+                        self.send_response(303)
+                        self.send_header("Location", target_chyby)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
+
+                rl_key = profile.get("email") or profile.get("employee_id") or "anon"
+                if path == "/api/chyby/automaticky":
+                    if not _allow_chybnik_auto_event(str(rl_key), limit=10, window_s=60.0, bucket="auto"):
+                        self.send_json({"ok": False, "error": "Příliš mnoho automatických hlášení v krátkém čase."}, status=429)
+                        return
+                elif path == "/api/chyby/hlaseni":
+                    if not _allow_chybnik_auto_event(str(rl_key), limit=15, window_s=60.0, bucket="manual"):
+                        self.send_json({"ok": False, "error": "Příliš mnoho ručních hlášení v krátkém čase."}, status=429)
+                        return
+
+                body = json.loads(raw_bytes.decode("utf-8", errors="replace") or "{}")
+                source_kind = "auto_frontend" if path == "/api/chyby/automaticky" else "manual"
+                init_db()
+                with DB_LOCK:
+                    con = sqlite3.connect(DB_PATH)
+                    try:
+                        res = chybnik.record_report(
+                            con,
+                            body,
+                            source_kind=source_kind,
+                            reporter_label=reporter,
+                            request_id=req_id,
+                            async_paperclip=True,
+                        )
+                    finally:
+                        con.close()
+                self.send_json(res, status=200 if res.get("deduplicated") else 201)
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=400)
+            except LookupError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, status=404)
+            except Exception as exc:
+                _record_backend_500(exc, path, reporter=reporter)
+                self.send_json({"ok": False, "error": str(exc)}, status=500)
+            return
 
         if path in ("/api/hlas/token", "/api/hlas/tool"):
             try:
