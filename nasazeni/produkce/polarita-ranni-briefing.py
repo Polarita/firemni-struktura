@@ -797,7 +797,7 @@ def send_telegram_card(
     card: Mapping[str, str],
     *,
     telegram_bin: Path | str = DEFAULT_TELEGRAM_BIN,
-    timeout: float = 30.0,
+    timeout: float = 55.0,
 ) -> dict[str, Any]:
     """Odešle kartu přes `/usr/local/bin/polarita-telegram-posli <sluzba> <stav> <druh> [detail]`."""
     service = sanitize_telegram_service(str(card["service"]))
@@ -831,7 +831,7 @@ def call_brana(
     *,
     agent_id: str = BRIEFING_AGENT_ID,
     sock_path: Path | str = DEFAULT_BRANA_SOCK,
-    timeout: float = 30.0,
+    timeout: float = 55.0,
 ) -> Any:
     payload = {"app": app, "action": action, "args": args or {}, "agent_id": agent_id}
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -883,6 +883,10 @@ def _load_brana_creds(creds_file: str | None = None) -> dict[str, Any]:
     raise RuntimeError("Chybí soubor tajemství brana-creds.")
 
 
+def _is_timeout_exc(exc: BaseException) -> bool:
+    return isinstance(exc, (TimeoutError, socket.timeout)) or "timed out" in str(exc).lower()
+
+
 def send_zulip_briefing(
     content: str,
     *,
@@ -919,6 +923,11 @@ def send_zulip_briefing(
                 }
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"brana({pid}): {exc}")
+                if _is_timeout_exc(exc):
+                    raise RuntimeError(
+                        "Odeslání briefingu do Zulipu vypršelo (bez opakování kvůli ochraně před duplicitou): "
+                        + "; ".join(errors)
+                    ) from exc
                 if pid == FALLBACK_RELAY_AGENT_ID:
                     break
 
@@ -944,7 +953,7 @@ def send_zulip_briefing(
             ).encode("utf-8")
             req = urllib.request.Request(f"{ZULIP_BASE_URL}/messages", data=form_bytes, headers=headers, method="POST")
             try:
-                with urllib.request.urlopen(req, timeout=15) as resp:
+                with urllib.request.urlopen(req, timeout=45) as resp:
                     parsed = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
                 return {
                     "ok": True,
@@ -957,6 +966,8 @@ def send_zulip_briefing(
                 }
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"direct({pid}): {exc}")
+                if _is_timeout_exc(exc):
+                    break
     except Exception as exc:  # noqa: BLE001
         errors.append(f"creds: {exc}")
 

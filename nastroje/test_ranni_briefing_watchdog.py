@@ -287,6 +287,19 @@ class TestRanniBriefingB2(unittest.TestCase):
         self.assertEqual(attempted, ["3602", "3101"])
         self.assertEqual(res["delivered_agent_id"], "3101")
 
+        # Při timeoutu se Nesmí zkoušet fallback 3101 ani zulip-direct (ochrana proti duplicitním zprávám)
+        timeout_attempted: list[str] = []
+
+        def fake_brana_timeout(app, action, args, *, agent_id, sock_path):
+            timeout_attempted.append(agent_id)
+            raise RuntimeError("Volání brana.sock zulip.send_message selhalo: timed out")
+
+        with patch.object(self.mod.urllib.request, "urlopen") as mock_open:
+            with self.assertRaises(RuntimeError):
+                self.mod.send_zulip_briefing("Test zpráva", brana_fn=fake_brana_timeout)
+            mock_open.assert_not_called()
+        self.assertEqual(timeout_attempted, ["3602"])
+
     def test_send_telegram_card_invokes_positional_cli(self) -> None:
         card = self.mod.format_telegram_card(_sample_briefing_snapshot(healthy=True))
         with patch.object(self.mod.subprocess, "run") as mock_run:
@@ -851,6 +864,73 @@ class TestWatchdogInfraB3(unittest.TestCase):
                 self.assertEqual(len(seen_zulip), len(all_fps))
                 self.assertEqual(sorted(seen_tg), sorted(all_fps))
                 self.assertEqual(len(seen_tg), len(all_fps))
+
+
+class TestBranaZulipRbac3602(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.brana = _load_module("polarita_agent_brana_test", ROOT / "nasazeni" / "produkce" / "polarita-agent-brana.py")
+
+    def test_3602_has_write_only_exception_for_11_vedeni(self) -> None:
+        bots = {
+            pid: {"email": f"ai-{pid}-bot@polarita.test", "api_key": f"key-{pid}"}
+            for pid in ("3101", "3601", "3602", "3701")
+        }
+        engine = self.brana.BranaEngine({"zulip_bots": bots, "tailnet_host": "localhost"})
+
+        # 3602 smí poslat denní briefing do #11-vedeni (timeout >= 45s)
+        with patch.object(self.brana, "http_json", return_value={"result": "success", "id": 77}) as mock_http:
+            res = engine.handle_zulip(
+                "send_message",
+                {"stream": "11-vedeni", "topic": "denni-prehled", "content": "Ranní přehled"},
+                "3602",
+                "16",
+            )
+        self.assertEqual(res["stream"], "11-vedeni")
+        self.assertEqual(mock_http.call_args.kwargs["timeout"], 45)
+
+        # 3602 NESMÍ číst zprávy z #11-vedeni ani si kanál vypsat v list_streams
+        with self.assertRaises(PermissionError):
+            engine.handle_zulip("get_messages", {"stream": "11-vedeni"}, "3602", "16")
+        with patch.object(
+            self.brana,
+            "http_json",
+            return_value={
+                "subscriptions": [
+                    {"name": "11-vedeni", "stream_id": 11},
+                    {"name": "16-finance-a-kancelar", "stream_id": 16},
+                ]
+            },
+        ) as mock_list:
+            visible = engine.handle_zulip("list_streams", {}, "3602", "16")
+        self.assertEqual([s["name"] for s in visible], ["16-finance-a-kancelar"])
+        self.assertEqual(mock_list.call_args.kwargs["timeout"], 45)
+
+        with patch.object(self.brana, "http_json", return_value={"messages": []}) as mock_get:
+            engine.handle_zulip("get_messages", {"stream": "16-finance-a-kancelar"}, "3602", "16")
+        self.assertEqual(mock_get.call_args.kwargs["timeout"], 45)
+
+        # Chybějící bot pro pid nesmí tiše použít účet 3101 (fail-closed)
+        engine_no_3602 = self.brana.BranaEngine(
+            {"zulip_bots": {"3101": bots["3101"]}, "tailnet_host": "localhost"}
+        )
+        with self.assertRaises(PermissionError):
+            engine_no_3602.handle_zulip(
+                "send_message",
+                {"stream": "16-finance-a-kancelar", "topic": "test", "content": "ahoj"},
+                "3602",
+                "16",
+            )
+
+        # Jiní agenti mimo kancelář 11 (3601, 3701) NESMÍ do #11-vedeni ani psát
+        for other_pid, other_office in (("3601", "16"), ("3701", "17")):
+            with self.assertRaises(PermissionError):
+                engine.handle_zulip(
+                    "send_message",
+                    {"stream": "11-vedeni", "topic": "pokus", "content": "Neoprávněný zápis"},
+                    other_pid,
+                    other_office,
+                )
 
 
 if __name__ == "__main__":

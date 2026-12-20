@@ -161,6 +161,11 @@ OFFICE_STREAM: dict[str, str] = {
     "18": "18-hr-a-teren",
 }
 
+# Výslovné write-only výjimky pro doručování hlášení bez práva čtení cizího kanálu
+AGENT_EXTRA_WRITE_STREAMS: dict[str, frozenset[str]] = {
+    "3602": frozenset({"11-vedeni"}),
+}
+
 AUDIT_LOCK = threading.Lock()
 
 
@@ -513,9 +518,9 @@ class BranaEngine:
 
     # --- 2. ZULIP (Týmový chat) — pod vlastní identitou bota kanceláře ---
     def handle_zulip(self, action: str, args: dict, pid: str, office: str):
-        bot = self.zulip_bots.get(pid) or self.zulip_bots.get("3101")
+        bot = self.zulip_bots.get(pid)
         if not bot:
-            raise RuntimeError(f"Chybí Zulip bot pro agenta {pid}.")
+            raise PermissionError(f"Chybí Zulip bot pro agenta {pid} (FAIL_CLOSED).")
         auth = base64.b64encode(f"{bot['email']}:{bot['api_key']}".encode("utf-8")).decode("ascii")
         base = "http://127.0.0.1:18465/api/v1"
         hdrs = {
@@ -527,7 +532,7 @@ class BranaEngine:
         allowed_streams = set(OFFICE_STREAM.values()) | {"general"} if office == "11" else {own_stream, "general"}
 
         if action == "list_streams":
-            res = http_json(f"{base}/users/me/subscriptions", headers=hdrs)
+            res = http_json(f"{base}/users/me/subscriptions", headers=hdrs, timeout=45)
             subs = res.get("subscriptions", []) if isinstance(res, dict) else []
             return [{"name": s.get("name"), "stream_id": s.get("stream_id")} for s in subs if s.get("name") in allowed_streams]
         if action == "get_messages":
@@ -537,7 +542,7 @@ class BranaEngine:
             num = min(int(args.get("limit", 15)), 50)
             narrow = json.dumps([{"operator": "stream", "operand": stream}])
             qs = urllib.parse.urlencode({"anchor": "newest", "num_before": num, "num_after": 0, "narrow": narrow, "apply_markdown": "false"})
-            res = http_json(f"{base}/messages?{qs}", headers=hdrs)
+            res = http_json(f"{base}/messages?{qs}", headers=hdrs, timeout=45)
             msgs = res.get("messages", []) if isinstance(res, dict) else []
             return [
                 {
@@ -551,8 +556,9 @@ class BranaEngine:
             ]
         if action == "send_message":
             stream = str(args.get("stream") or own_stream)
-            if stream not in allowed_streams:
-                raise PermissionError(f"Agent {pid} nesmí psát do cizího kanálu '{stream}' (povolené: {sorted(allowed_streams)}).")
+            allowed_write_streams = allowed_streams | set(AGENT_EXTRA_WRITE_STREAMS.get(pid, ()))
+            if stream not in allowed_write_streams:
+                raise PermissionError(f"Agent {pid} nesmí psát do cizího kanálu '{stream}' (povolené: {sorted(allowed_write_streams)}).")
             topic = str(args.get("topic") or "Hlášení")[:60]
             content = str(args.get("content") or "").strip()
             if not content:
@@ -562,6 +568,7 @@ class BranaEngine:
                 method="POST",
                 headers=hdrs,
                 form={"type": "stream", "to": stream, "topic": topic, "content": content[:4000]},
+                timeout=45,
             )
             return {"result": res.get("result"), "id": res.get("id"), "stream": stream, "topic": topic, "sender": bot["email"]}
         raise ValueError(f"Zulip nepodporuje akci '{action}'.")
