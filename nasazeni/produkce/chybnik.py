@@ -234,7 +234,7 @@ class ChybnikConfig:
     gitea_cred_name: str = "gitea-sprava"
     gitea_token_file: str = ""
     gitea_ca_file: str = ""
-    release: str = "Polarita-5.6"
+    release: str = "Polarita-5.7"
     paperclip_dispatch_cmd: str = ""
     paperclip_company_id: str = ""
     paperclip_agent_id: str = ""
@@ -250,7 +250,7 @@ class ChybnikConfig:
             gitea_cred_name=os.environ.get("CHYBNIK_GITEA_CRED_NAME", "gitea-sprava").strip(),
             gitea_token_file=os.environ.get("CHYBNIK_GITEA_TOKEN_FILE", "").strip(),
             gitea_ca_file=os.environ.get("CHYBNIK_GITEA_CA_FILE", "").strip(),
-            release=os.environ.get("CHYBNIK_RELEASE", "Polarita-5.6").strip() or "Polarita-5.6",
+            release=os.environ.get("CHYBNIK_RELEASE", "Polarita-5.7").strip() or "Polarita-5.7",
             paperclip_dispatch_cmd=os.environ.get("CHYBNIK_PAPERCLIP_DISPATCH_CMD", "").strip(),
             paperclip_company_id=os.environ.get("CHYBNIK_PAPERCLIP_COMPANY_ID", "").strip(),
             paperclip_agent_id=os.environ.get("CHYBNIK_PAPERCLIP_AGENT_ID", "").strip(),
@@ -284,7 +284,7 @@ def init_schema(con: sqlite3.Connection) -> None:
             status TEXT NOT NULL DEFAULT 'open',
             source_group TEXT NOT NULL DEFAULT 'manual',
             app TEXT NOT NULL DEFAULT 'portal',
-            release_tag TEXT NOT NULL DEFAULT 'Polarita-5.6',
+            release_tag TEXT NOT NULL DEFAULT 'Polarita-5.7',
             severity TEXT NOT NULL DEFAULT 'stredni',
             title TEXT NOT NULL,
             description TEXT NOT NULL DEFAULT '',
@@ -941,7 +941,7 @@ def render_chybnik_html(
     *,
     prefix: str = "",
     can_resolve: bool = False,
-    release_tag: str = "Polarita-5.6",
+    release_tag: str = "Polarita-5.7",
     flash: str = "",
 ) -> str:
     """Vykreslí živý přehled nahlášených a automaticky zachycených chyb."""

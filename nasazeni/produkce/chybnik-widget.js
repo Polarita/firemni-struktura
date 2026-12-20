@@ -5,7 +5,7 @@
   var scriptEl = document.currentScript;
   var apiBase = (scriptEl && scriptEl.getAttribute("data-api-base")) || "/api/chyby";
   var appName = (scriptEl && scriptEl.getAttribute("data-app")) || "portal";
-  var releaseTag = (scriptEl && scriptEl.getAttribute("data-release")) || "Polarita-5.6";
+  var releaseTag = (scriptEl && scriptEl.getAttribute("data-release")) || "Polarita-5.7";
 
   var MAX_LOGS = 30;
   var MAX_SHOT_BYTES = 1572864;

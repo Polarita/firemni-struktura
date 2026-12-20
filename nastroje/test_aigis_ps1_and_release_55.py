@@ -1,4 +1,4 @@
-"""Regresní testy pro vydání Polarita-5.6:
+"""Regresní testy pro vydání Polarita-5.7:
 1. Nativní kontrola PowerShellu (.ps1) v Aigis obrazu (jazyky.py, kontrola-ps1.ps1, runner-pwsh.py, sestav.sh, zkouska.py).
 2. Archivace jednou sestaveného vydání před publikací, přísná obnova vydání (obnova-vydani.yml s filter=all) a dvousložkové verzování (5.5, další 5.6; bez setinek).
 """

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regresní a adversariální testy pro vlnu H-2 vydání Polarita-5.6.
+"""Regresní a adversariální testy pro vlnu H-2 vydání Polarita-5.7.
 
 Ověřuje všech 6 nálezů z auditu Polarita-audit-5.2.pdf (str. 5–8):
   1. P1-06: Jednotný výpočet otisku archu (import i čtení), synchronizace nevyužitých termínů (0 výsledků),

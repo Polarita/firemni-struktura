@@ -863,7 +863,7 @@ class TestM10VoiceAgent(unittest.TestCase):
         self.assertGreaterEqual(len(silence_frames), 8)
 
     def test_gemini_live_connect_failure_emits_audible_tone_and_clean_termination(self) -> None:
-        """Regrese P2-16 (Polarita-5.6): při selhání spojení na Gemini Live musí přijít nenulový slyšitelný PCM tón a korektní ukončení AudioSocketu."""
+        """Regrese P2-16 (Polarita-5.7): při selhání spojení na Gemini Live musí přijít nenulový slyšitelný PCM tón a korektní ukončení AudioSocketu."""
         # 1. Ověř samotný generátor tónu pro normalizovanou (0..1) i 16bitovou PCM amplitudu.
         tone_norm = voice_agent.synthesize_pcm_tone(sample_rate=8000, duration_ms=160, freq_hz=425.0, amplitude=0.18)
         samples_norm = voice_agent._unpack_pcm_s16le(tone_norm)

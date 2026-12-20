@@ -1822,7 +1822,7 @@ def render_profile_page(
   </div>
   <script src="{p}/kokpit-cmdk.js" defer></script>
   <script src="{p}/kokpit-hlas.js" data-api-base="{p}/api/hlas" data-worklet-url="{p}/kokpit-hlas-worklet.js" defer></script>
-  <script src="{p}/chybnik-widget.js" data-api-base="{p}/api/chyby" data-app="portal" data-release="Polarita-5.6" defer></script>
+  <script src="{p}/chybnik-widget.js" data-api-base="{p}/api/chyby" data-app="portal" data-release="Polarita-5.7" defer></script>
 </body>
 </html>
 """
@@ -2199,7 +2199,7 @@ def render_dohled_page(
     </table>
   </div>
 </main>
-<script src="{esc(p)}/chybnik-widget.js" data-api-base="{esc(p)}/api/chyby" data-app="dohled" data-release="Polarita-5.6" defer></script>
+<script src="{esc(p)}/chybnik-widget.js" data-api-base="{esc(p)}/api/chyby" data-app="dohled" data-release="Polarita-5.7" defer></script>
 </body>
 </html>"""
 
@@ -3442,7 +3442,7 @@ def render_planovac_page(
     </table>
   </div>
 </main>
-<script src="{esc(p)}/chybnik-widget.js" data-api-base="{esc(p)}/api/chyby" data-app="planovac" data-release="Polarita-5.6" defer></script>
+<script src="{esc(p)}/chybnik-widget.js" data-api-base="{esc(p)}/api/chyby" data-app="planovac" data-release="Polarita-5.7" defer></script>
 </body>
 </html>"""
 

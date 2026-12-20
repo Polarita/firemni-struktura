@@ -139,7 +139,7 @@ class TestChybnikCoreAndSecurity(unittest.TestCase):
             gitea_owner="spravce",
             gitea_repo="test-repo",
             gitea_user="bot",
-            release="Polarita-5.6",
+            release="Polarita-5.7",
         )
 
     def tearDown(self) -> None:
