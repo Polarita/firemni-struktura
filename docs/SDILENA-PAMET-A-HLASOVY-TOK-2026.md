@@ -19,8 +19,8 @@ Kognitivní paměť je zcela oddělena od kontejneru `voice-agent` i od aplikac�
 - **Anti-poisoning a RBAC mimo LLM:**
   - `TRUST_UNTRUSTED` vstup (neznámý/neověřený externí volající) má **zakázaný zápis** do sémantické paměti (`HTTP 403`).
   - Privilegované kanceláře (`11` vedení, `16` finance/kancelář, `17` IT) mohou číst surové `voice_call` epizody; ostatní oddělení (`12`–`15`, `18`) dostávají na `voice_call` i cizí oddělení `HTTP 403`.
-- **MCP vystavení pro všech 20 `ai` agentů ([polarita-agent-brana.py](../nasazeni/produkce/polarita-agent-brana.py)):**
-  - Přes unix socket `/run/pol-agent-brana/brana.sock` je registrována aplikace `memory` se schopnostmi `recent_episodes`, `search_episodes`, `search_facts`, `record_fact` a s totožným RBAC vynucením na straně brány i služby `memory`.
+- **MCP vystavení pro všech 20 `ai` agentů ([polarita-agent-brana.py](../nasazeni/produkce/polarita-agent-brana.py) a [polarita-brana-mcp.py](../nasazeni/produkce/polarita-brana-mcp.py)):**
+  - Přes unix socket `/run/pol-agent-brana/brana.sock` a uvnitř `paperclip-test` přes `/usr/local/bin/polarita-brana-mcp --all` je pro všech 20 `ai` agentů (vč. sekce 7 v `AGENTS.md`) registrován MCP nástroj `memory` se schopnostmi `recent_episodes`, `search_episodes`, `search_facts`, `record_fact` a s tvrdým RBAC vynucením na straně MCP i služby `memory`.
 
 ---
 
@@ -32,7 +32,7 @@ Veškerá logika identity volajícího, zakládání úkolů i práce s pamětí
 2. **`POST /executive-activity` (`get_recent_executive_activity`):** Fail-closed kontrola (jakékoli jiné číslo nebo jiná linka než `3101`/`3602` končí `HTTP 403`). Vrací sloučený živý přehled z `memory`, `db_paperclip.issues` a `polarita_vlna34.voice_callbacks`.
 3. **`POST /voice-case` (`create_or_update_voice_case`):** Jediný zdroj pravdy pro založení nebo doplnění případu během hovoru:
    - respektuje výslovné `target_agent_id` z hovoru (nepřepisuje jej pokusem regexu po skončení hovoru),
-   - založí právě **1** Paperclip tiket (`db_paperclip.issues`) nebo přidá komentář do existujícího (`issue_comments`),
+   - založí právě **1** Paperclip tiket (`db_paperclip.issues`) přes živé HTTP API Paperclipu v `paperclip-test` (`POST /api/companies/.../issues`, s okamžitým nativním probuzením agenta; při nedostupnosti API provede SQL zápis do `issues` i `agent_wakeup_requests` s `reason='issue_assigned'`) nebo přidá komentář do existujícího (`issue_comments`),
    - zapíše/aktualizuje `polarita_vlna34.voice_call_tasks` a epizodu v `memory`,
    - při `request_callback=true` a ověřeném jednateli (`TRUST_OWNER_VOICE`) vloží požadavek do `polarita_vlna34.voice_callbacks` (`PENDING_WORK`) a odešle okamžité potvrzení do Telegramu (`VOICE_BRIEF`).
 4. **Deduplikace po zavěšení (`record_post_call_task`):** Po skončení hovoru převezme `active_voice_case` z proběhlého hovoru (příp. ze záznamu `voice_call_tasks`), nezakládá druhý duplicitní tiket a celý přepis připojí jako chronologický komentář ke stejnému tiketu + uloží epizodu do `memory`.
@@ -54,5 +54,5 @@ Veškerá logika identity volajícího, zakládání úkolů i práce s pamětí
 ## 4. Doprovodné opravy stability a bezpečnosti (prosinec 2026)
 
 1. **Paperclip `spawn E2BIG` ([oprav-paperclip-gemini-e2big.py](../nasazeni/produkce/oprav-paperclip-gemini-e2big.py)):** Omezena délka `wakePrompt` (`24 000` znaků) a celkového UTF-8 `--prompt` argumentu (`96 000` B) v adaptéru `@paperclipai/adapter-gemini-local`, aby velké prompty neshazovaly spouštění agentů chybou `Argument list too long`.
-2. **`polarita-fect3d` (`sandbox-airgap`) ([polarita-fect3d-daemon.py](../nasazeni/produkce/polarita-fect3d-daemon.py)):** Opraveno mapování cest `.quarantine` na reálný airgap adresář `/var/spool/voice-in`.
+2. **`polarita-fect3d` (`sandbox-airgap`) ([polarita-fect3d-daemon.py](../nasazeni/produkce/polarita-fect3d-daemon.py)):** Opraveno mapování cest `.quarantine` na reálný airgap adresář `/var/spool/voice-in`; zadržené hovory z 20.–21. 12. úspěšně do-přepsány do `/srv/polarita/data/voice-transcripts/`.
 3. **Oprávnění přepisů a portálu `/hovory`:** `_user_can_access_hovory` v [polarita_vlna34_portal.py](../nasazeni/produkce/polarita_vlna34_portal.py) opraveno na přísné fail-closed při prázdném profilu nebo chybějících skupinách; soubor `/var/lib/polarita-voice-agent/live-calls.jsonl` držen s právy `0640`.

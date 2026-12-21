@@ -338,6 +338,75 @@ class TestMemoryAndVoiceFlow2026(unittest.TestCase):
         self.assertIn("clampUtf8Arg", patched_once)
         self.assertEqual(e2big.patch_execute_js(patched_once), patched_once)
 
+    def test_brana_mcp_memory_tool_and_paperclip_wakeup(self) -> None:
+        brana_mcp = _load_hyphen_module("polarita_brana_mcp", "polarita-brana-mcp.py")
+        all_actions = ["recent_episodes", "search_episodes", "search_facts", "record_fact"]
+
+        tools_rw = brana_mcp.build_tools_for_agent(
+            True,
+            None,
+            "3101",
+            brana_caller=lambda req: {"ok": True, "read_only": False, "apps": {"memory": all_actions}},
+        )
+        self.assertEqual(len(tools_rw), 1)
+        mem_rw = tools_rw[0]
+        self.assertEqual(mem_rw["name"], "memory")
+        self.assertEqual(mem_rw["inputSchema"]["properties"]["action"]["enum"], all_actions)
+        self.assertIn("subject", mem_rw["inputSchema"]["properties"])
+
+        # Read-only agent nesmí dostat zápisovou akci ani zápisové parametry
+        tools_ro = brana_mcp.build_tools_for_agent(
+            True,
+            None,
+            "3601",
+            brana_caller=lambda req: {
+                "ok": True,
+                "read_only": True,
+                "apps": {"memory": ["recent_episodes", "search_episodes", "search_facts"]},
+            },
+        )
+        self.assertEqual(len(tools_ro), 1)
+        mem_ro = tools_ro[0]
+        self.assertNotIn("record_fact", mem_ro["inputSchema"]["properties"]["action"]["enum"])
+        for forbidden_prop in ("subject", "predicate", "object_value"):
+            self.assertNotIn(forbidden_prop, mem_ro["inputSchema"]["properties"])
+
+        # create_paperclip_issue_for_call: HTTP API cesta vs. SQL fallback s agent_wakeup_requests
+        fake_proc = mock.Mock(returncode=0, stdout=json.dumps({"identifier": "POL-999"}).encode("utf-8"))
+        with (
+            mock.patch.object(
+                voice_hub,
+                "_psql_query_json",
+                return_value=[{"agent_uuid": "11111111-1111-1111-1111-111111111111", "session_token": "tok-test"}],
+            ),
+            mock.patch.object(voice_hub.subprocess, "run", return_value=fake_proc) as run_mock,
+        ):
+            ident_http = voice_hub.create_paperclip_issue_for_call(
+                title="Test HTTP Wakeup",
+                description="Zadání přes živé API.",
+                owner_agent_id="3703",
+                priority="P2",
+                use_http_api=True,
+            )
+        self.assertEqual(ident_http, "POL-999")
+        self.assertTrue(run_mock.called)
+
+        captured_sql: list[str] = []
+        with mock.patch.object(voice_hub, "_psql_exec", side_effect=lambda db, sql, **kw: captured_sql.append(sql) or "POL-1000"):
+            ident_sql = voice_hub.create_paperclip_issue_for_call(
+                title="Test SQL Fallback",
+                description="Záložní cesta.",
+                owner_agent_id="3703",
+                priority="P1",
+                use_http_api=False,
+            )
+        self.assertEqual(ident_sql, "POL-1000")
+        self.assertEqual(len(captured_sql), 1)
+        self.assertIn("UPDATE companies", captured_sql[0])
+        self.assertIn("issue_counter", captured_sql[0])
+        self.assertIn("INSERT INTO agent_wakeup_requests", captured_sql[0])
+        self.assertIn("'issue_assigned'", captured_sql[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -297,6 +297,40 @@ APP_TOOLS: dict[str, list[dict]] = {
             },
         }
     ],
+    "memory": [
+        {
+            "name": "call",
+            "description": (
+                "Sdílená firemní CoALA paměť Polarity (izolovaná podle kanceláře): "
+                "recent_episodes(hours?, limit?, query?, source_type?, office_scope?), "
+                "search_episodes(query, hours?, limit?, source_type?, office_scope?), "
+                "search_facts(query?, limit?, office_scope?, as_of?), "
+                "record_fact(subject, predicate, object_value, office_scope?)."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["recent_episodes", "search_episodes", "search_facts", "record_fact"],
+                    },
+                    "query": {"type": "string"},
+                    "source_type": {
+                        "type": "string",
+                        "enum": ["voice_call", "voice_callback", "paperclip_issue", "decision", "system"],
+                    },
+                    "office_scope": {"type": "string"},
+                    "hours": {"type": "integer"},
+                    "limit": {"type": "integer"},
+                    "as_of": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "predicate": {"type": "string"},
+                    "object_value": {"type": "string"},
+                },
+            },
+        }
+    ],
 }
 
 WRITE_ACTION_NAMES: set[str] = {
@@ -311,6 +345,7 @@ WRITE_ACTION_NAMES: set[str] = {
     "propose_stream_note",
     "propose_deadline_alert",
     "propose_stock_issue",
+    "record_fact",
 }
 
 
@@ -328,7 +363,7 @@ def filter_tool_schema(app: str, allowed_actions: list[str], tool_name: str, rea
     has_write = any(a in WRITE_ACTION_NAMES for a in valid_enum)
     if not has_write:
         # Pro Read-Only agenta odstraň i parametry používané výhradně pro zápis/návrhy
-        for prop_key in ("validate_only", "reason", "klient_id", "objekt_id", "zarizeni_id", "zdroj", "titulek", "detail", "odkaz", "datum_do", "poznamka", "sku", "quantity", "unit", "warehouse", "note", "content", "topic", "title", "description", "priority", "due_date", "done", "body"):
+        for prop_key in ("validate_only", "reason", "klient_id", "objekt_id", "zarizeni_id", "zdroj", "titulek", "detail", "odkaz", "datum_do", "poznamka", "sku", "quantity", "unit", "warehouse", "note", "content", "topic", "title", "description", "priority", "due_date", "done", "body", "subject", "predicate", "object_value"):
             tool["inputSchema"]["properties"].pop(prop_key, None)
         base_desc = tool["description"].split(":", 1)[0]
         badge = " [READ-ONLY]" if read_only else ""

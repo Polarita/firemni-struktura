@@ -55,6 +55,8 @@ DEFAULT_TOKEN_FILE = os.environ.get("POLARITA_VOICE_HUB_TOKEN_FILE", "/run/polar
 DEFAULT_BRANA_SOCK = os.environ.get("POLARITA_BRANA_SOCK", "/run/pol-agent-brana/brana.sock")
 DEFAULT_ASTERISK_CT = os.environ.get("POLARITA_ASTERISK_CT", "asterisk-test")
 DEFAULT_POSTGRES_CT = os.environ.get("POLARITA_POSTGRES_CT", "postgres-test")
+DEFAULT_PAPERCLIP_CT = os.environ.get("POLARITA_PAPERCLIP_CT", "paperclip-test")
+DEFAULT_PAPERCLIP_HOST = os.environ.get("POLARITA_PAPERCLIP_HOST", "127.0.0.1:3100")
 DEFAULT_COMPANY_ID = os.environ.get("POLARITA_COMPANY_ID", "13f88077-751a-43e1-9b84-3f49b02242a3")
 DEFAULT_MEMORY_HOST = os.environ.get("POLARITA_MEMORY_HOST", "10.239.32.30")
 DEFAULT_MEMORY_PORT = int(os.environ.get("POLARITA_MEMORY_PORT", "8710"))
@@ -1723,20 +1725,115 @@ def create_paperclip_issue_for_call(
     owner_agent_id: str,
     priority: str,
     postgres_ct: str = DEFAULT_POSTGRES_CT,
+    paperclip_ct: str = DEFAULT_PAPERCLIP_CT,
+    paperclip_host: str = DEFAULT_PAPERCLIP_HOST,
+    use_http_api: bool = True,
 ) -> str | None:
-    """Založí sledovatelný tiket v `db_paperclip` přiřazený příslušnému `ai` zaměstnanci."""
+    """Založí tiket v Paperclipu přes živé HTTP API (okamžitý wakeup agenta), příp. SQL + agent_wakeup_requests fallback."""
     pc_prio = {"P1": "urgent", "P2": "high", "P3": "medium"}.get(priority, "medium")
+
+    if use_http_api:
+        meta_sql = f"""
+SELECT COALESCE(json_agg(t), '[]'::json)::text
+FROM (
+    SELECT
+        (
+            SELECT id::text FROM agents
+            WHERE company_id = {_sql_lit(DEFAULT_COMPANY_ID)}
+              AND (
+                  metadata->>'polaritaId' = {_sql_lit(owner_agent_id)}
+                  OR name ILIKE {_sql_lit(owner_agent_id + '%')}
+                  OR metadata::text ILIKE {_sql_lit('%' + owner_agent_id + '%')}
+              )
+            LIMIT 1
+        ) AS agent_uuid,
+        (
+            SELECT token FROM session
+            WHERE user_id = '5P0M7QzuIu3w5g4Qser9Ns3ANT9A6QXZ'
+              AND expires_at > NOW()
+            ORDER BY expires_at DESC
+            LIMIT 1
+        ) AS session_token
+) t;
+"""
+        try:
+            meta_rows = _psql_query_json("db_paperclip", meta_sql, postgres_ct=postgres_ct)
+            meta = meta_rows[0] if isinstance(meta_rows, list) and meta_rows else {}
+            agent_uuid = str(meta.get("agent_uuid") or "").strip()
+            session_tok = str(meta.get("session_token") or "").strip()
+            if agent_uuid and session_tok:
+                helper = (
+                    "import base64, hashlib, hmac, http.client, json, sys, urllib.parse\n"
+                    "req = json.loads(sys.stdin.read())\n"
+                    "secret = open('/run/secrets/paperclip-auth', 'r', encoding='utf-8').read().strip()\n"
+                    "tok = req['token']\n"
+                    "sig = base64.b64encode(hmac.new(secret.encode(), tok.encode(), hashlib.sha256).digest()).decode()\n"
+                    "val = tok + '.' + urllib.parse.quote(sig, safe='')\n"
+                    "cookie = f'paperclip-default.session_token={val}; __Secure-paperclip-default.session_token={val}'\n"
+                    "conn = http.client.HTTPConnection('127.0.0.1', 3100, timeout=25)\n"
+                    "host = req['host']\n"
+                    "scheme = 'http' if host.startswith(('127.0.0.1', 'localhost')) else 'https'\n"
+                    "hdrs = {'Host': host, 'Origin': scheme + '://' + host, 'X-Forwarded-Proto': scheme, "
+                    "'Accept': 'application/json', 'Content-Type': 'application/json', 'Cookie': cookie}\n"
+                    "conn.request('POST', req['path'], json.dumps(req['body']).encode('utf-8'), hdrs)\n"
+                    "resp = conn.getresponse()\n"
+                    "raw = resp.read().decode('utf-8', errors='replace')\n"
+                    "if resp.status >= 400:\n"
+                    "    raise SystemExit(f'HTTP {resp.status}')\n"
+                    "print(raw)\n"
+                )
+                req_payload = {
+                    "token": session_tok,
+                    "host": paperclip_host,
+                    "path": f"/api/companies/{DEFAULT_COMPANY_ID}/issues",
+                    "body": {
+                        "title": title[:200],
+                        "description": description[:6000],
+                        "status": "todo",
+                        "priority": pc_prio,
+                        "assigneeAgentId": agent_uuid,
+                    },
+                }
+                proc = subprocess.run(
+                    ["incus", "exec", "-T", paperclip_ct, "--", "python3", "-c", helper],
+                    input=json.dumps(req_payload, ensure_ascii=False).encode("utf-8"),
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    created = json.loads(proc.stdout.decode("utf-8", errors="replace"))
+                    ident = str(created.get("identifier") or "").strip()
+                    if ident:
+                        return ident
+                err_hint = proc.stderr.decode("utf-8", errors="replace").strip()[:200]
+                print(
+                    f"Paperclip HTTP API rc={proc.returncode} ({owner_agent_id}): {err_hint}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"Paperclip HTTP API fallback na SQL ({owner_agent_id}): {type(exc).__name__}", file=sys.stderr, flush=True)
+
     sql = f"""
 WITH agent_row AS (
     SELECT id FROM agents
     WHERE company_id = {_sql_lit(DEFAULT_COMPANY_ID)}
-      AND (name ILIKE {_sql_lit(owner_agent_id + '%')} OR metadata::text ILIKE {_sql_lit('%' + owner_agent_id + '%')})
+      AND (
+          metadata->>'polaritaId' = {_sql_lit(owner_agent_id)}
+          OR name ILIKE {_sql_lit(owner_agent_id + '%')}
+          OR metadata::text ILIKE {_sql_lit('%' + owner_agent_id + '%')}
+      )
     LIMIT 1
 ),
 next_num AS (
-    SELECT COALESCE(MAX(issue_number), 0) + 1 AS num
-    FROM issues
-    WHERE company_id = {_sql_lit(DEFAULT_COMPANY_ID)}
+    UPDATE companies
+    SET issue_counter = GREATEST(
+        issue_counter,
+        COALESCE((SELECT MAX(issue_number) FROM issues WHERE company_id = {_sql_lit(DEFAULT_COMPANY_ID)}), 0)
+    ) + 1
+    WHERE id = {_sql_lit(DEFAULT_COMPANY_ID)}
+    RETURNING issue_counter AS num
 ),
 inserted AS (
     INSERT INTO issues (
@@ -1755,7 +1852,25 @@ inserted AS (
         NOW(),
         NOW()
     FROM next_num
-    RETURNING identifier
+    RETURNING id, identifier, assignee_agent_id
+),
+wake AS (
+    INSERT INTO agent_wakeup_requests (
+        company_id, agent_id, source, trigger_detail, reason,
+        payload, status, requested_by_actor_type, requested_by_actor_id
+    )
+    SELECT
+        {_sql_lit(DEFAULT_COMPANY_ID)},
+        inserted.assignee_agent_id,
+        'assignment',
+        'system',
+        'issue_assigned',
+        jsonb_build_object('issueId', inserted.id::text),
+        'queued',
+        'system',
+        'polarita-voice-hub'
+    FROM inserted
+    WHERE inserted.assignee_agent_id IS NOT NULL
 )
 SELECT identifier FROM inserted;
 """
