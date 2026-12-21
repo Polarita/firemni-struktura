@@ -56,3 +56,11 @@
 - **Šifrovaná tajemství:** Všechna SIP hesla a PINy hlasových schránek jsou uloženy výhradně šifrovaně v `/etc/polarita/asterisk/sip-creds.cred` (`systemd-creds`, `0600`).
 - **Nastavení telefonu 1 QR kódem:** Každý zaměstnanec a partner si po přihlášení přes Keycloak SSO otevře `https://firma.polarita.cz/` a vygeneruje jednorázový 5minutový *burn-after-read* QR kód (`python3-segno` + `transient_provisioning=1`) pro **Linphone**.
 - **Záznam hovorů a soukromí:** Nahrávky v `/var/spool/asterisk/monitor/` běží ve stereu (`-in.wav` / `-out.wav`); interní hovory ani kanál zaměstnance nikdy nepodléhají emoční analýze.
+
+---
+
+## 3. Živý hlasový tok jednatele, sdílená paměť a zpětná volání (`polarita-agent-callback`)
+
+- **Kontext zpětného volání v dialplánu (`/etc/asterisk/extensions_voice_agent.conf`):** Kontext `[polarita-agent-callback]` přijímá interně vygenerované `.call` žádosti ze služby `polarita-voice-hub` (`10.239.32.1:18212`), spouští stereo záznam `MixMonitor` (`polarita-cb-${AGENT_ID}-...`) a spojuje hovor přes `AudioSocket` s `voice-agent` (`10.239.32.29:9092`) pod UUID `0000<agent>-0000-4000-8005-<hex12>`.
+- **Decoupled Initiation:** Odchozí zpětné volání nikdy nepřijímá libovolné telefonní číslo — cílovou linku/zálohu `PJSIP` bere `polarita_voice_hub.py` výhradně z aktuálního ověřeného účtu `STAT` v Keycloaku a `/etc/polarita/voice-hub/prijemci.json`.
+- **Sdílená paměť a detailní tok:** Kompletní popis izolovaného kontejneru `memory` (`10.239.32.30`), nástrojů `get_recent_executive_activity` / `create_or_update_voice_case`, stavového stroje `polarita_vlna34.voice_callbacks` a Telegram potvrzení `VOICE_BRIEF` je uveden v [SDILENA-PAMET-A-HLASOVY-TOK-2026.md](../../docs/SDILENA-PAMET-A-HLASOVY-TOK-2026.md).

@@ -37,6 +37,7 @@ from typing import Any
 import urllib.parse
 
 DEFAULT_SPOOL_DIR = Path(os.environ.get("POLARITA_VOICE_SPOOL", "/srv/polarita/data/voice-spool"))
+DEFAULT_AIRGAP_SPOOL_DIR = Path(os.environ.get("POLARITA_AIRGAP_SPOOL", "/var/spool/voice-in"))
 DEFAULT_TRANSCRIPTS_DIR = Path(os.environ.get("POLARITA_VOICE_TRANSCRIPTS", "/srv/polarita/data/voice-transcripts"))
 DEFAULT_METADATA_SOCK = Path(os.environ.get("POLARITA_METADATA_SOCK", "/srv/polarita/infra/metadata-test/api.sock"))
 DEFAULT_BRANA_SOCK = Path(os.environ.get("POLARITA_BRANA_SOCK", "/run/pol-agent-brana/brana.sock"))
@@ -878,14 +879,31 @@ def notify_zulip(
     return _brana_rpc(brana_sock, payload, timeout=timeout)
 
 
+def _map_to_airgap_path(
+    host_path: Path,
+    spool_dir: Path = DEFAULT_SPOOL_DIR,
+    airgap_spool_dir: Path = DEFAULT_AIRGAP_SPOOL_DIR,
+) -> Path:
+    """Namapuje hostitelskou cestu ze spoolu na cestu uvnitř kontejneru `sandbox-airgap`."""
+    try:
+        rel = host_path.resolve().relative_to(spool_dir.resolve())
+        return airgap_spool_dir / rel
+    except ValueError:
+        return host_path
+
+
 def transcribe_pair_airgap(
     in_wav: Path,
     out_wav: Path,
     *,
     airgap_vm: str = DEFAULT_AIRGAP_VM,
+    spool_dir: Path = DEFAULT_SPOOL_DIR,
+    airgap_spool_dir: Path = DEFAULT_AIRGAP_SPOOL_DIR,
     timeout: float = 300.0,
 ) -> dict[str, Any]:
     """Spustí lokální Parakeet přepis uvnitř `sandbox-airgap` a vrátí JSON přepisu."""
+    mapped_in = _map_to_airgap_path(in_wav, spool_dir=spool_dir, airgap_spool_dir=airgap_spool_dir)
+    mapped_out = _map_to_airgap_path(out_wav, spool_dir=spool_dir, airgap_spool_dir=airgap_spool_dir)
     cmd = [
         "incus",
         "exec",
@@ -895,9 +913,9 @@ def transcribe_pair_airgap(
         PARAKEET_PYTHON,
         PARAKEET_SCRIPT,
         "--in-wav",
-        str(in_wav),
+        str(mapped_in),
         "--out-wav",
-        str(out_wav),
+        str(mapped_out),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
     if res.returncode != 0:

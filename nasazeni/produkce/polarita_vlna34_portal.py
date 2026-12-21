@@ -8557,13 +8557,13 @@ _VOICE_LEGAL_DIR = Path(os.environ.get("POLARITA_VOICE_LEGAL_ARCHIVE", "/srv/pol
 
 
 def _user_can_access_hovory(profile: dict[str, Any]) -> bool:
-    """Přístup k nahrávkám a přepisům má majitel/vedení (11), kancelář (16) a IT bezpečnost (17)."""
+    """Přístup k nahrávkám a přepisům má výhradně majitel/vedení (11), finance (16) a IT bezpečnost (17) — fail-closed."""
     if not profile:
-        return True
+        return False
     office = str(profile.get("office") or profile.get("department") or "").strip()
     groups = " ".join(str(g) for g in (profile.get("groups") or []))
     if not office and not groups:
-        return True
+        return False
     return office in {"11", "16", "17"} or any(k in groups for k in ("11-vedeni", "16-finance", "17-it", "statutar", "jednatel"))
 
 

@@ -57,14 +57,14 @@ COMPANY_ID = os.environ.get("POLARITA_COMPANY_ID", "13f88077-751a-43e1-9b84-3f49
 
 # Matice oprávnění: kancelář -> povolené aplikace
 OFFICE_APPS: dict[str, set[str]] = {
-    "11": {"moodle", "zulip", "vikunja", "vault", "paperless", "traccar", "chatwoot", "medusa", "umami", "gitea", "rutiny", "spisy", "lhutnik", "wms"},
-    "12": {"zulip", "vikunja", "vault", "umami"},
-    "13": {"zulip", "vikunja", "vault", "chatwoot", "medusa", "wms", "spisy"},
-    "14": {"zulip", "vikunja", "vault", "paperless", "traccar", "spisy", "lhutnik", "wms"},
-    "15": {"zulip", "vikunja", "vault", "paperless", "moodle", "spisy", "lhutnik"},
-    "16": {"zulip", "vikunja", "vault", "paperless", "chatwoot", "spisy", "lhutnik"},
-    "17": {"zulip", "vikunja", "vault", "gitea", "spisy", "lhutnik", "wms"},
-    "18": {"zulip", "vikunja", "vault", "moodle", "traccar", "spisy", "lhutnik"},
+    "11": {"moodle", "zulip", "vikunja", "vault", "paperless", "traccar", "chatwoot", "medusa", "umami", "gitea", "rutiny", "spisy", "lhutnik", "wms", "memory"},
+    "12": {"zulip", "vikunja", "vault", "umami", "memory"},
+    "13": {"zulip", "vikunja", "vault", "chatwoot", "medusa", "wms", "spisy", "memory"},
+    "14": {"zulip", "vikunja", "vault", "paperless", "traccar", "spisy", "lhutnik", "wms", "memory"},
+    "15": {"zulip", "vikunja", "vault", "paperless", "moodle", "spisy", "lhutnik", "memory"},
+    "16": {"zulip", "vikunja", "vault", "paperless", "chatwoot", "spisy", "lhutnik", "memory"},
+    "17": {"zulip", "vikunja", "vault", "gitea", "spisy", "lhutnik", "wms", "memory"},
+    "18": {"zulip", "vikunja", "vault", "moodle", "traccar", "spisy", "lhutnik", "memory"},
 }
 
 # Jmenovitá rozšíření nad rámec kanceláře (princip nejmenších oprávnění):
@@ -95,6 +95,7 @@ APP_READ_ACTIONS: dict[str, tuple[str, ...]] = {
     "spisy": ("search_ids", "get_detail", "list_clients"),
     "lhutnik": ("search_deadlines", "get_kpi", "list_exams", "list_instruments", "revision_instrument_header"),
     "wms": ("search_stock_ids", "get_stock_detail", "list_warehouses"),
+    "memory": ("recent_episodes", "search_episodes", "search_facts"),
 }
 
 APP_WRITE_ACTIONS: dict[str, tuple[str, ...]] = {
@@ -106,6 +107,7 @@ APP_WRITE_ACTIONS: dict[str, tuple[str, ...]] = {
     "spisy": ("propose_spis_vazba", "propose_stream_note"),
     "lhutnik": ("propose_deadline_alert",),
     "wms": ("propose_stock_issue",),
+    "memory": ("record_fact",),
 }
 
 # Kanceláře s omezeným Read-Only přístupem ke konkrétní aplikaci
@@ -1472,6 +1474,79 @@ class BranaEngine:
             )
 
         raise ValueError(f"WMS nepodporuje akci '{action}'.")
+
+    # --- 15. SDÍLENÁ COALA PAMĚŤ (izolovaný kontejner `memory` s RBAC na úrovni DB) ---
+    def handle_memory(self, action: str, args: dict, pid: str, office: str):
+        base = os.environ.get("POLARITA_MEMORY_URL", "http://10.239.32.30:8710").rstrip("/")
+        tok_path = Path(os.environ.get("POLARITA_MEMORY_TOKEN_FILE", "/run/polarita-memory/api-token"))
+        if not tok_path.is_file():
+            raise RuntimeError("Chybí paměťový token v /run/polarita-memory/api-token.")
+        tok = tok_path.read_text(encoding="utf-8").strip()
+        hdrs = {"X-Memory-Token": tok}
+
+        def _mem_call(endpoint: str, body: dict):
+            res = http_json(f"{base}{endpoint}", method="POST", headers=hdrs, body=body, timeout=10)
+            if not isinstance(res, dict) or not res.get("ok"):
+                raise RuntimeError(str((res or {}).get("error") or "Paměťová služba odmítla požadavek."))
+            return res
+
+        # RBAC identita je VŽDY odvozena deterministicky ze serveru (nikdy z LLM argumentů).
+        if action in ("recent_episodes", "search_episodes"):
+            query = str(args.get("query") or "").strip()[:160]
+            if action == "search_episodes" and not query:
+                raise ValidationError("Akce search_episodes vyžaduje parametr 'query'.")
+            hours = min(max(int(args.get("hours") or 168), 1), 2160)
+            limit = min(max(int(args.get("limit") or 12), 1), 30)
+            payload = {
+                "actor_id": pid,
+                "actor_office": office,
+                "query": query,
+                "hours": hours,
+                "limit": limit,
+            }
+            if args.get("source_type"):
+                payload["source_type"] = str(args["source_type"]).strip()
+            if args.get("office_scope"):
+                payload["office_scope"] = str(args["office_scope"]).strip()
+            return _mem_call("/episodes/query", payload)
+
+        if action == "search_facts":
+            query = str(args.get("query") or "").strip()[:160]
+            limit = min(max(int(args.get("limit") or 12), 1), 30)
+            payload = {
+                "actor_id": pid,
+                "actor_office": office,
+                "query": query,
+                "limit": limit,
+            }
+            if args.get("as_of"):
+                payload["as_of"] = str(args["as_of"]).strip()[:64]
+            if args.get("office_scope"):
+                payload["office_scope"] = str(args["office_scope"]).strip()
+            return _mem_call("/facts/query", payload)
+
+        if action == "record_fact":
+            subject = str(args.get("subject") or "").strip()
+            predicate = str(args.get("predicate") or "").strip()
+            object_value = str(args.get("object_value") or "").strip()
+            if not subject or not predicate or not object_value:
+                raise ValidationError("Akce record_fact vyžaduje subject, predicate a object_value.")
+            scope = str(args.get("office_scope") or office).strip()
+            return _mem_call(
+                "/facts/upsert",
+                {
+                    "actor_id": pid,
+                    "actor_office": office,
+                    "trust_tier": "TRUST_INTERNAL_AGENT",
+                    "office_scope": scope,
+                    "subject": subject[:200],
+                    "predicate": predicate[:120],
+                    "object_value": object_value[:2000],
+                    "provenance_source": f"brana_mcp:{pid}",
+                },
+            )
+
+        raise ValueError(f"Paměť nepodporuje akci '{action}'.")
 
 
 class BranaRequestHandler(socketserver.StreamRequestHandler):

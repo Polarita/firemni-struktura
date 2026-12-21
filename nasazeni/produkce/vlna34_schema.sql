@@ -693,3 +693,33 @@ CREATE INDEX IF NOT EXISTS idx_info_posta_koncept_status
 CREATE INDEX IF NOT EXISTS idx_info_posta_koncept_posta
     ON polarita_vlna34.info_posta_koncept (posta_id);
 
+-- =============================================================================
+-- 15. Stavový stroj zpětných volání a doručování výsledků (Event-Driven Callback)
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS polarita_vlna34.voice_callbacks (
+    id                  BIGSERIAL PRIMARY KEY,
+    callback_hex12      TEXT UNIQUE NOT NULL,
+    call_id             TEXT NOT NULL DEFAULT '',
+    paperclip_issue_id  TEXT NOT NULL DEFAULT '',
+    target_agent_id     TEXT NOT NULL DEFAULT '3101',
+    target_agent_name   TEXT NOT NULL DEFAULT 'Marek Kovář',
+    caller_trust_tier   TEXT NOT NULL DEFAULT 'TRUST_UNTRUSTED',
+    preferred_time      TEXT NOT NULL DEFAULT 'co nejdříve',
+    topic               TEXT NOT NULL,
+    priority            TEXT NOT NULL DEFAULT 'P2',
+    status              TEXT NOT NULL DEFAULT 'PENDING_WORK',
+    result_summary      TEXT NOT NULL DEFAULT '',
+    attempts            INTEGER NOT NULL DEFAULT 0,
+    max_attempts        INTEGER NOT NULL DEFAULT 2,
+    next_attempt_at     TIMESTAMPTZ,
+    dialed_at           TIMESTAMPTZ,
+    delivered_at        TIMESTAMPTZ,
+    last_error          TEXT NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_voice_callbacks_status_next
+    ON polarita_vlna34.voice_callbacks (status, next_attempt_at, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_voice_callbacks_issue
+    ON polarita_vlna34.voice_callbacks (paperclip_issue_id);
+

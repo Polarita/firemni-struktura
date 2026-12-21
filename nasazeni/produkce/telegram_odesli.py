@@ -27,6 +27,7 @@ ALLOWED_PAIRS = {
     ("OK", "RECOVERY"),
     ("UP", "RECOVERY"),
     ("INFO", "TEST"),
+    ("INFO", "VOICE_BRIEF"),
 }
 
 
@@ -38,8 +39,9 @@ def send(event: dict) -> None:
         raise ValueError("Neznámý typ události")
     if not isinstance(service, str) or not re.fullmatch(r"[\w .:/()\-áčďéěíňóřšťúůýžÁČĎÉĚÍŇÓŘŠŤÚŮÝŽ]{1,160}", service):
         raise ValueError("Neplatný název služby")
+    max_detail_len = 900 if kind == "VOICE_BRIEF" else 400
     detail = event.get("detail", "")
-    if detail and (not isinstance(detail, str) or len(detail) > 400):
+    if detail and (not isinstance(detail, str) or len(detail) > max_detail_len):
         raise ValueError("Neplatný detail události")
 
     creds = json.loads((Path(os.environ["CREDENTIALS_DIRECTORY"]) / "telegram-alert").read_bytes())
@@ -51,6 +53,8 @@ def send(event: dict) -> None:
         header = f"{icon} POLARITA ALERT · {status}"
     elif kind == "RECOVERY":
         header = f"🟢 POLARITA OBNOVENO · {status}"
+    elif kind == "VOICE_BRIEF":
+        header = "📞 POLARITA · HOVOR / ÚKOL"
     else:
         header = "ℹ️ POLARITA TEST · DOZOR"
 
