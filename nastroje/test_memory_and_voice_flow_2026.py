@@ -407,6 +407,24 @@ class TestMemoryAndVoiceFlow2026(unittest.TestCase):
         self.assertIn("INSERT INTO agent_wakeup_requests", captured_sql[0])
         self.assertIn("'issue_assigned'", captured_sql[0])
 
+    def test_openbao_sprava_policy_merge_preserves_existing_roles(self) -> None:
+        reg = _load_hyphen_module("zaregistruj_memory_openbao", "zaregistruj-memory-openbao.py")
+        existing = (
+            'path "auth/token/revoke-self" { capabilities = ["update"] }\n'
+            'path "auth/approle/role/web-hlas-hq/role-id" { capabilities = ["read"] }\n'
+            'path "test/data/dohled/telegram" { capabilities = ["read"] }\n'
+        )
+        merged = reg.merge_sprava_policy(existing)
+        self.assertIn('path "auth/approle/role/web-hlas-hq/role-id"', merged)
+        self.assertIn('path "test/data/dohled/telegram"', merged)
+        self.assertIn('path "auth/approle/role/memory-svc/role-id"', merged)
+        self.assertIn('path "test/data/memory/*"', merged)
+        # Idempotence: opakované sloučení nesmí řádky zdvojit
+        self.assertEqual(reg.merge_sprava_policy(merged), merged)
+        # Fail-closed na neplatnou/prázdnou politiku
+        with self.assertRaises(RuntimeError):
+            reg.merge_sprava_policy("")
+
 
 if __name__ == "__main__":
     unittest.main()

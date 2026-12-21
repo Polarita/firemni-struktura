@@ -115,8 +115,9 @@ def init_tpm_cred() -> bool:
     return True
 
 
-def fetch() -> dict[str, str]:
-    """Načte tajemství prioritně z OpenBao role `memory-svc`, jinak z TPM2 `systemd-creds`."""
+def fetch(*, require_openbao: bool = False) -> tuple[dict[str, str], str]:
+    """Načte tajemství prioritně z OpenBao role `memory-svc`; při `require_openbao=False` fallback na TPM2."""
+    openbao_err: Exception | None = None
     try:
         if not (p.WORK / "uzamceno").exists():
             p.HTTP = p.build_opener(
@@ -130,9 +131,14 @@ def fetch() -> dict[str, str]:
                     for name, key in FILES.items():
                         res = p.request("GET", "test/data/" + key, token=session)
                         values[name] = res["data"]["data"]["value"]
-                    return _validate_values(values)
-    except Exception:
-        pass
+                    return _validate_values(values), "openbao"
+        else:
+            openbao_err = RuntimeError("Trezor OpenBao je uzamčen.")
+    except Exception as exc:
+        openbao_err = exc
+
+    if require_openbao:
+        raise RuntimeError(f"OpenBao role {ROLE} není dostupná ({type(openbao_err).__name__ if openbao_err else 'unknown'})")
 
     if not TPM_CRED_FILE.is_file():
         raise RuntimeError("Chybí role memory-svc v OpenBao i soubor /etc/polarita/memory-svc/memory-svc.cred")
@@ -142,7 +148,7 @@ def fetch() -> dict[str, str]:
         check=True,
         timeout=90,
     ).stdout
-    return _validate_values(json.loads(dec.decode("utf-8")))
+    return _validate_values(json.loads(dec.decode("utf-8"))), "tpm2"
 
 
 def _run(cmd: list[str], data: bytes | None = None) -> bytes:
@@ -204,7 +210,12 @@ def sync(values: dict[str, str]) -> None:
         _run(["incus", "exec", "-T", CONTAINER, "--", "systemctl", "restart", "memory-service.service"])
 
 
-def deliver(check: bool = False, init_tpm: bool = False, setup_pg: bool = False) -> None:
+def deliver(
+    check: bool = False,
+    init_tpm: bool = False,
+    setup_pg: bool = False,
+    require_openbao: bool = False,
+) -> None:
     if os.getuid() != 0:
         raise PermissionError("Vyžadován root")
     os.umask(0o077)
@@ -213,15 +224,15 @@ def deliver(check: bool = False, init_tpm: bool = False, setup_pg: bool = False)
         if init_tpm:
             created = init_tpm_cred()
             print(f"tpm_cred_initialized={created}")
-        values = fetch()
+        values, source = fetch(require_openbao=require_openbao)
         if check:
-            print("Tajemství memory-svc ověřena.")
+            print(f"Tajemství memory-svc ověřena (source={source}).")
             return
         if setup_pg:
             setup_postgres_role(values)
             print("PostgreSQL role memory_svc a databáze db_memory připraveny.")
         sync(values)
-        print("Doručení tajemství pro kontejner memory dokončeno.")
+        print(f"Doručení tajemství pro kontejner memory dokončeno (source={source}).")
 
 
 if __name__ == "__main__":
@@ -230,6 +241,7 @@ if __name__ == "__main__":
             check="--kontrola" in sys.argv,
             init_tpm="--init-tpm" in sys.argv,
             setup_pg="--setup-pg" in sys.argv,
+            require_openbao="--require-openbao" in sys.argv,
         )
     except Exception as exc:
         print("Chyba doručení paměťových údajů:", type(exc).__name__, getattr(exc, "code", ""), file=sys.stderr)
