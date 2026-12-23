@@ -11,7 +11,7 @@ def otisk(user):
                               capture_output=True, check=True, timeout=90).stdout
 
     names = sql("postgres", "select datname from pg_database where not datistemplate and datname <> 'postgres' order by 1")
-    if len(names.splitlines()) != 15:
+    if len(names.splitlines()) != 16:
         raise ValueError("Nesouhlasí počet databází")
     checks = [names]
     for db in names.decode().splitlines():

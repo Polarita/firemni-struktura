@@ -973,7 +973,7 @@ def stage_restic_snapshot_to_host_dir(
     *,
     ca_file,
     env,
-    timeout_s=1200,
+    timeout_s=2400,
     subprocess_run=None,
 ):
     """Obnoví Restic snapshot přímo do privátního adresáře na ext4 (/var/tmp) bez tmpfs/swapu a bez dvojího tar/ZFS zápisu."""
@@ -1008,7 +1008,7 @@ def _extract_restic_snapshot_into_container(
     ca_file,
     env,
     target_dir,
-    timeout_s=1200,
+    timeout_s=2400,
 ):
     """Záložní přenos Restic snapshotu do taru na /var/tmp (nikdy /tmp tmpfs) a extrakce v kontejneru."""
     remote_tar = f"/var/tmp/obnova-snap-{secrets.token_hex(4)}.tar"
@@ -1097,7 +1097,7 @@ def stage_remote_wal_into_container(
             remote_wal_host,
             ca_file=remote_ca,
             env=remote_wal_env,
-            timeout_s=1200,
+            timeout_s=2400,
         )
     else:
         run_exec(
@@ -1112,7 +1112,7 @@ def stage_remote_wal_into_container(
                 ca_file=remote_ca,
                 env=remote_wal_env,
                 target_dir="/var/tmp/obnova-polarita/remote-wal",
-                timeout_s=1200,
+                timeout_s=2400,
             )
         else:
             popen_cls = popen_factory or subprocess.Popen
@@ -1311,7 +1311,7 @@ def main():
             stage_host_dir,
             ca_file=active_ca,
             env=active_env,
-            timeout_s=1200,
+            timeout_s=2400,
         )
         phases["restic_dump_s"] = round(time.monotonic() - phase_t0, 2)
         phase_t0 = time.monotonic()

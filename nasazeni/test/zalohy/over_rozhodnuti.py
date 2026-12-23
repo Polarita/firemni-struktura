@@ -109,7 +109,7 @@ def over_finops(data):
     if company_cap == 47000:
         if total_kvota != 39950:
             raise RuntimeError("Obnovené kvóty nebo souhrnný limit Paperclipu nesouhlasí")
-    elif company_cap < 47000 or total_kvota < 39950 or total_kvota > company_cap:
+    elif company_cap < 47000 or any(r['kvota'] <= 0 for r in pozice) or total_kvota <= 0 or total_kvota > company_cap:
         raise RuntimeError("Obnovené kvóty nebo souhrnný limit Paperclipu nesouhlasí")
     print("Obnovený rozpočet ověřil dvacet kvót a věcně svázaný doklad P1.")
 

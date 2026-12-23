@@ -44,6 +44,7 @@ import polarita_pg_client  # noqa: E402
 
 DEFAULT_CREDS_PATH = Path("/etc/polarita/agent-brana/brana-creds")
 DEFAULT_SPOOL_DIR = "/var/spool/asterisk/monitor"
+DEFAULT_TRANSCRIPTS_DIR = "/srv/polarita/data/voice-transcripts"
 DEFAULT_STATE_PATH = "/var/lib/polarita-watchdog/state.json"
 DEFAULT_LOG_PATH = "/var/lib/polarita-watchdog/watchdog.jsonl"
 DEFAULT_TELEGRAM_BIN = os.environ.get("POLARITA_TELEGRAM_BIN", "/usr/local/bin/polarita-telegram-posli")
@@ -289,18 +290,31 @@ def check_stuck_agents(
     }
 
 
-def _has_transcript(audio_path: Path, spool_root: Path) -> bool:
+def _has_transcript(
+    audio_path: Path,
+    spool_root: Path,
+    transcripts_dir: Path | None = None,
+) -> bool:
     stem = audio_path.stem
     name = audio_path.name
+    base_stem = stem
+    for leg_suffix in ("-in", "-out", ".in", ".out"):
+        if base_stem.endswith(leg_suffix):
+            base_stem = base_stem[: -len(leg_suffix)]
+            break
+    candidate_stems = list(dict.fromkeys((stem, base_stem, name)))
     candidate_dirs = [
         audio_path.parent,
         audio_path.parent / "done",
         spool_root / "done",
     ]
+    if transcripts_dir is not None and transcripts_dir.is_dir():
+        candidate_dirs.append(transcripts_dir)
     for directory in candidate_dirs:
-        for ext in (".txt", ".json"):
-            if (directory / f"{stem}{ext}").is_file() or (directory / f"{name}{ext}").is_file():
-                return True
+        for cand in candidate_stems:
+            for ext in (".txt", ".json", ".fect3d.json", ".transcript.json"):
+                if (directory / f"{cand}{ext}").is_file():
+                    return True
     return False
 
 
@@ -308,9 +322,11 @@ def check_transcription_queue(
     spool_dir: str | Path,
     max_age_minutes: int = 15,
     now_ts: float | int | datetime | None = None,
+    transcripts_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Hlídka 2: Fronta hlasových nahrávek k přepisu v `spool_dir`."""
     spool_path = Path(spool_dir)
+    transcripts_path = Path(transcripts_dir) if transcripts_dir else None
     if not spool_path.exists() or not spool_path.is_dir():
         return {
             "check": "transcription_queue",
@@ -353,12 +369,12 @@ def check_transcription_queue(
             )
             continue
 
-        if "done" in rel_parts[:-1]:
+        if any(part in ("done", ".quarantine") for part in rel_parts[:-1]):
             continue
 
         if suffix in AUDIO_SUFFIXES:
             mtime = entry.stat().st_mtime
-            if mtime < cutoff and not _has_transcript(entry, spool_path):
+            if mtime < cutoff and not _has_transcript(entry, spool_path, transcripts_dir=transcripts_path):
                 age_min = (now - mtime) / 60.0
                 stale_audio.append({"file": rel_str, "age_minutes": round(age_min, 1)})
                 alerts.append(
@@ -394,21 +410,59 @@ def check_finops_quota(
     """Hlídka 3: Otevřené FinOps incidenty, individuální kvóty agentů a firemní strop."""
     alerts: list[dict[str, Any]] = []
 
+    agents_by_id: dict[str, tuple[str, str]] = {}
+    for row in agents_rows:
+        if not isinstance(row, dict):
+            continue
+        aid = str(row.get("agent_id") or row.get("id") or "").strip()
+        if aid:
+            agents_by_id[aid] = (
+                str(row.get("pid") or row.get("agent_pid") or "").strip(),
+                str(row.get("name") or row.get("agent_name") or "").strip(),
+            )
+
     for inc in open_incidents:
         if not isinstance(inc, dict) or inc.get("resolved_at") is not None:
             continue
         inc_id = inc.get("id") or inc.get("incident_id") or inc.get("scope_id") or inc.get("agent_id") or "unknown"
         scope = inc.get("scope_id") or inc.get("agent_id") or inc.get("scope_type") or "?"
+        fallback_pid, fallback_name = agents_by_id.get(str(scope), ("", ""))
+        pid = str(inc.get("agent_pid") or fallback_pid or "").strip()
+        name = str(inc.get("agent_name") or fallback_name or "").strip()
+        if name and pid and pid in name:
+            scope_label = name
+        elif pid and name:
+            scope_label = f"{pid} ({name})"
+        elif name or pid:
+            scope_label = name or pid
+        else:
+            scope_label = str(scope)
+
         threshold_type = inc.get("threshold_type") or inc.get("status") or "open"
+        threshold_norm = str(threshold_type).strip().lower()
+        severity = "warning" if threshold_norm == "soft" else "critical"
+
+        spend_txt = ""
+        try:
+            obs_val = float(inc.get("amount_observed") or 0.0)
+            lim_val = float(inc.get("amount_limit") or 0.0)
+            if lim_val > 0.0:
+                spend_txt = f", ${obs_val / 100.0:.2f}/${lim_val / 100.0:.2f}"
+        except (TypeError, ValueError):
+            spend_txt = ""
+
         alerts.append(
             {
                 "fingerprint": f"finops-incident:{inc_id}",
                 "check": "finops_quota",
-                "severity": "critical",
-                "summary": f"Otevřený FinOps budget_incident {inc_id} (scope={scope}, stav={threshold_type})",
+                "severity": severity,
+                "summary": f"Otevřený FinOps budget_incident {inc_id} ({scope_label}, stav={threshold_type}{spend_txt})",
                 "details": {
                     "incident_id": str(inc_id),
                     "scope": str(scope),
+                    "scope_label": scope_label,
+                    "agent_pid": pid or None,
+                    "agent_name": name or None,
                     "threshold_type": str(threshold_type),
                 },
             }
@@ -922,6 +976,7 @@ def reconcile_alert_state(
             entry["check"] = alert.get("check")
             entry["summary"] = alert.get("summary")
             entry["evaluation_status"] = "alert"
+            entry.pop("evaluation_label", None)
 
     new_state = {
         "updated_at": datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat(timespec="seconds"),
@@ -1277,7 +1332,10 @@ def fetch_db_snapshots(creds: dict[str, Any]) -> tuple[list[dict[str, Any]], lis
     )
     open_incidents_sql = (
         "SELECT coalesce(json_agg(row_to_json(t)), '[]'::json)::text FROM ("
-        "  SELECT bi.* FROM budget_incidents bi WHERE bi.resolved_at IS NULL"
+        "  SELECT bi.*, a.metadata->>'polaritaId' AS agent_pid, a.name AS agent_name "
+        "  FROM budget_incidents bi "
+        "  LEFT JOIN agents a ON (bi.scope_type = 'agent' AND bi.scope_id = a.id) "
+        "  WHERE bi.resolved_at IS NULL"
         ") t;"
     )
 
@@ -1376,6 +1434,7 @@ def run_once(args: argparse.Namespace) -> dict[str, Any]:
             args.spool_dir,
             max_age_minutes=args.transcription_max_age_minutes,
             now_ts=now_ts,
+            transcripts_dir=getattr(args, "transcripts_dir", None),
         )
         checks["transcription_queue"] = trans_res
         all_alerts.extend(trans_res["alerts"])
@@ -1622,6 +1681,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--spool-dir",
         default=os.environ.get("POLARITA_WATCHDOG_SPOOL", DEFAULT_SPOOL_DIR),
         help="Adresář hlasové fronty k přepisu.",
+    )
+    parser.add_argument(
+        "--transcripts-dir",
+        default=os.environ.get("POLARITA_WATCHDOG_TRANSCRIPTS", DEFAULT_TRANSCRIPTS_DIR),
+        help="Adresář s výstupními přepisy (*.fect3d.json).",
     )
     parser.add_argument(
         "--state-file",

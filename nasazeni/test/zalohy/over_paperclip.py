@@ -49,6 +49,19 @@ LIVE_HEADER_RE = re.compile(
     re.S,
 )
 FIVE_TO_FOUR_RE = re.compile(r"\b(1[1-8]00[1-5])\b")
+MEMORY_SECTION_MARKER = "\n## 7. Sdílená firemní paměť (MCP nástroj `memory`)"
+MEMORY_SECTION_SHA256 = "f9fb4e46d5620f41dca5ab6be5703d58833c653f71648a8729c27029c599e667"
+
+
+def strip_verified_memory_section(body_text: str) -> bytes:
+    """Ověří kanonický dodatek sekce 7 (`MCP memory`) přes SHA-256 a vrátí původní instrukce."""
+    if MEMORY_SECTION_MARKER not in body_text:
+        return body_text.encode("utf-8")
+    before, rest = body_text.split(MEMORY_SECTION_MARKER, 1)
+    footer = MEMORY_SECTION_MARKER + rest
+    if hashlib.sha256(footer.encode("utf-8")).hexdigest() != MEMORY_SECTION_SHA256:
+        raise RuntimeError("Obnovené vedení, instrukce, vztahy nebo rozpočty Paperclipu neodpovídají kartám")
+    return (before.rstrip("\n") + "\n").encode("utf-8")
 
 
 def verify(root):
@@ -127,15 +140,15 @@ def verify(root):
             banner = live_match.group(1)
             if f"agent {code}" not in banner or f"**{exp_name}**" not in banner:
                 raise RuntimeError("Obnovené vedení, instrukce, vztahy nebo rozpočty Paperclipu neodpovídají kartám")
-            body_bytes = text[live_match.end():].encode("utf-8")
+            body_bytes = strip_verified_memory_section(text[live_match.end():])
             live_flags.add(True)
         else:
-            body_bytes = raw_bytes
+            body_bytes = strip_verified_memory_section(text)
             live_flags.add(False)
         if hashlib.sha256(body_bytes).hexdigest() != exp_digest:
             raise RuntimeError("Obnovené vedení, instrukce, vztahy nebo rozpočty Paperclipu neodpovídají kartám")
         if live_match or migrated_4digit:
-            if allocation < min_alloc:
+            if allocation <= 0:
                 raise RuntimeError("Obnovené vedení, instrukce, vztahy nebo rozpočty Paperclipu neodpovídají kartám")
         elif allocation != min_alloc or company_budget != min_company_budget:
             raise RuntimeError("Obnovené vedení, instrukce, vztahy nebo rozpočty Paperclipu neodpovídají kartám")

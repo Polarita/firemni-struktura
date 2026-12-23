@@ -12,6 +12,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -931,6 +932,103 @@ class TestBranaZulipRbac3602(unittest.TestCase):
                     other_pid,
                     other_office,
                 )
+
+
+class TestWatchdogFinopsIncidentSeverity(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.wd = _load_module("polarita_watchdog_finops_test", WATCHDOG_PATH)
+
+    def test_soft_incident_is_warning_with_agent_name_and_hard_is_critical(self) -> None:
+        agents = [
+            {
+                "agent_id": "b00dec5e-2a68-4978-b433-03715689c907",
+                "pid": "3703",
+                "name": "Michal Vlček (ai 3703)",
+                "budget_monthly_cents": 1500,
+                "spent_monthly_cents": 1312.4,
+            }
+        ]
+        incidents = [
+            {
+                "id": "inc-soft-1",
+                "scope_type": "agent",
+                "scope_id": "b00dec5e-2a68-4978-b433-03715689c907",
+                "agent_pid": "3703",
+                "agent_name": "Michal Vlček (ai 3703)",
+                "threshold_type": "soft",
+                "amount_observed": 1312.4,
+                "amount_limit": 1500,
+                "resolved_at": None,
+            },
+            {
+                "id": "inc-hard-2",
+                "scope_type": "agent",
+                "scope_id": "b00dec5e-2a68-4978-b433-03715689c907",
+                "threshold_type": "hard",
+                "resolved_at": None,
+            },
+            {
+                "id": "inc-unknown-3",
+                "scope_type": "agent",
+                "scope_id": "b00dec5e-2a68-4978-b433-03715689c907",
+                "threshold_type": "open",
+                "resolved_at": None,
+            },
+        ]
+        res = self.wd.check_finops_quota(agents, incidents)
+        by_fp = {a["fingerprint"]: a for a in res["alerts"]}
+        self.assertEqual(by_fp["finops-incident:inc-soft-1"]["severity"], "warning")
+        self.assertIn("Michal Vlček (ai 3703)", by_fp["finops-incident:inc-soft-1"]["summary"])
+        self.assertIn("$13.12/$15.00", by_fp["finops-incident:inc-soft-1"]["summary"])
+        self.assertEqual(by_fp["finops-incident:inc-hard-2"]["severity"], "critical")
+        self.assertIn("Michal Vlček (ai 3703)", by_fp["finops-incident:inc-hard-2"]["summary"])
+        self.assertEqual(by_fp["finops-incident:inc-unknown-3"]["severity"], "critical")
+
+        # Soft warning nesmí spustit Telegram CRITICAL frontu, hard critical musí
+        queues = self.wd.select_channel_pending_notifications({}, res["alerts"], now_ts=1000.0, cooldown_minutes=30)
+        tg_fps = {a["fingerprint"] for a in queues["telegram"]["alerts"]}
+        self.assertNotIn("finops-incident:inc-soft-1", tg_fps)
+        self.assertIn("finops-incident:inc-hard-2", tg_fps)
+        self.assertIn("finops-incident:inc-unknown-3", tg_fps)
+
+    def test_transcription_queue_recognizes_fect3d_json_and_skips_quarantine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spool = root / "voice-spool"
+            transcripts = root / "voice-transcripts"
+            quarantine = spool / ".quarantine"
+            spool.mkdir(parents=True)
+            transcripts.mkdir(parents=True)
+            quarantine.mkdir(parents=True)
+
+            old_ts = 1000.0
+            now_ts = old_ts + 3600.0
+
+            # Přepsaný hovor se stereo stopami (-in / -out / base) nesmí vyvolat falešný warning
+            for name in ("call-1.wav", "call-1-in.wav", "call-1-out.wav", "call-2.in.wav"):
+                f = spool / name
+                f.write_bytes(b"RIFF")
+                os.utime(f, (old_ts, old_ts))
+            (transcripts / "call-1.fect3d.json").write_text("{}", encoding="utf-8")
+            (transcripts / "call-2.fect3d.json").write_text("{}", encoding="utf-8")
+
+            # Soubor v .quarantine/ musí být ignorován
+            qf = quarantine / "broken.wav"
+            qf.write_bytes(b"RIFF")
+            os.utime(qf, (old_ts, old_ts))
+
+            res_ok = self.wd.check_transcription_queue(spool, max_age_minutes=15, now_ts=now_ts, transcripts_dir=transcripts)
+            self.assertEqual(res_ok["status"], "ok")
+            self.assertEqual(res_ok["alerts"], [])
+
+            # Skutečně nepřepsaný starý hovor mimo .quarantine musí vyvolat alert
+            untranscribed = spool / "call-3-missing.wav"
+            untranscribed.write_bytes(b"RIFF")
+            os.utime(untranscribed, (old_ts, old_ts))
+            res_alert = self.wd.check_transcription_queue(spool, max_age_minutes=15, now_ts=now_ts, transcripts_dir=transcripts)
+            self.assertEqual(res_alert["status"], "alert")
+            self.assertEqual([a["fingerprint"] for a in res_alert["alerts"]], ["transcription-stale:call-3-missing.wav"])
 
 
 if __name__ == "__main__":

@@ -189,7 +189,7 @@ def plan_retention_actions(
 
 
 def _call_id_from_spool_file(name: str) -> str:
-    for suffix in ("-in.wav", "-out.wav", ".fect3d.json", ".transcript.json", ".meta.json", ".wav", ".json"):
+    for suffix in ("-in.wav", "-out.wav", ".in.wav", ".out.wav", ".fect3d.json", ".transcript.json", ".meta.json", ".wav", ".json"):
         if name.endswith(suffix):
             return name[: -len(suffix)]
     return Path(name).stem

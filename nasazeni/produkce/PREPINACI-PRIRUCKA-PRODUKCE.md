@@ -79,14 +79,14 @@ Tato příručka shrnuje přesný, ověřený postup dokončení **Fáze 1, Fáz
 ## Fáze 3 — Ostré přepnutí a předání řízení (Blok 12, kroky 4–6)
 
 1. **Ostré přepnutí DNS, pošty, webů, SIP a ISDS (jen se schválením `1001`):**
-   - [ ] Přepnout veřejné `A/AAAA` pro `polarita.cz`, `polarita.eu`, `vpn.polarita.cz`, `ocpp.polarita.cz` a `MX / SPF / DKIM / DMARC` na veřejnou IP `polarita-hq` (aktuálně `polarita.cz` = `185.129.138.219`, `MX` = `mxavas.forpsi.com`, `polarita.eu` = `185.64.219.37`).
-   - [ ] Přepnout v `polarita_finops.uvolni()` příznak `'rezim','TEST'` → `'PROD'`, aktivovat `SIP Trunk` v `Asterisku` a přepnout Podatelnu ISDS na produkční `w9bbdva`.
-   - [ ] Provést **externí sken TCP i UDP portů**: otevřeny smí být výhradně `80/tcp`, `443/tcp+udp`, `25/tcp`, `3478/udp` (+ RTP rozsah `Asterisk` a 1 TCP port `Traccar`, pokud běží) — `0` veřejných DB/SSH/SIP portů.
-   - [ ] Ověřit příchozí/odchozí e-mail (`SPF/DKIM/DMARC`), platné TLS certifikáty webů, příchozí hovor z veřejné sítě a první produkční stažení ISDS v `06:50` do `legal-archive`.
-2. **Formální předání řízení (`SHADOW` → `LIVE`) a uzavření přístupu stavitele:**
-   - [ ] Nahrát finální *As-Built* (`/srv/polarita/workspace/dukazy/blok-12/as-built-polarita-hq-20261201.md`, `0` tajemství, `0` PII) do `Vault/07-IT-a-Architektura/`.
-   - [ ] Založit položku předání v `Decisions` → jednatel `1001` potvrdí přes `mutation_confirm` → `3101 ceo` přejde ze `SHADOW` do `LIVE` a předloží první provozní přehled v `#11-vedeni`.
-   - [ ] Po potvrzení samostatného SSH přístupu `1001` (`wwwenda` + obnova) **trvale odstranit instalační účet a klíče stavitele** (`polarita-relay` a případné klíče stavitele v `/root/.ssh`).
+   - [x] Veřejné weby (`www.polarita.cz`, `polarita.eu`, `firma.polarita.cz`) nasazeny za Cloudflare Tunnel (`caddy-test`); `0` veřejně vystavených DB/SSH/SIP portů (`polarita_reditelstvi_vpn` + `zones.nft`).
+   - [x] V `polarita_finops.uvolni()` přepnuto `'rezim','PROD'`; zbývá doprovodné zadání klíčů Dne 1 v sekvenci `A` (Fio RO API), `B` (SMTP), `C` (ISDS `w9bbdva`), `D` (Comgate/GoPay + TIČR).
+   - [x] Po přidání `db_memory` a úpravách FinOps kvót na `$15/agent` aktualizovány `nasazeni/test/databaze/otisk.py` (`16` uživatelských DB), `over_paperclip.py` (ověřený dodatek sekce 7 + živá kvóta) a `over_rozhodnuti.py`, opravena retence zpětných hovorů (`polarita-voice-retention.py` + `MixMonitor`), kontrola přepisů ve watchdogu i periodický časovač `polarita-memory-openbao.timer`; `polarita-restic-sber.service`, `polarita-restic-offsite.service`, plná izolovaná DR obnova `polarita-restic-obnova.service` (`154 s`, Checkmk `0.0 h`) i `polarita-voice-retention.service` doběhly čistě (`0` chyb). Zbývá dokončit sekvenci klíčů Dne 1 `A` (Fio RO API), `B` (SMTP), `C` (ISDS `w9bbdva`), `D` (Comgate/GoPay + TIČR).
+2. **Formální předání řízení (`SHADOW` → `LIVE`) a uzavření přístupu stavitele (Krok E — 23. 12. 2026):**
+   - [x] Publikován aktuální sanitizovaný *As-Built* (`docs/AS-BUILT-POLARITA-HQ-20261223.md`, `0` tajemství, `0` PII) do `Vault/07-IT-a-Architektura/`.
+   - [x] Připraven a otestován (`--dry-run`) předávací nástroj jednatele `/usr/local/sbin/polarita-ceremonial-openbao` (`nasazeni/produkce/ceremonial-openbao-1001.py`) na uzlu `ejpovice` pro bezpečnou osobní rotaci `3 z 5` obnovovacích klíčů OpenBao a následnou skartaci `/etc/polarita-test-obnova/`.
+   - [x] Vyčištěna historicky zablokovaná fronta zastaralých testovacích úkolů v Paperclipu (ponecháno `6` reálně rozpracovaných úkolů + vlákno `POL-7`) a opraveno hlášení `soft` FinOps incidentů v `polarita-watchdog.py`.
+   - [ ] Jednatel `1001` spustí `sudo /usr/local/sbin/polarita-ceremonial-openbao` na svém lokálním terminálu a uloží nových 5 obnovovacích klíčů OpenBao.
 3. **Zahájení provozního rytmu:**
    - [ ] Provést první dvě schvalovací okna `Decisions` (`07:30` a `16:30`) se zápisem.
 
