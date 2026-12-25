@@ -967,6 +967,81 @@ def _default_seed_state() -> dict[str, Any]:
     }
 
 
+def _balance_sort_key(row: Mapping[str, Any]) -> tuple[datetime, int]:
+    raw_as_of = str(row.get("as_of") or "").strip()
+    dt = datetime.min.replace(tzinfo=timezone.utc)
+    if raw_as_of:
+        try:
+            parsed = datetime.fromisoformat(raw_as_of)
+            dt = parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return (dt, int(row.get("id") or 0))
+
+
+def _aggregate_verified_balance_snapshots(
+    verified_rows: Sequence[Mapping[str, Any]],
+    last_data_at: Any,
+) -> dict[str, Any]:
+    """Vybere nejnovější ověřený snímek za každý účet (`source_name`) a při více účtech je bezpečně sečte."""
+    latest_by_source: dict[str, dict[str, Any]] = {}
+    for raw in verified_rows:
+        if not bool(raw.get("verified")):
+            continue
+        src = str(raw.get("source_name") or "ucto_banka").strip() or "ucto_banka"
+        cand = dict(raw)
+        prev = latest_by_source.get(src)
+        if prev is None or _balance_sort_key(cand) > _balance_sort_key(prev):
+            latest_by_source[src] = cand
+
+    account_snapshots = sorted(latest_by_source.values(), key=_balance_sort_key, reverse=True)
+    if not account_snapshots:
+        return {
+            "verified_snapshot": None,
+            "account_snapshots": [],
+            "last_data_at": last_data_at,
+        }
+    if len(account_snapshots) == 1:
+        return {
+            "verified_snapshot": deepcopy(account_snapshots[0]),
+            "account_snapshots": deepcopy(account_snapshots),
+            "last_data_at": last_data_at,
+        }
+
+    total_bal = sum(
+        (Decimal(str(r.get("balance_czk") or "0.00")) for r in account_snapshots),
+        Decimal("0.00"),
+    ).quantize(Decimal("0.01"))
+    max_reserve = max(
+        (Decimal(str(r.get("min_reserve_czk") or m20.DEFAULT_MIN_RESERVE_CZK)) for r in account_snapshots),
+        default=m20.DEFAULT_MIN_RESERVE_CZK,
+    ).quantize(Decimal("0.01"))
+    combined_snap = {
+        "id": int(account_snapshots[0].get("id") or 0),
+        "balance_czk": str(total_bal),
+        "min_reserve_czk": str(max_reserve),
+        "source_name": " + ".join(str(r.get("source_name") or "ucto") for r in account_snapshots),
+        "as_of": account_snapshots[0].get("as_of"),
+        "verified": True,
+    }
+    return {
+        "verified_snapshot": combined_snap,
+        "account_snapshots": deepcopy(account_snapshots),
+        "last_data_at": last_data_at,
+    }
+
+
+def _describe_balance_source(source_name: str) -> tuple[str, str]:
+    src = str(source_name or "ucto").strip()
+    if src.startswith("fio_ro_api:"):
+        acc = src.split(":", 1)[1]
+        return f"Fio banka ({acc})", "Živé bankovní API (Read-Only)"
+    if src.startswith("cs_avizo_email:"):
+        acc = src.split(":", 1)[1]
+        return f"Česká spořitelna ({acc})", "Ověřené e-mailové avízo DKIM+SPF (orientační, bez pohybů mimo avíza)"
+    return src, "Ověřený účetní zdroj"
+
+
 class InMemoryVlna34Backend:
     """Injektovatelný in-memory backend pro deterministické jednotkové testy."""
 
@@ -1814,11 +1889,10 @@ class InMemoryVlna34Backend:
         with self._lock:
             snaps = deepcopy(self.state.get("ucetni_zustatek", []))
         if not snaps:
-            return {"verified_snapshot": None, "last_data_at": None}
-        snaps.sort(key=lambda r: (str(r.get("as_of") or ""), int(r.get("id") or 0)), reverse=True)
+            return {"verified_snapshot": None, "account_snapshots": [], "last_data_at": None}
+        snaps.sort(key=_balance_sort_key, reverse=True)
         last_at = snaps[0].get("as_of")
-        verified = next((s for s in snaps if bool(s.get("verified"))), None)
-        return {"verified_snapshot": verified, "last_data_at": last_at}
+        return _aggregate_verified_balance_snapshots(snaps, last_at)
 
     def set_accounting_balance(
         self,
@@ -3213,13 +3287,19 @@ class PgLhutnikBackend:
     def get_latest_accounting_balance(self) -> dict[str, Any]:
         rows = self.query_json(
             "SELECT id, balance_czk, min_reserve_czk, source_name, as_of, verified "
-            "FROM polarita_vlna34.ucetni_zustatek ORDER BY as_of DESC, id DESC LIMIT 10"
+            "FROM ("
+            "  SELECT DISTINCT ON (source_name) id, balance_czk, min_reserve_czk, source_name, as_of, verified "
+            "  FROM polarita_vlna34.ucetni_zustatek "
+            "  WHERE verified = TRUE "
+            "  ORDER BY source_name, as_of DESC, id DESC"
+            ") latest_per_src "
+            "ORDER BY as_of DESC, id DESC LIMIT 20"
         )
-        if not rows:
-            return {"verified_snapshot": None, "last_data_at": None}
-        last_at = rows[0].get("as_of")
-        verified = next((r for r in rows if bool(r.get("verified"))), None)
-        return {"verified_snapshot": verified, "last_data_at": last_at}
+        last_rows = self.query_json(
+            "SELECT as_of FROM polarita_vlna34.ucetni_zustatek ORDER BY as_of DESC, id DESC LIMIT 1"
+        )
+        last_at = last_rows[0].get("as_of") if last_rows else None
+        return _aggregate_verified_balance_snapshots(rows, last_at)
 
     def list_issued_invoices(self) -> list[dict[str, Any]]:
         return self.query_json(
@@ -7617,6 +7697,7 @@ def _build_live_cashflow_prediction(backend: Any) -> dict[str, Any]:
         "reason": "",
         "last_data_at": as_of_raw,
         "source_name": str(snap.get("source_name") or "ucto"),
+        "account_snapshots": list(bal_info.get("account_snapshots") or [snap]),
         "prediction": prediction,
         "as_of": as_of_raw,
     }
@@ -7660,11 +7741,30 @@ def _render_cashflow_page(
             f"<td><strong>{_esc(w.closing_balance_czk)} Kč</strong></td></tr>"
             for w in base_weeks
         )
+        account_snapshots = cf_state.get("account_snapshots") or []
+        accounts_html = ""
+        if account_snapshots:
+            acc_rows = []
+            for acc in account_snapshots:
+                label, mode_desc = _describe_balance_source(str(acc.get("source_name") or "ucto"))
+                bal_str = str(Decimal(str(acc.get("balance_czk") or "0.00")).quantize(Decimal("0.01")))
+                acc_rows.append(
+                    f"<tr><td>{_esc(label)}<br><small><code>{_esc(acc.get('source_name'))}</code></small></td>"
+                    f"<td><strong>{_esc(bal_str)} Kč</strong></td>"
+                    f"<td><code>{_esc(acc.get('as_of'))}</code></td>"
+                    f"<td>{_esc(mode_desc)}</td></tr>"
+                )
+            accounts_html = (
+                "<h3>Rozpis bankovních účtů</h3>"
+                "<table><thead><tr><th>Účet / Zdroj</th><th>Zůstatek</th><th>Stav k</th><th>Režim ověření</th></tr></thead>"
+                f"<tbody>{''.join(acc_rows)}</tbody></table>"
+            )
         cf_card_body = (
             f"<p>Zdroj: <code>{_esc(cf_state.get('source_name'))}</code> · Stav dat k: <code>{_esc(cf_state.get('as_of'))}</code></p>"
             f"<p>Počáteční hotovost: <strong>{_esc(prediction.opening_balance_czk)} Kč</strong> · "
             f"Minimální rezerva: <strong>{_esc(prediction.min_reserve_czk)} Kč</strong> · "
             f"Nevyfakturováno po dokončení: <strong>{_esc(leak.unbilled_completed_total_czk)} Kč</strong> ({_esc(len(leak.findings))} spisů)</p>"
+            f"{accounts_html}"
             f"<div style=\"overflow-x:auto\">{svg_chart}</div>"
             f"<table><thead><tr><th>Týden</th><th>Příjmy (základní)</th><th>Výdaje (základní)</th><th>Konečný zůstatek</th></tr></thead>"
             f"<tbody>{week_rows}</tbody></table>"

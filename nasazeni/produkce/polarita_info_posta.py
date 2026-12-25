@@ -59,6 +59,7 @@ DEFAULT_PG_DATABASE = "db_erp_lhutnik"
 DEFAULT_ESHOP_PG_DATABASE = "db_eshop"
 POLARITA_CS_ACCOUNT = "6359094389/0800"
 POLARITA_CS_IBAN = "CZ5508000000006359094389"
+CS_BALANCE_SOURCE_NAME = "cs_avizo_email:6359094389/0800"
 DEFAULT_MAILBOX = "info@polarita.cz"
 DEFAULT_IMAP_HOST = "imap.forpsi.com"
 DEFAULT_IMAP_PORT = 993
@@ -1378,6 +1379,139 @@ def fetch_forpsi_messages_since(
     }
 
 
+def _fetch_uids_on_open_mailbox(
+    client: Any,
+    config: ForpsiMailConfig,
+    target_uids: Sequence[int],
+) -> tuple[dict[int, ParsedEmailMessage], list[str]]:
+    """Načte vybraná UID na již přihlášeném a read-only otevřeném IMAP spojení (`BODY.PEEK[]`)."""
+    messages_by_uid: dict[int, ParsedEmailMessage] = {}
+    fetch_errors: list[str] = []
+    for start in range(0, len(target_uids), IMAP_BATCH_SIZE):
+        batch = target_uids[start : start + IMAP_BATCH_SIZE]
+        uid_set = ",".join(str(u) for u in batch)
+        try:
+            typ_f, fetched = client.uid("FETCH", uid_set, "(UID INTERNALDATE BODY.PEEK[])")
+            if typ_f != "OK" or not fetched:
+                raise RuntimeError(f"FETCH vrátil {typ_f}")
+            for item in fetched:
+                if not isinstance(item, tuple) or len(item) < 2:
+                    continue
+                meta_b, body_b = item[0], item[1]
+                if not isinstance(body_b, (bytes, bytearray)):
+                    continue
+                meta_bytes = meta_b if isinstance(meta_b, (bytes, bytearray)) else str(meta_b).encode("ascii", errors="ignore")
+                parsed_uid, internal_dt = _extract_uid_and_date_from_meta(bytes(meta_bytes))
+                if parsed_uid is None:
+                    continue
+                messages_by_uid[parsed_uid] = parse_rfc822_email(
+                    bytes(body_b),
+                    imap_uid=parsed_uid,
+                    mailbox=config.user,
+                    internaldate_raw=internal_dt,
+                )
+        except Exception as batch_exc:
+            for single_uid in batch:
+                try:
+                    typ_s, fetched_s = client.uid("FETCH", str(single_uid), "(UID INTERNALDATE BODY.PEEK[])")
+                    if typ_s != "OK" or not fetched_s:
+                        fetch_errors.append(f"UID {single_uid}: FETCH {typ_s}")
+                        continue
+                    for item in fetched_s:
+                        if not isinstance(item, tuple) or len(item) < 2:
+                            continue
+                        meta_b, body_b = item[0], item[1]
+                        if not isinstance(body_b, (bytes, bytearray)):
+                            continue
+                        meta_bytes = meta_b if isinstance(meta_b, (bytes, bytearray)) else str(meta_b).encode("ascii", errors="ignore")
+                        parsed_uid, internal_dt = _extract_uid_and_date_from_meta(bytes(meta_bytes))
+                        eff_uid = parsed_uid or single_uid
+                        messages_by_uid[eff_uid] = parse_rfc822_email(
+                            bytes(body_b),
+                            imap_uid=eff_uid,
+                            mailbox=config.user,
+                            internaldate_raw=internal_dt,
+                        )
+                        break
+                except Exception as single_exc:
+                    fetch_errors.append(f"UID {single_uid}: {redact_secret(str(single_exc), config.password)}")
+            if not batch:
+                fetch_errors.append(redact_secret(str(batch_exc), config.password))
+    return messages_by_uid, fetch_errors
+
+
+def fetch_cs_bank_messages_since(
+    config: ForpsiMailConfig,
+    *,
+    since_date: str | None = None,
+    imap_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """V jedné read-only IMAP relaci dohledá a stáhne e-maily od domén České spořitelny."""
+    if not config.password and imap_factory is None:
+        raise RuntimeError("Chybí heslo FORPSI_MAIL_PASS v konfiguraci.")
+    effective_since = since_date or config.since_date or DEFAULT_SINCE_DATE
+    if not _SINCE_DATE_RE.fullmatch(effective_since):
+        raise ValueError(f"Neplatný formát data IMAP SINCE (očekáváno DD-Mon-YYYY): {effective_since!r}")
+
+    ssl_ctx = ssl.create_default_context()
+    client = _connect_imap_with_retry(config, ssl_ctx, imap_factory=imap_factory)
+    matched_uids: list[int] = []
+    total_matching_uids = 0
+    errors: list[str] = []
+    messages_by_uid: dict[int, ParsedEmailMessage] = {}
+    try:
+        typ_login, _ = client.login(config.user, config.password)
+        if typ_login != "OK":
+            raise RuntimeError(f"IMAP přihlášení selhalo ({typ_login}).")
+        typ_sel, _ = client.select("INBOX", readonly=True)
+        if typ_sel != "OK":
+            raise RuntimeError(f"IMAP select('INBOX', readonly=True) selhal ({typ_sel}).")
+        typ_search, search_data = client.uid("SEARCH", None, "SINCE", effective_since)
+        if typ_search != "OK":
+            raise RuntimeError(f"IMAP UID SEARCH SINCE {effective_since} selhal ({typ_search}).")
+        raw_uids = search_data[0] if search_data and search_data[0] else b""
+        uid_tokens = (raw_uids if isinstance(raw_uids, str) else raw_uids.decode("ascii", errors="ignore")).split()
+        all_uids = [int(tok) for tok in uid_tokens if tok.isdigit()]
+        total_matching_uids = len(all_uids)
+        header_batch = 100
+        for start in range(0, len(all_uids), header_batch):
+            batch = all_uids[start : start + header_batch]
+            uid_set = ",".join(str(u) for u in batch)
+            typ_f, fetched = client.uid("FETCH", uid_set, "(UID BODY.PEEK[HEADER.FIELDS (FROM)])")
+            if typ_f != "OK" or not fetched:
+                errors.append(f"HEADER FETCH vrátil {typ_f}")
+                continue
+            for item in fetched:
+                if not isinstance(item, tuple) or len(item) < 2:
+                    continue
+                meta_b, hdr_b = item[0], item[1]
+                if not isinstance(hdr_b, (bytes, bytearray)):
+                    continue
+                meta_bytes = meta_b if isinstance(meta_b, (bytes, bytearray)) else str(meta_b).encode("ascii", errors="ignore")
+                parsed_uid, _ = _extract_uid_and_date_from_meta(bytes(meta_bytes))
+                if parsed_uid is None:
+                    continue
+                hdr_txt = bytes(hdr_b).decode("utf-8", errors="replace")
+                if _CS_SENDER_DOMAIN_RE.search(hdr_txt):
+                    matched_uids.append(int(parsed_uid))
+        unique_cs_uids = sorted(set(matched_uids))
+        if unique_cs_uids:
+            messages_by_uid, fetch_errs = _fetch_uids_on_open_mailbox(client, config, unique_cs_uids)
+            errors.extend(fetch_errs)
+    finally:
+        try:
+            client.logout()
+        except Exception:
+            pass
+    return {
+        "since_date": effective_since,
+        "total_matching_uids": total_matching_uids,
+        "cs_candidate_uids": sorted(set(matched_uids)),
+        "messages_by_uid": messages_by_uid,
+        "errors": errors,
+    }
+
+
 def fetch_forpsi_messages_by_uids(
     config: ForpsiMailConfig,
     uids: Iterable[int],
@@ -1392,11 +1526,7 @@ def fetch_forpsi_messages_by_uids(
         raise RuntimeError("Chybí heslo FORPSI_MAIL_PASS v konfiguraci.")
 
     ssl_ctx = ssl.create_default_context()
-    client = (
-        imap_factory(config.imap_host, config.imap_port, ssl_context=ssl_ctx)
-        if imap_factory is not None
-        else imaplib.IMAP4_SSL(config.imap_host, config.imap_port, ssl_context=ssl_ctx, timeout=45)
-    )
+    client = _connect_imap_with_retry(config, ssl_ctx, imap_factory=imap_factory)
     messages_by_uid: dict[int, ParsedEmailMessage] = {}
     fetch_errors: list[str] = []
 
@@ -1409,56 +1539,7 @@ def fetch_forpsi_messages_by_uids(
         if typ_sel != "OK":
             raise RuntimeError(f"IMAP select('INBOX', readonly=True) selhal ({typ_sel}).")
 
-        for start in range(0, len(target_uids), IMAP_BATCH_SIZE):
-            batch = target_uids[start : start + IMAP_BATCH_SIZE]
-            uid_set = ",".join(str(u) for u in batch)
-            try:
-                typ_f, fetched = client.uid("FETCH", uid_set, "(UID INTERNALDATE BODY.PEEK[])")
-                if typ_f != "OK" or not fetched:
-                    raise RuntimeError(f"FETCH vrátil {typ_f}")
-                for item in fetched:
-                    if not isinstance(item, tuple) or len(item) < 2:
-                        continue
-                    meta_b, body_b = item[0], item[1]
-                    if not isinstance(body_b, (bytes, bytearray)):
-                        continue
-                    meta_bytes = meta_b if isinstance(meta_b, (bytes, bytearray)) else str(meta_b).encode("ascii", errors="ignore")
-                    parsed_uid, internal_dt = _extract_uid_and_date_from_meta(bytes(meta_bytes))
-                    if parsed_uid is None:
-                        continue
-                    messages_by_uid[parsed_uid] = parse_rfc822_email(
-                        bytes(body_b),
-                        imap_uid=parsed_uid,
-                        mailbox=config.user,
-                        internaldate_raw=internal_dt,
-                    )
-            except Exception as batch_exc:
-                for single_uid in batch:
-                    try:
-                        typ_s, fetched_s = client.uid("FETCH", str(single_uid), "(UID INTERNALDATE BODY.PEEK[])")
-                        if typ_s != "OK" or not fetched_s:
-                            fetch_errors.append(f"UID {single_uid}: FETCH {typ_s}")
-                            continue
-                        for item in fetched_s:
-                            if not isinstance(item, tuple) or len(item) < 2:
-                                continue
-                            meta_b, body_b = item[0], item[1]
-                            if not isinstance(body_b, (bytes, bytearray)):
-                                continue
-                            meta_bytes = meta_b if isinstance(meta_b, (bytes, bytearray)) else str(meta_b).encode("ascii", errors="ignore")
-                            parsed_uid, internal_dt = _extract_uid_and_date_from_meta(bytes(meta_bytes))
-                            eff_uid = parsed_uid or single_uid
-                            messages_by_uid[eff_uid] = parse_rfc822_email(
-                                bytes(body_b),
-                                imap_uid=eff_uid,
-                                mailbox=config.user,
-                                internaldate_raw=internal_dt,
-                            )
-                            break
-                    except Exception as single_exc:
-                        fetch_errors.append(f"UID {single_uid}: {redact_secret(str(single_exc), config.password)}")
-                if not batch:
-                    fetch_errors.append(redact_secret(str(batch_exc), config.password))
+        messages_by_uid, fetch_errors = _fetch_uids_on_open_mailbox(client, config, target_uids)
     finally:
         try:
             client.logout()
@@ -1749,8 +1830,33 @@ class InMemoryInfoPostaBackend:
     def __init__(self) -> None:
         self.emails: list[dict[str, Any]] = []
         self.drafts: list[dict[str, Any]] = []
+        self.cs_balance_snapshots: list[dict[str, Any]] = []
         self._next_email_id = 1
         self._next_draft_id = 1
+
+    def upsert_cs_balance_snapshot(self, snap: "ParsedCsBalanceSnapshot") -> bool:
+        if (
+            not snap.mail_origin_verified
+            or snap.currency != "CZK"
+            or snap.account != POLARITA_CS_ACCOUNT
+            or not snap.balance_czk.is_finite()
+        ):
+            return False
+        snap_dt = datetime.fromisoformat(snap.as_of)
+        for existing in self.cs_balance_snapshots:
+            if existing.get("source_name") == CS_BALANCE_SOURCE_NAME and bool(existing.get("verified")):
+                if datetime.fromisoformat(str(existing["as_of"])) >= snap_dt:
+                    return False
+        next_id = max((int(r.get("id") or 0) for r in self.cs_balance_snapshots), default=0) + 1
+        self.cs_balance_snapshots.append({
+            "id": next_id,
+            "balance_czk": str(snap.balance_czk.quantize(Decimal("0.01"))),
+            "min_reserve_czk": "250000.00",
+            "source_name": CS_BALANCE_SOURCE_NAME,
+            "as_of": snap.as_of,
+            "verified": True,
+        })
+        return True
 
     def get_existing_uids(self, mailbox: str = DEFAULT_MAILBOX) -> set[int]:
         return {int(r["imap_uid"]) for r in self.emails if r.get("mailbox") == mailbox}
@@ -2201,6 +2307,33 @@ class PgInfoPostaBackend:
             + ";"
         )
 
+    def upsert_cs_balance_snapshot(self, snap: "ParsedCsBalanceSnapshot") -> bool:
+        if (
+            not snap.mail_origin_verified
+            or snap.currency != "CZK"
+            or snap.account != POLARITA_CS_ACCOUNT
+            or not snap.balance_czk.is_finite()
+        ):
+            return False
+        bal_dec = snap.balance_czk.quantize(Decimal("0.01"))
+        # Ověření platného ISO timestampu před vložením do PostgreSQL
+        datetime.fromisoformat(snap.as_of)
+        sql = (
+            "WITH ins AS ("
+            "  INSERT INTO polarita_vlna34.ucetni_zustatek (balance_czk, source_name, as_of, verified) "
+            f"  SELECT {bal_dec:.2f}::numeric(14,2), {_sql_lit(CS_BALANCE_SOURCE_NAME)}, "
+            f"{_sql_lit(snap.as_of)}::timestamptz, TRUE "
+            "  WHERE NOT EXISTS ("
+            "    SELECT 1 FROM polarita_vlna34.ucetni_zustatek "
+            f"    WHERE source_name = {_sql_lit(CS_BALANCE_SOURCE_NAME)} "
+            "      AND verified = TRUE "
+            f"      AND as_of >= {_sql_lit(snap.as_of)}::timestamptz"
+            "  ) RETURNING id"
+            ") SELECT count(*)::text FROM ins;"
+        )
+        out = self._run_psql(sql)
+        return int(out.strip() or "0") > 0
+
     def get_stats(self) -> dict[str, int]:
         rows = self._query_json(
             "SELECT "
@@ -2355,6 +2488,12 @@ _CS_CONTEXT_RE = re.compile(
 )
 _CS_ACCOUNT_MATCH_RE = re.compile(
     r"(?i)(?:6359094389\s*/\s*0800|CZ55\s*0800\s*0000\s*0063\s*5909\s*4389)"
+)
+_CS_OWN_ACCOUNT_ROLE_RE = re.compile(
+    r"(?i)(?:na\s+účet|z\s+účtu|číslo\s+účtu)\s*[:\s]*(?:Polarita\s+)?(?:6359094389/0800|CZ5508000000006359094389)\b"
+)
+_CS_BALANCE_SENTENCE_RE = re.compile(
+    r"(?i)Na\s+účtu\s+(?:je\s+nově|zůstává)\s+k\s+dispozici\s+([+\-\u2212]?\s*[0-9][0-9., ]*)\s*(Kč|Kc|CZK)(?!\w)"
 )
 _CS_CREDIT_HINT_RE = re.compile(
     r"(?i)(?:příchozí|prichozi|připsán|pripsan|kredit|příjem|prijem|úhrada\s+na\s+účet|uhrada\s+na\s+ucet|"
@@ -2814,6 +2953,146 @@ class ParsedCsPaymentAvizo:
             amount_conflict=bool(data.get("amount_conflict", False)),
             amount_conflict_reason=str(data.get("amount_conflict_reason") or ""),
         )
+
+
+@dataclass(frozen=True)
+class ParsedCsBalanceSnapshot:
+    """Ověřený zůstatek firemního účtu ČS (`6359094389/0800`) vyčtený z DKIM+SPF avíza."""
+
+    account: str
+    balance_czk: Decimal
+    currency: str
+    as_of: str
+    direction: str
+    imap_uid: int
+    message_id: str
+    mail_origin_verified: bool
+    trust_reason: str
+
+
+def _parse_cs_balance_amount(raw_num: str) -> Decimal | None:
+    """Bezpečně naparsuje zůstatek ČS včetně `0,00` a záporného zůstatku; odmítne nejednoznačné formáty."""
+    token = str(raw_num or "").strip()
+    if not token:
+        return None
+    negative = False
+    if token[0] in {"+", "-", "\u2212"}:
+        negative = token[0] in {"-", "\u2212"}
+        token = token[1:].strip()
+    if not token:
+        return None
+    if not re.fullmatch(r"[0-9][0-9 \u00a0\u202f.,]*[0-9]|[0-9]", token):
+        return None
+    if re.search(r"[.,]{2,}|[ \u00a0\u202f][.,]|[.,][ \u00a0\u202f]", token):
+        return None
+
+    has_space = bool(re.search(r"[ \u00a0\u202f]", token))
+    has_dot = "." in token
+    has_comma = "," in token
+
+    normalized: str | None = None
+    if has_space:
+        if re.fullmatch(r"[0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3})+(?:[.,][0-9]{1,2})?", token):
+            normalized = re.sub(r"[ \u00a0\u202f]+", "", token).replace(",", ".")
+        else:
+            return None
+    elif has_dot and has_comma:
+        if re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]{1,2}", token):
+            normalized = token.replace(".", "").replace(",", ".")
+        elif re.fullmatch(r"[0-9]{1,3}(?:,[0-9]{3})+\.[0-9]{1,2}", token):
+            normalized = token.replace(",", "")
+        else:
+            return None
+    elif has_dot:
+        if re.fullmatch(r"[0-9]+\.[0-9]{1,2}", token):
+            normalized = token
+        else:
+            return None
+    elif has_comma:
+        if re.fullmatch(r"[0-9]+,[0-9]{1,2}", token):
+            normalized = token.replace(",", ".")
+        else:
+            return None
+    elif re.fullmatch(r"[0-9]+", token):
+        normalized = token
+    else:
+        return None
+
+    try:
+        dec = Decimal(normalized)
+    except InvalidOperation:
+        return None
+    if not dec.is_finite():
+        return None
+    if negative and dec > 0:
+        dec = -dec
+    return dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def parse_cs_balance_snapshot(parsed: ParsedEmailMessage | Mapping[str, Any]) -> ParsedCsBalanceSnapshot | None:
+    """Extrahuje ověřený zůstatek ČS (`6359094389/0800`) z DKIM+SPF ověřeného avíza."""
+    from_addr, subject, body_text, message_id, imap_uid, received_at = _extract_email_fields_for_cs(parsed)
+    if not _CS_SENDER_DOMAIN_RE.search(from_addr or ""):
+        return None
+    camel_flagged, _reasons = detect_camel_prompt_injection(subject, body_text)
+    if camel_flagged:
+        return None
+
+    norm_text = re.sub(r"[\r\n\t \u00a0\u202f]+", " ", f"{subject or ''} {body_text or ''}").strip()
+    if not _CS_OWN_ACCOUNT_ROLE_RE.search(norm_text):
+        return None
+
+    mail_origin_verified, _bank_settled, _settlement_src, trust_reason = verify_cs_avizo_sender_trust(
+        parsed,
+        has_bank_tx_id=True,
+    )
+    if not mail_origin_verified:
+        return None
+
+    matches = list(_CS_BALANCE_SENTENCE_RE.finditer(norm_text))
+    if not matches:
+        return None
+
+    parsed_pairs: list[tuple[Decimal, str]] = []
+    for m in matches:
+        bal_dec = _parse_cs_balance_amount(m.group(1))
+        curr = _normalize_cs_currency_token(m.group(2))
+        if bal_dec is None or curr != "CZK":
+            return None
+        parsed_pairs.append((bal_dec, curr))
+
+    unique_pairs = list(dict.fromkeys(parsed_pairs))
+    if len(unique_pairs) != 1:
+        return None
+
+    bal_dec, curr = unique_pairs[0]
+    raw_as_of = str(received_at or "").strip()
+    as_of_iso = ""
+    if raw_as_of:
+        try:
+            dt = datetime.fromisoformat(raw_as_of)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            as_of_iso = dt.isoformat()
+        except ValueError:
+            as_of_iso = ""
+    if not as_of_iso:
+        as_of_iso = datetime.now(timezone.utc).isoformat()
+
+    is_debit = bool(_CS_DEBIT_HINT_RE.search(norm_text)) and not bool(_CS_CREDIT_HINT_RE.search(norm_text))
+    direction = "debit" if is_debit else "credit"
+
+    return ParsedCsBalanceSnapshot(
+        account=POLARITA_CS_ACCOUNT,
+        balance_czk=bal_dec,
+        currency=curr,
+        as_of=as_of_iso,
+        direction=direction,
+        imap_uid=int(imap_uid),
+        message_id=message_id.strip(),
+        mail_origin_verified=True,
+        trust_reason=trust_reason,
+    )
 
 
 def _decimal_to_hellers(amount: Decimal) -> int:
@@ -7097,8 +7376,11 @@ def sync_info_mailbox(
         "pending_unmatched_checked": 0,
         "pending_unmatched_resolved": 0,
         "pending_unmatched_remaining": 0,
+        "cs_balance_updated": False,
+        "cs_balance_as_of": "",
         "items": [],
     }
+    cs_balance_candidates: list[ParsedCsBalanceSnapshot] = []
     effective_payment_store = payment_store
     if effective_payment_store is None and enable_cs_payment_pairing and isinstance(backend, PgInfoPostaBackend):
         effective_payment_store = PgMedusaOrderPaymentStore(vm=pg_vm, eshop_database=DEFAULT_ESHOP_PG_DATABASE)
@@ -7166,6 +7448,9 @@ def sync_info_mailbox(
         return incomplete
 
     for parsed in fetched["messages"]:
+        bal_snap = parse_cs_balance_snapshot(parsed)
+        if bal_snap is not None:
+            cs_balance_candidates.append(bal_snap)
         cls = classify_email(parsed)
         cat = cls["category"]
         category_counts[cat] = category_counts.get(cat, 0) + 1
@@ -7256,6 +7541,16 @@ def sync_info_mailbox(
         })
 
     inserted = 0 if dry_run else backend.save_emails_batch(rows_to_insert)
+
+    if cs_balance_candidates and not dry_run and hasattr(backend, "upsert_cs_balance_snapshot"):
+        cs_balance_candidates.sort(key=lambda s: (datetime.fromisoformat(s.as_of), int(s.imap_uid)))
+        latest_cs_bal = cs_balance_candidates[-1]
+        try:
+            cs_bal_updated = bool(backend.upsert_cs_balance_snapshot(latest_cs_bal))
+            cs_payments_summary["cs_balance_updated"] = cs_bal_updated
+            cs_payments_summary["cs_balance_as_of"] = latest_cs_bal.as_of
+        except Exception as exc:
+            fetched["errors"].append(f"ČS zůstatek UID {latest_cs_bal.imap_uid}: {exc}")
 
     # Při každém běhu (i při 0 nových zprávách) znovu zkus spárovat čekající nespárovaná ověřená avíza!
     if enable_cs_payment_pairing and effective_payment_store is not None:
@@ -7413,6 +7708,69 @@ def reprocess_unlinked_invoices(
     }
 
 
+def sync_cs_balance_backfill(
+    *,
+    config: ForpsiMailConfig,
+    backend: Any,
+    since_date: str | None = None,
+    dry_run: bool = False,
+    imap_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Jednorázově v režimu READ-ONLY načte ČS e-maily z IMAPu a uloží nejnovější ověřený zůstatek."""
+    fetched = fetch_cs_bank_messages_since(
+        config,
+        since_date=since_date,
+        imap_factory=imap_factory,
+    )
+    errors = list(fetched.get("errors") or [])
+    cs_uids = list(fetched.get("cs_candidate_uids") or [])
+
+    snapshots: list[ParsedCsBalanceSnapshot] = []
+    for uid in cs_uids:
+        msg = (fetched.get("messages_by_uid") or {}).get(int(uid))
+        if msg is None:
+            continue
+        snap = parse_cs_balance_snapshot(msg)
+        if snap is not None:
+            snapshots.append(snap)
+
+    snapshots.sort(key=lambda s: (datetime.fromisoformat(s.as_of), int(s.imap_uid)))
+    latest = snapshots[-1] if snapshots else None
+    updated = False
+    if latest is not None and not dry_run and hasattr(backend, "upsert_cs_balance_snapshot"):
+        try:
+            updated = bool(backend.upsert_cs_balance_snapshot(latest))
+        except Exception as exc:
+            errors.append(f"Uložení ČS zůstatku selhalo: {exc}")
+
+    return _sanitize_sensitive_payload({
+        "ok": len(errors) == 0,
+        "release_tag": RELEASE_TAG,
+        "mailbox": config.user,
+        "since_date": fetched["since_date"],
+        "dry_run": bool(dry_run),
+        "readonly_imap": True,
+        "total_matching_uids": fetched["total_matching_uids"],
+        "cs_candidate_uids": len(cs_uids),
+        "verified_snapshots_found": len(snapshots),
+        "latest_snapshot": (
+            {
+                "account": latest.account,
+                "balance_czk": str(latest.balance_czk),
+                "currency": latest.currency,
+                "as_of": latest.as_of,
+                "direction": latest.direction,
+                "imap_uid": latest.imap_uid,
+                "trust_reason": latest.trust_reason,
+            }
+            if latest is not None
+            else None
+        ),
+        "updated": updated,
+        "errors": errors,
+    })
+
+
 # =============================================================================
 # CLI rozhraní
 # =============================================================================
@@ -7422,6 +7780,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         description="Read-only synchronizace a schvalované odesílání pošty info@polarita.cz (Forpsi IMAP/SMTP)."
     )
     p.add_argument("--sync", action="store_true", help="Synchronizuje nové e-maily z Forpsi IMAP (readonly=True, BODY.PEEK[]).")
+    p.add_argument("--sync-cs-balance-backfill", action="store_true", help="V režimu read-only dohledá v IMAPu avíza ČS od --since a uloží nejnovější ověřený zůstatek do ucetni_zustatek.")
     p.add_argument("--reprocess-invoices", action="store_true", help="Idempotentně do-zpracuje nepropojené faktury (category='faktura_ocr') do /ocr-faktur.")
     p.add_argument("--check-smtp-noop", action="store_true", help="Ověří živé přihlášení k Forpsi SMTP TLS přes NOOP (bez odeslání e-mailu).")
     p.add_argument("--list-awaiting-settlement", action="store_true", help="Vypíše ověřená ČS avíza čekající na bankovní potvrzení (awaiting_bank_settlement).")
@@ -7448,6 +7807,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not (
         args.sync
+        or args.sync_cs_balance_backfill
         or args.reprocess_invoices
         or args.check_smtp_noop
         or args.list_awaiting_settlement
@@ -7544,6 +7904,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         else PgInfoPostaBackend(vm=args.pg_vm, database=args.pg_database)
     )
     report: dict[str, Any] = {}
+    if args.sync_cs_balance_backfill:
+        backfill = sync_cs_balance_backfill(
+            config=config,
+            backend=backend,
+            since_date=args.since or None,
+            dry_run=args.dry_run,
+        )
+        if not args.sync and not args.reprocess_invoices:
+            if args.json:
+                print(json.dumps(backfill, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"polarita_info_posta cs_balance_backfill ({RELEASE_TAG}): "
+                    f"candidates={backfill['cs_candidate_uids']}, "
+                    f"verified={backfill['verified_snapshots_found']}, updated={backfill['updated']}"
+                )
+            return 0 if backfill.get("ok") else 1
+        report["cs_balance_backfill"] = backfill
     if args.sync:
         report = sync_info_mailbox(
             config=config,

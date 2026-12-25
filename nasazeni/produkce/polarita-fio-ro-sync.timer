@@ -1,0 +1,10 @@
+[Unit]
+Description=Denní ranní synchronizace Fio banka Read-Only API v 06:15 (POL-295)
+
+[Timer]
+OnCalendar=*-*-* 06:15:00 Europe/Prague
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

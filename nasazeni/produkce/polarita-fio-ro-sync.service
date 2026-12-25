@@ -1,0 +1,18 @@
+[Unit]
+Description=Synchronizace Fio banka Read-Only API do Cash-flow a Moodle (POL-295)
+After=network-online.target incus.service polarita-openbao-start.service
+Wants=network-online.target incus.service polarita-openbao-start.service
+
+[Service]
+Type=oneshot
+User=root
+StateDirectory=polarita-fio-ro
+StateDirectoryMode=0750
+ProtectSystem=strict
+NoNewPrivileges=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/polarita-fio-ro /var/lib/incus /srv/polarita/infra/openbao-test /run
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/polarita-portal/polarita_fio_ro_sync.py --sync --mode periods --days 30 --json
+
+[Install]
+WantedBy=multi-user.target
