@@ -705,16 +705,26 @@ def load_forpsi_smtp_config(
     *,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Načte SMTP konfiguraci Forpsi z `/etc/polarita-mail-ocr/forpsi-info.env` a prostředí."""
+    """Načte SMTP konfiguraci Forpsi z env souboru, OpenBao RAM nebo prostředí."""
     file_vals: dict[str, str] = {}
     resolved_path: str | None = None
-    if env_file is not None:
-        p = Path(env_file)
+    p = Path(env_file) if env_file is not None else None
+    if p is not None:
         resolved_path = str(p)
         if p.is_file():
             file_vals = _parse_env_file(p)
 
     env_map = dict(os.environ) if environ is None else dict(environ)
+    if (
+        not file_vals
+        and p == DEFAULT_SMTP_ENV_FILE
+        and environ is None
+        and not str(env_map.get("FORPSI_MAIL_PASS") or "").strip()
+    ):
+        import polarita_smtp_relay  # noqa: PLC0415
+
+        file_vals = polarita_smtp_relay.load_forpsi_credentials_from_openbao()
+        resolved_path = "openbao:test/data/stalwart-mx"
 
     def _pick(key: str, default: str) -> str:
         val = env_map.get(key)

@@ -1,0 +1,20 @@
+[Unit]
+Description=Interní transakční SMTP relay Polarita s.r.o. (OpenBao RAM -> Forpsi TLS)
+After=network-online.target polarita-zones.service incus.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+StateDirectory=polarita-smtp-relay
+StateDirectoryMode=0750
+ProtectSystem=strict
+NoNewPrivileges=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/polarita-smtp-relay
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/polarita-portal/polarita_smtp_relay.py --serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

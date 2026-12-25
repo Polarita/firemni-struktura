@@ -238,14 +238,22 @@ def load_forpsi_config(
     env_file: Path | str | None = DEFAULT_ENV_FILE,
     environ: Mapping[str, str] | None = None,
 ) -> ForpsiMailConfig:
-    """Načte konfiguraci Forpsi z env souboru a prostředí (nikdy neloguje heslo)."""
+    """Načte konfiguraci Forpsi z env souboru, OpenBao RAM nebo prostředí (nikdy neloguje heslo)."""
     file_vals: dict[str, str] = {}
-    if env_file is not None:
-        p = Path(env_file)
-        if p.is_file():
-            file_vals = _parse_env_file(p)
+    resolved_path = Path(env_file) if env_file is not None else None
+    if resolved_path is not None and resolved_path.is_file():
+        file_vals = _parse_env_file(resolved_path)
 
     env = dict(os.environ) if environ is None else dict(environ)
+    if (
+        not file_vals
+        and resolved_path == DEFAULT_ENV_FILE
+        and environ is None
+        and not str(env.get("FORPSI_MAIL_PASS") or "").strip()
+    ):
+        import polarita_smtp_relay  # noqa: PLC0415
+
+        file_vals = polarita_smtp_relay.load_forpsi_credentials_from_openbao()
 
     def _pick(key: str, default: str) -> str:
         val = env.get(key)
