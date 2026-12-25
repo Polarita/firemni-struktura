@@ -1068,6 +1068,39 @@ class InMemoryVlna34Backend:
     def get_info_posta_backend(self) -> info_posta.InMemoryInfoPostaBackend:
         return self._info_posta
 
+    def get_isds_live_overview(self, *, limit: int = 20) -> dict[str, Any]:
+        safe_limit = max(1, min(100, int(limit)))
+        with self._lock:
+            all_msgs = deepcopy(self.state.get("isds_zprava", []))
+            runs = deepcopy(self.state.get("isds_sync_beh", []))
+            pw_state = deepcopy(self.state.get("isds_heslo_stav", {}))
+        last_run = runs[-1] if runs else None
+        databox_id = str(
+            (pw_state.get("databox_id") if isinstance(pw_state, Mapping) else "")
+            or (last_run.get("databox_id") if isinstance(last_run, Mapping) else "")
+            or "w9bbdva"
+        )
+        exp_raw = str(pw_state.get("password_expires_at") or "").strip() if isinstance(pw_state, Mapping) else ""
+        sorted_msgs = sorted(
+            all_msgs,
+            key=lambda r: (str(r.get("delivery_time") or r.get("created_at") or ""), str(r.get("dm_id") or "")),
+            reverse=True,
+        )
+        stats = {
+            "celkem": len(all_msgs),
+            "p1": sum(1 for r in all_msgs if str(r.get("priority") or "").upper() == "P1"),
+            "camel": sum(1 for r in all_msgs if bool(r.get("camel_flagged"))),
+        }
+        return {
+            "available": True,
+            "databox_id": databox_id,
+            "password_expires_at": exp_raw,
+            "password_days_left": _compute_isds_password_days_left(exp_raw),
+            "last_run": last_run,
+            "stats": stats,
+            "messages": sorted_msgs[:safe_limit],
+        }
+
     def list_pwa_protocols(
         self, *, include_practice: bool = False, technician_id: str | None = None
     ) -> list[dict[str, Any]]:
@@ -3506,6 +3539,70 @@ class PgLhutnikBackend:
 
     def get_info_posta_backend(self) -> info_posta.PgInfoPostaBackend:
         return info_posta.PgInfoPostaBackend(vm=self.vm, database=self.database)
+
+    def get_isds_live_overview(self, *, limit: int = 20) -> dict[str, Any]:
+        safe_limit = max(1, min(100, int(limit)))
+        pw_state: dict[str, Any] = {}
+        state_path = Path("/var/lib/polarita-isds/heslo-stav.json")
+        try:
+            if state_path.is_file():
+                loaded = json.loads(state_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    pw_state = loaded
+        except Exception:
+            pw_state = {}
+        databox_id = str(pw_state.get("databox_id") or "w9bbdva")
+        exp_raw = str(pw_state.get("password_expires_at") or "").strip()
+        try:
+            runs = self.query_json(
+                "SELECT run_id::text AS run_id, started_at::text AS started_at, finished_at::text AS finished_at, "
+                "databox_id, env_mode, isds_mode, http_status, messages_listed, messages_new, zfo_archived, "
+                "status, error_sanitized "
+                "FROM polarita_isds.isds_sync_beh "
+                "ORDER BY finished_at DESC NULLS LAST, started_at DESC LIMIT 1"
+            )
+            stats_rows = self.query_json(
+                "SELECT COUNT(*)::int AS celkem, "
+                "COUNT(*) FILTER (WHERE priority = 'P1')::int AS p1, "
+                "COUNT(*) FILTER (WHERE camel_flagged)::int AS camel "
+                "FROM polarita_isds.isds_zprava"
+            )
+            msgs = self.query_json(
+                "SELECT databox_id, dm_id, env_mode, sender_id, sender_name, annotation_sanitized, ref_number, "
+                "delivery_time::text AS delivery_time, acceptance_time::text AS acceptance_time, "
+                "fikce_doruceni_at::text AS fikce_doruceni_at, legal_deadline_at::text AS legal_deadline_at, "
+                "priority, target_agent_id, case_id, zfo_path, zfo_sha256, camel_flagged, status "
+                "FROM polarita_isds.isds_zprava "
+                f"ORDER BY delivery_time DESC NULLS LAST, created_at DESC LIMIT {safe_limit}"
+            )
+            last_run = runs[0] if runs else None
+            if isinstance(last_run, Mapping) and str(last_run.get("databox_id") or "").strip():
+                databox_id = str(last_run["databox_id"]).strip()
+            stats = stats_rows[0] if stats_rows else {"celkem": 0, "p1": 0, "camel": 0}
+            return {
+                "available": True,
+                "databox_id": databox_id,
+                "password_expires_at": exp_raw,
+                "password_days_left": _compute_isds_password_days_left(exp_raw),
+                "last_run": last_run,
+                "stats": {
+                    "celkem": int(stats.get("celkem") or 0),
+                    "p1": int(stats.get("p1") or 0),
+                    "camel": int(stats.get("camel") or 0),
+                },
+                "messages": msgs,
+            }
+        except Exception as exc:
+            return {
+                "available": False,
+                "databox_id": databox_id,
+                "password_expires_at": exp_raw,
+                "password_days_left": _compute_isds_password_days_left(exp_raw),
+                "error": str(exc),
+                "last_run": None,
+                "stats": {"celkem": 0, "p1": 0, "camel": 0},
+                "messages": [],
+            }
 
 
 _DEFAULT_MEMORY_BACKEND: InMemoryVlna34Backend | None = None
@@ -9309,6 +9406,132 @@ def _handle_posta_synchronizovat(
         )
 
 
+def _compute_isds_password_days_left(exp_raw: Any) -> int | None:
+    raw = str(exp_raw or "").strip()[:10]
+    if not _DATE_RE.match(raw):
+        return None
+    try:
+        exp_d = date.fromisoformat(raw)
+    except ValueError:
+        return None
+    return (exp_d - datetime.now(ZoneInfo("Europe/Prague")).date()).days
+
+
+def _render_isds_live_card(backend: Any) -> str:
+    if hasattr(backend, "get_isds_live_overview"):
+        overview = backend.get_isds_live_overview(limit=20)
+    else:
+        overview = {
+            "available": False,
+            "databox_id": "w9bbdva",
+            "password_expires_at": "",
+            "password_days_left": None,
+            "last_run": None,
+            "stats": {"celkem": 0, "p1": 0, "camel": 0},
+            "messages": [],
+        }
+
+    databox_id = str(overview.get("databox_id") or "w9bbdva")
+    last_run = overview.get("last_run") if isinstance(overview.get("last_run"), Mapping) else None
+    stats = overview.get("stats") if isinstance(overview.get("stats"), Mapping) else {}
+    msgs = overview.get("messages") or []
+
+    run_status = str((last_run or {}).get("status") or "").strip() or "Čeká na první běh"
+    isds_mode = str((last_run or {}).get("isds_mode") or "paused").strip()
+    env_mode = str((last_run or {}).get("env_mode") or "czebox").strip()
+    finished_at = str((last_run or {}).get("finished_at") or "").strip()[:19].replace("T", " ")
+
+    if run_status == "OK":
+        status_cls = "badge-ok"
+    elif run_status in {"PAUSED_NO_CREDENTIALS", "PAUSED_BY_POLICY", "Čeká na první běh"}:
+        status_cls = "badge-warn"
+    else:
+        status_cls = "badge-err"
+
+    exp_raw = str(overview.get("password_expires_at") or "").strip()
+    days_left = overview.get("password_days_left")
+    if exp_raw:
+        if days_left is None:
+            pw_html = f"<code>{_esc(exp_raw)}</code>"
+        else:
+            pw_cls = "badge-err" if days_left <= 7 else ("badge-warn" if days_left <= 14 else "badge-ok")
+            pw_html = f"<code>{_esc(exp_raw)}</code> <span class='badge {pw_cls}'>{int(days_left)} dní</span>"
+    else:
+        pw_html = "<span class='badge'>nezjištěno</span>"
+
+    pause_note = ""
+    if isds_mode != "active_readonly" or run_status in {"PAUSED_NO_CREDENTIALS", "PAUSED_BY_POLICY"}:
+        pause_note = (
+            "<div class='alert' style='margin-top:10px;margin-bottom:8px'>"
+            "Režim ISDS je bezpečně pozastaven (nulová síťová komunikace). "
+            "Pro jednorázové vložení údajů pověřené osoby do trezoru OpenBao spusťte lokálně: "
+            "<code>sudo /usr/local/sbin/polarita-isds-aktivace</code>."
+            "</div>"
+        )
+    if not overview.get("available") and overview.get("error"):
+        pause_note += (
+            f"<div class='alert alert-err' style='margin-top:8px'>ISDS přehled není momentálně dostupný: "
+            f"{_esc(str(overview.get('error')))}</div>"
+        )
+
+    rows_html: list[str] = []
+    for m in msgs:
+        dm_id = str(m.get("dm_id") or "")
+        s_name = str(m.get("sender_name") or "").strip()
+        s_id = str(m.get("sender_id") or "").strip()
+        annot = str(m.get("annotation_sanitized") or "").strip()
+        prio = str(m.get("priority") or "P2").strip()
+        prio_cls = "badge-err" if prio == "P1" else ("badge-warn" if prio == "P2" else "badge")
+        agent_id = str(m.get("target_agent_id") or "3602").strip()
+        case_id = str(m.get("case_id") or "").strip()
+        fikce = str(m.get("fikce_doruceni_at") or "")[:10]
+        deadline = str(m.get("legal_deadline_at") or "")[:10]
+        sha = str(m.get("zfo_sha256") or "")
+        sha_short = sha[:12] if sha else "-"
+        camel_badge = " <span class='badge badge-err'>CaMeL!</span>" if bool(m.get("camel_flagged")) else ""
+        case_html = f"<br><small>Spis: <code>{_esc(case_id)}</code></small>" if case_id else ""
+        sender_html = f"<strong>{_esc(s_name or s_id)}</strong>" + (f"<br><code>{_esc(s_id)}</code>" if s_id else "")
+        rows_html.append(
+            "<tr>"
+            f"<td><code>{_esc(dm_id)}</code></td>"
+            f"<td>{sender_html}</td>"
+            f"<td>{_esc(annot)}{camel_badge}</td>"
+            f"<td><span class='badge {prio_cls}'>{_esc(prio)}</span> <small>ai <code>{_esc(agent_id)}</code></small>{case_html}</td>"
+            f"<td><small>Fikce: <code>{_esc(fikce or '-')}</code><br>Lhůta: <code>{_esc(deadline or '-')}</code></small></td>"
+            f"<td><code title='{_esc(sha)}'>{_esc(sha_short)}</code></td>"
+            "</tr>"
+        )
+
+    table_html = (
+        "<table><thead><tr><th>dmID</th><th>Odesílatel</th><th>Věc (sanitizováno)</th>"
+        "<th>Priorita / ai / Spis</th><th>Zákonné lhůty</th><th>SHA-256 (.zfo)</th></tr></thead>"
+        f"<tbody>{''.join(rows_html)}</tbody></table>"
+        if rows_html
+        else "<p style='margin-top:8px'><small>V databázi zatím nejsou žádné stažené datové zprávy.</small></p>"
+    )
+
+    last_run_disp = f"<code>{_esc(finished_at)}</code>" if finished_at else "<small>dosud nespustěno</small>"
+    return f"""
+    <div class="card">
+      <h2>Datová schránka ISDS (<code>{_esc(databox_id)}</code>)</h2>
+      <p>Přísně <strong>Read-Only</strong> příjem (odesílání v kódu zamčeno), 10letý WORM archiv <code>.zfo</code> kompatibilní s <a href="https://www.datovka.cz/cs/" target="_blank" rel="noopener">CZ.NIC Datovkou</a> v <code>/srv/polarita/data/legal-archive/test/datova-schranka-zfo-10let</code> (denní synchronizace <code>06:50</code>).</p>
+      <div class="row" style="gap:10px;margin-bottom:8px">
+        <span>Stav synchronizace: <span class="badge {status_cls}">{_esc(run_status)}</span></span>
+        <span>Režim: <code>{_esc(isds_mode)}</code> / <code>{_esc(env_mode)}</code></span>
+        <span>Poslední běh: {last_run_disp}</span>
+        <span>Platnost hesla: {pw_html}</span>
+      </div>
+      <div class="row" style="gap:10px;margin-bottom:4px">
+        <span class="badge">Zpráv celkem: {int(stats.get('celkem') or 0)}</span>
+        <span class="badge {'badge-err' if int(stats.get('p1') or 0) else ''}">Priorita P1: {int(stats.get('p1') or 0)}</span>
+        <span class="badge {'badge-err' if int(stats.get('camel') or 0) else 'badge-ok'}">CaMeL příznaky: {int(stats.get('camel') or 0)}</span>
+      </div>
+      {pause_note}
+      {table_html}
+    </div>
+    """
+
+
 def _render_posta_response(
     backend: Any,
     profile: dict[str, Any],
@@ -9503,6 +9726,7 @@ def _render_posta_response(
         </div>
         """
 
+    isds_card_html = _render_isds_live_card(backend)
     body = f"""
     <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr))">
       <div class="card" style="margin-bottom:0;padding:12px 14px"><div style="font-size:11.5px;font-weight:700;color:var(--muted);text-transform:uppercase">Celkem zpráv</div><strong style="font-size:24px">{stats.get('celkem', 0)}</strong></div>
@@ -9543,6 +9767,7 @@ def _render_posta_response(
       </details>
     </div>
 
+    {isds_card_html}
     {pending_section_html}
     {messages_section_html}
     {history_section_html}
