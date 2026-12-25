@@ -149,7 +149,54 @@ def shred_local_recovery_dir(recovery_dir: Path = DEFAULT_RECOVERY_DIR) -> list[
     return shredded
 
 
-def require_interactive_tty() -> TextIO:
+class _TtyIO:
+    """Obousměrná textová obálka nad neseekovatelným znakovým zařízením (`/dev/tty`)."""
+
+    def __init__(self, tty_path: str = "/dev/tty") -> None:
+        r_fd: int | None = None
+        w_fd: int | None = None
+        self._reader: TextIO | None = None
+        self._writer: TextIO | None = None
+        try:
+            r_fd = os.open(tty_path, os.O_RDONLY | os.O_NOCTTY)
+            w_fd = os.open(tty_path, os.O_WRONLY | os.O_NOCTTY)
+            self._reader = os.fdopen(r_fd, "r", encoding="utf-8", buffering=1)
+            r_fd = None
+            self._writer = os.fdopen(w_fd, "w", encoding="utf-8", buffering=1)
+            w_fd = None
+        except Exception:
+            if self._reader is not None:
+                self._reader.close()
+            elif r_fd is not None:
+                os.close(r_fd)
+            if self._writer is not None:
+                self._writer.close()
+            elif w_fd is not None:
+                os.close(w_fd)
+            raise
+
+    def readline(self) -> str:
+        assert self._reader is not None
+        return self._reader.readline()
+
+    def write(self, data: str) -> int:
+        assert self._writer is not None
+        return self._writer.write(data)
+
+    def flush(self) -> None:
+        assert self._writer is not None
+        self._writer.flush()
+
+    def close(self) -> None:
+        try:
+            if self._writer is not None:
+                self._writer.close()
+        finally:
+            if self._reader is not None:
+                self._reader.close()
+
+
+def require_interactive_tty(tty_path: str = "/dev/tty") -> Any:
     """Fail-closed kontrola interaktivního lokálního terminálu (nikdy pipe/redirect/agent)."""
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise CeremonyError(
@@ -157,13 +204,12 @@ def require_interactive_tty() -> TextIO:
             "Pro automatickou kontrolu bez změn použijte --dry-run."
         )
     try:
-        tty_fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+        return _TtyIO(tty_path)
     except OSError as exc:
-        raise CeremonyError(f"Nelze otevřít lokální /dev/tty: {exc}") from exc
-    return os.fdopen(tty_fd, "r+", encoding="utf-8", buffering=1)
+        raise CeremonyError(f"Nelze otevřít lokální {tty_path}: {exc}") from exc
 
 
-def _prompt_tty(tty: TextIO, prompt: str) -> str:
+def _prompt_tty(tty: Any, prompt: str) -> str:
     tty.write(prompt)
     tty.flush()
     line = tty.readline()
@@ -172,7 +218,7 @@ def _prompt_tty(tty: TextIO, prompt: str) -> str:
     return line.strip()
 
 
-def prompt_owner_verification(tty: TextIO, new_keys: list[str]) -> bool:
+def prompt_owner_verification(tty: Any, new_keys: list[str]) -> bool:
     """Vypíše 5 nových klíčů výhradně na `/dev/tty` a vyžádá si kontrolní potvrzení jednatele."""
     if len(new_keys) != MIN_SHARES or len(set(new_keys)) != MIN_SHARES:
         raise CeremonyError("Neplatný počet vygenerovaných klíčů obnovy.")

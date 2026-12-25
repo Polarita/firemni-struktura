@@ -7,7 +7,9 @@ import base64
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
+import pty
 import sys
 import tempfile
 import unittest
@@ -278,6 +280,28 @@ class TestCeremonialOpenBao(unittest.TestCase):
         tampered = combined.replace("kanceláře.", "jiného.")
         with self.assertRaises(RuntimeError):
             mod.strip_verified_memory_section(tampered)
+
+    def test_require_interactive_tty_works_on_real_non_seekable_pty(self) -> None:
+        master_fd, slave_fd = pty.openpty()
+        try:
+            slave_name = os.ttyname(slave_fd)
+            with (
+                patch.object(sys.stdin, "isatty", return_value=True),
+                patch.object(sys.stdout, "isatty", return_value=True),
+            ):
+                tty_io = self.mod.require_interactive_tty(tty_path=slave_name)
+                try:
+                    tty_io.write("TEST_PROMPT\n")
+                    tty_io.flush()
+                    out = os.read(master_fd, 64)
+                    self.assertIn(b"TEST_PROMPT", out)
+                    os.write(master_fd, b"POTVRZUJI ULOZENI\n")
+                    self.assertEqual(tty_io.readline().strip(), "POTVRZUJI ULOZENI")
+                finally:
+                    tty_io.close()
+        finally:
+            os.close(slave_fd)
+            os.close(master_fd)
 
 
 if __name__ == "__main__":
