@@ -1,0 +1,20 @@
+[Unit]
+Description=Zero-Trust platební most Comgate + Medusa -> Moodle & daňové doklady (POL-294 / POL-300)
+After=network-online.target incus.service polarita-openbao-start.service polarita-smtp-relay.service
+Wants=network-online.target incus.service polarita-openbao-start.service
+
+[Service]
+Type=simple
+User=root
+RuntimeDirectory=polarita-comgate
+RuntimeDirectoryMode=0750
+ProtectSystem=strict
+NoNewPrivileges=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/incus /srv/polarita/infra/openbao-test/.pristupy-lock
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/polarita-portal/polarita_comgate_bridge.py --serve
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

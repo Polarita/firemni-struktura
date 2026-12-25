@@ -303,7 +303,12 @@ class TestIsdsPausedSyncArchiveAndPortal(unittest.TestCase):
                 self.assertEqual(tty.readline().strip(), "potvrzeno")
                 tty.write("OK\n")
                 tty.flush()
-                self.assertIn(b"OK", os.read(master_fd, 64))
+                buf = b""
+                for _ in range(4):
+                    buf += os.read(master_fd, 64)
+                    if b"OK" in buf:
+                        break
+                self.assertIn(b"OK", buf)
         finally:
             os.close(slave_fd)
             os.close(master_fd)
